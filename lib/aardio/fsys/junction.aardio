@@ -1,0 +1,143 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.junction（x86/x64 统一实现）
+import fsys;
+import fsys.file;
+import win.guid;
+
+namespace fsys.junction;
+
+self.createJunction = function(szJunction, szTarget) {
+	var dirObject = ..fsys.file(szJunction,
+		0x40000000/*_GENERIC_WRITE*/, 0, 3/*_OPEN_EXISTING*/,
+		0x200000/*_FILE_FLAG_OPEN_REPARSE_POINT*/ | 0x2000000/*_FILE_FLAG_BACKUP_SEMANTICS*/
+	);
+
+	if(!dirObject) return false;
+
+	var wszSubstitute = ..string.toUtf16(szTarget) ++ '\0\0';
+	var szPrint = ..string.replace(szTarget, "^\\\?\?\\", "");
+	var wszPrint = ..string.toUtf16(szPrint) ++ '\0\0';
+	var pathBuffer = wszSubstitute ++ wszPrint;
+
+	var reparseHeader = {
+		INT ReparseTag = 0xA0000003/*_IO_REPARSE_TAG_MOUNT_POINT*/;
+		WORD ReparseDataLength = 8 + #pathBuffer;
+		WORD Reserved = 0;
+		WORD SubstituteNameOffset = 0;
+		WORD SubstituteNameLength = #wszSubstitute - 2;
+		WORD PrintNameOffset = #wszSubstitute;
+		WORD PrintNameLength = #wszPrint - 2;
+	};
+
+	var totalLen = 16 + #pathBuffer;
+	var reparseBuf = ..raw.buffer(totalLen);
+	..raw.copy2(reparseBuf, 0, ..raw.buffer(reparseHeader), 0, 16);
+	..raw.copy2(reparseBuf, 16, pathBuffer, 0, #pathBuffer);
+
+	var ret = dirObject.deviceIoControl(0x000900A4/*FSCTL_SET_REPARSE_POINT*/,
+		reparseBuf, null, reparseHeader.ReparseDataLength + 8);
+	dirObject.close();
+	return ret;
+};
+
+self.deleteJunction = function(szJunction) {
+	var rgdb = {
+		INT ReparseTag = 0xA0000003/*_IO_REPARSE_TAG_MOUNT_POINT*/;
+		WORD ReparseDataLength = 0;
+		WORD Reserved = 0;
+		struct ReparseGuid = ..win.guid();
+	};
+
+	var dirObject = ..fsys.file(szJunction, 0x40000000/*_GENERIC_WRITE*/, 0, 3/*_OPEN_EXISTING*/,
+		0x200000/*_FILE_FLAG_OPEN_REPARSE_POINT*/ | 0x2000000/*_FILE_FLAG_BACKUP_SEMANTICS*/);
+	if(!dirObject) return false;
+
+	var ret = dirObject.deviceIoControl(0x000900AC/*FSCTL_DELETE_REPARSE_POINT*/, rgdb, null, 8);
+	dirObject.close();
+	return ret;
+};
+
+self.getJunctionTarget = function(szJunction) {
+	var dirObject = ..fsys.file(szJunction, 0x80000000/*_GENERIC_READ*/, 7, 3/*_OPEN_EXISTING*/,
+		0x200000/*_FILE_FLAG_OPEN_REPARSE_POINT*/ | 0x2000000/*_FILE_FLAG_BACKUP_SEMANTICS*/);
+	if(!dirObject) return null;
+
+	var outBuf = ..raw.buffer(16384);
+	var ret = dirObject.deviceIoControl(0x000900A8/*FSCTL_GET_REPARSE_POINT*/, null, outBuf);
+	dirObject.close();
+	if(!ret) return null;
+
+	var header = {
+		INT ReparseTag;
+		WORD ReparseDataLength;
+		WORD Reserved;
+		WORD SubstituteNameOffset;
+		WORD SubstituteNameLength;
+		WORD PrintNameOffset;
+		WORD PrintNameLength;
+	};
+	..raw.convert(outBuf, header);
+
+	if(header.ReparseTag != 0xA0000003/*_IO_REPARSE_TAG_MOUNT_POINT*/) return null;
+
+	var nameBytes = null;
+	if(header.PrintNameLength > 0) {
+		var off = 16 + header.PrintNameOffset;
+		nameBytes = ..raw.tostring(outBuf, off + 1, off + header.PrintNameLength);
+	} elseif(header.SubstituteNameLength > 0) {
+		var off = 16 + header.SubstituteNameOffset;
+		nameBytes = ..raw.tostring(outBuf, off + 1, off + header.SubstituteNameLength);
+	}
+	if(!nameBytes) return null;
+
+	var name = ..string.fromUtf16(nameBytes);
+	if(name) name = ..string.replace(name, "^\\\?\?\\", "");
+	return name;
+};
+
+var createImpl = function(pathJunction, pathReal) {
+	var existJunction = ..io.exists(pathJunction);
+	pathJunction = ..fsys.createDir(pathJunction);
+	if(!pathJunction) return false, "创建链接目录失败";
+
+	pathReal = ..io.exists(pathReal);
+	if(!(pathReal && ..fsys.isDir(pathReal))) {
+		if(!existJunction) ..fsys.delete(pathJunction);
+		return false, "源路径必须是目录";
+	}
+
+	if(self.createJunction(..fsys.path.addBackslash(pathJunction),
+		"\??\" ++ ..fsys.path.addBackslash(pathReal))) {
+		return true;
+	}
+	if(!existJunction) ..fsys.delete(pathJunction);
+	return false;
+};
+
+self.create = function(...) {
+	if(..setprivilege) ..setprivilege("SeRestorePrivilege", true);
+	return createImpl(...);
+};
+
+self.remove = function(pathJunction) {
+	pathJunction = ..io.exists(pathJunction);
+	if(pathJunction && self.deleteJunction(pathJunction)) {
+		return true;
+	}
+	return false;
+};
+
+self.delete = function(pathJunction) {
+	pathJunction = ..io.exists(pathJunction);
+	if(pathJunction && self.deleteJunction(pathJunction)) {
+		return ..fsys.delete(pathJunction);
+	}
+	return false;
+};
+
+self.getTarget = function(pathJunction) {
+	pathJunction = ..io.exists(pathJunction);
+	if(!pathJunction) return null, "链接目录不存在";
+	var target = self.getJunctionTarget(pathJunction);
+	if(target) return target;
+	return null, "读取链接目标失败（可能不是 JUNCTION 链接）";
+};

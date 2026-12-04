@@ -1,0 +1,479 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.github（x86/x64 统一实现）
+import base64;
+import JSON;
+import inet.url;
+import string.glob;
+import web.rest.jsonLiteClient;
+
+namespace ..web.rest;
+
+var prev_github = null;
+if(..type(self.github) == "table") {
+    prev_github = self.github;
+}
+
+class github {
+    ctor(...) {
+        this = ..web.rest.jsonLiteClient(...);
+        this.defaultUrlTemplate = "https://api.github.com";
+    };
+}
+if(prev_github) {
+    for(k, v in prev_github) {
+        if(github[k] === null) github[k] = v;
+    }
+}
+
+namespace github {
+    var _hosts = { "raw.githubusercontent.com/"; "www.github.com/"; "github.com/" };
+
+    parseUrl = function(user, repo, path, branch) {
+        if(!user) return null;
+        if(repo) return user, repo, path, branch;
+
+        var url = ..string.split(..string.trim(..tostring(user)), "?#", 2)[1] : "";
+        url = ..string.replace(url, "^[Hh][Tt][Tt][Pp][Ss]?\://", "");
+        var rawUrl = ..string.startsWith(url, "raw.githubusercontent.com/", true);
+        for(i = 1; #_hosts; 1) {
+            var host = _hosts[i];
+            if(..string.startsWith(url, host, true)) {
+                url = ..string.slice(url, #host + 1);
+                break;
+            }
+        }
+
+        var tail;
+        user, repo, tail = ..string.match(url, "^([\w\-]+)/([^/]+)/*(.*)$");
+        if(!user) return null;
+        repo = ..string.replace(repo, "\.git$", "");
+
+        var rest = tail;
+        if(!rawUrl) {
+            var kind, sub = ..string.match(tail, "^(blob|raw|tree)/(.+)$");
+            rest = sub;
+        }
+        if(rest && #rest > 0) {
+            var decoded = ..string.unhex(rest, "%");
+            var urlRef, urlPath;
+            if(branch && (decoded === branch || ..string.startsWith(decoded, branch ++ "/"))) {
+                urlPath = (#decoded > #branch + 1) ? ..string.slice(decoded, #branch + 2) : "";
+            } else {
+                urlRef, urlPath = ..string.match(rest, "^([^/]+)/*(.*)$");
+                urlRef = urlRef ? ..string.unhex(urlRef, "%") : null;
+                urlPath = urlPath ? ..string.unhex(urlPath, "%") : "";
+            }
+            if(path === null) path = urlPath;
+            branch = branch || urlRef;
+        }
+        return user, repo, path, branch;
+    };
+
+    var numberOption = function(value, defaultValue, minValue = 0) {
+        value = ..tonumber(value);
+        if(value === null) value = defaultValue;
+        return ..math.max(minValue, ..math.floor(value));
+    };
+
+    // 共用三种写法：URL[,options]、owner/repo[,path,options]、owner,repo[,path,options]
+    var queryArgs = function(user, repo, value, options, findFiles = false) {
+        if(..type(value) == "table") {
+            options = value;
+            value = null;
+        }
+        if(..type(repo) == "table") {
+            options = repo;
+            repo = null;
+        }
+        options = options || {};
+
+        var u, r, path, ref = parseUrl(user, null, options.path, options.ref);
+        if(r) {
+            if(repo !== null) value = repo;
+            user, repo = u, r;
+        } else {
+            user, repo, path, ref = parseUrl(user, repo, options.path, options.ref);
+        }
+        if(!user || !#user || !repo || !#repo) {
+            return null, "请指定 GitHub URL 或 owner/repo；仓库名搜索使用 repo(keyword)。";
+        }
+        if(!findFiles && value !== null) path = value;
+        var mask = options.fileMask;
+        if(findFiles) mask = value || mask || "*";
+        return {
+            user = user;
+            repo = repo;
+            path = ..string.trim(path || "", "/");
+            ref = ref || "HEAD";
+            options = options;
+            fileMask = mask;
+        };
+    };
+
+    var fetchFile = function(q, maxFileSize) {
+        if(!q.path || !#q.path) return null, "请指定文件路径；列目录使用 list。";
+        var client = ..web.rest.github();
+        client.encodeKey = ..inet.url.encodePath;
+        var info, err = client.api().repos[q.user][q.repo]["contents/" ++ q.path].get({ ref = q.ref });
+        if(!info) {
+            client.close();
+            return null, err;
+        }
+        if(info[["type"]] !== "file") {
+            client.close();
+            return null, "该路径不是普通文件；目录请使用 list。";
+        }
+        if(maxFileSize !== null && info.size && info.size > maxFileSize) {
+            client.close();
+            return null, "文件超过 maxFileSize；请下载后本地搜索，或显式调大限制。";
+        }
+        var text = null;
+        if(info.encoding == "base64") {
+            text = ..base64.decode(info.content || "");
+        } elseif(info.download_url) {
+            client.parseResponseResult = function(s) { return s; };
+            text, err = client.get(info.download_url);
+        }
+        client.close();
+        if(text === null) return null, err || "GitHub 未返回文件内容。";
+        return ..string.removeBom(text), info;
+    };
+
+    var selectEntries = function(q, entries, complete, filesOnly = false) {
+        var opt = q.options;
+        var maxResults = numberOption(opt.maxResults, 50);
+        var maxBytes = numberOption(opt.maxBytes, 8000);
+        var startIndex = numberOption(opt.startIndex, 1, 1);
+        var glob = null;
+        if(q.fileMask && #q.fileMask > 0) {
+            var mask = q.fileMask;
+            if(opt.ignoreCase !== false) mask = ..string.lower(mask);
+            glob = ..string.glob(..string.split(mask, "|"));
+        }
+
+        var result = {
+            repo = q.user ++ "/" ++ q.repo;
+            ref = q.ref;
+            path = q.path;
+            items = ..table.array();
+            total = 0;
+            complete = complete;
+            truncated = !complete;
+        };
+        var bytes = 2;
+        var stopped = false;
+
+        for(i = 1; #entries; 1) {
+            var entry = entries[i];
+            if(filesOnly && entry.type !== "blob") continue;
+            if(filesOnly && q.path && #q.path > 0 && !..string.startsWith(entry.path, q.path ++ "/")) continue;
+            var name = ..string.match(entry.path, "([^/]+)$") || entry.path;
+            if(glob) {
+                var candidate = ..string.replaceLiteral(entry.path, "/", "\");
+                if(opt.ignoreCase !== false) {
+                    candidate = ..string.lower(candidate);
+                    name = ..string.lower(name);
+                }
+                if(!glob.test(candidate) && !glob.test(name)) continue;
+            }
+            result.total += 1;
+            if(stopped || i < startIndex) continue;
+
+            var item = { path = entry.path; type = entry.type; size = entry.size };
+            if(item.type == "blob") item.type = "file";
+            elseif(item.type == "tree") item.type = "dir";
+            if(item.type == "dir") item.size = null;
+
+            var cost = #..JSON.stringify(item) + 1;
+            if(#result.items >= maxResults || bytes + cost > maxBytes) {
+                result.nextIndex = i;
+                result.truncated = true;
+                stopped = true;
+                continue;
+            }
+            ..table.push(result.items, item);
+            bytes += cost;
+        }
+        if(!complete) {
+            result.note = "GitHub 返回的目录/文件树可能不完整；未命中不代表不存在。请列具体目录或下载仓库后搜索。";
+        }
+        return result;
+    };
+
+    // 按字节预算裁剪，保留 UTF-8 字符边界；长行优先显示命中附近
+    var clipLine = function(line, focus, budget) {
+        if(#line <= budget) return line, false;
+        var count = ..math.max(0, budget - 6);
+        var first = ..math.max(1, (focus || 1) - ..math.floor(count / 3));
+        first = ..math.min(first, ..math.max(1, #line - count + 1));
+        while(first <= #line && line[first] >= 0x80 && line[first] < 0xC0) first += 1;
+        var last = ..math.min(#line, first + count - 1);
+        while(last >= first && last < #line && line[last + 1] >= 0x80 && line[last + 1] < 0xC0) last -= 1;
+        var part = "";
+        if(last >= first) part = ..string.slice(line, first, last);
+        var head = first > 1 ? "..." : "";
+        var tail = last < #line ? "..." : "";
+        return head ++ part ++ tail, true;
+    };
+
+    var previewText = function(text, opt) {
+        var lines = ..string.splitEx(text);
+        var startLine = numberOption(opt.startLine, 1, 1);
+        var maxBytes = numberOption(opt.maxBytes, 8000);
+        var maxResults = numberOption(opt.maxResults, 20);
+        var context = numberOption(opt.context, 3);
+        var result = {
+            data = "";
+            totalLines = #lines;
+            complete = false;
+            truncated = false;
+            clippedLines = 0;
+        };
+
+        var ranges = ..table.array();
+        var focus = {};
+        var hits = ..table.array();
+        var searching = (..type(opt.pattern) == "string" && #opt.pattern > 0);
+
+        if(searching) {
+            if(opt.literal === false && opt.ignoreCase) {
+                return null, "ignoreCase 仅用于字面搜索；模式搜索请使用模式本身的大小写规则。";
+            }
+            var needle = opt.pattern;
+            var literalSearch = (opt.literal !== false);
+            var lowerNeedle = (literalSearch && opt.ignoreCase) ? ..string.lower(needle) : null;
+            result.matchCount = 0;
+
+            for(n = startLine; #lines; 1) {
+                var pos = null;
+                if(literalSearch) {
+                    if(lowerNeedle !== null) {
+                        pos = ..string.indexOf(..string.lower(lines[n]), lowerNeedle);
+                    } else {
+                        pos = ..string.indexOf(lines[n], needle);
+                    }
+                } else {
+                    pos = ..string.find(lines[n], needle);
+                }
+                if(!pos) continue;
+
+                result.matchCount += 1;
+                if(#hits >= maxResults) {
+                    if(!result.nextLine) result.nextLine = n;
+                    result.truncated = true;
+                    continue;
+                }
+                ..table.push(hits, n);
+                focus[n] = pos;
+                var first = ..math.max(1, n - context);
+                var last = ..math.min(#lines, n + context);
+                var prev = ranges[#ranges];
+                if(prev && first <= prev.last + 1) {
+                    prev.last = last;
+                } else {
+                    ..table.push(ranges, { first = first; last = last });
+                }
+            }
+        } else {
+            var last = ..math.min(#lines, startLine + numberOption(opt.lineCount, 80) - 1);
+            if(last >= startLine) {
+                ..table.push(ranges, { first = startLine; last = last });
+            }
+        }
+
+        var output = {};
+        var used = 0;
+        var lastPrinted = 0;
+        var stopped = false;
+
+        for(ri = 1; #ranges; 1) {
+            if(stopped) break;
+            var range = ranges[ri];
+            var weight = range.last - range.first + 1;
+            if(searching) {
+                for(k = range.first; range.last; 1) {
+                    if(focus[k]) weight += 2;
+                }
+            }
+            for(n = range.first; range.last; 1) {
+                var prefix = ..tostring(n) ++ ": ";
+                var separator = "";
+                if(#output > 0) {
+                    separator = (lastPrinted + 1 < n) ? '\n...\n' : '\n';
+                }
+                var available = maxBytes - used - #prefix - #separator;
+                if(searching) {
+                    var currentWeight = focus[n] ? 3 : 1;
+                    available = ..math.min(available, ..math.floor((maxBytes - used) / weight) * currentWeight - #prefix - #separator);
+                    if(focus[n]) {
+                        available = ..math.min(maxBytes - used - #prefix - #separator, ..math.max(available, ..math.min(128, #lines[n])));
+                    }
+                    weight -= currentWeight;
+                }
+                if(#lines[n] > available && (available < 6 || (!searching && #output > 0))) {
+                    result.truncated = true;
+                    if(searching && !focus[n]) continue;
+                    stopped = true;
+                    break;
+                }
+                var line, clipped = clipLine(lines[n], focus[n], available);
+                if(clipped) {
+                    result.clippedLines += 1;
+                    result.truncated = true;
+                }
+                var chunk = separator ++ prefix ++ line;
+                ..table.push(output, chunk);
+                used += #chunk;
+                if(!result.startLine) result.startLine = n;
+                lastPrinted = n;
+                result.endLine = n;
+            }
+        }
+
+        result.data = ..string.join(output);
+        if(searching) {
+            for(hi = 1; #hits; 1) {
+                var hn = hits[hi];
+                if(hn > lastPrinted) {
+                    result.nextLine = hn;
+                    result.truncated = true;
+                    break;
+                }
+            }
+        } else {
+            var nextLine = ..math.max(startLine, lastPrinted + 1);
+            if(nextLine <= #lines) {
+                result.nextLine = nextLine;
+                result.truncated = true;
+            }
+        }
+
+        result.complete = (startLine == 1 && !result.truncated);
+        return result;
+    };
+
+    list = function(user, repo, path, options) {
+        var q, err = queryArgs(user, repo, path, options);
+        if(!q) return null, err;
+        var client = ..web.rest.github();
+        client.encodeKey = ..inet.url.encodePath;
+        var entries;
+        entries, err = client.api().repos[q.user][q.repo]["contents/" ++ q.path].get({ ref = q.ref });
+        client.close();
+        if(!entries) return null, err;
+        if(!..table.isArray(entries)) return null, "该路径不是目录；读取文件使用 read。";
+        return selectEntries(q, entries, #entries < 1000);
+    };
+
+    findFiles = function(user, repo, fileMask, options) {
+        var q, err = queryArgs(user, repo, fileMask, options, true);
+        if(!q) return null, err;
+        var client = ..web.rest.github();
+        client.encodeKey = ..inet.url.encode;
+        var tree;
+        tree, err = client.api().repos[q.user][q.repo].git.trees[q.ref].get({ recursive = 1 });
+        client.close();
+        if(!tree) return null, err;
+        return selectEntries(q, tree.tree || {}, !tree.truncated, true);
+    };
+
+    read = function(user, repo, path, options) {
+        var q, err = queryArgs(user, repo, path, options);
+        if(!q) return null, err;
+        var text, info = fetchFile(q, numberOption(q.options.maxFileSize, 1048576));
+        if(text === null) return null, info;
+        if(#text > 0 && (!..string.len(text) || ..string.indexOf(text, '\0'))) {
+            return null, "read 仅预览 UTF-8 文本；二进制文件请下载。";
+        }
+        var result;
+        result, err = previewText(text, q.options);
+        if(!result) return null, err;
+        result.repo = q.user ++ "/" ++ q.repo;
+        result.path = info.path;
+        result.ref = q.ref;
+        result.sha = info.sha;
+        return result;
+    };
+
+    getContent = function(user, repo, path, branch) {
+        user, repo, path, branch = parseUrl(user, repo, path, branch);
+        if(!user || !repo || !path || !#path) {
+            return null, "请指定 GitHub 文件 URL 或 user,repo,path。";
+        }
+        var text, info = fetchFile({ user = user; repo = repo; path = path; ref = branch });
+        if(text === null) return null, info;
+        return text;
+    };
+
+    getJson = function(user, repo, path, branch) {
+        var json, err = getContent(user, repo, path, branch);
+        if(json === null) return null, err;
+        return ..JSON.tryParse(json);
+    };
+
+    getZipUrl = function(user, repo) {
+        var api, u, r = self.repo(user, repo);
+        if(api) {
+            var repoInfo = api.get();
+            if(repoInfo && repoInfo.default_branch) {
+                return "https://github.com/" ++ u ++ "/" ++ r ++ "/archive/refs/heads/" ++ repoInfo.default_branch ++ ".zip";
+            }
+        }
+        return null;
+    };
+
+    repo = function(user, repo) {
+        var client = ..web.rest.github();
+        if(repo === null) {
+            var url = user;
+            user, repo = parseUrl(url);
+
+            if(!user) {
+                var ret, err = client.api().search.repositories.get({
+                    q = ..tostring(url : "") ++ " in:name";
+                    per_page = 1;
+                });
+                if(ret && ret.items && #ret.items > 0) {
+                    url = ret.items[1].html_url;
+                    user, repo = parseUrl(url);
+                }
+                if(!user || !repo) {
+                    client.close();
+                    return null, "无效的项目地址格式";
+                }
+            }
+        }
+        return client.api().repos[user][repo], user, repo, "https://github.com/" ++ user ++ "/" ++ repo;
+    };
+
+    latestRelease = function(repo, filename) {
+        var client = ..web.rest.github();
+        var latest = client.api().repos[repo].releases.latest.get();
+        client.close();
+
+        if(filename && latest && latest.tag_name) {
+            var url = ..type.isString(filename) ? filename : filename(latest.tag_name);
+            if(url) {
+                url = "https://github.com/" ++ repo ++ "/releases/download/" ++ latest.tag_name ++ "/" ++ url;
+            }
+            return url;
+        }
+        return latest;
+    };
+
+    self.import = function(user, repo, path, branch) {
+        var code = getContent(user, repo, path, branch);
+        if(!code) return null;
+
+        user, repo, path, branch = parseUrl(user, repo, path, branch);
+        var savePath = "~/lib/" ++ path;
+        var sp = ..io.splitpath(..io.fullpath(savePath));
+        if(sp && sp.dir && !..io.isDir(sp.dir)) ..io.createDir(sp.dir);
+        ..string.save(savePath, code);
+
+        if(_STUDIO_INVOKED && ..global && ..global.import) {
+            ..global.import("ide");
+            if(..ide && ..ide.refreshStdLib) ..ide.refreshStdLib();
+        }
+        return true;
+    };
+}

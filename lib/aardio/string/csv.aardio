@@ -1,0 +1,430 @@
+// DIT 标准库 [第 1 阶段目标：基础工具与数据层]：string.csv（x86/x64 统一实现）
+namespace ..string;
+
+var _push    = ..table.push;
+var _slice   = ..string.slice;
+var _trim    = ..string.trim;
+var _find    = ..string.find;
+var _match   = ..string.match;
+var _replace = ..string.replace;
+var _indexOf = ..string.indexOf;
+var _join    = ..string.join;
+var _pack    = ..string.pack;
+
+var _bytesToString = function(bytes) {
+    var n = #bytes;
+    if(n == 0) return "";
+    var buf = ..raw.buffer(n);
+    for(k = 1; n; 1) buf[k] = bytes[k];
+    return ..raw.tostring(buf, 1, n);
+};
+
+var _codePointToUtf8 = function(cp) {
+    if(cp === null || cp < 0 || cp > 0x10FFFF) return "";
+    if(cp < 0x80) return _pack(cp);
+    if(cp < 0x800) return _pack(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+    if(cp < 0x10000) return _pack(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    return _pack(
+        0xF0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3F),
+        0x80 | ((cp >> 6) & 0x3F),
+        0x80 | (cp & 0x3F)
+    );
+};
+
+var _mdEntities = { nbsp = ' '; lt = '<'; gt = '>'; amp = '&'; quot = '"'; apos = "'" };
+
+var _unescapeMd = function(html) {
+    if(!html || #html == 0) return "";
+    var s = _replace(html, "\<br\>", '\n');
+    if(!_indexOf(s, "&")) return s;
+    var extMap = ..web ? ..web[["entities"]] : null;
+    var out = {};
+    var i = 1;
+    var n = #s;
+    while(i <= n) {
+        var amp = _indexOf(s, "&", i);
+        if(!amp) {
+            _push(out, _slice(s, i));
+            break;
+        }
+        if(amp > i) _push(out, _slice(s, i, amp - 1));
+        var semi = _indexOf(s, ";", amp + 1);
+        if(semi && (semi - amp) <= 16) {
+            var body = _slice(s, amp + 1, semi - 1);
+            var decoded = null;
+            if(#body >= 2 && body[1] == 0x23) {
+                if(body[2] == 0x78 || body[2] == 0x58) {
+                    var hex = _slice(body, 3);
+                    if(#hex > 0 && _match(hex, "^[0-9a-fA-F]+$")) {
+                        decoded = _codePointToUtf8(..tonumber(hex, 16));
+                    }
+                } else {
+                    var dec = _slice(body, 2);
+                    if(#dec > 0 && _match(dec, "^[0-9]+$")) {
+                        decoded = _codePointToUtf8(..tonumber(dec, 10));
+                    }
+                }
+            } elseif(#body > 0 && _match(body, "^[a-zA-Z]+$")) {
+                decoded = (extMap && extMap[body]) || _mdEntities[body];
+            }
+            if(decoded !== null) {
+                _push(out, decoded);
+                i = semi + 1;
+                continue;
+            }
+        }
+        _push(out, "&");
+        i = amp + 1;
+    }
+    return _join(out);
+};
+
+var _mdEscapeMap = { ["&"] = "&amp;"; ["|"] = "&#124;"; ["<"] = "&lt;"; [">"] = "&gt;"; ['"'] = "&quot;"; ["'"] = "&apos;" };
+var _escapeMdCell = function(col) {
+    var out = {};
+    for(i = 1; #col; 1) {
+        var ch = _slice(col, i, i);
+        _push(out, _mdEscapeMap[ch] || ch);
+    }
+    var s = _join(out);
+    s = (_replace(s, "\r\n", "<br>"));
+    s = (_replace(s, "\n", "<br>"));
+    s = (_replace(s, "\r", "<br>"));
+    return s;
+};
+
+class csv {
+    ctor(fieldSeparator, quoteChar, commentPrefix) {
+        this.fieldSeparator = fieldSeparator : ",";
+        this.quote = quoteChar : (this.fieldSeparator != "|" ? '"' : null);
+        this.dataTable = ..table.array();
+        this.commentChar = commentPrefix;
+    };
+
+    each = function(path, cp) {
+        var file, err = ..io.file(path, "rt");
+        if(!file) error(err || ("failed to open file: " ++ ..tostring(path)), 2);
+
+        var utf8 = false;
+        var bom = file.read(3);
+        if(bom != '\xEF\xBB\xBF') {
+            file.seek("set", 0);
+        } else {
+            utf8 = (cp === null || cp === 65001);
+        }
+
+        var nextLine = ..io.lines(file);
+        var selfRef = this;
+        var iter = function() {
+            var line = nextLine();
+            if(line === null) return null;
+            if(!utf8 && ((cp !== null && cp != 65001) || !..string.len(line))) {
+                line = ..string.fromto(line, cp : 0, 65001);
+            }
+            var parsed = selfRef.parse(line);
+            return parsed ? parsed[1] : null;
+        };
+        return iter, function() {
+            file.close();
+        };
+    };
+
+    parseComment = function(pattern) {
+        if(this.comment) {
+            var pat = pattern || "[ \t]*<\a+\:\s*>?([^\r\n]+)\s*$";
+            var s = _match(this.comment, pat);
+            if(s) {
+                var rows = this.parse(s);
+                return rows ? rows[1] : null;
+            }
+        }
+        return null;
+    };
+
+    parse = function(str, hasHeader) {
+        var commentPrefix = (this.commentChar && #this.commentChar > 0) ? this.commentChar[1] : null;
+        this.comment = null;
+
+        var sep = (this.fieldSeparator && #this.fieldSeparator > 0) ? this.fieldSeparator[1] : 0x09;
+        var q = (this.quote && #this.quote > 0) ? this.quote[1] : null;
+
+        var dt = ..table.array();
+        var dtPush = _push;
+
+        if(hasHeader) {
+            if(sep != 0x7C) { // '|'
+                dtPush = function(tbl, row) {
+                    tbl[["fields"]] = row;
+                    dtPush = _push;
+                };
+            } else {
+                var normalizeMdRow = function(row) {
+                    for(k = 1; #row; 1) row[k] = _trim(_unescapeMd(row[k]));
+                    var sIdx = (row[1] === "") ? 2 : 1;
+                    var eIdx = (#row > 0 && row[#row] === "") ? (#row - 1) : #row;
+                    return ..table.slice(row, sIdx, eIdx);
+                };
+
+                dtPush = function(tbl, row) {
+                    tbl[["fields"]] = row;
+                    dtPush = function(tbl2, row2) {
+                        var isDivider = true;
+                        for(k = 1; #row2; 1) {
+                            var cell = row2[k];
+                            if((k == 1 || k == #row2) && _trim(cell) === "") continue;
+                            if(!_find(cell, "^\s*\:?[-]+\:?\s*$")) {
+                                isDivider = false;
+                                break;
+                            }
+                        }
+                        if(!isDivider) {
+                            _push(tbl2, row2);
+                            dtPush = _push;
+                            return;
+                        }
+                        var normDiv = normalizeMdRow(row2);
+                        tbl2[["headerDivider"]] = _join(normDiv, "|");
+                        tbl2[["fields"]] = normalizeMdRow(tbl2[["fields"]]);
+                        dtPush = function(tbl3, row3) {
+                            _push(tbl3, normalizeMdRow(row3));
+                        };
+                    };
+                };
+            }
+        }
+
+        if(str === null) {
+            this.dataTable = dt;
+            return dt;
+        }
+        var len = #str;
+        var i = 1;
+        while(i <= len && (str[i] == 0x0A || str[i] == 0x0D)) i += 1;
+
+        var row = ..table.array();
+        var lastSep = false;
+
+        while(i <= len) {
+            var chr = str[i];
+
+            // Comment line at start of row
+            if(commentPrefix && chr == commentPrefix && #row == 0) {
+                var b = i;
+                i += 1;
+                while(i <= len) {
+                    var c = str[i];
+                    if(c == 0x0D) {
+                        if(i + 1 <= len && str[i + 1] == 0x0A) i += 1;
+                        break;
+                    } elseif(c == 0x0A) {
+                        break;
+                    }
+                    i += 1;
+                }
+                var seg = (i >= b + 1) ? _slice(str, b + 1, i <= len ? i : len) : "";
+                this.comment = (this.comment || "") ++ seg;
+                i += 1;
+                lastSep = false;
+                continue;
+            }
+
+            if(chr == sep) {
+                _push(row, "");
+                lastSep = true;
+                i += 1;
+                continue;
+            }
+
+            if(chr == 0x0D || chr == 0x0A) {
+                if(chr == 0x0D && i + 1 <= len && str[i + 1] == 0x0A) i += 1;
+                if(lastSep) _push(row, "");
+                if(#row > 0) dtPush(dt, row);
+                row = ..table.array();
+                lastSep = false;
+                i += 1;
+                continue;
+            }
+
+            lastSep = false;
+            var col = {};
+
+            if(q && chr == q) {
+                i += 1;
+                while(i <= len) {
+                    var c = str[i];
+                    if(c == q) {
+                        if(i + 1 <= len && str[i + 1] == q) {
+                            _push(col, q);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        _push(col, c);
+                        i += 1;
+                    }
+                }
+                _push(row, _bytesToString(col));
+                if(i <= len) {
+                    var nextC = str[i];
+                    if(nextC == sep) {
+                        lastSep = true;
+                        i += 1;
+                    } elseif(nextC == 0x0D || nextC == 0x0A) {
+                        if(nextC == 0x0D && i + 1 <= len && str[i + 1] == 0x0A) i += 1;
+                        if(#row > 0) dtPush(dt, row);
+                        row = ..table.array();
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Unquoted field
+            var st = i;
+            var ended = false;
+            while(i <= len) {
+                var c = str[i];
+                if(c == sep) {
+                    _push(row, i > st ? _slice(str, st, i - 1) : "");
+                    lastSep = true;
+                    ended = true;
+                    i += 1;
+                    break;
+                }
+                if(c == 0x0D || c == 0x0A) {
+                    _push(row, i > st ? _slice(str, st, i - 1) : "");
+                    if(c == 0x0D && i + 1 <= len && str[i + 1] == 0x0A) i += 1;
+                    if(#row > 0) dtPush(dt, row);
+                    row = ..table.array();
+                    ended = true;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if(!ended && st <= len) {
+                _push(row, _slice(str, st, len));
+            }
+        }
+
+        if(#row > 0) {
+            if(lastSep) _push(row, "");
+            dtPush(dt, row);
+        }
+
+        this.dataTable = dt;
+        return dt;
+    };
+
+    stringify = function(tab) {
+        if(!tab) tab = this.dataTable;
+        var dt = {};
+        var pushCol = _push;
+        var pushRow = _push;
+
+        if(tab.fields) {
+            var fields = tab.fields;
+            if(#tab > 0 && !..table.isArray(tab[1])) {
+                var flat = { fields };
+                for(r = 1; #tab; 1) {
+                    var row = {};
+                    for(c = 1; #fields; 1) {
+                        var v = tab[r][fields[c]];
+                        _push(row, v === null ? "" : v);
+                    }
+                    _push(flat, row);
+                }
+                return this.stringify(flat);
+            } else {
+                if(!(this.fieldSeparator == "|" && tab.headerDivider)) {
+                    dt = { _join(fields, this.fieldSeparator) };
+                } else {
+                    dt = {};
+                    pushRow = function(tbl, rStr) {
+                        _push(tbl, "|" ++ rStr ++ "|");
+                    };
+                    pushRow(dt, _join(fields, "|"));
+                    pushRow(dt, _trim(tab.headerDivider, "|"));
+                    pushCol = function(line, col) {
+                        _push(line, _escapeMdCell(col));
+                    };
+                }
+            }
+        }
+
+        var q = this.quote;
+        var q2 = q ? (q ++ q) : null;
+        var qChars = q ? (this.fieldSeparator ++ q ++ '\r\n') : null;
+        var commentPrefix = (q && this.commentChar && #this.commentChar > 0) ? this.commentChar[1] : null;
+
+        for(r = 1; #tab; 1) {
+            var row = tab[r];
+            var line = {};
+            for(c = 1; #row; 1) {
+                var col = row[c] === null ? "" : ..tostring(row[c]);
+                if(q) {
+                    var needQuote = ..string.indexAny(col, qChars)
+                        || (col === "" && #row == 1)
+                        || (#col > 0 && (col[1] == 0x20 || col[1] == 0x09))
+                        || (commentPrefix && c == 1 && #col > 0 && col[1] == commentPrefix);
+                    if(needQuote) {
+                        var escaped = _join(..string.splitLiteral(col, q), q2);
+                        col = q ++ escaped ++ q;
+                    }
+                }
+                pushCol(line, col);
+            }
+            pushRow(dt, _join(line, this.fieldSeparator));
+        }
+        return _join(dt, '\r\n');
+    };
+
+    stringifyA = function(tab) {
+        return ..string.fromto(this.stringify(tab), 65001, 0);
+    };
+
+    load = function(path, cp, hasHeader) {
+        var s = ..string.loadBuffer(path);
+        if(!s) return null;
+        if(#s >= 3 && s[1] == 0xEF && s[2] == 0xBB && s[3] == 0xBF) {
+            s = _slice(..raw.tostring(s, 1, #s), 4);
+        } else {
+            s = ..raw.tostring(s, 1, #s);
+            if(cp !== 65001) {
+                if((cp !== null) || (!..string.len(s))) {
+                    s = ..string.fromto(s, cp : 0, 65001);
+                }
+            }
+        }
+        return this.parse(s, hasHeader);
+    };
+
+    save = function(path, tab, append) {
+        if(!(append && ..io.getSize(path))) {
+            ..string.save(path, '\xEF\xBB\xBF');
+        } else {
+            ..string.save(path, '\r\n', true);
+        }
+        return ..string.save(path, this.stringify(tab), true);
+    };
+
+    saveA = function(path, tab, append) {
+        if(append && ..io.getSize(path)) {
+            ..string.save(path, '\r\n', true);
+        }
+        return ..string.save(path, this.stringifyA(tab), append);
+    };
+
+    push = function(...) {
+        var first = ...;
+        if(..type(first) == "table") {
+            var rows = { ... };
+            for(i = 1; #rows; 1) _push(this.dataTable, rows[i]);
+        } else {
+            _push(this.dataTable, { ... });
+        }
+    };
+}

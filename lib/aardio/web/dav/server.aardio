@@ -1,0 +1,689 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.dav.server（x86/x64 统一实现）
+import wsock.tcp.simpleHttpServer;
+import fsys;
+import fsys.file;
+import fsys.mime;
+import crypt;
+import win.guid;
+import inet.url;
+import string.xml;
+import thread.table;
+
+namespace web.dav;
+
+var computeEtag = function(fullPath, lastModified, size) {
+    var seed = ..tostring(fullPath : "") ++ "|" ++ ..tostring(lastModified : "") ++ "|" ++ ..tostring(size : 0);
+    return '"' ++ ..crypt.md5(seed, true) ++ '"';
+};
+
+class fileSystem {
+    ctor(rootPath) {
+        this.rootPath = ..io.fullpath(rootPath : "/");
+    };
+
+    resolve = function(path) {
+        path = ..string.replace(path : "/", "\.\.", "");
+        return ..io.fullpath(..io.joinpath(this.rootPath, path));
+    };
+
+    exists = function(path) {
+        return ..io.exist(this.resolve(path));
+    };
+
+    isCollection = function(path) {
+        return ..fsys.isDir(this.resolve(path));
+    };
+
+    getInfo = function(path) {
+        var fullPath = this.resolve(path);
+        if(!..io.exist(fullPath)) return null;
+
+        var isDir = this.isCollection(path);
+        var info = {
+            path = path;
+            fullPath = fullPath;
+            isCollection = isDir;
+            displayName = ..io.splitpath(path).file : "/";
+        };
+
+        var fileTimes = ..fsys.getTime(fullPath);
+        if(fileTimes) {
+            if(fileTimes.creation) info.creationTime = fileTimes.creation;
+            if(fileTimes.write) info.lastModified = fileTimes.write;
+        }
+
+        if(!isDir) {
+            info.contentLength = ..io.getSize(fullPath) : 0;
+            info.contentType = ..fsys.mime.fromFile(fullPath) : "application/octet-stream";
+            info.etag = computeEtag(fullPath, info.lastModified, info.contentLength);
+        }
+        return info;
+    };
+
+    enum = function(path, callback) {
+        var fullPath = this.resolve(path);
+        if(!this.isCollection(path)) return;
+
+        ..fsys.enum(fullPath, "*.*", function(dirname, filename, childFullPath, findData) {
+            var name = filename || dirname;
+            var childPath = ..io.joinpath(path, name);
+            childPath = ..string.replace(childPath, "\\", "/");
+
+            var ft = ..fsys.getTime(childFullPath);
+            var creationTime = ft ? ft.creation : null;
+            var lastModified = ft ? ft.write : null;
+
+            if(filename) {
+                var sz = ..io.getSize(childFullPath) : 0;
+                callback({
+                    path = childPath;
+                    fullPath = childFullPath;
+                    isCollection = false;
+                    displayName = filename;
+                    creationTime = creationTime;
+                    lastModified = lastModified;
+                    contentLength = sz;
+                    contentType = ..fsys.mime.fromFile(filename) : "application/octet-stream";
+                    etag = computeEtag(childFullPath, lastModified, sz);
+                });
+            } else {
+                callback({
+                    path = childPath;
+                    fullPath = childFullPath;
+                    isCollection = true;
+                    displayName = dirname;
+                    creationTime = creationTime;
+                    lastModified = lastModified;
+                });
+            }
+        }, false);
+    };
+
+    createCollection = function(path) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..fsys.getParentDir(fullPath);
+        if(!..io.exist(parentPath, 0)) return false, 409;
+        if(..io.exist(fullPath)) return false, 405;
+        if(..io.createDir(fullPath)) return true, 201;
+        return false, 507;
+    };
+
+    write = function(path, data) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..io.splitpath(fullPath).dir;
+        if(!..io.exist(parentPath, 0)) return false, 409;
+        var existed = ..io.exist(fullPath);
+        if(..string.save(fullPath, data : "")) return true, existed ? 204 : 201;
+        return false, 507;
+    };
+
+    read = function(path) {
+        return ..string.load(this.resolve(path));
+    };
+
+    open = function(path, mode) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..io.splitpath(fullPath).dir;
+        if(!..io.exist(parentPath, 0)) return false, 409;
+        var existed = ..io.exist(fullPath);
+        var file, err = ..io.file(fullPath, mode);
+        if(!file) return false, 507, err;
+        return file, existed ? 204 : 201;
+    };
+
+    ["delete"] = function(path) {
+        var fullPath = this.resolve(path);
+        if(!..io.exist(fullPath)) return false, 404;
+        var success = this.isCollection(path) ? ..fsys.delete(fullPath) : ..io.remove(fullPath);
+        if(success) return true, 204;
+        return false, 403;
+    };
+
+    copy = function(srcPath, destPath, overwrite) {
+        var srcFull = this.resolve(srcPath);
+        var destFull = this.resolve(destPath);
+        if(!..io.exist(srcFull)) return false, 404;
+        var existed = ..io.exist(destFull);
+        if(existed && !overwrite) return false, 412;
+        if(..fsys.copy(srcFull, destFull)) return true, existed ? 204 : 201;
+        return false, 500;
+    };
+
+    move = function(srcPath, destPath, overwrite) {
+        var srcFull = this.resolve(srcPath);
+        var destFull = this.resolve(destPath);
+        if(!..io.exist(srcFull)) return false, 404;
+        var existed = ..io.exist(destFull);
+        if(existed && !overwrite) return false, 412;
+        if(..fsys.move(srcFull, destFull)) return true, existed ? 204 : 201;
+        return false, 500;
+    };
+}
+
+namespace fileSystem {
+    libNamespace = "web.dav.fileSystem";
+}
+
+class xmlServer {
+    escape = function(s) {
+        if(s === null) return "";
+        return ..string.replace(..tostring(s), `[\&\<\>\"\'\r\n]`, {
+            ["&"] = "&amp;";
+            ["<"] = "&lt;";
+            [">"] = "&gt;";
+            ['"'] = "&quot;";
+            ["'"] = "&apos;";
+            ['\r'] = "&#13;";
+            ['\n'] = "&#10;";
+        });
+    };
+
+    parsePropfind = function(body) {
+        var result = { type = "allprop"; props = {}; include = {} };
+        if(!body || #body == 0) return result;
+        var doc = ..string.xml(body);
+        if(!doc) return result;
+        var propfind = doc.findChild("propfind");
+        if(!propfind) return result;
+
+        for(i = 1; #propfind; 1) {
+            var child = propfind[i];
+            if(!child.tagName) continue;
+            var ln = child.localTagName ? ..string.lower(child.localTagName) : ..string.lower(child.tagName);
+            if(ln == "propname") {
+                result.type = "propname";
+                return result;
+            } elseif(ln == "prop") {
+                result.type = "prop";
+                for(j = 1; #child; 1) {
+                    if(child[j].localTagName) ..table.push(result.props, ..string.lower(child[j].localTagName));
+                }
+            } elseif(ln == "include") {
+                for(j = 1; #child; 1) {
+                    if(child[j].localTagName) ..table.push(result.include, ..string.lower(child[j].localTagName));
+                }
+            }
+        }
+        return result;
+    };
+
+    parseLockInfo = function(body) {
+        var result = { scope = "exclusive"; type = "write"; owner = "" };
+        if(!body || #body == 0) return result;
+        var doc = ..string.xml(body);
+        if(!doc) return result;
+        var lockinfo = doc.findChild("lockinfo");
+        if(!lockinfo) return result;
+
+        for(i = 1; #lockinfo; 1) {
+            var child = lockinfo[i];
+            if(!child.tagName) continue;
+            var ln = child.localTagName ? ..string.lower(child.localTagName) : ..string.lower(child.tagName);
+            if(ln == "lockscope" && child.findChild("shared")) {
+                result.scope = "shared";
+            } elseif(ln == "owner") {
+                result.owner = child.innerXml() : "";
+            }
+        }
+        return result;
+    };
+
+    multistatus = function() {
+        var xmlHelper = owner;
+        var responses = {};
+
+        return {
+            addResource = function(href, isCollection, props) {
+                if(isCollection && !..string.endsWith(href, "/")) href = href ++ "/";
+                var propXml = {};
+                if(isCollection) {
+                    ..table.push(propXml, "<D:resourcetype><D:collection/></D:resourcetype>");
+                } else {
+                    ..table.push(propXml, "<D:resourcetype/>");
+                }
+                if(props) {
+                    if(props.displayname) {
+                        ..table.push(propXml, "<D:displayname>" ++ xmlHelper.escape(props.displayname) ++ "</D:displayname>");
+                    }
+                    if(props.creationdate) {
+                        var t = ..time.iso8601 ? ..tostring(..time.iso8601(props.creationdate)) : ..tostring(props.creationdate);
+                        ..table.push(propXml, "<D:creationdate>" ++ t ++ "</D:creationdate>");
+                    }
+                    if(props.getlastmodified) {
+                        var t = ..time.gmt ? ..tostring(..time.gmt(props.getlastmodified)) : ..tostring(props.getlastmodified);
+                        ..table.push(propXml, "<D:getlastmodified>" ++ t ++ "</D:getlastmodified>");
+                    }
+                    if(props.getcontentlength !== null && !isCollection) {
+                        ..table.push(propXml, "<D:getcontentlength>" ++ ..tostring(props.getcontentlength) ++ "</D:getcontentlength>");
+                    }
+                    if(props.getcontenttype && !isCollection) {
+                        ..table.push(propXml, "<D:getcontenttype>" ++ xmlHelper.escape(props.getcontenttype) ++ "</D:getcontenttype>");
+                    }
+                    if(props.getetag && !isCollection) {
+                        ..table.push(propXml, "<D:getetag>" ++ xmlHelper.escape(props.getetag) ++ "</D:getetag>");
+                    }
+                    if(props.lockdiscovery) {
+                        ..table.push(propXml, "<D:lockdiscovery>" ++ props.lockdiscovery ++ "</D:lockdiscovery>");
+                    }
+                }
+                ..table.push(
+                    propXml,
+                    "<D:supportedlock>"
+                    ++ "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>"
+                    ++ "<D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>"
+                    ++ "</D:supportedlock>"
+                );
+                ..table.push(responses, { href = href; status = 200; props = ..string.join(propXml, "") });
+            };
+
+            toString = function() {
+                var xml = { '<?xml version="1.0" encoding="UTF-8"?>'; '<D:multistatus xmlns:D="DAV:">' };
+                for(i = 1; #responses; 1) {
+                    var resp = responses[i];
+                    ..table.push(xml, "<D:response>");
+                    ..table.push(xml, "<D:href>" ++ xmlHelper.escape(resp.href) ++ "</D:href>");
+                    ..table.push(xml, "<D:propstat><D:prop>" ++ resp.props ++ "</D:prop>");
+                    ..table.push(xml, "<D:status>HTTP/1.1 " ++ xmlHelper._statusLine(resp.status) ++ "</D:status>");
+                    ..table.push(xml, "</D:propstat></D:response>");
+                }
+                ..table.push(xml, "</D:multistatus>");
+                return ..string.join(xml, "");
+            };
+        };
+    };
+
+    lockResponse = function(lockInfo) {
+        return '<?xml version="1.0" encoding="UTF-8"?>'
+            ++ '<D:prop xmlns:D="DAV:"><D:lockdiscovery>'
+            ++ owner.activeLockXml(lockInfo)
+            ++ "</D:lockdiscovery></D:prop>";
+    };
+
+    activeLockXml = function(lockInfo) {
+        var remaining = lockInfo.remaining : lockInfo.timeout : 3600;
+        var xml = {
+            "<D:activelock>";
+            "<D:locktype><D:" ++ (lockInfo.type : "write") ++ "/></D:locktype>";
+            "<D:lockscope><D:" ++ (lockInfo.scope : "exclusive") ++ "/></D:lockscope>";
+            "<D:depth>" ++ (lockInfo.depth : "infinity") ++ "</D:depth>";
+        };
+        if(lockInfo.owner && #lockInfo.owner > 0) {
+            ..table.push(xml, "<D:owner>" ++ lockInfo.owner ++ "</D:owner>");
+        } else {
+            ..table.push(xml, "<D:owner/>");
+        }
+        ..table.push(xml, "<D:timeout>Second-" ++ ..tostring(remaining) ++ "</D:timeout>");
+        if(lockInfo.token) {
+            ..table.push(xml, "<D:locktoken><D:href>" ++ lockInfo.token ++ "</D:href></D:locktoken>");
+        }
+        if(lockInfo.path) {
+            ..table.push(xml, "<D:lockroot><D:href>" ++ owner.escape(lockInfo.path) ++ "</D:href></D:lockroot>");
+        }
+        ..table.push(xml, "</D:activelock>");
+        return ..string.join(xml, "");
+    };
+
+    _statusLine = function(code) {
+        var lines = {
+            [200] = "200 OK";
+            [201] = "201 Created";
+            [204] = "204 No Content";
+            [207] = "207 Multi-Status";
+            [400] = "400 Bad Request";
+            [403] = "403 Forbidden";
+            [404] = "404 Not Found";
+            [405] = "405 Method Not Allowed";
+            [409] = "409 Conflict";
+            [412] = "412 Precondition Failed";
+            [415] = "415 Unsupported Media Type";
+            [423] = "423 Locked";
+            [500] = "500 Internal Server Error";
+            [501] = "501 Not Implemented";
+            [507] = "507 Insufficient Storage";
+        };
+        return lines[code] : (..tostring(code) ++ " Unknown");
+    };
+}
+
+class lock {
+    ctor() {
+        this.locks = ..thread.table("web.dav.locks");
+    };
+
+    _isExpired = function(l) {
+        if(!l) return true;
+        return ((..time.tick() - l.created) / 1000) > l.timeout;
+    };
+
+    create = function(path, lockOwner, scope, depth, timeout) {
+        return ..thread.lock("..web.dav.lock:" ++ path, function() {
+            var existing = this.locks[path];
+            if(existing && !this._isExpired(existing)) {
+                if(existing.scope == "exclusive" || scope == "exclusive") return null, 423;
+            }
+            var uuidStr = ..string.trim(..tostring(..win.guid.create()), "{}");
+            var token = "opaquelocktoken:" ++ uuidStr;
+            this.locks[path] = {
+                token = token;
+                lockOwner = lockOwner;
+                scope = scope : "exclusive";
+                type = "write";
+                depth = depth : "infinity";
+                timeout = timeout || 3600;
+                created = ..time.tick();
+            };
+            return token;
+        });
+    };
+
+    refresh = function(path, token, timeout) {
+        return ..thread.lock("..web.dav.lock:" ++ path, function() {
+            var l = this.locks[path];
+            if(!l || this._isExpired(l)) {
+                this.locks[path] = null;
+                return null, 412;
+            }
+            if(l.token != token) return null, 412;
+            this.locks[path] = {
+                token = l.token;
+                lockOwner = l.lockOwner;
+                scope = l.scope;
+                type = l.type;
+                depth = l.depth;
+                timeout = timeout || l.timeout;
+                created = ..time.tick();
+            };
+            return token;
+        });
+    };
+
+    release = function(path, token) {
+        return ..thread.lock("..web.dav.lock:" ++ path, function() {
+            var l = this.locks[path];
+            if(!l) return true;
+            if(l.token != token) return null, 409;
+            this.locks[path] = null;
+            return true;
+        });
+    };
+
+    verify = function(path, ifHeader) {
+        return ..thread.lock("..web.dav.lock:" ++ path, function() {
+            var l = this.locks[path];
+            if(!l) return true;
+            if(this._isExpired(l)) {
+                this.locks[path] = null;
+                return true;
+            }
+            if(!ifHeader) return false, 423;
+            var token = ..string.match(ifHeader, "\<([^>]+)\>");
+            if(token == l.token) return true;
+            return false, 423;
+        });
+    };
+
+    getInfo = function(path) {
+        return ..thread.lock("..web.dav.lock:" ++ path, function() {
+            var l = this.locks[path];
+            if(!l) return null;
+            if(this._isExpired(l)) {
+                this.locks[path] = null;
+                return null;
+            }
+            var remaining = l.timeout - ((..time.tick() - l.created) / 1000);
+            return {
+                token = l.token;
+                lockOwner = l.lockOwner;
+                scope = l.scope;
+                type = l.type;
+                depth = l.depth;
+                remaining = ..math.max(0, ..math.floor(remaining));
+            };
+        });
+    };
+}
+
+class server {
+    ctor(ip, port, backlog) {
+        var errMsg = null;
+        this, errMsg = ..wsock.tcp.simpleHttpServer(ip, port, backlog);
+        if(!this) return null, errMsg;
+
+        this.resourceRoot = ..io.fullpath("/");
+        this.baseRun = this.run;
+        this.defaultDocument = null;
+        this.codeFileMode = "deny";
+    };
+
+    run = function(httpProc, customFs) {
+        var fsNs = "web.dav.fileSystem";
+        if(customFs) {
+            if(!customFs.libNamespace) {
+                ..error("自定义文件系统类必须定义静态属性 libNamespace", 2);
+            }
+            fsNs = customFs.libNamespace;
+        }
+
+        return this.baseRun(function(response, request, session, args) {
+            import web.dav.server;
+            import inet.url;
+
+            response.headers["DAV"] = "1, 2";
+            response.headers["MS-Author-Via"] = "DAV";
+            response.headers["Allow"] = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK";
+
+            var proc = args.httpProc;
+            if(proc && proc(response, request, session) === false) return;
+
+            var fsCls = ..web.dav.fileSystem;
+            if(args.fileSystem && args.fileSystem != "web.dav.fileSystem") {
+                ..global.import(args.fileSystem);
+                fsCls = ..eval(args.fileSystem);
+            }
+            var fs = fsCls(args.resourceRoot, request.username);
+            var xml = ..web.dav.xmlServer();
+            var locker = ..web.dav.lock();
+
+            var method = request.method;
+            var path = request.path;
+
+            if(method == "OPTIONS") {
+                response.status = 200;
+                response.close();
+                return;
+            }
+
+            if(method == "PROPFIND") {
+                if(!fs.exists(path)) {
+                    response.errorStatus(404);
+                    return;
+                }
+                var depth = request.headers["depth"] : "1";
+                var ms = xml.multistatus();
+                var info = fs.getInfo(path);
+                if(info) {
+                    ms.addResource(info.path, info.isCollection, {
+                        displayname = info.displayName;
+                        creationdate = info.creationTime;
+                        getlastmodified = info.lastModified;
+                        getcontentlength = info.contentLength;
+                        getcontenttype = info.contentType;
+                        getetag = info.etag;
+                    });
+                }
+                if(info && info.isCollection && depth != "0") {
+                    fs.enum(path, function(childInfo) {
+                        ms.addResource(childInfo.path, childInfo.isCollection, {
+                            displayname = childInfo.displayName;
+                            creationdate = childInfo.creationTime;
+                            getlastmodified = childInfo.lastModified;
+                            getcontentlength = childInfo.contentLength;
+                            getcontenttype = childInfo.contentType;
+                            getetag = childInfo.etag;
+                        });
+                    });
+                }
+                response.status = 207;
+                response.contentType = "application/xml; charset=UTF-8";
+                response.write(ms.toString());
+                return;
+            }
+
+            if(method == "GET" || method == "HEAD") {
+                if(!fs.exists(path)) {
+                    response.errorStatus(404);
+                    return;
+                }
+                if(fs.isCollection(path)) {
+                    response.errorStatus(403);
+                    return;
+                }
+                var fullPath = fs.resolve(path);
+                response.loadcode(fullPath);
+                return;
+            }
+
+            if(method == "MKCOL") {
+                if(request.contentLength && request.contentLength > 0) {
+                    response.errorStatus(415);
+                    return;
+                }
+                var ok, status = fs.createCollection(path);
+                response.status = status;
+                response.close();
+                return;
+            }
+
+            if(method == "PUT") {
+                var ok, err = locker.verify(path, request.headers["if"]);
+                if(!ok) {
+                    response.errorStatus(err);
+                    return;
+                }
+                var file, status = fs.open(path, "w+b");
+                response.status = status;
+                if(!file) {
+                    response.close();
+                    return;
+                }
+                for buffer, readSize in request.eachPost() {
+                    if(!file.writeBuffer(buffer, readSize)) {
+                        file.close();
+                        response.status = 507;
+                        return;
+                    }
+                }
+                file.close();
+                return;
+            }
+
+            if(method == "DELETE") {
+                var ok, err = locker.verify(path, request.headers["if"]);
+                if(!ok) {
+                    response.errorStatus(err);
+                    return;
+                }
+                var delOk, status = fs["delete"](path);
+                response.status = status;
+                response.close();
+                return;
+            }
+
+            if(method == "COPY") {
+                var dest = request.headers["destination"];
+                if(!dest) {
+                    response.errorStatus(400);
+                    return;
+                }
+                dest = ..inet.url.decode(..inet.url.split(dest).path);
+                var overwrite = (request.headers["overwrite"] : "T") == "T";
+                var cpOk, status = fs.copy(path, dest, overwrite);
+                response.status = status;
+                response.close();
+                return;
+            }
+
+            if(method == "MOVE") {
+                var ok, err = locker.verify(path, request.headers["if"]);
+                if(!ok) {
+                    response.errorStatus(err);
+                    return;
+                }
+                var dest = request.headers["destination"];
+                if(!dest) {
+                    response.errorStatus(400);
+                    return;
+                }
+                dest = ..inet.url.decode(..inet.url.split(dest).path);
+                var overwrite = (request.headers["overwrite"] : "T") == "T";
+                var mvOk, status = fs.move(path, dest, overwrite);
+                response.status = status;
+                response.close();
+                return;
+            }
+
+            if(method == "LOCK") {
+                var ifHeader = request.headers["if"];
+                if(ifHeader) {
+                    var token = ..string.match(ifHeader, "\<([^>]+)\>");
+                    var newToken, err = locker.refresh(path, token);
+                    if(newToken) {
+                        var info = locker.getInfo(path);
+                        info.path = path;
+                        response.contentType = "application/xml; charset=UTF-8";
+                        response.write(xml.lockResponse(info));
+                    } else {
+                        response.errorStatus(err);
+                    }
+                    return;
+                }
+
+                var body = request.postData();
+                var lockReq = xml.parseLockInfo(body);
+                var depth = request.headers["depth"] : "infinity";
+                var timeout = 3600;
+                var timeoutHeader = request.headers["timeout"];
+                if(timeoutHeader) {
+                    var sec = ..string.match(timeoutHeader, "Second\-(\d+)");
+                    if(sec) timeout = ..tonumber(sec);
+                }
+
+                if(!fs.exists(path)) fs.write(path, "");
+                var token, err = locker.create(path, lockReq.owner, lockReq.scope, depth, timeout);
+                if(token) {
+                    response.headers["Lock-Token"] = "<" ++ token ++ ">";
+                    var info = locker.getInfo(path);
+                    info.path = path;
+                    response.contentType = "application/xml; charset=UTF-8";
+                    response.write(xml.lockResponse(info));
+                } else {
+                    response.errorStatus(err);
+                }
+                return;
+            }
+
+            if(method == "UNLOCK") {
+                var token = request.headers["lock-token"];
+                if(!token) {
+                    response.errorStatus(400);
+                    return;
+                }
+                token = ..string.match(token, "\<([^>]+)\>");
+                var ok, err = locker.release(path, token);
+                if(ok) {
+                    response.status = 204;
+                    response.close();
+                } else {
+                    response.errorStatus(err);
+                }
+                return;
+            }
+
+            response.errorStatus(501);
+        }, {
+            httpProc = httpProc;
+            fileSystem = fsNs;
+            resourceRoot = this.resourceRoot;
+        });
+    };
+}

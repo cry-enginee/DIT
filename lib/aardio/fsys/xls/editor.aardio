@@ -1,0 +1,392 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.xls.editor（x86/x64 统一纯 aardio XLS 编辑内核）
+import fsys.xls;
+import fsys.xls.builder;
+import fsys.openXml.xlsx.address;
+import fsys.openXml.xlsx.styles;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.xls) == "function") ..global.fsys.xls = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.xls); elseif(..type(..global.fsys.xls) != "table" && ..type(..global.fsys.xls) != "class") ..global.fsys.xls = {};
+if(..type(..global.fsys.xls.editor) == "function") ..global.fsys.xls.editor = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.xls.editor); elseif(..type(..global.fsys.xls.editor) != "table" && ..type(..global.fsys.xls.editor) != "class") ..global.fsys.xls.editor = {};
+
+namespace ..fsys.xls.editor;
+
+var addr = ..fsys.openXml.xlsx.address;
+var st = ..fsys.openXml.xlsx.styles;
+
+self.open = function(path, options) {
+    var openOpts = options : {};
+    var wb, err = ..fsys.xls.readWorkbook(path, { formatDates = false });
+    if(!wb) return null, err;
+    if(wb.protected && !openOpts.allowProtected) {
+        return null, "workbook is protected (pass allowProtected=true to override)";
+    }
+
+    // Build editable in-memory sheet model preserving cell values, types, formatKinds, styles, cols, merges, freeze
+    var sheets = {};
+    for(si = 1; #wb.sheets; 1) {
+        var sh = wb.sheets[si];
+        var grid = {}; // grid[row][col] = cellRec
+        for(ri = 1; #sh.rows; 1) {
+            var r = sh.rows[ri];
+            var rowCells = {};
+            for(ci = 1; #r.cells; 1) {
+                var c = r.cells[ci];
+                rowCells[c.col] = {
+                    value = c.value;
+                    type = c.type;
+                    styleIndex = c.styleIndex;
+                    formatKind = c.formatKind;
+                    hasFormula = c.hasFormula;
+                };
+            }
+            grid[r.index] = rowCells;
+        }
+        ..table.push(sheets, {
+            name = sh.name;
+            state = sh.state;
+            kind = sh.kind;
+            protected = sh.protected ? true : false;
+            grid = grid;
+            cols = sh.cols : {};
+            merges = sh.mergeCells : {};
+            freeze = sh.freeze;
+        });
+    }
+
+    var closed = false;
+    var changedCells = 0;
+
+    var findSheet = function(sel) {
+        if(closed) return null, "editor closed";
+        if(sel === null) return sheets[1];
+        if(..type(sel) == "table") {
+            if(sel.index !== null) sel = sel.index;
+            elseif(sel.name !== null) sel = sel.name;
+        }
+        if(..type(sel) == "number") return sheets[..math.floor(sel)];
+        var target = ..tostring(sel);
+        var low = ..string.lower(target);
+        for(i = 1; #sheets; 1) {
+            if(sheets[i].name == target || ..string.lower(sheets[i].name) == low) return sheets[i];
+        }
+        return null, "sheet not found: " ++ target;
+    };
+
+    var formatDisplayValue = function(cellRec) {
+        if(!cellRec) return null, "blank";
+        if(cellRec.type == "number" && (cellRec.formatKind == "date" || cellRec.formatKind == "time" || cellRec.formatKind == "datetime")) {
+            return st.interpret(cellRec.value, cellRec.formatKind, wb.date1904), cellRec.formatKind;
+        }
+        return cellRec.value, cellRec.type;
+    };
+
+    var makeCellView = function(sh, rowNum, colNum) {
+        var refStr = addr.format(rowNum, colNum);
+        var r = sh.grid[rowNum];
+        var c = r ? r[colNum] : null;
+        if(!c) {
+            return {
+                ref = refStr; row = rowNum; col = colNum; column = colNum;
+                exists = false; hasValue = false; value = null;
+                type = "blank"; valueType = "blank"; raw = null;
+                styleIndex = null; formatKind = "general"; hasFormula = false;
+            };
+        }
+        var disp, ltype = formatDisplayValue(c);
+        return {
+            ref = refStr; row = rowNum; col = colNum; column = colNum;
+            exists = true; hasValue = (disp !== null); value = disp;
+            type = ltype; valueType = ltype; raw = c.value;
+            styleIndex = c.styleIndex; formatKind = c.formatKind; hasFormula = c.hasFormula;
+        };
+    };
+
+    var normalizeUpdate = function(spec, opts) {
+        var o = opts : {};
+        var res = { clear = false; value = null; style = o.style; styleIndex = o.styleIndex; type = o.type; };
+        if(..type(spec) == "table") {
+            if(spec.clear === true) { res.clear = true; return res; }
+            if(spec.style !== null) res.style = spec.style;
+            if(spec.styleIndex !== null) res.styleIndex = spec.styleIndex;
+            if(spec.type !== null) res.type = spec.type;
+            if(spec.value === null) return null, "setCell spec requires value or clear=true";
+            res.value = spec.value;
+            return res;
+        }
+        if(spec === null) return null, "null is not clear; pass { clear = true } or call clearCell()";
+        res.value = spec;
+        return res;
+    };
+
+    var applyUpdate = function(sh, rowNum, colNum, upd) {
+        if(upd.clear) {
+            if(sh.grid[rowNum] && sh.grid[rowNum][colNum]) {
+                sh.grid[rowNum][colNum] = null;
+                changedCells += 1;
+                return true;
+            }
+            return false;
+        }
+        if(!sh.grid[rowNum]) sh.grid[rowNum] = {};
+        var prev = sh.grid[rowNum][colNum];
+        var keepStyle = prev ? prev.styleIndex : null;
+        var keepFmt = prev ? prev.formatKind : "general";
+        if(upd.styleIndex !== null) keepStyle = upd.styleIndex;
+        if(upd.style !== null) { keepStyle = upd.style; keepFmt = ..type(upd.style) == "string" ? ..string.lower(upd.style) : keepFmt; }
+        var ltype = upd.type;
+        if(!ltype) {
+            var vt = ..type(upd.value);
+            if(vt == "number") ltype = "number";
+            elseif(vt == "boolean") ltype = "boolean";
+            else ltype = "string";
+        }
+        sh.grid[rowNum][colNum] = {
+            value = upd.value;
+            type = ltype;
+            styleIndex = keepStyle;
+            formatKind = keepFmt;
+            hasFormula = false;
+        };
+        changedCells += 1;
+        return true;
+    };
+
+    var ed = { path = wb.path; };
+
+    ed.listSheets = function() {
+        var out = {};
+        for(i = 1; #sheets; 1) {
+            ..table.push(out, {
+                index = i;
+                name = sheets[i].name;
+                state = sheets[i].state;
+                kind = sheets[i].kind;
+                protected = sheets[i].protected;
+            });
+        }
+        return out;
+    };
+
+    ed.getCell = function(sheet, ref) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        var p, perr = addr.parse(ref);
+        if(!p || p.isRange) return null, perr : "expected single cell ref";
+        return makeCellView(sh, p.row, p.col);
+    };
+
+    ed.getRange = function(sheet, ref, opts) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        var p, perr = addr.parse(ref);
+        if(!p) return null, perr;
+        var o = opts : {};
+        var cellsList = {};
+        var cellsMap = {};
+        for(r = p.startRow; p.endRow; 1) {
+            var rowT = sh.grid[r];
+            if(!rowT) continue;
+            for(c = p.startCol; p.endCol; 1) {
+                if(rowT[c]) {
+                    var v = makeCellView(sh, r, c);
+                    ..table.push(cellsList, v);
+                    cellsMap[v.ref] = v;
+                }
+            }
+        }
+        var res = {
+            ref = p.ref; startRow = p.startRow; startColumn = p.startColumn;
+            endRow = p.endRow; endColumn = p.endColumn;
+            rowCount = p.rowCount; columnCount = p.columnCount;
+            cells = cellsList; byRef = cellsMap;
+        };
+        if(o.includeRows) {
+            var vals = {};
+            for(r = 1; p.rowCount; 1) {
+                var rv = {};
+                for(c = 1; p.columnCount; 1) {
+                    var view = makeCellView(sh, p.startRow + r - 1, p.startCol + c - 1);
+                    rv[c] = view.value;
+                }
+                vals[r] = rv;
+            }
+            res.values = vals;
+        }
+        return res;
+    };
+
+    ed.setCell = function(sheet, ref, spec, opts) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        var o = opts : {};
+        if(sh.protected && !o.allowProtected) return null, "worksheet is protected: " ++ sh.name;
+        var p, perr = addr.parse(ref);
+        if(!p || p.isRange) return null, perr : "expected single cell ref";
+        var upd, uerr = normalizeUpdate(spec, o);
+        if(!upd) return null, uerr;
+        applyUpdate(sh, p.row, p.col, upd);
+        return true;
+    };
+
+    ed.setRange = function(sheet, ref, values, opts) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        var o = opts : {};
+        if(sh.protected && !o.allowProtected) return null, "worksheet is protected: " ++ sh.name;
+        var p, perr = addr.parse(ref);
+        if(!p) return null, perr;
+        if(..type(values) != "table" || #values != p.rowCount) return null, "setRange row count mismatch";
+        var plan = {};
+        for(r = 1; p.rowCount; 1) {
+            var rowArr = values[r];
+            if(..type(rowArr) != "table" || #rowArr > p.columnCount) return null, "setRange invalid row " ++ ..tostring(r);
+            for(c = 1; p.columnCount; 1) {
+                if(rowArr[c] === null) continue;
+                var upd, uerr = normalizeUpdate(rowArr[c], o);
+                if(!upd) return null, uerr;
+                ..table.push(plan, { row = p.startRow + r - 1; col = p.startCol + c - 1; upd = upd; });
+            }
+        }
+        var cnt = 0;
+        for(i = 1; #plan; 1) if(applyUpdate(sh, plan[i].row, plan[i].col, plan[i].upd)) cnt += 1;
+        return cnt, null, { ref = p.ref; changedCells = cnt; sheet = sh.name; };
+    };
+
+    ed.setCells = function(sheet, cellMap, opts) {
+        if(!cellMap) return true;
+        for(ref, val in cellMap) {
+            var ok, err = ed.setCell(sheet, ref, val, opts);
+            if(!ok) return null, err;
+        }
+        return true;
+    };
+
+    ed.setRow = function(sheet, rowIndex, values, startCol, opts) {
+        if(!values) return true;
+        var baseCol = startCol : 1;
+        for(i = 1; #values; 1) {
+            if(values[i] !== null) {
+                var ok, err = ed.setCell(sheet, addr.format(rowIndex, baseCol + i - 1), values[i], opts);
+                if(!ok) return null, err;
+            }
+        }
+        return true;
+    };
+
+    ed.appendRow = function(sheet, values, startCol, opts) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        var maxR = 0;
+        for(rk, rv in sh.grid) if(..type(rk) == "number" && rk > maxR) maxR = rk;
+        var nextR = maxR + 1;
+        var ok, err = ed.setRow(sheet, nextR, values, startCol, opts);
+        if(!ok) return null, err;
+        return nextR;
+    };
+
+    ed.clearCell = function(sheet, ref) {
+        return ed.setCell(sheet, ref, { clear = true });
+    };
+
+    ed.deleteRow = function(sheet, rowIndex) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        sh.grid[rowIndex] = null;
+        return true;
+    };
+
+    ed.addSheet = function(name, rows) {
+        var nm = name ? ..tostring(name) : ("Sheet" ++ ..tostring(#sheets + 1));
+        for(i = 1; #sheets; 1) if(..string.lower(sheets[i].name) == ..string.lower(nm)) return null, "sheet already exists: " ++ nm;
+        var sh = { name = nm; state = "visible"; kind = "worksheet"; protected = false; grid = {}; cols = {}; merges = {}; freeze = null; };
+        ..table.push(sheets, sh);
+        if(rows && #rows > 0) {
+            for(ri = 1; #rows; 1) ed.setRow(nm, ri, rows[ri]);
+        }
+        return { index = #sheets; name = nm; };
+    };
+
+    ed.renameSheet = function(sheet, newName) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        if(!newName || #..tostring(newName) == 0) return null, "empty sheet name";
+        var nm = ..tostring(newName);
+        for(i = 1; #sheets; 1) if(sheets[i] != sh && ..string.lower(sheets[i].name) == ..string.lower(nm)) return null, "sheet exists: " ++ nm;
+        sh.name = nm;
+        return true;
+    };
+
+    ed.removeSheet = function(sheet) {
+        if(#sheets <= 1) return null, "cannot remove last sheet";
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        for(i = #sheets; 1; -1) if(sheets[i] == sh) { ..table.remove(sheets, i); break; }
+        return true;
+    };
+
+    ed.setMergeCells = function(sheet, merges) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        sh.merges = merges : {};
+        return true;
+    };
+
+    ed.setColWidth = function(sheet, colIdx, width) {
+        var sh, serr = findSheet(sheet);
+        if(!sh) return null, serr;
+        ..table.push(sh.cols, { min = colIdx; max = colIdx; width = width; });
+        return true;
+    };
+
+    ed.save = function(outputPath, saveOpts) {
+        if(closed) return null, "editor closed";
+        if(!outputPath || #..tostring(outputPath) == 0) return null, "outputPath required";
+        var opts = saveOpts : {};
+        var protect = {};
+        if(!opts.allowOverwriteSource) ..table.push(protect, wb.path);
+        if(opts.protectPaths) for(i = 1; #opts.protectPaths; 1) ..table.push(protect, opts.protectPaths[i]);
+
+        var docSheets = {};
+        for(si = 1; #sheets; 1) {
+            var sh = sheets[si];
+            var rowsOut = {};
+            for(rIdx, rowT in sh.grid) {
+                var rCells = {};
+                var hasAny = false;
+                for(cIdx, cell in rowT) {
+                    if(cell) {
+                        hasAny = true;
+                        var styleArg = cell.styleIndex;
+                        if(styleArg === null && cell.formatKind && cell.formatKind != "general") styleArg = cell.formatKind;
+                        rCells[cIdx] = { value = cell.value; type = cell.type; style = styleArg; };
+                    }
+                }
+                if(hasAny) rowsOut[rIdx] = rCells;
+            }
+            ..table.push(docSheets, {
+                name = sh.name;
+                rows = rowsOut;
+                cols = sh.cols;
+                merges = sh.merges;
+                freeze = sh.freeze;
+            });
+        }
+
+        var outPath, werr, rep = ..fsys.xls.builder.write(outputPath, { sheets = docSheets }, {
+            overwrite = (opts.overwrite === true);
+            protectPaths = protect;
+        });
+        if(!outPath) return null, werr;
+        rep.changedCells = changedCells;
+        return outPath, null, rep;
+    };
+
+    ed.close = function() {
+        closed = true;
+        sheets = {};
+        return true;
+    };
+
+    ..table.gc(ed, "close");
+    return ed;
+};

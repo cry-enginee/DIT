@@ -1,0 +1,354 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.openXml.editor（x86/x64 统一无损透传编辑内核）
+import fsys.openXml;
+import fsys.openXml.writer;
+import fsys.openXml.uri;
+import fsys.openXml.xml;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
+if(..type(..global.fsys.openXml.editor) == "function") ..global.fsys.openXml.editor = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.editor); elseif(..type(..global.fsys.openXml.editor) != "table" && ..type(..global.fsys.openXml.editor) != "class") ..global.fsys.openXml.editor = {};
+
+namespace ..fsys.openXml.editor;
+
+var u = ..fsys.openXml.uri;
+var x = ..fsys.openXml.xml;
+
+var NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types";
+var NS_RELS = "http://schemas.openxmlformats.org/package/2006/relationships";
+var REL_DIGSIG_ORIGIN = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin";
+
+var hasDigitalSignature = function(pkg) {
+    var rels = pkg.getRelationships("");
+    if(rels) {
+        for(i = 1; #rels; 1) {
+            if(rels[i].type == REL_DIGSIG_ORIGIN) return true;
+        }
+    }
+    var entries = pkg.listEntries();
+    for(i = 1; #entries; 1) {
+        var low = ..string.lower(entries[i].name);
+        if(..string.startWith(low, "_xmlsignatures/")) return true;
+    }
+    return false;
+};
+
+self.open = function(path, options) {
+    var pkg, err = ..fsys.openXml.open(path, options);
+    if(!pkg) return null, err;
+
+    if(hasDigitalSignature(pkg)) {
+        pkg.close();
+        return null, "refusing to edit digitally signed OpenXML package";
+    }
+
+    var modified = {};
+    var removed = {};
+    var addedOrder = {};
+    var addedSeen = {};
+    var changedOrder = {};
+    var changedSeen = {};
+    var closed = false;
+
+    var markChanged = function(norm) {
+        if(!changedSeen[norm]) {
+            changedSeen[norm] = true;
+            ..table.push(changedOrder, norm);
+        }
+    };
+
+    var updateContentTypeOverride = function(partName, contentType, removeOverride) {
+        var norm = u.normalizeName(partName);
+        var ctRaw = modified["[Content_Types].xml"] !== null ? modified["[Content_Types].xml"] : pkg.readPart("[Content_Types].xml");
+        if(!ctRaw) return;
+        var ctRoot = x.parse(ctRaw);
+        if(!ctRoot) return;
+        var targetLower = "/" ++ ..string.lower(norm);
+        for(i = #ctRoot.children; 1; -1) {
+            var ch = ctRoot.children[i];
+            if(ch.kind == "element" && ch.baseName == "Override") {
+                var pn = x.attribute(ch, "PartName");
+                if(pn && ..string.lower(pn) == targetLower) ..table.remove(ctRoot.children, i);
+            }
+        }
+        if(!removeOverride && contentType && #contentType > 0) {
+            ..table.push(ctRoot.children, x.makeElement("Override", {
+                { "PartName", "/" ++ norm },
+                { "ContentType", contentType }
+            }, {}, NS_CT));
+        }
+        modified["[Content_Types].xml"] = x.serialize(ctRoot, true);
+        markChanged("[Content_Types].xml");
+    };
+
+    var ed = {
+        path = pkg.path;
+        pkg = pkg;
+    };
+
+    ed.hasPart = function(name) {
+        if(closed) return false, "editor closed";
+        var norm = u.normalizeName(name);
+        if(removed[norm]) return false;
+        if(modified[norm] !== null) return true;
+        return pkg.hasPart(norm);
+    };
+    ed.hasEntry = ed.hasPart;
+
+    ed.getMainPart = function() {
+        if(closed) return null, "editor closed";
+        return pkg.getMainPart();
+    };
+
+    ed.getContentType = function(name) {
+        if(closed) return null, "editor closed";
+        var norm = u.normalizeName(name);
+        if(removed[norm]) return null;
+        if(modified["[Content_Types].xml"] !== null) {
+            var ctRoot = x.parse(modified["[Content_Types].xml"]);
+            if(ctRoot) {
+                var low = ..string.lower(norm);
+                var defaults = {};
+                var chs = x.children(ctRoot, NS_CT);
+                for(i = 1; #chs; 1) {
+                    var n = chs[i];
+                    if(n.baseName == "Override") {
+                        var pn = x.attribute(n, "PartName");
+                        if(pn && ..string.lower(u.normalizeName(pn)) == low) return x.attribute(n, "ContentType");
+                    } elseif(n.baseName == "Default") {
+                        var ext = x.attribute(n, "Extension");
+                        if(ext) defaults[..string.lower(ext)] = x.attribute(n, "ContentType");
+                    }
+                }
+                var dot = ..string.lastIndexOf(low, ".");
+                if(dot) return defaults[..string.sub(low, dot + 1)];
+            }
+        }
+        return pkg.getContentType(norm);
+    };
+
+    ed.getRelationships = function(sourcePart) {
+        if(closed) return null, "editor closed";
+        var relPart = u.relationshipPart(sourcePart : "");
+        if(removed[relPart]) return {};
+        if(modified[relPart] !== null) {
+            var root, perr = x.parse(modified[relPart]);
+            if(!root) return null, perr;
+            var rels = {};
+            var chs = x.children(root, NS_RELS, "Relationship");
+            for(i = 1; #chs; 1) {
+                var n = chs[i];
+                var id = x.attribute(n, "Id") : "";
+                var typ = x.attribute(n, "Type") : "";
+                var target = x.attribute(n, "Target") : "";
+                var mode = x.attribute(n, "TargetMode") : "Internal";
+                var isExt = (..string.lower(mode) == "external");
+                var resolved = isExt ? target : u.resolveTarget(sourcePart : "", target);
+                ..table.push(rels, { id = id; type = typ; target = target; partName = resolved; external = isExt; });
+            }
+            return rels;
+        }
+        return pkg.getRelationships(sourcePart);
+    };
+
+    ed.readPart = function(name) {
+        if(closed) return null, "editor closed";
+        var norm = u.normalizeName(name);
+        if(removed[norm]) return null, "part removed: " ++ norm;
+        if(modified[norm] !== null) return modified[norm];
+        return pkg.readPart(norm);
+    };
+    ed.readEntry = ed.readPart;
+
+    // Always parses a fresh independent DOM copy; modifications require explicit setXml()
+    ed.readXml = function(name) {
+        var raw, rerr = ed.readPart(name);
+        if(raw === null) return null, rerr;
+        return x.parse(raw);
+    };
+
+    // Official setPart: replaces an existing part only
+    ed.setPart = function(name, data) {
+        if(closed) return null, "editor closed";
+        var norm = u.normalizeName(name);
+        if(!ed.hasPart(norm)) return null, "cannot replace missing part: " ++ norm;
+        if(data === null) return null, "part data cannot be null";
+        modified[norm] = ..tostring(data);
+        markChanged(norm);
+        return true;
+    };
+
+    // Official setParts: atomic validate-all then apply batch replacement of existing parts
+    ed.setParts = function(parts) {
+        if(closed) return null, "editor closed";
+        if(..type(parts) != "table") return null, "parts array required";
+        var staged = {};
+        for(i = 1; #parts; 1) {
+            var p = parts[i];
+            if(..type(p) != "table" || !p.name || p.data === null) return null, "invalid part item at index " ++ ..tostring(i);
+            var norm = u.normalizeName(p.name);
+            if(!ed.hasPart(norm)) return null, "part does not exist: " ++ norm;
+            ..table.push(staged, { name = norm; data = ..tostring(p.data); });
+        }
+        for(i = 1; #staged; 1) {
+            modified[staged[i].name] = staged[i].data;
+            markChanged(staged[i].name);
+        }
+        return true;
+    };
+
+    // Official applyParts: atomic add/replace/remove with contentType handling
+    ed.applyParts = function(parts) {
+        if(closed) return null, "editor closed";
+        if(..type(parts) != "table") return null, "parts array required";
+        var ops = {};
+        for(i = 1; #parts; 1) {
+            var p = parts[i];
+            if(..type(p) != "table" || !p.name) return null, "invalid applyParts item at index " ++ ..tostring(i);
+            var norm = u.normalizeName(p.name);
+            if(#norm == 0) return null, "empty part name";
+            if(p.remove) {
+                ..table.push(ops, { kind = "remove"; name = norm; });
+            } else {
+                if(p.data === null) return null, "missing data for part: " ++ norm;
+                var exists = ed.hasPart(norm);
+                if(!exists && (!p.contentType || #..tostring(p.contentType) == 0)) {
+                    return null, "new part requires contentType: " ++ norm;
+                }
+                ..table.push(ops, { kind = exists ? "replace" : "add"; name = norm; data = ..tostring(p.data); contentType = p.contentType; });
+            }
+        }
+        for(i = 1; #ops; 1) {
+            var op = ops[i];
+            if(op.kind == "remove") {
+                modified[op.name] = null;
+                removed[op.name] = true;
+                markChanged(op.name);
+                updateContentTypeOverride(op.name, null, true);
+            } else {
+                removed[op.name] = null;
+                modified[op.name] = op.data;
+                if(!pkg.hasPart(op.name) && !addedSeen[op.name]) {
+                    addedSeen[op.name] = true;
+                    ..table.push(addedOrder, op.name);
+                }
+                markChanged(op.name);
+                if(op.contentType) updateContentTypeOverride(op.name, op.contentType, false);
+            }
+        }
+        return true;
+    };
+
+    ed.setXml = function(name, node) {
+        if(closed) return null, "editor closed";
+        if(!node) return null, "xml node required";
+        var serialized = x.serialize(node, true);
+        if(!serialized || #serialized == 0) return null, "failed to serialize xml node";
+        return ed.setPart(name, serialized);
+    };
+
+    // Extension helpers (allow unconditional upsert/remove for internal editors)
+    ed.writeEntry = function(name, data) {
+        if(closed) return null, "editor closed";
+        var norm = u.normalizeName(name);
+        removed[norm] = null;
+        modified[norm] = data !== null ? ..tostring(data) : "";
+        if(!pkg.hasPart(norm) && !addedSeen[norm]) {
+            addedSeen[norm] = true;
+            ..table.push(addedOrder, norm);
+        }
+        markChanged(norm);
+        return true;
+    };
+
+    ed.removeEntry = function(name) {
+        if(closed) return null, "editor closed";
+        var norm = u.normalizeName(name);
+        modified[norm] = null;
+        removed[norm] = true;
+        markChanged(norm);
+        return true;
+    };
+
+    ed.changedParts = function() {
+        var res = {};
+        for(i = 1; #changedOrder; 1) ..table.push(res, changedOrder[i]);
+        return res;
+    };
+
+    ed.listParts = function() {
+        if(closed) return {};
+        var res = {};
+        var orig = pkg.listParts();
+        for(i = 1; #orig; 1) {
+            var nm = orig[i].name;
+            if(removed[nm]) continue;
+            var sz = (modified[nm] !== null) ? #modified[nm] : orig[i].size;
+            ..table.push(res, { name = nm; size = sz; contentType = ed.getContentType(nm); });
+        }
+        for(i = 1; #addedOrder; 1) {
+            var nm = addedOrder[i];
+            if(!removed[nm] && modified[nm] !== null) {
+                ..table.push(res, { name = nm; size = #modified[nm]; contentType = ed.getContentType(nm); });
+            }
+        }
+        return res;
+    };
+
+    ed.listEntries = function() {
+        var parts = ed.listParts();
+        var names = {};
+        for(i = 1; #parts; 1) ..table.push(names, parts[i].name);
+        return names;
+    };
+
+    // Save with raw compressed pass-through for all unmodified entries.
+    // Official safety: defaults overwrite=false and refuses overwriting source file unless allowOverwriteSource=true.
+    ed.save = function(outputPath, saveOpts) {
+        if(closed) return null, "editor closed";
+        if(!outputPath || #..tostring(outputPath) == 0) return null, "outputPath required";
+        var dst = ..io.fullpath(..tostring(outputPath));
+        var opts = saveOpts : {};
+        var protect = {};
+        if(!opts.allowOverwriteSource) ..table.push(protect, pkg.path);
+        if(opts.protectPaths) {
+            for(i = 1; #opts.protectPaths; 1) ..table.push(protect, opts.protectPaths[i]);
+        }
+
+        var parts = {};
+        var orig = pkg.listEntries();
+        for(i = 1; #orig; 1) {
+            var nm = orig[i].name;
+            if(removed[nm]) continue;
+            if(modified[nm] !== null) {
+                ..table.push(parts, { name = nm; data = modified[nm]; });
+            } else {
+                var re, rerr = pkg.readRawEntry(nm);
+                if(!re) return null, rerr;
+                ..table.push(parts, { name = nm; rawEntry = re; });
+            }
+        }
+        for(i = 1; #addedOrder; 1) {
+            var nm = addedOrder[i];
+            if(!removed[nm] && modified[nm] !== null) {
+                ..table.push(parts, { name = nm; data = modified[nm]; });
+            }
+        }
+        return ..fsys.openXml.writer.write(dst, parts, {
+            overwrite = (opts.overwrite === true);
+            compressionLevel = opts.compressionLevel;
+            protectPaths = protect;
+        });
+    };
+
+    ed.close = function() {
+        if(closed) return true;
+        closed = true;
+        if(pkg) pkg.close();
+        modified = {};
+        removed = {};
+        return true;
+    };
+
+    ..table.gc(ed, "close");
+    return ed;
+};

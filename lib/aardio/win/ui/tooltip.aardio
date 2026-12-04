@@ -1,0 +1,704 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.tooltip（x86/x64 统一实现）
+
+import win;
+import win.ui;
+import win.backend;
+import util.metaProperty;
+
+namespace win.ui;
+
+var _win = ..win;
+var _u32 = ::User32;
+var _type = ..type;
+var _table = ..table;
+var _string = ..string;
+var _is64 = (.._PTR_SIZE == 8);
+
+..win.backend.ensureInitControls(0xFF/*_ICC_WIN95_CLASSES*/);
+
+// Explicit typed Win32 API bindings (unified x86/x64)
+var apiSendMsgInt    = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMsgStruct = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, struct& lParam)");
+var apiSendMsgStr    = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, ustring lParam)");
+var apiGetCapture    = _u32.api("GetCapture", "addr()");
+var apiReleaseCap    = _u32.api("ReleaseCapture", "bool()");
+var apiGetCursorPos  = _u32.api("GetCursorPos", "bool(struct& pt)");
+var apiSetFont       = apiSendMsgInt;
+var apiGetFont       = apiSendMsgInt;
+var apiGetObjectW    = ::Gdi32.api("GetObjectW", "int(addr hObj, int cbSize, struct& lpvObj)");
+var apiCreateFontInd = ::Gdi32.api("CreateFontIndirectW", "addr(struct lf)");
+var apiDeleteObject  = ::Gdi32.api("DeleteObject", "bool(addr hObj)");
+
+var cursorArrow = ::LoadCursor(null, topointer(0x7F00/*_IDC_ARROW*/));
+
+var toolInfoSize;
+if(_is64) {
+    toolInfoSize = 72;
+} else {
+    toolInfoSize = 48;
+}
+
+class tooltip {
+    ctor(winform, tParam) {
+        this.parent = winform;
+        this._parentForm = winform;
+        this.hParent = (_type(winform) == "table" ? winform[["hwnd"]] : winform) : 0;
+        this.tooltips = {};
+        this.defaultFlags = 0;
+
+        if(_type(tParam) == "table" && (tParam[["close"]] || tParam[["track"]] || tParam[["absolute"]])) {
+            this.defaultFlags = 0x20/*_TTF_TRACK*/ | 0x1000/*_TTF_PARSELINKS*/;
+            if(tParam[["absolute"]]) this.defaultFlags = this.defaultFlags | 0x80/*_TTF_ABSOLUTE*/;
+            if(tParam[["close"]]) tParam[["balloon"]] = true;
+        } else {
+            this.defaultFlags = 0x10/*_TTF_SUBCLASS*/;
+        }
+
+        this.cls = "tooltip";
+        this.className = "tooltips_class32";
+        this.disableDpiScaling = true;
+
+        if(_type(tParam) != "number") {
+            var style = 0x80000000/*_WS_POPUP*/;
+            var exStyle = 0x00000080/*_WS_EX_TOOLWINDOW*/;
+            var maxTipWidth = 410;
+            if(_type(tParam) == "table") {
+                if(tParam[["balloon"]]) style = style | 0x40/*_TTS_BALLOON*/;
+                if(tParam[["close"]]) style = style | 0x80/*_TTS_CLOSE*/;
+                if(tParam[["style"]]) style = style | tParam[["style"]];
+                if(tParam[["exstyle"]] !== null) exStyle = tParam[["exstyle"]];
+                if(tParam[["topmost"]]) exStyle = exStyle | 8/*_WS_EX_TOPMOST*/;
+                if(tParam[["maxTipWidth"]] !== null) maxTipWidth = tParam[["maxTipWidth"]];
+            }
+
+            this.hwnd = ::CreateWindowEx(
+                exStyle, "tooltips_class32", "", style,
+                0, 0, 0, 0, this.hParent, 0, .._HINSTANCE, null
+            );
+            if(this.hwnd) {
+                apiSendMsgInt(this.hwnd, 0x418/*_TTM_SETMAXTIPWIDTH*/, 0, maxTipWidth);
+            }
+
+            if(_type(winform) == "table" && winform[["hwnd"]]) {
+                if(_type(winform.ctrlsByHwnd) == "table" && this.hwnd) {
+                    winform.ctrlsByHwnd[this.hwnd] = this;
+                }
+                if(_type(winform.destroyHooks) == "table") {
+                    var ttSelf = this;
+                    _table.push(winform.destroyHooks, function() {
+                        ttSelf.close();
+                    });
+                }
+            }
+            if(this.hwnd) {
+                _table.gc(this, "close");
+            }
+        } else {
+            this.hwnd = tParam;
+        }
+    };
+
+    setText = function(text, ti) {
+        if(!ti) {
+            ti = owner.getTool();
+        } elseif(_type(ti) == "table" && ti[["hwnd"]]) {
+            ti = owner.tooltips[ti.hwnd] : ti;
+        } elseif(_type(ti) == "number") {
+            ti = owner.tooltips[ti];
+        }
+
+        if(ti && _type(ti.setText) == "function") {
+            return ti.setText(text);
+        }
+        error("参数@2错误", 2);
+    };
+
+    @_metaProperty;
+}
+
+namespace tooltip {
+
+    __cursor_arrow = cursorArrow;
+
+    balloon = function(form, tParam) {
+        tParam = _table.assign({}, tParam, { balloon = true });
+        if(!form) tParam.topmost = true;
+        return ..win.ui.tooltip(form, tParam);
+    };
+
+    tracking = function(form, close, balloonFlag, topmost, absolute) {
+        var tParam = {
+            close = close;
+            balloon = (balloonFlag === null) || balloonFlag;
+            track = true;
+            topmost = topmost;
+            absolute = absolute;
+        };
+        if(!form) {
+            tParam.topmost = true;
+            tParam.absolute = true;
+        }
+        return ..win.ui.tooltip(form, tParam);
+    };
+
+    class TOOLINFO {
+        INT cbSize = toolInfoSize;
+        INT flags = 0;
+        ADDR hOwner = 0;
+        ADDR hwnd = 0;
+        struct rect = ::RECT();
+        pointer hinst;
+        ustring text = "";
+        addr lParam = 0;
+        addr lpReserved = 0;
+        hTooltip = 0;
+        @_meta;
+    }
+
+    namespace TOOLINFO {
+        _meta = {
+            _get = {
+                sendMessage = function(msg, wParam) {
+                    if(owner.hTooltip) {
+                        apiSendMsgStruct(owner.hTooltip, msg, wParam : 0, owner);
+                    }
+                    return owner;
+                };
+
+                getText = function() {
+                    return owner.text;
+                };
+
+                setText = function(text) {
+                    if(text !== null && topointer(text) == .._INVALID_HANDLE_VALUE) {
+                        owner.text = .._INVALID_HANDLE_VALUE;
+                    } else {
+                        owner.text = tostring(text : "");
+                    }
+                    if(owner.hTooltip) {
+                        apiSendMsgStruct(owner.hTooltip, 0x439/*_TTM_UPDATETIPTEXTW*/, 0, owner);
+                    }
+                    return owner;
+                };
+
+                updateRect = function(rc) {
+                    if(rc) owner.rect = rc;
+                    if(owner.hTooltip) {
+                        apiSendMsgStruct(owner.hTooltip, 0x434/*_TTM_NEWTOOLRECTW*/, 0, owner);
+                    }
+                    return owner;
+                };
+
+                trackPopup = function(active, x, y) {
+                    var rcWk = null;
+                    var rcTarget = null;
+
+                    if(active) {
+                        if(_type(active) == "string") owner.setText(active);
+                        if(x === 0 && y === 50) x = null;
+
+                        if(_type(x) == "table" && x[["hwnd"]]) {
+                            rcWk = _win.getWorkArea(x[["hwnd"]]);
+                            rcTarget = _win.getRect(x[["hwnd"]], true);
+                        } elseif((x === null) || (y === null) || (x === -1) || (y === -1)) {
+                            var pt = ::POINT();
+                            var okPt, x2, y2;
+                            okPt, pt = apiGetCursorPos(pt);
+                            if(okPt) {
+                                x2, y2 = pt.x, pt.y;
+                                rcWk = _win.getWorkArea(pt);
+                            } else {
+                                x2, y2 = _win.getMessagePos();
+                            }
+
+                            x2 = x2 + ::GetSystemMetrics(0xD/*_SM_CXCURSOR*/);
+                            if(x === null) x = x2;
+                            if(y === null) y = y2;
+                        }
+
+                        if(rcWk) {
+                            var rc = _win.getRect(owner.hTooltip, true);
+                            var wkW = rcWk.right - rcWk.left;
+                            var wkH = rcWk.bottom - rcWk.top;
+                            var rcW = rc.right - rc.left;
+                            var rcH = rc.bottom - rc.top;
+
+                            if((x === -1) || (y === -1)) {
+                                if(x === -1) x = rcWk.left + ..math.floor((wkW - rcW) / 2);
+                                if(y === -1) y = rcWk.top + ..math.floor((wkH - rcH) / 2);
+                                apiSendMsgInt(owner.hTooltip, 0x412/*_TTM_TRACKPOSITION*/, 0, ::MAKELONG(x, y));
+                            } else {
+                                if(rcTarget) {
+                                    var tgtH = rcTarget.bottom - rcTarget.top;
+                                    x = rcTarget.left;
+                                    if((rcTarget.top + tgtH / 2) > (rcWk.top + wkH / 2)) {
+                                        y = rcTarget.top - rcH;
+                                    } else {
+                                        y = rcTarget.bottom;
+                                    }
+                                    rc.setPos(x, y);
+                                } else {
+                                    rc.setPos(x, y);
+                                }
+
+                                if(rc.right > (rcWk.right - 20) || rc.bottom > (rcWk.bottom - 20)) {
+                                    var nx = rc.left;
+                                    var ny = rc.top;
+                                    if(rc.right > (rcWk.right - 20)) nx = rcWk.right - rcW - 20;
+                                    if(rc.bottom > (rcWk.bottom - 20)) ny = rcWk.bottom - rcH - 20;
+                                    apiSendMsgInt(owner.hTooltip, 0x412/*_TTM_TRACKPOSITION*/, 0, ::MAKELONG(nx, ny));
+                                } else {
+                                    apiSendMsgInt(owner.hTooltip, 0x412/*_TTM_TRACKPOSITION*/, 0, ::MAKELONG(x, y));
+                                }
+                            }
+                        } else {
+                            apiSendMsgInt(owner.hTooltip, 0x412/*_TTM_TRACKPOSITION*/, 0, ::MAKELONG(x : 0, y : 0));
+                        }
+
+                        apiSendMsgInt(owner.hTooltip, 0x41D/*_TTM_UPDATE*/, 0, 0);
+                    }
+
+                    if(owner.hTooltip) {
+                        apiSendMsgStruct(owner.hTooltip, 0x411/*_TTM_TRACKACTIVATE*/, active ? 1 : 0, owner);
+                    }
+                    return owner;
+                };
+
+                delete = function() {
+                    if(owner.hTooltip) {
+                        apiSendMsgStruct(owner.hTooltip, 0x433/*_TTM_DELTOOLW*/, 0, owner);
+                    }
+                };
+            };
+        };
+    }
+
+    var toolInfoCls = TOOLINFO;
+
+    var _buildMetaProperty = function(props) {
+        var mp = {};
+        for(k, v in props) {
+            if(k != "_get" && k != "_set") mp[[k]] = v;
+        }
+        mp._isUtilMetaProperty = true;
+        mp._metaProperty_tag = true;
+        mp._get = function(k, ownerCall) {
+            var desc = mp[[k]];
+            if(desc !== null) {
+                if(_type(desc) == "table" && (_type(desc._get) == "function" || _type(desc._set) == "function")) {
+                    if(_type(desc._get) == "function") {
+                        var ok, val = ..call(desc._get, owner, ownerCall);
+                        if(!ok) error(val, 2);
+                        return val;
+                    }
+                    error("Attempt to read write-only property: " ++ tostring(k), 2);
+                }
+                return desc;
+            }
+            return null;
+        };
+        mp._set = function(k, v, ownerAttr) {
+            var desc = mp[[k]];
+            if(_type(desc) == "table" && (_type(desc._get) == "function" || _type(desc._set) == "function")) {
+                if(_type(desc._set) == "function") {
+                    var ok, err = ..call(desc._set, owner, v, ownerAttr);
+                    if(!ok) error(err, 2);
+                    return;
+                }
+                error("Attempt to write read-only property: " ++ tostring(k), 2);
+            }
+            owner[[k]] = v;
+        };
+        return mp;
+    };
+
+    _metaProperty = _buildMetaProperty({
+        delTool = function(ti) {
+            if(!ti) return;
+            var targetTi = ti;
+            if(_type(ti) == "number") {
+                targetTi = owner.tooltips[ti];
+            } elseif(_type(ti) == "table" && !ti[["cbSize"]] && ti[["hwnd"]]) {
+                targetTi = owner.tooltips[ti.hwnd];
+            }
+            if(!targetTi) return;
+            if(owner.hwnd) {
+                apiSendMsgStruct(owner.hwnd, 0x433/*_TTM_DELTOOLW*/, 0, targetTi);
+            }
+            if(targetTi.hwnd && owner.tooltips[targetTi.hwnd] == targetTi) {
+                owner.tooltips[targetTi.hwnd] = null;
+            }
+        };
+
+        addTool = function(ctrl, text, flags) {
+            if(flags === null) flags = owner.defaultFlags;
+            flags = flags | 1/*_TTF_IDISHWND*/;
+
+            var ti = toolInfoCls();
+            ti.hOwner = owner.hParent : 0;
+            ti.flags = flags;
+            if(text !== null && topointer(text) == .._INVALID_HANDLE_VALUE) {
+                ti.text = .._INVALID_HANDLE_VALUE;
+            } else {
+                ti.text = tostring(text : "");
+            }
+
+            var hCtrl = (_type(ctrl) == "table" ? ctrl[["hwnd"]] : ctrl) : owner.hParent;
+            if(hCtrl && owner.tooltips[hCtrl]) {
+                owner.delTool(owner.tooltips[hCtrl]);
+            }
+            ti.hwnd = hCtrl : 0;
+            ti.ctrl = ctrl;
+
+            if(owner.hwnd) {
+                apiSendMsgStruct(owner.hwnd, 0x432/*_TTM_ADDTOOLW*/, 0, ti);
+            }
+
+            ti.hTooltip = owner.hwnd;
+            if(hCtrl) owner.tooltips[hCtrl] = ti;
+
+            if((flags & 0x20/*_TTF_TRACK*/) != 0) owner.lastTrackingToolInfo = ti;
+            owner.lastToolInfo = ti;
+            return ti;
+        };
+
+        addTrackingTool = function(ctrl, text, flags) {
+            if(_type(ctrl) == "string") {
+                ctrl, text = text, ctrl;
+            }
+            if(ctrl === null) {
+                return owner.addTool(
+                    ctrl,
+                    text : "",
+                    (flags : 0) | (0x20/*_TTF_TRACK*/ | 0x80/*_TTF_ABSOLUTE*/ | 0x1000/*_TTF_PARSELINKS*/)
+                );
+            }
+            return owner.addTool(
+                ctrl,
+                text : "",
+                (flags : 0) | (0x20/*_TTF_TRACK*/ | 0x1000/*_TTF_PARSELINKS*/)
+            );
+        };
+
+        add = function(ctrls, ...) {
+            if(!owner.parent || !owner.parent[["hwnd"]]) {
+                error("创建提示控件时未指定父窗体", 2);
+            }
+            if(...) return owner.addTool(ctrls, ...);
+
+            var tis = {};
+            if(_type(ctrls) == "table") {
+                for(k, v in ctrls) {
+                    var c = owner.parent[k];
+                    if(c) tis[k] = owner.addTool(c, v);
+                }
+            }
+            return tis;
+        };
+
+        getTool = function(ctrl) {
+            if(!ctrl) {
+                if(!owner.lastToolInfo) owner.addTool();
+                return owner.lastToolInfo;
+            }
+            var h = _type(ctrl) == "table" ? ctrl[["hwnd"]] : ctrl;
+            return h ? owner.tooltips[h] : null;
+        };
+
+        getCurrentTool = function() {
+            if(!owner.hwnd) return null;
+            var ti = toolInfoCls();
+            var ok;
+            ok, ti = apiSendMsgStruct(owner.hwnd, 0x43B/*_TTM_GETCURRENTTOOLW*/, 0, ti);
+            if(ok) {
+                ti.hTooltip = owner.hwnd;
+                return owner.tooltips[ti.hwnd] : ti;
+            }
+            return null;
+        };
+
+        adjustRect = function(rc, larger) {
+            if(!owner.hwnd || !rc) return null;
+            var ok;
+            ok, rc = apiSendMsgStruct(owner.hwnd, 0x41F/*_TTM_ADJUSTRECT*/, larger ? 1 : 0, rc);
+            if(ok) return rc;
+            return null;
+        };
+
+        setTitle = function(title, icon) {
+            if(owner.hwnd) {
+                apiSendMsgStr(owner.hwnd, 0x421/*_TTM_SETTITLEW*/, icon : 0, tostring(title : ""));
+            }
+            return owner;
+        };
+
+        setInfo = function(title, large) {
+            if(owner.hwnd) {
+                apiSendMsgStr(owner.hwnd, 0x421/*_TTM_SETTITLEW*/, large ? 4 : 1, tostring(title : ""));
+            }
+            return owner;
+        };
+
+        setWarning = function(title, large) {
+            if(owner.hwnd) {
+                apiSendMsgStr(owner.hwnd, 0x421/*_TTM_SETTITLEW*/, large ? 5 : 2, tostring(title : ""));
+            }
+            return owner;
+        };
+
+        setError = function(title, large) {
+            if(owner.hwnd) {
+                apiSendMsgStr(owner.hwnd, 0x421/*_TTM_SETTITLEW*/, large ? 6 : 3, tostring(title : ""));
+            }
+            return owner;
+        };
+
+        setMaxWidth = function(width) {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x418/*_TTM_SETMAXTIPWIDTH*/, 0, width : -1);
+            }
+            return owner;
+        };
+
+        setDelayTime = function(time, flag) {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x403/*_TTM_SETDELAYTIME*/, flag : 0, time !== null ? time : -1);
+            }
+            return owner;
+        };
+
+        setBkColor = function(clr) {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x413/*_TTM_SETTIPBKCOLOR*/, clr : 0, 0);
+            }
+            return owner;
+        };
+
+        setTextColor = function(clr) {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x414/*_TTM_SETTIPTEXTCOLOR*/, clr : 0, 0);
+            }
+            return owner;
+        };
+
+        activate = function(active) {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x401/*_TTM_ACTIVATE*/, active ? 1 : 0, 0);
+            }
+            return owner;
+        };
+
+        trackPos = function(x, y) {
+            if(x === null || y === null) x, y = _win.getMessagePos();
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x412/*_TTM_TRACKPOSITION*/, 0, ::MAKELONG(x, y));
+            }
+            return owner;
+        };
+
+        trackPopup = function(active, x, y) {
+            if(!owner.lastTrackingToolInfo) owner.addTrackingTool();
+            if(owner.lastTrackingToolInfo) {
+                return owner.lastTrackingToolInfo.trackPopup(active, x, y);
+            }
+            return null;
+        };
+
+        update = function() {
+            if(owner.hwnd) {
+                apiSendMsgInt(owner.hwnd, 0x41D/*_TTM_UPDATE*/, 0, 0);
+            }
+        };
+
+        popup = function(show) {
+            if(!show) owner.capture = false;
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, show ? 0x422/*_TTM_POPUP*/ : 0x41C/*_TTM_POP*/, 0, 0);
+        };
+
+        ptInClientRect = function(x, y) {
+            if(y === null) x, y = _win.getMessagePos(x);
+            return owner.getClientRect().contains(x, y);
+        };
+
+        _prenotify = {
+            [0xFFFFFDF6/*_TTN_POP*/] = function(id, code, ptr) {
+                if(apiGetCapture() == owner.hwnd) {
+                    apiReleaseCap();
+                }
+                if(_type(owner.onPopupHide) == "function") owner.onPopupHide();
+            };
+            [0xFFFFFDF7/*_TTN_SHOW*/] = function(id, code, ptr) {
+                if(_type(owner.onPopupShow) == "function") owner.onPopupShow();
+            };
+            [0xFFFFFDF5/*_TTN_LINKCLICK*/] = function(id, code, ptr) {
+                var txt = owner.text : "";
+                var href, title = _string.match(txt, "\<a(.-)>(.-)\</a\>");
+                if(!href) href, title = _string.match(txt, "\<A(.-)>(.-)\</A\>");
+                if(href && #href > 0) {
+                    var _, _, h = _string.match(href, `(\shref\s*=\s*(["'])([^"']+)\2)`);
+                    href = h;
+                }
+                if(!href || #href == 0) href = title;
+                if(!href || #href == 0) return;
+
+                owner.popup(false);
+                if(_type(owner.onHyperlinkClick) == "function") {
+                    owner.onHyperlinkClick(href, title);
+                }
+            };
+        };
+
+        getNotifyCustomDraw = function(code, ptr) {
+            if(_type(ptr) != "pointer") error("请指定有效NM_CUSTOMDRAW指针", 2);
+            if(code == 0xFFFFFFF4/*_NM_CUSTOMDRAW*/) {
+                var lvcd = ..raw.convert(ptr, {
+                    struct hdr = { addr hwndFrom; ADDR idFrom; INT code; };
+                    int dwDrawStage;
+                    pointer hdc;
+                    struct rc = ::RECT();
+                    addr dwItemSpec;
+                    int uItemState;
+                    pointer lItemlParam;
+                    INT drawFlags;
+                });
+                lvcd.update = function() {
+                    ..raw.mixin(ptr, lvcd);
+                };
+                return lvcd;
+            }
+            return null;
+        };
+
+        capture = {
+            _set = function(v) {
+                if(v) {
+                    _win.setCapture(owner[["hwnd"]]);
+                    ::SetCursor(cursorArrow);
+                } elseif(apiGetCapture() == owner[["hwnd"]]) {
+                    _win.releaseCapture();
+                }
+            };
+            _get = function() {
+                return owner[["hwnd"]] && (owner[["hwnd"]] == apiGetCapture());
+            };
+        };
+
+        relayEvent = function(msg) {
+            if(owner.hwnd && msg) {
+                apiSendMsgStruct(owner.hwnd, 0x407/*_TTM_RELAYEVENT*/, 0, msg);
+            }
+        };
+
+        // Standard window / control helper methods
+        close = function() {
+            if(owner[["hwnd"]]) {
+                var h = owner[["hwnd"]];
+                if(_type(owner.onDestroy) == "function") {
+                    try { owner.onDestroy(); } catch(e) {}
+                }
+                if(_type(owner.parent) == "table" && _type(owner.parent.ctrlsByHwnd) == "table") {
+                    owner.parent.ctrlsByHwnd[h] = null;
+                }
+                if(_win.isWindow(h)) _win.apiDestroyWindow(h);
+                owner[["hwnd"]] = null;
+            }
+            if(owner[["$hFont"]]) {
+                apiDeleteObject(owner[["$hFont"]]);
+                owner[["$hFont"]] = null;
+            }
+        };
+
+        getParent = function() { return owner.parent; };
+        getRoot = function() { return owner.hwnd ? _win.getRoot(owner.hwnd) : 0; };
+        sendMessage = function(msg, wParam, lParam) { return _win.sendMessage(owner.hwnd, msg, wParam, lParam); };
+        postMessage = function(msg, wParam, lParam) { return _win.postMessage(owner.hwnd, msg, wParam, lParam); };
+        show = function(flag) { return _win.show(owner.hwnd, flag); };
+        redraw = function() {
+            if(owner.hwnd) {
+                _win.apiInvalidateRect(owner.hwnd, null, true);
+                _win.apiUpdateWindow(owner.hwnd);
+            }
+        };
+        getRect = function(scr) { return _win.getRect(owner.hwnd, scr); };
+        setRect = function(rc, scr) { return _win.setRect(owner.hwnd, rc, scr); };
+        getClientRect = function() { return _win.getClientRect(owner.hwnd); };
+        getPos = function(scr) { return _win.getPos(owner.hwnd, scr); };
+        setPos = function(x, y, cx, cy, after, flags) { return _win.setPos(owner.hwnd, x, y, cx, cy, after, flags); };
+        modifyStyle = function(remove, add, flags) { return _win.modifyStyle(owner.hwnd, remove, add, flags); };
+        modifyStyleEx = function(remove, add, flags) { return _win.modifyStyleEx(owner.hwnd, remove, add, flags); };
+        wait = function(func, timeout, interval, ...) { return _win.wait(func, owner.hwnd, timeout, interval, ...); };
+        waitUntil = function(func, timeout, interval, ...) {
+            return _win.wait(function(...) {
+                var r = func(...);
+                if(r) return r;
+            }, owner.hwnd, timeout, interval, ...);
+        };
+
+        getFont = function() {
+            if(!owner.hwnd) return null;
+            var hFont = apiGetFont(owner.hwnd, 0x0031/*_WM_GETFONT*/, 0, 0);
+            if(!hFont) return ::LOGFONT();
+            var lf = ::LOGFONT();
+            var ok;
+            ok, lf = apiGetObjectW(hFont, ..raw.sizeof(lf), lf);
+            return lf;
+        };
+
+        setFont = function(f) {
+            if(!owner.hwnd) return false;
+            var hFont = null;
+            if(_type(f) == "number") {
+                hFont = f;
+            } elseif(_type(f) == "table") {
+                var lf = ::LOGFONT(f);
+                hFont = apiCreateFontInd(lf);
+                if(owner[["$hFont"]]) apiDeleteObject(owner[["$hFont"]]);
+                owner[["$hFont"]] = hFont;
+            }
+            if(hFont) {
+                apiSetFont(owner.hwnd, 0x0030/*_WM_SETFONT*/, hFont, 1);
+                return true;
+            }
+            return false;
+        };
+
+        text = {
+            _get = function() {
+                if(owner.hwnd) {
+                    var t = _win.getText(owner.hwnd);
+                    if(t && #t > 0) return t;
+                }
+                if(owner.lastToolInfo) return owner.lastToolInfo.text : "";
+                return "";
+            };
+            _set = function(v) {
+                owner.setText(v);
+            };
+        };
+
+        visible = {
+            _get = function() {
+                return owner.hwnd ? _win.isVisible(owner.hwnd) : false;
+            };
+            _set = function(v) {
+                if(owner.hwnd) _win.show(owner.hwnd, v ? true : false);
+            };
+        };
+
+        hide = {
+            _get = function() {
+                return owner.hwnd ? !_win.isVisible(owner.hwnd) : true;
+            };
+            _set = function(v) {
+                if(owner.hwnd) _win.show(owner.hwnd, !v);
+            };
+        };
+
+        valid = {
+            _get = function() {
+                return owner.hwnd ? _win.isWindow(owner.hwnd) : false;
+            };
+        };
+    });
+}

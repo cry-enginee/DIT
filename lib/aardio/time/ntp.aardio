@@ -1,0 +1,184 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：time.ntp（x86/x64 统一实现）
+import time.performance;
+import wsock;
+import wsock.err;
+import util.metaProperty;
+
+namespace time.ntp;
+
+var apiSetSystemTime = ::Kernel32.api("SetSystemTime", "bool(struct lpSystemTime)");
+var ntpEpochOffset = 2208988800; // 1900-01-01 ~ 1970-01-01 (seconds)
+var fracPerMs = 4294967.296;     // 2^32 / 1000
+
+class NtpTime {
+    ctor() {
+        this = {
+            INT seconds = 0;
+            INT fraction = 0;
+            @_metaProperty;
+        };
+        this.time = ..time(, "!%c");
+    };
+}
+
+NtpTime._metaProperty = ..util.metaProperty(
+    time = {
+        _get = function() {
+            if(owner.seconds === null) return null;
+            var sec = ..wsock.htonl(owner.seconds);
+            var unixSec = sec - ntpEpochOffset;
+            var tm = ..time(unixSec, "!%c");
+            if(!tm) return null;
+            tm.milliseconds = ..math.floor(..wsock.htonl(owner.fraction) / fracPerMs);
+            return tm;
+        };
+        _set = function(value) {
+            if(!..time.is(value)) ..error("属性值不是 time 对象", 2);
+            owner.fraction = ..wsock.ntohl(..math.floor((value.milliseconds : 0) * fracPerMs));
+            owner.seconds = ..wsock.ntohl((..tonumber(value) : 0) + ntpEpochOffset);
+        };
+    };
+    size64 = function() {
+        return ..math.size64(owner.fraction, owner.seconds);
+    };
+    _tostring = function() {
+        return ..tostring(owner.time);
+    };
+);
+
+var ntpTimeClass = NtpTime;
+class NTPData {
+    BYTE header = 0x1B; // LI=0, VN=3, Mode=3 (client)
+    BYTE stratum = 1;
+    BYTE poll = 1;
+    BYTE precision = 1;
+    INT rootDelay = 0;
+    INT rootDispersion = 0;
+    INT referenceIdentifier = 0;
+    struct referenceTimestamp = ntpTimeClass();
+    struct originateTimestamp = ntpTimeClass();
+    struct receiveTimestamp = ntpTimeClass();
+    struct transmitTimestamp = ntpTimeClass();
+}
+
+getData = function(server, port, timeout, sendData) {
+    if(!server) {
+        server = { "time1.aliyun.com"; "time1.cloud.tencent.com"; "time.apple.com" };
+    }
+    var targetPort = port : 123;
+
+    if(!..wsock.open()) {
+        return null, ..wsock.err.lasterr();
+    }
+
+    var sock = ..wsock.socket(2, 2, 17); // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+    if(..wsock.isInvalidSocket(sock)) {
+        var errMsg = ..wsock.err.lasterr();
+        ..wsock.close();
+        return null, errMsg;
+    }
+
+    var data = NTPData();
+    var targetAddr = null;
+    var timeoutMs;
+    if(..type(server) == "table") {
+        timeoutMs = timeout : 2000;
+        ..wsock.setsockoptByInt(sock, 0xFFFF, 0x1005, timeoutMs, 4); // SO_SNDTIMEO
+        ..wsock.setsockoptByInt(sock, 0xFFFF, 0x1006, timeoutMs, 4); // SO_RCVTIMEO
+        for(i = 1; #server; 1) {
+            var sad = ..wsock.sockaddr_in(server[i], targetPort);
+            if(sad && ..wsock.connect(sock, sad, ..raw.sizeof(sad)) == 0) {
+                data.server = server[i];
+                targetAddr = sad;
+                break;
+            }
+        }
+        if(!targetAddr) {
+            ..wsock.closesocket(sock);
+            ..wsock.close();
+            return null;
+        }
+    } else {
+        data.server = server;
+        timeoutMs = timeout : 3000;
+        ..wsock.setsockoptByInt(sock, 0xFFFF, 0x1005, timeoutMs, 4);
+        ..wsock.setsockoptByInt(sock, 0xFFFF, 0x1006, timeoutMs, 4);
+        var sad = ..wsock.sockaddr_in(server, targetPort);
+        if(!sad || ..wsock.connect(sock, sad, ..raw.sizeof(sad)) != 0) {
+            var errMsg = ..wsock.err.lasterr();
+            ..wsock.closesocket(sock);
+            ..wsock.close();
+            return null, errMsg;
+        }
+        targetAddr = sad;
+    }
+
+    if(sendData) ..table.assign(data, sendData);
+
+    var pktStr = ..raw.tostring(data);
+    if(data[["authenticator"]]) {
+        pktStr = pktStr ++ data[["authenticator"]];
+    }
+    var sendBuf = ..raw.buffer(pktStr);
+
+    var tickStart = ..time.performance.tick();
+    var sent = ..wsock.send(sock, sendBuf, #sendBuf, 0);
+    if(sent < 0) {
+        var errMsg = ..wsock.err.lasterr();
+        ..wsock.closesocket(sock);
+        ..wsock.close();
+        return null, errMsg;
+    }
+
+    var recvBuf = ..raw.buffer(512);
+    var recvd = ..wsock.recvRaw(sock, recvBuf, 512, 0);
+    var lastErr = null;
+    if(recvd < 48) {
+        lastErr = ..wsock.err.lasterr();
+    }
+    ..wsock.closesocket(sock);
+    ..wsock.close();
+
+    if(recvd < 48) {
+        return null, lastErr;
+    }
+
+    ..raw.convert(recvBuf, data);
+    var r = data.receiveTimestamp.time;
+    var t = data.transmitTimestamp.time;
+    if(!(r && t)) return null;
+
+    var c = (..tonumber(t) - ..tonumber(r)) * 1000 + ((t.milliseconds : 0) - (r.milliseconds : 0));
+    data.delayMilliseconds = (..time.performance.tick() - tickStart - c) / 2.0;
+
+    var s, ms = ..math.modf((data.delayMilliseconds + (t.milliseconds : 0)) / 1000.0);
+    t.milliseconds = 0;
+    data.time = t.addSeconds(s);
+    data.time.milliseconds = ..math.floor(ms * 1000);
+
+    if(data.time.year < 2019) {
+        var sec = ..tonumber(..time.iso8601("2036-02-07 06:28:15"));
+        if(sec) data.time.addSeconds(sec);
+    }
+    return data;
+};
+
+updateSystemTime = function(tm) {
+    if(..setprivilege) {
+        ..setprivilege("SeSystemtimePrivilege", true);
+    }
+    if(tm) {
+        return apiSetSystemTime(tm.utc());
+    }
+    var data = getData();
+    if(data && data.time) {
+        apiSetSystemTime(data.time);
+        data.time.$updateDefault = data.time.update;
+        data.time.update = function() {
+            if(owner.$updateDefault) owner.$updateDefault();
+            updateSystemTime(owner);
+        };
+        return data.time;
+    }
+    return null;
+};

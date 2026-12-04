@@ -1,0 +1,730 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fastcgi.client（x86/x64 统一实现）
+import fastcgi;
+import fastcgi.stream;
+import fastcgi.nameValuePairs;
+import fsys.file;
+import fsys.multipartFormData;
+import inet.url;
+import inet.httpStatusCode;
+import sessionHandler.default;
+import JSON;
+import web;
+import crypt;
+import string.eventStream;
+
+namespace ..fastcgi;
+
+::Kernel32 := ..raw.loadDll("Kernel32.dll");
+var apiGetStdHandle = ::Kernel32.api("GetStdHandle", "pointer(int nStdHandle)");
+var apiGetCurrentProcessId = ::Kernel32.api("GetCurrentProcessId", "INT()");
+var invalidHandlePtr = topointer(-1);
+
+class client {
+    ctor(streamObj) {
+        if(streamObj) {
+            this.stream = streamObj;
+        }
+        this.lastRequestId = 0;
+        this.lastErrorMessage = null;
+        this.tempUploadPath = null;
+        this.customErrors = {};
+    };
+
+    requestStdin = function(outBuffer) {
+        var fcgiStream = this.stream;
+        while(true) {
+            var fcgiRecord, errMessage = fcgiStream.readRecord(outBuffer);
+            if(!fcgiRecord) return null, errMessage;
+
+            if((fcgiRecord.requestId !== this.lastRequestId)
+                || (fcgiRecord.type === 1/*_FCGI_BEGIN_REQUEST*/)) {
+                this.endRequest(fcgiRecord.requestId, 1/*_FCGI_CANT_MPX_CONN*/);
+                continue;
+            }
+
+            if(fcgiRecord.type == 5/*_FCGI_STDIN*/) {
+                if(fcgiRecord.contentData) {
+                    return fcgiRecord;
+                }
+                return null;
+            } else {
+                if(fcgiRecord.type == 2/*_FCGI_ABORT_REQUEST*/) {
+                    this.endRequest(fcgiRecord.requestId, 0/*_FCGI_REQUEST_COMPLETE*/);
+                    return null;
+                }
+                if(fcgiRecord.requestId == 0) {
+                    this.onRequestManagement(fcgiRecord);
+                } else {
+                    error("expected:FCGI_STDIN got:" ++ tostring(fcgiRecord.type), 2);
+                }
+            }
+        }
+    };
+
+    readStdinData = function() {
+        var stdinData = {};
+        while(true) {
+            var fcgiRecord = this.requestStdin();
+            if(!fcgiRecord) break;
+            ..table.push(stdinData, fcgiRecord.contentData);
+        }
+        if(#stdinData > 0) return ..string.join(stdinData);
+        return "";
+    };
+
+    readUploadFile = function(request) {
+        var hostPart = request.host ? ..string.match(request.host, "[^\:]+") : "default";
+        var tempDir = ..io.joinpath("/config/temp/", hostPart : "default");
+        if(!..io.createDir(tempDir)) error("Unable to create directory:" ++ tempDir, 2);
+
+        var pid = apiGetCurrentProcessId();
+        var tempPathId = ..time.tick();
+        var tempPath = ..io.joinpath(tempDir, tostring(tempPathId));
+        while(..io.exists(tempPath)) {
+            tempPathId++;
+            tempPath = ..io.joinpath(tempDir, tostring(pid) ++ tostring(tempPathId));
+        }
+
+        var file, err = ..io.file(tempPath, "w+b");
+        if(!file) error(..string.concat("Upload failed: ", err), 2);
+
+        var outBuffer = ..raw.buffer(65535);
+        while(true) {
+            var fcgiRecord = this.requestStdin(outBuffer);
+            if(!fcgiRecord) break;
+            file.writeBuffer(outBuffer, fcgiRecord.contentLength);
+        }
+
+        file.close();
+        tempPath = ..io.fullpath(tempPath);
+        this.tempUploadPath = tempPath;
+        request.tempUploadPath = tempPath;
+        return request.tempUploadPath;
+    };
+
+    requestParams = function() {
+        var fcgiStream = this.stream;
+        var paramsDecoder = ..fastcgi.nameValuePairs.decoder();
+
+        while(true) {
+            var fcgiRecord, errMessage = fcgiStream.readRecord();
+            if(!fcgiRecord) return null, errMessage;
+
+            if((fcgiRecord.requestId !== this.lastRequestId) || (fcgiRecord.type === 1/*_FCGI_BEGIN_REQUEST*/)) {
+                this.endRequest(fcgiRecord.requestId, 1/*_FCGI_CANT_MPX_CONN*/);
+                continue;
+            }
+
+            if(fcgiRecord.type === 4/*_FCGI_PARAMS*/) {
+                if(fcgiRecord.contentData) {
+                    paramsDecoder.push(fcgiRecord.contentData);
+                } else {
+                    return paramsDecoder.parse();
+                }
+            } else {
+                if(fcgiRecord.type == 2/*_FCGI_ABORT_REQUEST*/) {
+                    this.endRequest(fcgiRecord.requestId, 0/*_FCGI_REQUEST_COMPLETE*/);
+                    return null;
+                }
+                if(fcgiRecord.requestId == 0) {
+                    this.onRequestManagement(fcgiRecord);
+                } else {
+                    return null, "expected:FCGI_PARAMS got:" ++ tostring(fcgiRecord.type);
+                }
+            }
+        }
+    };
+
+    beginRequest = function() {
+        this.lastErrorMessage = null;
+        var fcgiStream = this.stream;
+
+        while(true) {
+            var fcgiRecord, errMessage = fcgiStream.readRecord();
+            if(!fcgiRecord) return null, errMessage;
+
+            if(fcgiRecord.type === 1/*_FCGI_BEGIN_REQUEST*/) {
+                if(fcgiRecord.contentData.role != 1/*_FCGI_RESPONDER*/) {
+                    this.endRequest(fcgiRecord.requestId, 3/*_FCGI_UNKNOWN_ROLE*/);
+                } else {
+                    this.lastRequestId = fcgiRecord.requestId;
+                    return fcgiRecord;
+                }
+            } elseif(fcgiRecord.type == 5/*_FCGI_STDIN*/) {
+                // ignore stray stdin before begin
+            } else {
+                if(fcgiRecord.type == 2/*_FCGI_ABORT_REQUEST*/) {
+                    this.endRequest(fcgiRecord.requestId, 0/*_FCGI_REQUEST_COMPLETE*/);
+                    return null;
+                }
+                if(fcgiRecord.requestId == 0) {
+                    this.onRequestManagement(fcgiRecord);
+                } else {
+                    return null, "expected:FCGI_BEGIN_REQUEST got:" ++ tostring(fcgiRecord.type);
+                }
+            }
+        }
+    };
+
+    endRequest = function(requestId, protocolStatus, appStatus) {
+        if(!protocolStatus) protocolStatus = 0;
+        if(!appStatus) appStatus = 0;
+        this.stream.writeRecord({
+            type = 3/*_FCGI_END_REQUEST*/;
+            requestId = requestId : this.lastRequestId;
+            contentData = {
+                BYTE appStatusB3 = (appStatus >> 24) & 0xFF;
+                BYTE appStatusB2 = (appStatus >> 16) & 0xFF;
+                BYTE appStatusB1 = (appStatus >> 8) & 0xFF;
+                BYTE appStatusB0 = appStatus & 0xFF;
+                BYTE protocolStatus = protocolStatus;
+                BYTE reserved[3];
+            };
+        });
+    };
+
+    onRequestUnknown = function(fcgiRecord) {
+        this.stream.writeRecord({
+            type = 11/*_FCGI_UNKNOWN_TYPE*/;
+            requestId = fcgiRecord.requestId;
+            contentData = {
+                BYTE type = fcgiRecord.type;
+                BYTE reserved[7];
+            };
+        });
+    };
+
+    onRequestManagement = function(fcgiRecord) {
+        if(fcgiRecord.type == 9/*_FCGI_GET_VALUES*/) {
+            var paramsDecoder = ..fastcgi.nameValuePairs.decoder();
+            var values = paramsDecoder.parse(fcgiRecord.contentData);
+            values.FCGI_MAX_CONNS = "1";
+            values.FCGI_MAX_REQS = "1";
+            values.FCGI_MPXS_CONNS = "0";
+            var encoder = ..fastcgi.nameValuePairs.encoder();
+            var contentData = encoder.build(values);
+            this.stream.writeRecord({
+                type = 10/*_FCGI_GET_VALUES_RESULT*/;
+                requestId = 0;
+                contentData = contentData;
+            });
+        } else {
+            this.onRequestUnknown(fcgiRecord);
+        }
+    };
+
+    eachRequest = function() {
+        var fcgiStream = this.stream;
+        if(!fcgiStream) {
+            return function() {};
+        }
+
+        return function(prevResponse) {
+            if(prevResponse) prevResponse.close(true);
+
+            var beginRequestInfo, errMessage = this.beginRequest();
+            if(!beginRequestInfo) {
+                this.lastErrorMessage = errMessage;
+                return null;
+            }
+
+            var environ, errMsg2 = this.requestParams();
+            if(!environ) {
+                this.lastErrorMessage = errMsg2;
+                return null;
+            }
+
+            if(!#(environ.REQUEST_SCHEME : "")) {
+                environ.REQUEST_SCHEME = "http";
+                if((environ.HTTPS == "on") || (environ.SERVER_PORT == "443")) {
+                    environ.REQUEST_SCHEME = "https";
+                }
+            }
+
+            if(environ.HTTP_X_ORIGINAL_URL) {
+                environ.REQUEST_URI = environ.HTTP_X_ORIGINAL_URL;
+            }
+
+            if(#(environ.PATH_INFO : "") > 0) {
+                environ.PATH_INFO = ..string.split(environ.PATH_INFO, "?")[1];
+                if(#(environ.SCRIPT_NAME : "") > 0) {
+                    if(!..string.startsWith(environ.PATH_INFO, environ.SCRIPT_NAME)) {
+                        environ.PATH_INFO = environ.SCRIPT_NAME ++ environ.PATH_INFO;
+                        if(!#(environ.PATH_TRANSLATED : "")) {
+                            environ.PATH_TRANSLATED = (environ.SCRIPT_FILENAME : "") ++ environ.PATH_INFO;
+                        }
+                    }
+                }
+            } else {
+                if(#(environ.SCRIPT_NAME : "") > 0) {
+                    environ.PATH_INFO = environ.SCRIPT_NAME;
+                } elseif(#(environ.REQUEST_URI : "") > 0) {
+                    environ.PATH_INFO = ..string.split(environ.REQUEST_URI, "?")[1];
+                }
+                if(!#(environ.PATH_TRANSLATED : "")) {
+                    environ.PATH_TRANSLATED = environ.SCRIPT_FILENAME;
+                }
+            }
+
+            if(!#(environ.REQUEST_URI : "")) {
+                environ.REQUEST_URI = environ.PATH_INFO : "/";
+                if(environ.QUERY_STRING && #environ.QUERY_STRING > 0) {
+                    environ.REQUEST_URI = environ.REQUEST_URI ++ "?" ++ environ.QUERY_STRING;
+                }
+            }
+
+            if(environ.URL) environ.URL = ..string.fromto(environ.URL, 0, 65001);
+            if(environ.REQUEST_URI) environ.REQUEST_URI = ..string.fromto(environ.REQUEST_URI, 0, 65001);
+            if(environ.PATH_INFO) environ.PATH_INFO = ..string.fromto(..string.split(environ.PATH_INFO, "?")[1], 0, 65001);
+            if(environ.PATH_TRANSLATED) environ.PATH_TRANSLATED = ..string.fromto(environ.PATH_TRANSLATED, 0, 65001);
+            if(environ.SCRIPT_NAME) environ.SCRIPT_NAME = ..string.fromto(environ.SCRIPT_NAME, 0, 65001);
+            if(environ.SCRIPT_FILENAME) environ.SCRIPT_FILENAME = ..string.fromto(environ.SCRIPT_FILENAME, 0, 65001);
+            if(environ.DOCUMENT_ROOT) environ.DOCUMENT_ROOT = ..string.fromto(environ.DOCUMENT_ROOT, 0, 65001);
+
+            var httpHeaders = {};
+            for(k, v in environ) {
+                if(..string.startsWith(k, "HTTP_")) {
+                    var hk = ..string.replace(..string.lower(..string.right(k, -6)), "_", "-");
+                    httpHeaders[hk] = v;
+                }
+            }
+            httpHeaders@ = { _type = "object" };
+
+            var cookies = #(environ.HTTP_COOKIE : "") > 0 ? ..inet.url.splitParameters(environ.HTTP_COOKIE, "\;\s*") : {};
+            var queryString = #(environ.QUERY_STRING : "") > 0 ? ..inet.url.splitParameters(environ.QUERY_STRING, "\&\s*") : {};
+
+            var response, request;
+            request = {
+                environ = environ;
+                headers = httpHeaders;
+                cookies = cookies;
+                get = queryString;
+                files = {};
+                documentRoot = environ.DOCUMENT_ROOT;
+                contentType = environ.CONTENT_TYPE;
+                contentLength = tonumber(environ.CONTENT_LENGTH : "0", 10);
+                method = environ.REQUEST_METHOD;
+                protocol = environ.SERVER_PROTOCOL;
+                host = environ.HTTP_HOST;
+                serverPort = tonumber(environ.SERVER_PORT : "80", 10);
+                remoteAddr = environ.REMOTE_ADDR;
+                path = environ.PATH_INFO : "/";
+                pathInfo = environ.PATH_INFO : "/";
+                documentBase = "/";
+                uri = environ.REQUEST_URI;
+                scheme = environ.REQUEST_SCHEME;
+                sessionId = cookies.aardiosessid;
+                createSessionId = function() {
+                    owner.sessionId = ..crypt.md5(..string.format(
+                        "%d|%.15s|%d|%d|%d|%0.8f",
+                        tonumber(..time()),
+                        environ.REMOTE_ADDR : environ.HTTP_USER_AGENT : "",
+                        apiGetCurrentProcessId(),
+                        ..time.tick(),
+                        beginRequestInfo.requestId,
+                        ..math.random()
+                    ));
+                };
+                postData = function() {
+                    if(owner._raw_stdin_data) return owner._raw_stdin_data;
+                    owner._raw_stdin_data = this.readStdinData() : "";
+                    return owner._raw_stdin_data;
+                };
+                readUploadFile = function() {
+                    if(owner.tempUploadPath) return owner.tempUploadPath;
+                    if(owner._raw_stdin_data) return null;
+                    owner._raw_stdin_data = "";
+                    return this.readUploadFile(owner);
+                };
+                postJson = function() {
+                    if(environ.CONTENT_TYPE
+                        && ..string.find(environ.CONTENT_TYPE, "<@@text@>|<@@application@>/<@@json@>!\W")) {
+                        var data = owner.postData();
+                        if(data) return ..JSON.tryParse(data);
+                    }
+                    return null;
+                };
+                postFileData = function() {
+                    if(!environ.CONTENT_TYPE) return null;
+                    if(owner._raw_stdin_data || owner._raw_file_data) return owner._raw_file_data;
+                    if(..string.startsWith(environ.CONTENT_TYPE, "multipart/form-data", true)) {
+                        var boundary = ..string.match(environ.CONTENT_TYPE, "boundary\s*=\s*(\S+)");
+                        if(!boundary) {
+                            response.status = "400 Bad Request";
+                            response.write("Missing boundary in multipart/form-data!");
+                            response.close();
+                        }
+                        var tempPath, err = owner.readUploadFile();
+                        if(tempPath) {
+                            owner._raw_file_data = ..fsys.multipartFormData(tempPath, boundary);
+                            if(owner._raw_file_data) return owner._raw_file_data;
+                        }
+                        response.status = "400 Bad Request";
+                        response.write("Request format is invalid: multipart/form-data!", err);
+                        response.close();
+                    }
+                    return null;
+                };
+                query = function(k) {
+                    return queryString[k] || request.post[[k]];
+                };
+            };
+
+            if(!request.host) {
+                request.host = environ.SERVER_NAME : "localhost";
+                if(request.serverPort != 80) request.host = request.host ++ ":" ++ tostring(request.serverPort);
+            }
+            request.url = request.scheme ++ "://" ++ request.host ++ (request.path : "/");
+
+            if(!request.sessionId) {
+                request.createSessionId();
+            }
+
+            var sesData, sesHandler, sesExpires;
+            var session;
+            session = {
+                start = function(expires) {
+                    if(..sessionHandler) {
+                        for(name, handler in ..sessionHandler) {
+                            if(name == "default") continue;
+                            if(handler[["startSession"]]) {
+                                sesHandler = handler;
+                                break;
+                            }
+                        }
+                    }
+                    if(!sesHandler) sesHandler = ..sessionHandler.default;
+                    sesData = sesHandler.startSession(expires);
+                    sesExpires = expires;
+                };
+                clear = function() {
+                    sesData = {};
+                    if(sesHandler) sesHandler.clearSession();
+                    else session.start();
+                };
+                save = function() {
+                    if(sesHandler) sesHandler.saveSession(sesData, sesExpires);
+                };
+                @{
+                    _set = function(k, v) {
+                        if(!sesHandler) session.start();
+                        sesData[[k]] = v;
+                        sesHandler.updateSession(sesData, k, v);
+                    };
+                    _get = function(k) {
+                        if(!sesHandler) session.start();
+                        return sesData[[k]];
+                    };
+                };
+            };
+
+            response = {
+                headers = {};
+                cookies = {};
+                contentType = "text/html";
+                ["close"] = function(continueRunning) {
+                    if(owner.closed) {
+                        if((!continueRunning) && (!response.continueRunning)) error(null);
+                        return;
+                    }
+                    if(!owner._headersWritten) owner.open();
+
+                    owner.flush();
+                    this.endRequest(null, 0/*_FCGI_REQUEST_COMPLETE*/, 0);
+
+                    if(request.tempUploadPath) {
+                        ..io.remove(request.tempUploadPath);
+                        request.tempUploadPath = null;
+                    }
+                    owner.closed = true;
+                    if((!continueRunning) && (!response.continueRunning)) error(null);
+                };
+                ["open"] = function() {
+                    if(owner._headersWritten) return;
+                    owner._headersWritten = true;
+
+                    owner.status = owner.status ? ..inet.httpStatusCode.format(owner.status) : "200 OK";
+                    owner.write("Status: ", owner.status, '\r\n');
+
+                    if(owner.preheaders) {
+                        var h = ..web.joinHeaders(owner.preheaders);
+                        owner.write(h);
+                    }
+                    owner.write("Content-Type: ", owner.contentType : "text/html", "; charset=", owner.charset : "UTF-8", '\r\n');
+
+                    for(k, v in owner.headers) {
+                        if(..type(v) != "table") {
+                            owner.write(k, ": ", v, '\r\n');
+                        } else {
+                            for(i = 1; #v; 1) owner.write(k, ": ", v[i], '\r\n');
+                        }
+                    }
+
+                    if(owner.cookies) {
+                        if(!owner.cookieDomain) owner.cookieDomain = ..string.match(request.host, "[^\:]+");
+                        if(!owner.cookiePath) owner.cookiePath = "/";
+
+                        var push = ..table.push;
+                        for(k, v in owner.cookies) {
+                            if(..type(v) == "table") {
+                                if(!v.value) {
+                                    owner.write("Set-Cookie:", ..inet.url.encode(k), "=deleted; expires=" ++ tostring(..time.gmt(1)));
+                                } else {
+                                    var s = { ..inet.url.encode(tostring(v.value)) };
+                                    if(v.expires && ..time.is(v.expires)) {
+                                        push(s, "expires=" ++ tostring(..time.gmt(v.expires)));
+                                    } elseif(v.maxAge) {
+                                        push(s, "max-age=" ++ tostring(v.maxAge));
+                                    }
+                                    push(s, "domain=" ++ (v.domain : owner.cookieDomain));
+                                    push(s, "path=" ++ (v.path : owner.cookiePath));
+                                    if(v.httpOnly || ((v.httpOnly === null) && owner.cookieHttpOnly)) push(s, "HttpOnly");
+                                    if(v.secure || ((v.secure === null) && owner.cookieSecure)) push(s, "Secure");
+                                    owner.write("Set-Cookie:", ..inet.url.encode(k), "=", ..string.join(s, "; "));
+                                }
+                            } else {
+                                if(v == "") {
+                                    owner.write("Set-Cookie:", ..inet.url.encode(k), "=deleted; expires=" ++ tostring(..time.gmt(1)));
+                                } else {
+                                    owner.write("Set-Cookie:", ..inet.url.encode(k), "=", ..inet.url.encode(tostring(v)));
+                                    owner.write("; domain=", owner.cookieDomain, "; path=", owner.cookiePath);
+                                }
+                            }
+                            owner.write('\r\n');
+                        }
+                    }
+
+                    if(request.sessionId) {
+                        var dom = owner.cookieDomain : ..string.match(request.host, "[^\:]+");
+                        owner.write("Set-Cookie:AARDIOSESSID=" ++ request.sessionId ++ "; domain=" ++ dom ++ "; path=/; HttpOnly");
+                        if(owner.cookieSecure) owner.write("; Secure");
+                        owner.write('\r\n');
+                    }
+                    owner.write('\r\n');
+                };
+                outputBuffer = ..raw.buffer(65535);
+                outputBufferSize = 0;
+                flush = function() {
+                    if(owner.outputBufferSize > 0) {
+                        this.stream.writeRecord({
+                            requestId = this.lastRequestId;
+                            type = 6/*_FCGI_STDOUT*/;
+                            contentData = owner.outputBuffer;
+                            contentLength = owner.outputBufferSize;
+                        });
+                        owner.outputBufferSize = 0;
+                        owner.outputBuffer[1] = 0;
+                    }
+                    this.stream.flush();
+                };
+                writeBuffer = function(buffer, len) {
+                    if(buffer === null) return;
+                    if(owner.closed) return;
+                    if(len === null) len = #buffer;
+                    if(len > 65535) error("FastCGI 服务端在调用此函数写入缓冲区时长度不应大于 65535 字节", 2);
+                    if(!owner._headersWritten) owner.open();
+                    return this.stream.writeRecord({
+                        requestId = this.lastRequestId;
+                        type = 6/*_FCGI_STDOUT*/;
+                        contentData = buffer;
+                        contentLength = len;
+                    });
+                };
+                write = function(s, ...) {
+                    if(s === null) return;
+                    if(owner.closed) return;
+                    if(!owner._headersWritten) owner.open();
+
+                    var ok, err;
+                    var ts = ..type(s);
+                    if(ts == "table") {
+                        if(s[["_struct"]]) {
+                            if(s@[["_tostring"]]) {
+                                s = tostring(s);
+                            } else {
+                                owner.flush();
+                                ok, err = this.stream.writeRecord({
+                                    requestId = this.lastRequestId;
+                                    type = 6/*_FCGI_STDOUT*/;
+                                    contentData = s;
+                                });
+                                if(!ok) return ok, err;
+                                s = null;
+                            }
+                        } else {
+                            s = ..JSON.stringify(s, owner.jsonPrettyPrint);
+                        }
+                    } elseif(ts != "string" && ts != "buffer") {
+                        s = tostring(s);
+                    }
+
+                    var len = s ? #s : 0;
+                    if(len == 0) {
+                        // nothing to emit
+                    } elseif(len < 32767) {
+                        if(65535 - owner.outputBufferSize < len) {
+                            owner.flush();
+                        }
+                        owner.outputBufferSize = ..raw.append(owner.outputBuffer, s, owner.outputBufferSize);
+                    } else {
+                        owner.flush();
+                        var strData = (..type(s) == "buffer") ? ..raw.tostring(s) : s;
+                        for(i = 1; len; 65535) {
+                            ok, err = this.stream.writeRecord({
+                                requestId = this.lastRequestId;
+                                type = 6/*_FCGI_STDOUT*/;
+                                contentData = ..string.slice(strData, i, i + 65534);
+                            });
+                            if(!ok) return ok, err;
+                        }
+                    }
+
+                    if(... === null) return true;
+                    return owner.write(...);
+                };
+                eventStream = function(e) {
+                    response.contentType = "text/event-stream";
+                    response.write(..string.eventStream(e));
+                    response.flush();
+                };
+                redirect = function(url, status) {
+                    owner.status = status : "302 Moved Temporarily";
+                    if(!..inet.url.is(url, 0)) {
+                        if(!..io.exists(request.path, 4)) {
+                            var pathDoc = ..io.joinpath(request.path, owner.defaultDocument);
+                            if(..io.exists(request.path, 0) && ..io.exists(pathDoc, 4)) {
+                                if(!..string.endsWith(request.path, "/")) request.path = request.path ++ "/";
+                            }
+                        }
+                        url = ..inet.url.joinpath(request.scheme ++ "://" ++ request.host ++ request.path, url);
+                    }
+                    owner.headers["Location"] = url;
+                    owner.close();
+                };
+                ["error"] = function(s, ...) {
+                    if(s === null) return;
+                    if(owner.closed) return;
+                    if(!owner._headersWritten) owner.open();
+
+                    var strOut = (..type(s) == "table") ? ..JSON.stringify(s, true) : tostring(s);
+                    var len = #strOut;
+                    for(i = 1; len; 65535) {
+                        this.stream.writeRecord({
+                            requestId = this.lastRequestId;
+                            type = 7/*_FCGI_STDERR*/;
+                            contentData = ..string.slice(strOut, i, i + 65534);
+                        });
+                    }
+                    if(... === null) return owner.close();
+                    return owner.error(...);
+                };
+                customErrors = this.customErrors : {};
+                errorStatus = function(status, msg, continueRunning) {
+                    var handler = response.customErrors[status];
+                    if(handler && !response["errorStatusHandled"]) {
+                        response["errorStatusHandled"] = true;
+                        if(..type(handler) == "string") response.loadcode(handler);
+                        else handler(response, request, session);
+                    } else {
+                        response.status = ..inet.httpStatusCode.format(status);
+                        response.write(msg : response.status);
+                    }
+                    response.close(continueRunning);
+                };
+                defaultDocument = "main.aardio";
+                loadcode = function(path, ...) {
+                    if(!path) path = request.path;
+                    if(!..io.exists(path, 4)) {
+                        var pathDoc = ..io.joinpath(path, response.defaultDocument);
+                        if(..io.exists(path, 0) && ..io.exists(pathDoc, 4)) {
+                            if(!..string.endsWith(request.path, "/")) request.path = request.path ++ "/";
+                            path = pathDoc;
+                        } else {
+                            return response.errorStatus(404);
+                        }
+                    } elseif(!..string.endsWith(path, ".aardio", true)) {
+                        return response.errorStatus(403);
+                    }
+
+                    var page, err = loadcode(path);
+                    if(!page) {
+                        response.error(err);
+                        return;
+                    }
+                    ..invoke(page, ...);
+                };
+            };
+
+            if(environ.REQUEST_METHOD == "POST") {
+                if(environ.CONTENT_TYPE && ..string.find(environ.CONTENT_TYPE, "@@application/x-www-form-urlencoded")) {
+                    var postData = request.postData();
+                    if(postData) request.post = ..inet.url.splitParameters(postData, '&');
+                }
+            }
+
+            ..request = request;
+            ..response = response;
+            ..session = session;
+            return response, request, session;
+        };
+    };
+
+    getStream = function() {
+        if(!this.stream) {
+            var hStdIn = apiGetStdHandle(-10/*_STD_INPUT_HANDLE*/);
+            if(hStdIn && hStdIn != invalidHandlePtr) {
+                var hStdOut = apiGetStdHandle(-11/*_STD_OUTPUT_HANDLE*/);
+                var hStdErr = apiGetStdHandle(-12/*_STD_ERROR_HANDLE*/);
+                if(hStdOut == invalidHandlePtr && hStdErr == invalidHandlePtr) {
+                    this.stream = ..fastcgi.stream(..fsys.file(hStdIn, "r+"));
+                }
+            }
+        }
+        return this.stream;
+    };
+
+    run = function(app) {
+        if(!this.getStream()) {
+            var msg = _STUDIO_INVOKED
+                ? "请发布为EXE文件,并在FastCGI服务器中安装运行!"
+                : "创建FastCGI文件流失败,请在FastCGI服务器中安装运行此程序!";
+            error(msg, 2);
+        }
+
+        for(response, request, session in this.eachRequest()) {
+            if(..string.startsWith(request.path, "/config/", true)
+                || ..string.startsWith(request.path, "/lib/", true)) {
+                response.status = "403 Forbidden";
+            } else {
+                ..global.print = function(...) { response.write(...); };
+
+                var err;
+                var f = ..fiber.create(
+                    function(resp, req, ses) {
+                        var r, e = pcall(app, resp, req, ses);
+                        if(!r) err = e;
+                        ses.save();
+                    },
+                    request.documentRoot
+                );
+
+                ..fiber.resume(f, response, request, session);
+                response.continueRunning = true;
+
+                if(err) {
+                    response.error('<!doctype html><html><head><meta charset="utf-8"></head><body><pre>', err, '</pre></body></html>');
+                }
+            }
+            response.close(true);
+        }
+
+        if(this.lastErrorMessage) {
+            error(this.lastErrorMessage);
+        }
+
+        if(this.tempUploadPath) {
+            ..io.remove(this.tempUploadPath);
+            this.tempUploadPath = null;
+        }
+    };
+}

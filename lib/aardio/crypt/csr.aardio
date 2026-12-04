@@ -1,0 +1,137 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：crypt.csr（x86/x64 统一实现）
+import crypt;
+import crypt.rsa;
+import win.guid;
+
+namespace ..crypt;
+
+::Crypt32 := ..raw.loadDll("crypt32.dll");
+
+var apiCertStrToNameW = ::Crypt32.api("CertStrToNameW", "bool(INT encodingType, ustring pszX500, INT dwStrType, pointer pvReserved, pointer pbEncoded, INT& pcbEncoded, pointer ppszError)");
+var apiCryptSignAndEncodeCert = ::Crypt32.api("CryptSignAndEncodeCertificate", "bool(pointer hCryptProv, INT dwKeySpec, INT dwCertEncodingType, pointer lpszStructType, struct pvStructInfo, struct pSignatureAlgorithm, pointer pvHashAuxInfo, pointer pbEncoded, INT& pcbEncoded)");
+
+class csr {
+    ctor() {
+        var containerName = ..tostring(..win.guid.create());
+        this = ..crypt.rsa(null, null, containerName);
+        if(!this) return null, "创建 RSA 密钥容器失败";
+
+        var releaseBase = this.release;
+        this.release = function() {
+            if(releaseBase) releaseBase();
+            if(this._container) {
+                ..crypt.rsa(null, null, this._container, 0x10/*_CRYPT_DELETEKEYSET*/);
+            }
+        };
+        this.delete = this.release;
+    };
+
+    createDer = function(subjectName, hashAlg) {
+        if(!subjectName || #..tostring(subjectName) == 0) {
+            return null, "缺少主题名称(Subject Name)";
+        }
+
+        subjectName = ..tostring(subjectName);
+        if(!..string.startsWith(subjectName, "CN=", true) && !..string.find(subjectName, "=")) {
+            subjectName = "CN=" ++ subjectName;
+        }
+
+        var encodingType = 0x10001/*_X509_ASN_ENCODING | _PKCS_7_ASN_ENCODING*/;
+        var okLen, cbSubject = apiCertStrToNameW(encodingType, subjectName, 3/*_CERT_X500_NAME_STR*/, null, null, 0, null);
+        if(!okLen || !cbSubject || cbSubject <= 0) {
+            return null, ..lasterr(null, "CSR 主题格式错误(获取长度): ");
+        }
+
+        var pbSubject = ..raw.buffer(cbSubject);
+        var okEnc, cbWritten = apiCertStrToNameW(encodingType, subjectName, 3/*_CERT_X500_NAME_STR*/, null, pbSubject, cbSubject, null);
+        if(!okEnc) {
+            return null, ..lasterr(null, "CSR 主题格式错误(写入数据): ");
+        }
+
+        var keySpec = this.getKeySpec();
+        var pubKeyBlob = this.exportPublicKeyInfo(keySpec, encodingType);
+        if(!pubKeyBlob) return null, "导出公钥失败";
+
+        var CRYPT_ALGORITHM_IDENTIFIER = class {
+            string pszObjId;
+            struct parameters = { INT cb; pointer pb };
+        };
+
+        var CERT_PUBLIC_KEY_INFO = class {
+            struct algorithm = CRYPT_ALGORITHM_IDENTIFIER();
+            struct publicKey = {
+                INT cbData;
+                pointer pbData;
+                INT cUnusedBits;
+            };
+        };
+
+        var pubKeyInfoStruct = ..raw.convert(pubKeyBlob, CERT_PUBLIC_KEY_INFO());
+
+        var reqInfo = {
+            INT version = 0;
+            struct subject = {
+                INT cbData = cbWritten;
+                pointer pbData = pbSubject;
+            };
+            struct subjectPublicKeyInfo = pubKeyInfoStruct;
+            INT cAttribute = 0;
+            pointer rgAttribute = null;
+        };
+
+        var algKey = hashAlg ? ..string.lower(hashAlg) : "sha256";
+        var oid = _algOids[algKey] : _algOids.sha256;
+
+        var sigAlgo = CRYPT_ALGORITHM_IDENTIFIER();
+        sigAlgo.pszObjId = oid;
+
+        var asnNull = ..raw.buffer('\x05\x00');
+        sigAlgo.parameters.cb = #asnNull;
+        sigAlgo.parameters.pb = asnNull;
+
+        var structType = topointer(4/*_X509_CERT_REQUEST_TO_BE_SIGNED*/);
+        var okSize, cbOut = apiCryptSignAndEncodeCert(
+            this.hCryptProv,
+            keySpec,
+            encodingType,
+            structType,
+            reqInfo,
+            sigAlgo,
+            null,
+            null,
+            0
+        );
+        if(!okSize || !cbOut || cbOut <= 0) {
+            return null, ..lasterr(null, "计算 CSR 大小失败: ");
+        }
+
+        var outBuf = ..raw.buffer(cbOut);
+        var okDer, cbFinal = apiCryptSignAndEncodeCert(
+            this.hCryptProv,
+            keySpec,
+            encodingType,
+            structType,
+            reqInfo,
+            sigAlgo,
+            null,
+            outBuf,
+            cbOut
+        );
+        if(!okDer) {
+            return null, ..lasterr(null, "生成 CSR 失败: ");
+        }
+        if(cbFinal && cbFinal < cbOut) {
+            return ..raw.slice(outBuf, 1, cbFinal);
+        }
+        return outBuf;
+    };
+}
+
+namespace csr {
+    _algOids = {
+        sha256 = "1.2.840.113549.1.1.11";
+        sha384 = "1.2.840.113549.1.1.12";
+        sha512 = "1.2.840.113549.1.1.13";
+        sha1 = "1.2.840.113549.1.1.5";
+    };
+}

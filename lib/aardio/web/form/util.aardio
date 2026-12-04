@@ -1,0 +1,219 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.form.util（x86/x64 统一实现）
+import web.form;
+import win.guid;
+import win.reg;
+import com;
+import util.metaProperty;
+
+namespace web.form.util;
+
+::Urlmon := ..raw.loadDll("Urlmon.dll");
+
+var iidIOleControl = ..win.guid.fromString("{B196B288-BAB4-101A-B69C-00AA00341D07}");
+var iidIServiceProvider = ..win.guid.fromString("{6D5140C1-7436-11CE-8034-00AA006009FA}");
+var iidIWebBrowserApp = ..win.guid.fromString("{0002DF05-0000-0000-C000-000000000046}");
+var iidIWebBrowser2 = ..win.guid.fromString("{D30C1661-CDAF-11D0-8A3E-00C04FC9E26E}");
+
+var queryInterfacePtr = function(obj, iid) {
+    if(!obj) return null;
+    var pUnk = (..type(obj) == "pointer") ? obj : ..com.GetPointer(obj);
+    if(!pUnk) return null;
+    var fnQI = ..raw.vtableFn(pUnk, 0, "int(struct iid, pointer& ppv)");
+    var hr, ppv = fnQI(iid, null);
+    if(hr >= 0 && ppv) return ppv;
+    return null;
+};
+
+var releasePtr = function(p) {
+    if(p) {
+        var fnRel = ..raw.vtableFn(p, 2, "INT()");
+        fnRel();
+    }
+};
+
+ambientPropertyChange = function(wb, id) {
+    if(!wb || !wb._browser) return;
+    var pCtrl = queryInterfacePtr(wb._browser, iidIOleControl);
+    if(pCtrl) {
+        var fnChange = ..raw.vtableFn(pCtrl, 5, "int(int dispID)");
+        fnChange(id);
+        releasePtr(pCtrl);
+    }
+};
+
+dlCtrl = function(wb, dlctl) {
+    wb.dlControl = dlctl;
+    ambientPropertyChange(wb, -5512);
+};
+
+setUserAgent = function(wb, agent) {
+    wb.userAgent = agent;
+    if(::Urlmon) {
+        var fnSet = ::Urlmon.api("UrlMkSetSessionOption", "int(INT opt, string buf, INT len, INT reserved)");
+        if(fnSet) {
+            var opt = agent ? 0x10000001 : 0x10000002;
+            fnSet(opt, agent : "", agent ? #agent : 0, 0);
+        }
+    }
+    ambientPropertyChange(wb, -5513);
+};
+
+getVersion = function() {
+    var reg = ..win.regReader("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Internet Explorer");
+    if(reg) {
+        var v = reg.queryValue("svcVersion") || reg.queryValue("Version");
+        reg.close();
+        if(v) return v;
+    }
+    if(_WIN10_LATER) return "11.0";
+    return ..tostring(..web.form.getMajorVersion()) ++ ".0";
+};
+
+getMajorVersion = function() {
+    var v = getVersion();
+    if(v) {
+        var major = ..string.match(v, "^(\d+)");
+        if(major) return ..tonumber(major);
+    }
+};
+
+var queryBrowserPtr = function(ele) {
+    if(!ele) return null;
+    var ok, cw = pcall(function() { return ele.contentWindow; });
+    if(ok && cw) ele = cw;
+
+    var pSvc = queryInterfacePtr(ele, iidIServiceProvider);
+    if(!pSvc) return null;
+
+    var fnQuerySvc = ..raw.vtableFn(pSvc, 3, "int(struct guidService, struct riid, pointer& ppv)");
+    var hr, objPtr = fnQuerySvc(iidIWebBrowserApp, iidIWebBrowser2, null);
+    releasePtr(pSvc);
+
+    if(hr >= 0 && objPtr) return objPtr;
+    return null;
+};
+
+queryBrowser = function(ele) {
+    var objPtr = queryBrowserPtr(ele);
+    if(objPtr) {
+        var ret = ..com.QueryObject(objPtr);
+        releasePtr(objPtr);
+        return ret;
+    }
+};
+
+var wrapBrowserIt = function(objPtr) {
+    if(!objPtr) return null;
+    var wrapper = {
+        rawPtr = objPtr;
+        get_Document = function() {
+            if(!owner.rawPtr) return -1, null;
+            var fnGetDoc = ..raw.vtableFn(owner.rawPtr, 18, "int(pointer& ppDisp)");
+            return fnGetDoc(null);
+        };
+        release = function() {
+            if(owner.rawPtr) {
+                releasePtr(owner.rawPtr);
+                owner.rawPtr = null;
+            }
+        };
+    };
+    wrapper@ = {
+        _gc = function() {
+            if(owner.rawPtr) {
+                releasePtr(owner.rawPtr);
+                owner.rawPtr = null;
+            }
+        };
+    };
+    return wrapper;
+};
+
+cacheBrowserIt = { @{ _weak = "kv" } };
+
+queryBrowserIt = function(ele) {
+    var ret = cacheBrowserIt[ele];
+    if(!ret) {
+        var objPtr = queryBrowserPtr(ele);
+        if(objPtr) {
+            ret = wrapBrowserIt(objPtr);
+            cacheBrowserIt[ele] = ret;
+        }
+    }
+    return ret;
+};
+
+var getDocumentFromBrowserIt = function(browserIt) {
+    if(!browserIt) return null;
+    var hr, docPtr = browserIt.get_Document();
+    if(hr >= 0 && docPtr) {
+        var doc = ..com.QueryObject(docPtr);
+        releasePtr(docPtr);
+        return doc;
+    }
+};
+
+var queryDocument = function(ele) {
+    var browserIt = queryBrowserIt(ele);
+    if(browserIt) {
+        return getDocumentFromBrowserIt(browserIt);
+    }
+};
+
+var origGetDoc = ..web.form._metaProperty.getDoc;
+var origGetWebForm = ..web.form._metaProperty.getWebForm;
+..web.form._metaProperty._getDoc = origGetDoc;
+..web.form._metaProperty._getWebForm = origGetWebForm;
+
+var crossMeta = {
+    [true] = {
+        getDoc = function(frame) {
+            if(frame === null) {
+                if(!owner._browserIt) {
+                    if(owner._browser && owner._browser.getDocument) {
+                        return owner._browser.getDocument();
+                    }
+                    if(origGetDoc) return invoke(origGetDoc, owner, frame);
+                    return null;
+                }
+                return getDocumentFromBrowserIt(owner._browserIt);
+            }
+            var ele = owner.getFrame(frame);
+            if(ele) {
+                return queryDocument(ele);
+            }
+        };
+        getWebForm = function(frame) {
+            if(frame === null) return owner;
+            var wnd = owner.getFrame(frame);
+            if(wnd) {
+                var wb = {};
+                wb._form = owner[["_form"]] ? owner[["_form"]] : { hwnd = owner.hwnd };
+                wb._form.web = wb;
+                var objPtr = queryBrowserPtr(wnd);
+                if(objPtr) {
+                    wb._browser = ..com.QueryObject(objPtr);
+                    wb._browserIt = wrapBrowserIt(objPtr);
+                }
+                wb@ = owner@;
+                return wb;
+            }
+        };
+    };
+    [false] = {
+        getDoc = origGetDoc;
+        getWebForm = origGetWebForm;
+    };
+};
+
+crossDomain = function(cross) {
+    if(cross === null) cross = true;
+    ..util.metaProperty.extend(..web.form, crossMeta[cross ? true : false]);
+};
+
+refreshOption = ..web.form.refreshOption;
+featureControl = ..web.form.featureControl;
+emulation = ..web.form.emulation;
+gpuRendering = ..web.form.gpuRendering;
+disableNavigationSounds = ..web.form.disableNavigationSounds;
+enableTab = ..web.form.enableTab;

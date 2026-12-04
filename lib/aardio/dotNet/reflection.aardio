@@ -1,0 +1,675 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dotNet.reflection（x86/x64 统一实现）
+
+import dotNet;
+import JSON;
+
+namespace ..dotNet.reflection;
+
+var defaultOptions = {
+    publicOnly = true;
+    declaredOnly = true;
+    includeMembers = true;
+    includeConstructors = true;
+    includeProperties = true;
+    includeEvents = true;
+    includeFields = true;
+    includeMethods = true;
+    includeEnumValues = true;
+    includeSpecialName = false;
+    includeInterfaces = true;
+    fullTypeName = true;
+    sort = true;
+    maxTypes = 0;
+    maxMembers = 0;
+};
+
+var safeCall = function(fn, defaultValue) {
+    var ret = defaultValue;
+    try {
+        ret = fn();
+    } catch(e) {
+        ret = defaultValue;
+    }
+    return ret;
+};
+
+var cloneOptions = function(options) {
+    var opt = ..table.assign({}, defaultOptions, options);
+    if(opt.includeInherited) {
+        opt.declaredOnly = false;
+    }
+    return opt;
+};
+
+var getBindingFlags = function(opt) {
+    // System.Reflection.BindingFlags:
+    // DeclaredOnly=2, Instance=4, Static=8, Public=16, NonPublic=32, FlattenHierarchy=64
+    var flags = 4 | 8 | 16;
+    if(opt.includeNonPublic) flags = flags | 32;
+    if(opt.declaredOnly !== false) flags = flags | 2;
+    if(opt.flattenHierarchy) flags = flags | 64;
+    return flags;
+};
+
+var eachArray = function(arr, callback) {
+    if(!arr) return;
+    if(arr[["_dotNetObject"]] && arr.Length !== null) {
+        var len = arr.Length;
+        for(i = 0; len - 1; 1) {
+            callback(arr.GetValue(i), i + 1);
+        }
+    } elseif(type(arr) == "table") {
+        for(i = 1; #arr; 1) {
+            callback(arr[i], i);
+        }
+    }
+};
+
+var toArray = function(arr, mapFn) {
+    var ret = {};
+    eachArray(arr, function(v, i) {
+        var item = v;
+        if(mapFn) {
+            item = mapFn(v, i);
+        }
+        if(item !== null) {
+            ..table.push(ret, item);
+        }
+    });
+    return ret;
+};
+
+var typeName = function(typObj, fullName) {
+    if(!typObj) return null;
+    if(fullName !== false) {
+        var full = safeCall(function() { return typObj.FullName; });
+        if(full) return full;
+    }
+    return safeCall(function() { return typObj.Name; }) || tostring(typObj);
+};
+
+var isPublicType = function(typObj) {
+    return !!(typObj.IsPublic || typObj.IsNestedPublic);
+};
+
+var getTypeKind = function(typObj) {
+    if(typObj.IsEnum) return "enum";
+    if(typObj.IsInterface) return "interface";
+
+    var baseType = safeCall(function() { return typObj.BaseType; });
+    var baseName = baseType ? safeCall(function() { return baseType.FullName; }) : null;
+    if(baseName == "System.MulticastDelegate" || baseName == "System.Delegate") {
+        return "delegate";
+    }
+
+    if(typObj.IsValueType) return "struct";
+    if(typObj.IsClass) return "class";
+    return "type";
+};
+
+var matchNamespace;
+matchNamespace = function(ns, prefix) {
+    if(!prefix) return true;
+    if(type(prefix) == "table") {
+        for(i, v in prefix) {
+            if(matchNamespace(ns, v)) return true;
+        }
+        return false;
+    }
+
+    ns = ns : "";
+    return ..string.left(ns, #prefix) == prefix;
+};
+
+var nameInList = function(fullName, shortName, names) {
+    if(!names) return false;
+    if(type(names) != "table") {
+        return fullName == names || shortName == names;
+    }
+    for(i, name in names) {
+        if(fullName == name || shortName == name) return true;
+    }
+    return false;
+};
+
+var exportOptions = function(opt) {
+    var ret = {};
+    for(k, v in opt) {
+        var typ = type(v);
+        if(typ != "function" && typ != "class") {
+            ret[k] = v;
+        }
+    }
+    return ret;
+};
+
+var sortByName = function(arr) {
+    if(#arr > 1) {
+        ..table.sort(arr, function(next) {
+            var a = owner.name || owner.fullName || owner.signature || "";
+            var b = next.name || next.fullName || next.signature || "";
+            return a < b;
+        });
+    }
+    return arr;
+};
+
+var pushMember = function(arr, item, opt) {
+    if(item === null) return false;
+    if(opt.maxMembers && #arr >= opt.maxMembers) return false;
+    ..table.push(arr, item);
+    return true;
+};
+
+var parameterInfo = function(p, opt) {
+    var ptype = safeCall(function() { return p.ParameterType; });
+    var defaultValue = null;
+    if(p.IsOptional) {
+        defaultValue = safeCall(function() { return p.DefaultValue; });
+        if(defaultValue !== null && type(defaultValue) != "number" && type(defaultValue) != "boolean") {
+            defaultValue = tostring(defaultValue);
+        }
+    }
+
+    return {
+        name = p.Name;
+        typeName = typeName(ptype, opt.fullTypeName);
+        position = p.Position;
+        isOut = p.IsOut;
+        isOptional = p.IsOptional;
+        isByRef = ptype ? safeCall(function() { return ptype.IsByRef; }, false) : false;
+        defaultValue = defaultValue;
+    };
+};
+
+var parameterSignature = function(parameters) {
+    var parts = {};
+    for(i, p in parameters) {
+        var s = p.typeName || "";
+        if(p.isOut) {
+            s = "out " ++ s;
+        } elseif(p.isByRef) {
+            s = "ref " ++ s;
+        }
+        if(p.name) {
+            s = s ++ " " ++ p.name;
+        }
+        if(p.isOptional) {
+            if(p.defaultValue !== null) {
+                s = s ++ " = " ++ tostring(p.defaultValue);
+            } else {
+                s = s ++ " = ...";
+            }
+        }
+        ..table.push(parts, s);
+    }
+    return ..string.join(parts, ", ");
+};
+
+var methodInfo = function(m, opt) {
+    var parameters = toArray(safeCall(function() { return m.GetParameters(); }), function(p) {
+        return parameterInfo(p, opt);
+    });
+
+    var returnType = typeName(safeCall(function() { return m.ReturnType; }), opt.fullTypeName);
+    return {
+        name = m.Name;
+        returnType = returnType;
+        parameters = parameters;
+        signature = (returnType || "void") ++ " " ++ m.Name ++ "(" ++ parameterSignature(parameters) ++ ")";
+        isPublic = m.IsPublic;
+        isStatic = m.IsStatic;
+        isAbstract = m.IsAbstract;
+        isVirtual = m.IsVirtual;
+        isSpecialName = m.IsSpecialName;
+        declaringType = typeName(safeCall(function() { return m.DeclaringType; }), opt.fullTypeName);
+    };
+};
+
+var constructorInfo = function(c, typObj, opt) {
+    var parameters = toArray(safeCall(function() { return c.GetParameters(); }), function(p) {
+        return parameterInfo(p, opt);
+    });
+
+    var name = typObj.Name || ".ctor";
+    return {
+        name = name;
+        parameters = parameters;
+        signature = name ++ "(" ++ parameterSignature(parameters) ++ ")";
+        isPublic = c.IsPublic;
+        isStatic = c.IsStatic;
+        declaringType = typeName(safeCall(function() { return c.DeclaringType; }), opt.fullTypeName);
+    };
+};
+
+var propertyInfo = function(p, opt) {
+    var getter = safeCall(function() { return p.GetGetMethod(true); });
+    var setter = safeCall(function() { return p.GetSetMethod(true); });
+    var accessor = getter || setter;
+    var parameters = toArray(safeCall(function() { return p.GetIndexParameters(); }), function(param) {
+        return parameterInfo(param, opt);
+    });
+
+    var propType = typeName(safeCall(function() { return p.PropertyType; }), opt.fullTypeName);
+    var access = {};
+    if(p.CanRead) ..table.push(access, "get");
+    if(p.CanWrite) ..table.push(access, "set");
+
+    var signature = (propType || "object") ++ " " ++ p.Name;
+    if(#parameters > 0) {
+        signature = signature ++ "[" ++ parameterSignature(parameters) ++ "]";
+    }
+    if(#access > 0) {
+        signature = signature ++ " { " ++ ..string.join(access, "; ") ++ "; }";
+    }
+
+    return {
+        name = p.Name;
+        typeName = propType;
+        parameters = parameters;
+        signature = signature;
+        canRead = p.CanRead;
+        canWrite = p.CanWrite;
+        isStatic = accessor ? accessor.IsStatic : false;
+        isPublic = accessor ? accessor.IsPublic : null;
+        declaringType = typeName(safeCall(function() { return p.DeclaringType; }), opt.fullTypeName);
+    };
+};
+
+var eventInfo = function(e, opt) {
+    var addMethod = safeCall(function() { return e.GetAddMethod(true); });
+    var eventType = typeName(safeCall(function() { return e.EventHandlerType; }), opt.fullTypeName);
+    return {
+        name = e.Name;
+        typeName = eventType;
+        signature = (eventType || "EventHandler") ++ " " ++ e.Name;
+        isStatic = addMethod ? addMethod.IsStatic : false;
+        isPublic = addMethod ? addMethod.IsPublic : null;
+        declaringType = typeName(safeCall(function() { return e.DeclaringType; }), opt.fullTypeName);
+    };
+};
+
+var fieldInfo = function(f, opt) {
+    var value = null;
+    if(f.IsLiteral) {
+        value = safeCall(function() { return f.GetRawConstantValue(); });
+        if(value !== null && type(value) != "number" && type(value) != "boolean") {
+            value = tostring(value);
+        }
+    }
+
+    var ftype = typeName(safeCall(function() { return f.FieldType; }), opt.fullTypeName);
+    var signature = (ftype || "object") ++ " " ++ f.Name;
+    if(value !== null) {
+        signature = signature ++ " = " ++ tostring(value);
+    }
+
+    return {
+        name = f.Name;
+        typeName = ftype;
+        value = value;
+        signature = signature;
+        isPublic = f.IsPublic;
+        isStatic = f.IsStatic;
+        isLiteral = f.IsLiteral;
+        isInitOnly = f.IsInitOnly;
+        isSpecialName = f.IsSpecialName;
+        declaringType = typeName(safeCall(function() { return f.DeclaringType; }), opt.fullTypeName);
+    };
+};
+
+var enumValues = function(typObj) {
+    var ret = {};
+    var names = safeCall(function() { return typObj.GetEnumNames(); }, {});
+    var values = safeCall(function() { return typObj.GetEnumValues(); }, {});
+    var nameList = toArray(names);
+    var valList = toArray(values);
+    var len = #nameList;
+    if(len == 0) return ret;
+
+    for(i = 1; len; 1) {
+        var name = nameList[i];
+        var v = valList[i];
+        var value = tonumber(v);
+        if(value === null) {
+            value = tostring(v);
+        }
+        ..table.push(ret, {
+            name = name;
+            value = value;
+        });
+    }
+    return ret;
+};
+
+var collectMembers = function(typObj, opt, kind) {
+    var flags = getBindingFlags(opt);
+    var members = {};
+
+    select(kind) {
+        case "constructors" {
+            var ctors = safeCall(function() { return typObj.GetConstructors(flags); });
+            eachArray(ctors, function(c) {
+                var item = safeCall(function() { return constructorInfo(c, typObj, opt); });
+                pushMember(members, item, opt);
+            });
+        }
+        case "properties" {
+            var props = safeCall(function() { return typObj.GetProperties(flags); });
+            eachArray(props, function(p) {
+                var item = safeCall(function() { return propertyInfo(p, opt); });
+                pushMember(members, item, opt);
+            });
+        }
+        case "events" {
+            var events = safeCall(function() { return typObj.GetEvents(flags); });
+            eachArray(events, function(e) {
+                var item = safeCall(function() { return eventInfo(e, opt); });
+                pushMember(members, item, opt);
+            });
+        }
+        case "fields" {
+            var fields = safeCall(function() { return typObj.GetFields(flags); });
+            eachArray(fields, function(f) {
+                if(!opt.includeSpecialName && f.IsSpecialName) return;
+                var item = safeCall(function() { return fieldInfo(f, opt); });
+                pushMember(members, item, opt);
+            });
+        }
+        case "methods" {
+            var methods = safeCall(function() { return typObj.GetMethods(flags); });
+            eachArray(methods, function(m) {
+                if(!opt.includeSpecialName && m.IsSpecialName) return;
+                var item = safeCall(function() { return methodInfo(m, opt); });
+                pushMember(members, item, opt);
+            });
+        }
+    }
+
+    if(opt.sort) sortByName(members);
+    return members;
+};
+
+var inspectType = function(typObj, opt) {
+    var kind = getTypeKind(typObj);
+    var baseType = safeCall(function() { return typObj.BaseType; });
+    var info = {
+        name = typObj.Name;
+        fullName = typObj.FullName || typObj.Name;
+        namespaceName = safeCall(function() { return typObj.Namespace; });
+        kind = kind;
+        baseType = baseType ? typeName(baseType, opt.fullTypeName) : null;
+        isPublic = isPublicType(typObj);
+        isNested = safeCall(function() { return typObj.IsNested; }, false);
+        isAbstract = safeCall(function() { return typObj.IsAbstract; }, false);
+        isSealed = safeCall(function() { return typObj.IsSealed; }, false);
+        isGenericType = safeCall(function() { return typObj.IsGenericType; }, false);
+    };
+
+    if(opt.includeInterfaces) {
+        info.interfaces = toArray(safeCall(function() { return typObj.GetInterfaces(); }), function(v) {
+            return typeName(v, opt.fullTypeName);
+        });
+        if(opt.sort && #info.interfaces > 1) ..table.sort(info.interfaces);
+    }
+
+    if(opt.includeMembers !== false) {
+        if(kind == "enum" && opt.includeEnumValues) {
+            info.enumValues = enumValues(typObj);
+        }
+        if(opt.includeConstructors && kind != "interface" && kind != "enum") {
+            info.constructors = collectMembers(typObj, opt, "constructors");
+        }
+        if(opt.includeProperties) {
+            info.properties = collectMembers(typObj, opt, "properties");
+        }
+        if(opt.includeEvents) {
+            info.events = collectMembers(typObj, opt, "events");
+        }
+        if(opt.includeFields) {
+            info.fields = collectMembers(typObj, opt, "fields");
+        }
+        if(opt.includeMethods) {
+            info.methods = collectMembers(typObj, opt, "methods");
+        }
+    }
+
+    return info;
+};
+
+var countTypes = function(types) {
+    var counts = {
+        types = #types;
+        classes = 0;
+        structs = 0;
+        interfaces = 0;
+        enums = 0;
+        delegates = 0;
+        others = 0;
+    };
+
+    for(i, t in types) {
+        select(t.kind) {
+            case "class" { counts.classes = counts.classes + 1; }
+            case "struct" { counts.structs = counts.structs + 1; }
+            case "interface" { counts.interfaces = counts.interfaces + 1; }
+            case "enum" { counts.enums = counts.enums + 1; }
+            case "delegate" { counts.delegates = counts.delegates + 1; }
+            else { counts.others = counts.others + 1; }
+        }
+    }
+
+    return counts;
+};
+
+var assemblyInfo = function(asm) {
+    var nameObj = safeCall(function() {
+        if(asm.getName) return asm.getName();
+        return asm.GetName();
+    });
+    var version = null;
+    if(nameObj) {
+        version = safeCall(function() { return nameObj.Version.ToString(); });
+        if(!version) version = safeCall(function() { return tostring(nameObj.Version); });
+    }
+
+    var shortName = nameObj ? safeCall(function() { return nameObj.Name; }) : null;
+    if(!shortName) shortName = asm.Name;
+
+    return {
+        name = shortName;
+        version = version;
+        fullName = asm.FullName;
+        location = safeCall(function() { return asm.Location; });
+    };
+};
+
+loadAssembly = function(assemblyOrPath, options) {
+    if(type(assemblyOrPath) == "string") {
+        if(options && options.loadFile) {
+            return ..dotNet.loadFile(assemblyOrPath);
+        }
+        return ..dotNet.load(assemblyOrPath);
+    }
+    if(type(assemblyOrPath) == "table") {
+        return assemblyOrPath[["__assembly__"]] || assemblyOrPath[["_dotNetAssembly"]] || assemblyOrPath;
+    }
+    return assemblyOrPath;
+};
+
+getTypes = function(assemblyOrPath, options) {
+    var opt = cloneOptions(options);
+    var asm = loadAssembly(assemblyOrPath, opt);
+    if(!asm) return null, "程序集加载失败";
+
+    var types = null;
+    var err = null;
+    try {
+        types = asm.getTypes(opt.publicOnly);
+    } catch(e) {
+        err = e;
+    }
+    return types, err;
+};
+
+exportType = function(typOrName, assemblyOrOptions, options) {
+    var opt = options;
+    var typObj = typOrName;
+
+    if(type(typOrName) == "string") {
+        var asm = loadAssembly(assemblyOrOptions, options);
+        if(!asm) return null, "参数 @2 必须指定程序集对象或程序集路径";
+        typObj = asm.getType(typOrName, false);
+        if(!typObj) return null, "未找到类型：" ++ typOrName;
+    } else {
+        if(type(assemblyOrOptions) == "table") {
+            opt = assemblyOrOptions;
+        }
+    }
+
+    return inspectType(typObj, cloneOptions(opt));
+};
+
+exportAssembly = function(assemblyOrPath, options) {
+    var opt = cloneOptions(options);
+    var asm = loadAssembly(assemblyOrPath, opt);
+    if(!asm) return null, "程序集加载失败";
+
+    var result = {
+        assembly = assemblyInfo(asm);
+        options = exportOptions(opt);
+        types = {};
+        errors = {};
+    };
+
+    var types, err = getTypes(asm, opt);
+    if(!types) return null, err;
+
+    for(i, typObj in types) {
+        if(!typObj) continue;
+
+        var fullName = typObj.FullName || typObj.Name;
+        if(!fullName) continue;
+        if(opt.publicOnly && !isPublicType(typObj)) continue;
+        if(!matchNamespace(typObj.Namespace, opt.namespacePrefix)) continue;
+        if(opt.typeNames && !nameInList(fullName, typObj.Name, opt.typeNames)) continue;
+        if(opt.typePattern && !..string.match(fullName, opt.typePattern)) continue;
+        if(opt.typeFilter && !opt.typeFilter(typObj)) continue;
+        if(opt.maxTypes && #result.types >= opt.maxTypes) break;
+
+        var item = safeCall(function() {
+            return inspectType(typObj, opt);
+        });
+
+        if(item) {
+            ..table.push(result.types, item);
+        } else {
+            ..table.push(result.errors, {
+                fullName = fullName;
+                message = "反射导出类型失败";
+            });
+        }
+    }
+
+    if(opt.sort) sortByName(result.types);
+    result.counts = countTypes(result.types);
+    return result;
+};
+
+export = exportAssembly;
+
+var isExportData = function(v) {
+    return type(v) == "table" && v[["assembly"]] && v[["types"]];
+};
+
+toJson = function(assemblyOrData, options, pretty) {
+    var data = assemblyOrData;
+    if(!isExportData(data)) {
+        var err;
+        data, err = exportAssembly(assemblyOrData, options);
+        if(!data) return null, err;
+    }
+    if(pretty === null) pretty = true;
+    return ..JSON.stringify(data, pretty);
+};
+
+saveJson = function(path, assemblyOrData, options, pretty) {
+    var data = toJson(assemblyOrData, options, pretty);
+    if(data) return ..string.save(path, data);
+};
+
+var mdEscape = function(v) {
+    if(v === null) return "";
+    var s = tostring(v);
+    s = ..string.replace(s, "\|", "\|");
+    s = ..string.replace(s, '\r\n', ' ');
+    s = ..string.replace(s, '\n', ' ');
+    return s;
+};
+
+var addList = function(lines, title, items) {
+    if(!(items && #items > 0)) return;
+    ..table.push(lines, "");
+    ..table.push(lines, "### " ++ title);
+    for(i, item in items) {
+        var sig = item.signature || item.name || tostring(item);
+        ..table.push(lines, "- `" ++ mdEscape(sig) ++ "`");
+    }
+};
+
+toMarkdown = function(data, options) {
+    if(!isExportData(data)) {
+        var err;
+        data, err = exportAssembly(data, options);
+        if(!data) return null, err;
+    }
+
+    var lines = {};
+    var asm = data.assembly;
+    ..table.push(lines, "# " ++ (asm.name || "程序集反射导出"));
+    ..table.push(lines, "");
+    if(asm.fullName) ..table.push(lines, "- FullName: `" ++ mdEscape(asm.fullName) ++ "`");
+    if(asm.version) ..table.push(lines, "- Version: `" ++ mdEscape(asm.version) ++ "`");
+    if(asm.location) ..table.push(lines, "- Location: `" ++ mdEscape(asm.location) ++ "`");
+    if(data.counts) {
+        ..table.push(lines, "- Types: " ++ tostring(data.counts.types)
+            ++ "（class " ++ tostring(data.counts.classes)
+            ++ ", struct " ++ tostring(data.counts.structs)
+            ++ ", interface " ++ tostring(data.counts.interfaces)
+            ++ ", enum " ++ tostring(data.counts.enums)
+            ++ ", delegate " ++ tostring(data.counts.delegates) ++ "）");
+    }
+
+    for(i, t in data.types) {
+        ..table.push(lines, "");
+        ..table.push(lines, "## " ++ mdEscape(t.fullName));
+        ..table.push(lines, "");
+        ..table.push(lines, "- Kind: `" ++ mdEscape(t.kind) ++ "`");
+        if(t.baseType) ..table.push(lines, "- BaseType: `" ++ mdEscape(t.baseType) ++ "`");
+        if(t.interfaces && #t.interfaces > 0) {
+            ..table.push(lines, "- Interfaces: `" ++ mdEscape(..string.join(t.interfaces, "`, `")) ++ "`");
+        }
+
+        if(t.enumValues && #t.enumValues > 0) {
+            ..table.push(lines, "");
+            ..table.push(lines, "### 枚举值");
+            for(j, v in t.enumValues) {
+                ..table.push(lines, "- `" ++ mdEscape(v.name) ++ "` = `" ++ mdEscape(v.value) ++ "`");
+            }
+        }
+
+        addList(lines, "构造函数", t.constructors);
+        addList(lines, "属性", t.properties);
+        addList(lines, "事件", t.events);
+        addList(lines, "字段", t.fields);
+        addList(lines, "方法", t.methods);
+    }
+
+    return ..string.join(lines, '\r\n');
+};
+
+saveMarkdown = function(path, assemblyOrData, options) {
+    var md, err = toMarkdown(assemblyOrData, options);
+    if(!md) return null, err;
+    return ..string.save(path, md);
+};

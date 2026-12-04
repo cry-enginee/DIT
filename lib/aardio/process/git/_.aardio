@@ -1,0 +1,244 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.git（x86/x64 统一实现）
+
+import process.popen;
+import process.job.limitKill;
+import win.path;
+
+namespace process;
+
+var gitDefaults = "--no-pager -c color.ui=false -c core.quotePath=false -c credential.interactive=false ";
+var gitEnvironment = {
+    GIT_EDITOR = "false";
+    GIT_SEQUENCE_EDITOR = "false";
+    GIT_TERMINAL_PROMPT = "0";
+    GIT_ASKPASS = "false";
+    GCM_INTERACTIVE = "Never";
+    SSH_ASKPASS = "false";
+    SSH_ASKPASS_REQUIRE = "never";
+};
+
+var validPath = function(p) {
+    return type(p) == type.string && #p > 0 && !..string.indexOf(p, '\0');
+};
+
+var validInt = function(n, minVal) {
+    return type(n) == type.number && n >= minVal && n <= 0x7FFFFFFF && n == ..math.floor(n);
+};
+
+var pushChunk = function(stream, chunk) {
+    if(!chunk || #chunk == 0) return;
+    var keep = ..math.min(#chunk, stream.remaining);
+    if(keep > 0) {
+        if(keep == #chunk) {
+            ..table.push(stream.parts, chunk);
+        } else {
+            ..table.push(stream.parts, ..string.left(chunk, keep));
+        }
+        stream.remaining -= keep;
+    }
+    if(#chunk > keep) stream.truncated = true;
+};
+
+var collect = function(child, job, started, timeoutMs, stdout, stderr, result) {
+    child.writeClose();
+    var treeExited = false;
+    while(true) {
+        var remaining = timeoutMs - (..time.tick() - started);
+        if(remaining <= 0) {
+            result.timedOut = true;
+            result.error = "Git 命令超时（" ++ tostring(timeoutMs) ++ " ms）";
+            return;
+        }
+
+        var out, err = child.peek(0);
+        if(out && #out > 0) pushChunk(stdout, out);
+        if(err && #err > 0) pushChunk(stderr, err);
+        if((out && #out > 0) || (err && #err > 0)) continue;
+
+        if(treeExited) {
+            result.exitCode = child.getExitCode();
+            if(result.exitCode === null) result.error = "无法取得 Git 退出码";
+            return;
+        }
+
+        if(!child.stillActive()) {
+            var stats, statsErr = job.stats();
+            if(!stats) {
+                result.error = statsErr;
+                return;
+            }
+            if(!stats.active || stats.active == 0) {
+                treeExited = true;
+                continue;
+            }
+        }
+        ..sleep(..math.min(5, remaining));
+    }
+};
+
+class git {
+    ctor(workDir = "/", options) {
+        this._workDir = workDir;
+        if(options !== null && type(options) != type.table) {
+            this._optionError = "options 必须是表";
+        } elseif(options) {
+            this._exe = options[["exe"]];
+            this._timeoutMs = options[["timeoutMs"]];
+            this._maxBytes = options[["maxBytes"]];
+        }
+
+        var selfObj = this;
+        this@ = {
+            _call = function(...) {
+                return selfObj.run(...);
+            };
+        };
+    };
+
+    run = function(args, ...) {
+        var result = { ok = false; stdout = ""; stderr = ""; truncated = false };
+        var failed = function(message) {
+            result.error = message;
+            return result;
+        };
+
+        if(this._optionError) return failed(this._optionError);
+        var timeoutMs = this._timeoutMs;
+        var maxBytes = this._maxBytes;
+        if(timeoutMs === null) timeoutMs = 60000;
+        if(maxBytes === null) maxBytes = 32768;
+        if(!validInt(timeoutMs, 1)) return failed("timeoutMs 必须是 1..2147483647 的整数（毫秒）");
+        if(!validInt(maxBytes, 0)) return failed("maxBytes 必须是 0..2147483647 的整数（字节）");
+
+        var extra = { ... };
+        if(args === null && !..table.next(extra)) return failed("请指定 Git 命令参数");
+
+        var ok, cmdLine = call(..process.cmdArgs, null, args, ...);
+        if(!ok || type(cmdLine) != type.string || #..string.trim(cmdLine) == 0) {
+            return failed("Git 参数无效：" ++ tostring(ok ? "命令不能为空" : cmdLine));
+        }
+        if(..string.indexOf(cmdLine, '\0')) return failed("Git 参数不能包含 NUL 字符");
+
+        var workDir = this._workDir;
+        if(!validPath(workDir)) return failed("workDir 必须是非空目录路径");
+        workDir = ..io.fullpath(workDir);
+        if(!..io.isDir(workDir)) return failed("Git 工作目录不存在：" ++ workDir);
+
+        var exe = this._exe;
+        if(exe === null) {
+            exe = check();
+            if(!exe) return failed("未找到或未能安装 git.exe");
+        } else {
+            if(!validPath(exe) || !..string.endsWith(exe, ".exe", true)) {
+                return failed("exe 必须是 .exe 文件路径");
+            }
+            exe = ..io.fullpath(exe);
+            if(!..io.isFile(exe)) return failed("Git 可执行文件不存在：" ++ exe);
+        }
+
+        var job, jobErr = ..process.job.limitKill();
+        if(!job) return failed(jobErr);
+
+        var started = ..time.tick();
+        var launched, child, launchErr, _, pending = call(job.popen, job, exe, gitDefaults ++ cmdLine, {
+            workDir = workDir;
+            environment = gitEnvironment;
+        });
+        if(!launched || !child) {
+            var message = "无法启动 Git：" ++ tostring(launched ? launchErr : child);
+            if(pending && pending[["terminate"]]) pending.terminate();
+            job.close();
+            return failed(message);
+        }
+        child.codepage = 65001;
+
+        var stdout = { remaining = maxBytes; parts = {} };
+        var stderr = { remaining = maxBytes; parts = {} };
+        var colOk, colErr = call(collect, null, child, job, started, timeoutMs, stdout, stderr, result);
+        if(!colOk) result.error = "收集 Git 结果失败：" ++ tostring(colErr);
+
+        var closed, closeErr;
+        if(result.error) {
+            closed, closeErr = job.dispose();
+            if(!closed) job.close();
+        } else {
+            closed, closeErr = job.close();
+        }
+        child.close();
+        if(!closed) {
+            result.error = ..string.concat(result.error, result.error ? "；" : "", "Git 进程清理失败：", closeErr);
+        }
+
+        result.stdout = ..string.trimRight(..string.join(stdout.parts), '\r\n');
+        result.stderr = ..string.trimRight(..string.join(stderr.parts), '\r\n');
+        result.truncated = !!(stdout.truncated || stderr.truncated);
+        result.ok = (result.exitCode === 0 && !result.error);
+        return result;
+    };
+}
+
+namespace git {
+    findPath = function() {
+        if(self.path && ..io.isFile(self.path)) return ..io.fullpath(self.path);
+
+        var envPaths = ..win.path.get();
+        if(envPaths) {
+            for(i = 1; #envPaths; 1) {
+                var dir = ..string.trim(envPaths[i] : "", ' \t"');
+                if(#dir >= 3 && ((dir[2] == ':'# && (dir[3] == '\\'# || dir[3] == '/'#)) || ..string.startsWith(dir, "\\"))) {
+                    var p = ..io.joinpath(dir, "git.exe");
+                    if(..io.isFile(p)) return p;
+                }
+            }
+        }
+
+        var paths = {
+            ..io.getSpecial(0x26/*_CSIDL_PROGRAM_FILES*/, "\Git\cmd\git.exe");
+            ..io.getSpecial(0x2a/*_CSIDL_PROGRAM_FILESX86*/, "\Git\cmd\git.exe");
+            ..io.getSpecial(0x1c/*_CSIDL_LOCAL_APPDATA*/, "\Programs\Git\cmd\git.exe");
+            ..io.getSpecial(0x1c/*_CSIDL_LOCAL_APPDATA*/, "\Git\cmd\git.exe");
+        };
+        for(i = 1; #paths; 1) {
+            if(paths[i] && ..io.isFile(paths[i])) return paths[i];
+        }
+
+        import win.reg;
+        var roots = { "HKCU"; "HKLM" };
+        for(i = 1; #roots; 1) {
+            var dir = ..win.reg.queryWow64(roots[i] ++ "\Software\GitForWindows", "InstallPath");
+            if(dir) {
+                var p = ..io.joinpath(dir, "cmd\git.exe");
+                if(..io.isFile(p)) return p;
+            }
+        }
+        return null;
+    };
+
+    getInstallPath = function(autoInstall) {
+        var p = findPath();
+        if(p) return p;
+
+        if(autoInstall) {
+            if(install()) return findPath();
+        }
+        return null;
+    };
+
+    check = function() {
+        return getInstallPath(true);
+    };
+
+    install = function() {
+        if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+            return null;
+        }
+        import inet.installer;
+        if(..inet.installer("Git for Windows", {
+            x64 = "https://registry.npmmirror.com/-/binary/git-for-windows/v2.51.0.windows.1/Git-2.51.0-64-bit.exe";
+            x86 = "https://registry.npmmirror.com/-/binary/git-for-windows/v2.50.1.windows.1/Git-2.50.1-32-bit.exe";
+        }, "/SILENT /SP- /SUPPRESSMSGBOXES /NOCANCEL /NORESTART")) {
+            return findPath();
+        }
+        return null;
+    };
+}

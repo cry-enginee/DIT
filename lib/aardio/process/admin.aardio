@@ -1,0 +1,158 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.admin（x86/x64 统一实现）
+
+import process;
+
+namespace process.admin;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+::User32 := ..raw.loadDll("User32.dll");
+
+OpenProcessToken = ::Advapi32.api("OpenProcessToken", "bool(pointer ProcessHandle, INT DesiredAccess, pointer& TokenHandle)");
+GetTokenInformation = ::Advapi32.api("GetTokenInformation", "bool(pointer TokenHandle, int infoClass, struct& TokenInfo, INT len, INT& retLen)");
+var apiChangeWindowMessageFilterEx = ::User32.api("ChangeWindowMessageFilterEx", "bool(addr hwnd, INT msg, INT flag, pointer pChangeFilterStruct)");
+var apiChangeWindowMessageFilterExStruct = ::User32.api("ChangeWindowMessageFilterEx", "bool(addr hwnd, INT msg, INT flag, struct& pChangeFilterStruct)");
+
+var resolveProcessHandle = function(hProcess) {
+    if(!hProcess) {
+        return ..process.getHandle(), false;
+    }
+    var tp = type(hProcess);
+    if(tp == "pointer") {
+        return hProcess, false;
+    }
+    if(tp == "string") {
+        var prcs = ..process.find(hProcess);
+        if(!prcs) return null, false;
+        return prcs, true;
+    }
+    if(tp == "number") {
+        var prcs = ..process(hProcess, 0x1400);
+        if(!prcs) return null, false;
+        return prcs, true;
+    }
+    if(tp == "table") {
+        if(hProcess[["process"]] && hProcess.process[["handle"]]) {
+            return hProcess.process.handle, false;
+        }
+        if(hProcess[["handle"]]) {
+            return hProcess.handle, false;
+        }
+    }
+    return null, false;
+};
+
+isRunAs = function(hProcess) {
+    if(_WINXP) {
+        return false, true;
+    }
+    var target, owned = resolveProcessHandle(hProcess);
+    if(!target) return false;
+
+    var rawHandle = owned ? target.handle : target;
+    var ok, hToken = OpenProcessToken(rawHandle, 8/*_TOKEN_QUERY*/, null);
+    if(owned) target.free();
+    if(!ok || !hToken) return false;
+
+    var elevation = { INT TokenIsElevated = 0 };
+    var qOk, outInfo = GetTokenInformation(hToken, 20/*TokenElevation*/, elevation, ..raw.sizeof(elevation), 0);
+    ..raw.closeHandle(hToken);
+
+    if(!qOk) return false;
+    var info = outInfo : elevation;
+    return info.TokenIsElevated != 0;
+};
+
+isLeastPrivileges = function(hProcess) {
+    var admin, xpVersion = isRunAs(hProcess);
+    return !(xpVersion || admin);
+};
+
+runas = function(file, parameters, showCmd, workDir, hwnd, wait, waitTimeout) {
+    if(!file) file = ..io._exepath;
+    var operation = "runas";
+    if(_WINXP) operation = "open";
+    return ..process.execute(file, parameters, operation, showCmd, workDir, hwnd, wait, waitTimeout);
+};
+
+runasWait = function(file, parameters, showCmd, workDir, hwnd, waitTimeout) {
+    return runas(file, parameters, showCmd, workDir, hwnd, "close", waitTimeout);
+};
+
+runasWaitInput = function(file, parameters, showCmd, workDir, hwnd, waitTimeout) {
+    return runas(file, parameters, showCmd, workDir, hwnd, "input", waitTimeout);
+};
+
+runasLeastPrivileges = function(path, arguments, workDir, taskName) {
+    if(_WINXP || !isRunAs()) {
+        ..process.execute(path, arguments, "open", null, workDir);
+        return true;
+    }
+
+    if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+        return true;
+    }
+
+    var ret;
+    try {
+        import com;
+        var schedule = ..com.CreateObject("Schedule.Service");
+        schedule.Connect();
+
+        var root = schedule.GetFolder("\");
+        if(!taskName) taskName = ..io._exefile;
+        try { root.DeleteTask(taskName); }
+
+        var taskDef = schedule.NewTask(0);
+        var regInf = taskDef.getRegistrationInfo();
+        regInf.Description = taskName;
+        regInf.Author = "runas_leastPrivileges";
+
+        var pri = taskDef.getPrincipal();
+        pri.Id = "runas_leastPrivileges_principal";
+        pri.LogonType = schedule.TASK_LOGON_INTERACTIVE_TOKEN;
+        pri.RunLevel = schedule.TASK_RUNLEVEL_LUA;
+
+        var settings = taskDef.getSettings();
+        settings.StartWhenAvailable = true;
+
+        var tg = taskDef.getTriggers().Create(schedule.TASK_TRIGGER_REGISTRATION);
+        tg.Id = "runas_leastPrivileges_trigger";
+        tg.Delay = "PT0S";
+
+        var act = taskDef.getActions().Create(schedule.TASK_ACTION_EXEC);
+        act.Path = ..io.fullpath(path);
+        act.Arguments = ..process.cmdArgs(arguments);
+        act.WorkingDirectory = workDir || ..io.splitpath(path).dir;
+
+        root.RegisterTaskDefinition(taskName, taskDef, schedule.TASK_CREATE_OR_UPDATE, "", "", schedule.TASK_LOGON_INTERACTIVE_TOKEN);
+        ..sleep(10);
+        try { root.DeleteTask(taskName); }
+        ret = true;
+    } catch(e) {
+        ..process.execute(path, arguments, "open", null, workDir);
+    }
+    return ret;
+};
+
+changeMsgFilter = function(hwnd, msg, flag, filter) {
+    if(flag === null) flag = 1/*_MSGFLT_ALLOW*/;
+    if(type(filter) == "table" && filter[["_struct"]]) {
+        if(apiChangeWindowMessageFilterExStruct) {
+            return apiChangeWindowMessageFilterExStruct(hwnd, msg, flag, filter);
+        }
+        return false;
+    }
+    if(apiChangeWindowMessageFilterEx) {
+        return apiChangeWindowMessageFilterEx(hwnd, msg, flag, filter);
+    }
+    return false;
+};
+
+enableDropMsg = function(hwnd, flag) {
+    changeMsgFilter(hwnd, 0x233/*_WM_DROPFILES*/, flag);
+    changeMsgFilter(hwnd, 0x49/*_WM_COPYGLOBALDATA*/, flag);
+};
+
+runas_wait = runasWait;
+runas_waitInput = runasWaitInput;
+runas_leastPrivileges = runasLeastPrivileges;

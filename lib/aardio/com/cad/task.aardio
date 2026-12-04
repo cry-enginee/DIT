@@ -1,0 +1,568 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.cad.task（x86/x64 统一实现）
+import com.cad;
+import win;
+import win.guid;
+import JSON;
+import fsys.file;
+import crypt;
+
+namespace com.cad.task;
+
+var taskRunnerLisp = `((lambda (ac$id ac$base ac$source args ac$target ac$deadline ac$utf8 /
+  ac$quote ac$hex4 ac$number ac$json ac$write ac$publish ac$run ac$main ac$fail ac$check
+  ac$typename ac$pickset ac$result ac$value ac$phase ac$doc ac$count ac$message)
+  (vl-load-com)
+  (defun ac$fail (text)
+    (setq ac$message text)
+    (exit))
+  (defun ac$check (text / chars ch next depth quoted escaped line block)
+    (setq chars (vl-string->list text) depth 0 block 0)
+    (while chars
+      (setq ch (car chars) next (cadr chars))
+      (cond
+        (quoted
+          (cond (escaped (setq escaped nil))
+            ((= ch 92) (setq escaped T))
+            ((= ch 34) (setq quoted nil))))
+        (line (if (or (= ch 10) (= ch 13)) (setq line nil)))
+        ((> block 0)
+          (cond
+            ((and (= ch 124) next (= next 59))
+              (setq block (1- block) chars (cdr chars)))
+            ((and (= ch 59) next (= next 124))
+              (setq block (1+ block) chars (cdr chars)))))
+        ((= ch 34) (setq quoted T))
+        ((= ch 59)
+          (if (and next (= next 124))
+            (setq block 1 chars (cdr chars)) (setq line T)))
+        ((= ch 40) (setq depth (1+ depth)))
+        ((= ch 41)
+          (setq depth (1- depth))
+          (if (< depth 0) (ac$fail "Unexpected closing parenthesis"))))
+      (setq chars (cdr chars)))
+    (if (or quoted (> block 0) (/= depth 0))
+      (ac$fail "Incomplete source: parentheses, string or block comment")))
+  (defun ac$hex4 (n / out)
+    (setq out "")
+    (repeat 4
+      (setq out (strcat (substr "0123456789abcdef" (1+ (rem n 16)) 1) out)
+            n (fix (/ n 16))))
+    (strcat "\\u" out))
+  (defun ac$quote (s / out n)
+    (setq out "\"")
+    (foreach n (vl-string->list s)
+      (setq out (strcat out
+        (cond ((= n 34) "\\\"") ((= n 92) "\\\\")
+          ((= n 8) "\\b") ((= n 9) "\\t") ((= n 10) "\\n")
+          ((= n 12) "\\f") ((= n 13) "\\r")
+          ((< n 32)
+            (strcat "\\u00"
+              (substr "0123456789abcdef" (1+ (fix (/ n 16))) 1)
+              (substr "0123456789abcdef" (1+ (rem n 16)) 1)))
+          ((and (>= n 55296) (<= n 57343)) (ac$hex4 n))
+          ((> n 65535)
+            (strcat (ac$hex4 (+ 55296 (fix (/ (- n 65536) 1024))))
+                    (ac$hex4 (+ 56320 (rem (- n 65536) 1024)))))
+          (T (chr n))))))
+    (strcat out "\""))
+  (defun ac$number (v / s e m)
+    (if (= (type v) 'INT)
+      (setq s (itoa v))
+      (progn
+        (setq s (rtos v 1 16) e (vl-string-position 69 s))
+        (if (and e (vl-string-position 46 s))
+          (progn
+            (setq m (substr s 1 e) s (substr s (1+ e)))
+            (while (and (> (strlen m) 2) (= (substr m (strlen m) 1) "0")
+                        (/= (substr m (1- (strlen m)) 1) "."))
+              (setq m (substr m 1 (1- (strlen m)))))
+            (setq s (strcat m s))))
+        (cond ((= (substr s 1 1) ".") (setq s (strcat "0" s)))
+          ((= (substr s 1 2) "-.") (setq s (strcat "-0" (substr s 2)))))))
+    s)
+  (defun ac$typename (v) (strcase (vl-symbol-name (type v))))
+  (defun ac$pickset (ss / i out)
+    (setq i (sslength ss))
+    (if (> i (- 50000 ac$count)) (ac$fail "Result exceeds depth/item limit"))
+    (while (> i 0) (setq i (1- i) out (cons (ssname ss i) out)))
+    out)
+  (defun ac$json (v depth / s sep item objectp keys)
+    (setq ac$count (1+ ac$count))
+    (if (or (> depth 48) (> ac$count 50000))
+      (ac$fail "Result exceeds depth/item limit"))
+    (cond
+      ((null v) "null")
+      ((eq v T) "true")
+      ((numberp v) (ac$number v))
+      ((= (type v) 'STR) (ac$quote v))
+      ((= (type v) 'LIST)
+        (if (vl-list-length v)
+          (progn
+            (setq objectp T)
+            (foreach item v
+              (if (not (and (= (type item) 'LIST)
+                            (= (type (car item)) 'STR)))
+                (setq objectp nil)))
+            (setq s (if objectp "{" "[") sep "")
+            (foreach item v
+              (if objectp
+                (if (member (car item) keys)
+                  (ac$fail "Duplicate result object key")
+                  (setq keys (cons (car item) keys))))
+              (setq s (strcat s sep
+                (if objectp
+                  (strcat (ac$quote (car item)) ":"
+                    (ac$json (cdr item) (1+ depth)))
+                  (ac$json item (1+ depth)))) sep ","))
+            (strcat s (if objectp "}" "]")))
+          (strcat "{\"car\":" (ac$json (car v) (1+ depth))
+            ",\"cdr\":" (ac$json (cdr v) (1+ depth)) "}")))
+      ((= (type v) 'ENAME)
+        (strcat "{\"handle\":" (ac$quote (cdr (assoc 5 (entget v)))) "}"))
+      ((= (ac$typename v) "VARIANT") (ac$json (vlax-variant-value v) depth))
+      ((= (ac$typename v) "SAFEARRAY") (ac$json (vlax-safearray->list v) depth))
+      ((= (ac$typename v) "VLA-OBJECT")
+        (if (vlax-property-available-p v 'Handle)
+          (strcat "{\"handle\":" (ac$quote (vlax-get-property v 'Handle)) "}")
+          (ac$fail "Unsupported result type: VLA-OBJECT without Handle; return its properties instead")))
+      ((= (ac$typename v) "PICKSET") (ac$json (ac$pickset v) depth))
+      ((= (ac$typename v) "SYM") (ac$quote (vl-symbol-name v)))
+      (T (ac$fail (strcat "Unsupported result type: "
+                          (vl-princ-to-string (type v)))))))
+  (defun ac$write (path text / f)
+    (setq f (if ac$utf8 (open path "w" "utf8") (open path "w")))
+    (if f (progn (write-line text f) (close f) T)
+      (ac$fail "Cannot write receipt file")))
+  (defun ac$publish (state phase err data / text)
+    (setq text (strcat "{\"protocol\":1,\"id\":" (ac$quote ac$id)
+      ",\"state\":" (ac$quote state) ",\"phase\":" (ac$quote phase)
+      ",\"document\":" (ac$quote (if (= phase "transport") "" (getvar "DWGNAME")))
+      ",\"error\":" (if err (ac$quote err) "null")
+      ",\"data\":" data "}"))
+    (ac$write (strcat ac$base "/result.tmp") text)
+    (if (not (vl-file-rename (strcat ac$base "/result.tmp")
+                           (strcat ac$base "/result.json")))
+      (ac$fail "Cannot publish receipt file")))
+  (defun ac$run (/ expr)
+    (setq ac$phase "parse")
+    (ac$check ac$source)
+    (setq expr (read (strcat "(progn\n" ac$source "\n)")))
+    (setq ac$phase "execute")
+    (setq ac$value (eval expr))
+    (setq ac$phase "serialize" ac$count 0)
+    (ac$json ac$value 0))
+  (defun ac$main ()
+    (if (and (findfile (strcat ac$base "/request.json"))
+             (not (findfile (strcat ac$base "/started")))
+             (not (findfile (strcat ac$base "/result.json"))))
+      (progn
+        (setq ac$doc (vla-get-ActiveDocument (vlax-get-acad-object)))
+        (cond
+          ((or (/= (getvar "DWGNAME") (car ac$target))
+               (/= (vla-get-HWND ac$doc) (cadr ac$target))
+               (/= (vla-get-HWND (vlax-get-acad-object)) (caddr ac$target)))
+            (ac$publish "rejected" "document" "Target document changed" "null"))
+          ((findfile (strcat ac$base "/cancel"))
+            (ac$publish "cancelled" "before_execute" nil "null"))
+          ((> (getvar "DATE") ac$deadline)
+            (ac$publish "expired" "before_execute" "Start deadline expired" "null"))
+          (T
+            (setq ac$phase "start")
+            (ac$write (strcat ac$base "/started") ac$id)
+            (setq ac$result (vl-catch-all-apply 'ac$run nil))
+            (if (vl-catch-all-error-p ac$result)
+              (ac$publish "error" ac$phase
+                (if ac$message ac$message
+                  (vl-catch-all-error-message ac$result)) "null")
+              (ac$publish "completed" "done" nil ac$result)))))))
+  (setq ac$phase "prepare")
+  (setq ac$result (vl-catch-all-apply 'ac$main nil))
+  (if (vl-catch-all-error-p ac$result)
+    (progn
+      (setq ac$utf8 nil)
+      (vl-catch-all-apply 'ac$publish
+        (list "error" "transport" "Receipt transport failed; check encoding/path" "null"))))
+  (princ))
+`;
+
+var textExpression = function(text) {
+    if(..string.getUtf(text) & 16) text = ..string.fromUtf16(text, 65001);
+    var chars = ..string.split(text);
+    var parts = {};
+    for(i = 1; #chars; 80) {
+        ..table.push(parts, ..com.cad.lispValue(..string.join(..table.slice(chars, i, i + 79))));
+    }
+    if(!#parts) return '""';
+    return '(strcat\r' ++ ..string.join(parts, '\r') ++ '\r)';
+};
+
+var valueExpression;
+valueExpression = function(value) {
+    if(..type.isString(value)) return textExpression(value);
+    if(..type(value) != "table") return ..com.cad.lispValue(value);
+    var arrayLike = ..table.isArrayLike(value);
+    if(value.cons || (!arrayLike && (value.car !== null || value.cdr !== null))) {
+        var a, b = value.car, value.cdr;
+        if(value.cons) { a = value[1]; b = value[2]; }
+        return '(cons\r' ++ valueExpression(a) ++ '\r' ++ valueExpression(b) ++ '\r)';
+    }
+    var parts = {};
+    var first, count = ..table.range(value);
+    if(arrayLike || ..table.isArray(value) || (count && count > 0)) {
+        for(i = 1; count; 1) ..table.push(parts, valueExpression(value[i]));
+    } else {
+        for(k, v in ..table.eachName(value)) {
+            ..table.push(parts, '(cons\r' ++ textExpression(k) ++ '\r' ++ valueExpression(v) ++ '\r)');
+        }
+    }
+    if(!#parts) return "nil";
+    return '(list\r' ++ ..string.join(parts, '\r') ++ '\r)';
+};
+
+var finiteRange = function(value, defaultValue, maxValue) {
+    if(value === null) return defaultValue;
+    if(..type(value) != "number" || value - value != 0 || value < 0 || value > maxValue) {
+        error("超时参数必须是有限非负毫秒数", 2);
+    }
+    return value;
+};
+
+var terminalStates = { completed = true; error = true; rejected = true; expired = true; cancelled = true };
+
+var compactCommand = function(command) {
+    var lines = {};
+    var current = "";
+    for(part in ..string.lines(command)) {
+        part = ..string.trim(part);
+        if(#part && !..string.match(part, "^;")) {
+            var separate = ..string.indexOf(part, ";");
+            if(#current && (#current + #part + 1 > 160 || separate)) {
+                ..table.push(lines, current);
+                current = "";
+            }
+            if(#current) current ++= " ";
+            current ++= part;
+            if(separate) {
+                ..table.push(lines, current);
+                current = "";
+            }
+        }
+    }
+    if(#current) ..table.push(lines, current);
+    return ..string.join(lines, '\r') ++ '\r';
+};
+
+var makeTask = function(path, info, doc) {
+    var task = { path = path; id = info.id; target = ..table.clone(info.target) };
+    var file = function(name) { return ..io.joinpath(path, name); };
+
+    task.read = function() {
+        var resultPath = file("result.json");
+        var nudged = !!..io.exists(file("nudged"));
+        if(..io.exists(resultPath)) {
+            if(..io.getSize(resultPath) > 8 * 1024 * 1024) {
+                return null, "回执超过 8 MiB，保留现场；不要重发";
+            }
+            var text, err = ..string.load(resultPath);
+            if(!text) return null, err;
+            if(info.resultEncoding == "ansi") text = ..string.fromto(text, info.codepage, 65001);
+            var ok, result = call(..JSON.parse, , text);
+            if(!ok || ..type(result) != "table" || result.protocol !== 1 || result.id !== info.id
+                || !terminalStates[result.state] || ..type(result.phase) != "string") {
+                return null, "无效或不匹配的任务回执；保留现场，不要重发";
+            }
+            result.terminal = true;
+            result.ok = (result.state == "completed");
+            result.nudged = nudged;
+            return result;
+        }
+        var state = "prepared";
+        if(..io.exists(file("submitted"))) state = "submitted";
+        if(..io.exists(file("started"))) state = "running";
+        return {
+            id = info.id;
+            protocol = 1;
+            state = state;
+            phase = "receipt_pending";
+            terminal = false;
+            ok = false;
+            cancelRequested = !!..io.exists(file("cancel"));
+            document = info.target.name;
+            nudged = nudged;
+        };
+    };
+
+    task.nudge = function() {
+        if(!doc) return null, "刷新命令队列需要原文档 COM 对象；重开任务时请传入 doc";
+        var snapshot, err = task.read();
+        if(!snapshot) return null, err;
+        if(snapshot.state != "submitted") return false, "任务不在 submitted 状态，无需刷新：" ++ snapshot.state;
+        if(info.method != "post" || snapshot.nudged) return false, "此任务无需再次刷新命令队列";
+        var ok, rerr = ..com.cad.callRetry(function() {
+            var app = doc.Application;
+            if(app.HWND != info.target.hwnd || doc.HWND != info.target.documentHwnd || doc.Name !== info.target.name) {
+                error("目标文档或 CAD 实例已改变，未刷新");
+            }
+            if(app.ActiveDocument.HWND != info.target.documentHwnd || app.ActiveDocument.Name !== info.target.name) {
+                error("原目标文档不是活动文档，未刷新也未激活");
+            }
+            if(!..com.cad.isQuiescent(app)) error("CAD 当前忙碌，未刷新；请稍后检查原任务");
+            doc.SendCommand('(princ)\r');
+            return true;
+        }, 2000);
+        if(!ok) return null, ..tostring(rerr);
+        if(!..string.save(file("nudged"), ..tostring(..time.tick()))) {
+            return null, "队列已刷新，但无法写入 nudged 标记；请保留现场";
+        }
+        return true;
+    };
+
+    task.wait = function(timeout) {
+        timeout = finiteRange(timeout, info.timeout, 86400000);
+        var started = ..time.tick();
+        var nudgeTried = false;
+        var nudgeError = null;
+        while(true) {
+            var result, err = task.read();
+            if(!result) return null, err;
+            if(result.terminal) {
+                if(result.ok) return result;
+                return result, result.error : ("任务结束：" ++ result.state);
+            }
+            var elapsed = ..time.tick() - started;
+            if(elapsed >= timeout) {
+                result.observedState = result.state;
+                result.state = "timeout";
+                result.nudgeError = nudgeError;
+                return result, "等待回执超时，执行结果未知；继续 read/wait，不要重发";
+            }
+            var nudgeDelay = info.nudgeDelay;
+            if(nudgeDelay === null) nudgeDelay = 800;
+            if(!nudgeTried && doc && info.nudge === true && info.method == "post" && result.state == "submitted"
+                && !result.nudged && elapsed >= nudgeDelay) {
+                nudgeTried = true;
+                var nudged, nerr = task.nudge();
+                if(!nudged) nudgeError = nerr;
+                continue;
+            }
+            ..thread.delay(..math.min(25, ..math.max(1, timeout - (..time.tick() - started))));
+        }
+    };
+
+    task.cancel = function() {
+        var result, err = task.read();
+        if(!result) return null, err;
+        if(result.terminal) return false, "任务已有终态回执";
+        return ..string.save(file("cancel"), info.id);
+    };
+
+    task.submit = function(targetDoc) {
+        if(..io.exists(file("submitted"))) return null, "任务已尝试提交；请继续读取回执，不要重发";
+        targetDoc := doc;
+        if(!targetDoc) return null, "重新打开的任务必须显式提供原文档才能提交";
+
+        var ok, err = ..com.cad.callRetry(function() {
+            if(targetDoc.Name !== info.target.name || targetDoc.HWND != info.target.documentHwnd
+                || targetDoc.Application.HWND != info.target.hwnd) {
+                error("目标文档或 CAD 实例已改变");
+            }
+            var methodFn = (info.method == "post") ? targetDoc.PostCommand : targetDoc.SendCommand;
+            if(!methodFn) error("CAD 不支持所选命令提交方法；未发送");
+            return true;
+        }, 3000);
+        if(!ok) return null, ..tostring(err);
+
+        var command, lerr = ..string.load(file("command.txt"));
+        if(!command) return null, lerr;
+        if(..crypt.sha256(command) !== info.commandHash) return null, "命令文件校验失败；未发送";
+
+        var claim, cerr = ..fsys.file(file("submitted"), 0x40000000, 3, 1);
+        if(!claim) return null, "任务已尝试提交或无法创建提交标记；不要重发";
+        var wrote, writeErr = claim.write(info.id);
+        claim.close();
+        if(!wrote) return null, writeErr;
+
+        ok, err = ..com.cad.callRetry(function() {
+            if(info.method == "post") targetDoc.PostCommand(command);
+            else targetDoc.SendCommand(command);
+            return true;
+        }, 3000);
+        if(!ok) {
+            ..string.save(file("submit-error.txt"), ..tostring(err));
+            return null, "COM 提交异常，任务保留且不自动重发：" ++ ..tostring(err);
+        }
+        return true;
+    };
+
+    return task;
+};
+
+create = function(code, args, doc, options, cad) {
+    var ok, taskOrError = call(function() {
+        if(options === null) options = {};
+        if(..type(options) != "table") error("options 必须是表");
+        if(!doc) error("请显式指定目标 doc；任务接口不会自动新建图纸");
+        if(!..type.isString(code)) error("code 必须是 LISP 源码字符串");
+        if(..string.getUtf(code) & 16) code = ..string.fromUtf16(code, 65001);
+        if(#code > 131072) error("单次任务源码不能超过 128 KiB，请拆分任务");
+        var argCode = ..com.cad.lispValue(args);
+        if(#argCode > 131072) error("单次任务参数不能超过 128 KiB");
+
+        var readOk, identity = ..com.cad.callRetry(function() {
+            return { name = doc.Name; documentHwnd = doc.HWND; hwnd = doc.Application.HWND; date = doc.GetVariable("DATE") };
+        }, 3000);
+        if(!readOk) error(identity);
+
+        var method = options.method;
+        var encoding = options.resultEncoding;
+        var progId = cad ? (cad[["ProgId"]] : "") : "";
+        if(..string.startsWith(progId, "ZWCAD.Application", true)) {
+            if(method === null) method = "send";
+            if(encoding === null) encoding = "ansi";
+        } elseif(..string.startsWith(progId, "GStarCAD.Application", true)) {
+            if(encoding === null) encoding = "ansi";
+        }
+
+        finiteRange(options.idleTimeout, 3000, 86400000);
+        var info = {
+            protocol = 1;
+            id = ..win.guid.create().toString("%x");
+            progId = progId;
+            timeout = finiteRange(options.timeout, 10000, 86400000);
+            startTimeout = finiteRange(options.startTimeout, 30000, 86400000);
+            method = method : "post";
+            resultEncoding = encoding : "utf8";
+            codepage = options.codepage : ::Kernel32.GetACP();
+            nudge = options.nudge === true;
+            nudgeDelay = finiteRange(options.nudgeDelay, 800, 86400000);
+            target = { name = identity.name; documentHwnd = identity.documentHwnd; hwnd = identity.hwnd };
+        };
+
+        if(options.nudge !== null && ..type(options.nudge) != "boolean") {
+            error("nudge 必须是布尔值；true 显式允许阻塞式队列刷新");
+        }
+        if(info.method != "post" && info.method != "send") error("method 只能是 post 或 send");
+        if(info.resultEncoding != "utf8" && info.resultEncoding != "ansi") error("resultEncoding 只能是 utf8 或 ansi");
+        if(!#info.target.name || !info.target.documentHwnd || !info.target.hwnd) {
+            error("CAD 缺少文档身份/HWND，不能安全绑定任务");
+        }
+        var date = identity.date;
+        if(..type(date) != "number") error("无法读取 CAD 的 DATE；不提交任务");
+        info.deadline = date + info.startTimeout / 86400000;
+
+        var base = options.directory : ..io.getSpecial(0x1c, "aardio\com.cad\tasks");
+        var path = ..io.createDir(..io.joinpath(base, info.id));
+        if(!path) error("无法创建任务目录");
+
+        var command = taskRunnerLisp;
+        command ++= textExpression(info.id) ++ '\r';
+        command ++= textExpression(..string.replace(path, "\\", "/")) ++ '\r';
+        command ++= textExpression(code) ++ '\r' ++ valueExpression(args) ++ '\r';
+        command ++= "(read " ++ textExpression(..com.cad.lispValue({ info.target.name; info.target.documentHwnd; info.target.hwnd })) ++ ')\r';
+        command ++= ..com.cad.lispValue(info.deadline) ++ '\r';
+        command ++= ..com.cad.lispValue(info.resultEncoding == "utf8") ++ ')\r';
+        command = compactCommand(command);
+
+        for(line in ..string.lines(command)) {
+            if(#line > 768) error("生成的命令行超出内部安全预算");
+        }
+        info.commandHash = ..crypt.sha256(command);
+        assert(..string.save(..io.joinpath(path, "command.txt"), command), "无法写命令文件");
+        assert(..string.save(..io.joinpath(path, "request.json"), ..JSON.stringify(info, true)), "无法写请求文件");
+        return makeTask(path, info, doc);
+    });
+    if(!ok) return null, ..tostring(taskOrError);
+    return taskOrError;
+};
+
+open = function(path, doc) {
+    path = ..io.fullpath(path);
+    var reqText, lerr = ..string.load(..io.joinpath(path, "request.json"));
+    if(!reqText) return null, lerr : "无法读取任务请求文件";
+    var ok, info = call(..JSON.parse, , reqText);
+    if(!ok) return null, ..tostring(info);
+    if(..type(info) != "table" || info.protocol !== 1 || ..type(info.id) != "string"
+        || ..type(info.target) != "table" || ..type(info.timeout) != "number"
+        || info.timeout - info.timeout != 0 || info.timeout < 0 || info.timeout > 86400000
+        || (info.nudge !== null && ..type(info.nudge) != "boolean")
+        || (info.nudgeDelay !== null && (..type(info.nudgeDelay) != "number" || info.nudgeDelay - info.nudgeDelay != 0 || info.nudgeDelay < 0 || info.nudgeDelay > 86400000))
+        || ..type(info.commandHash) != "string"
+        || (info.method != "send" && info.method != "post")
+        || (info.resultEncoding != "utf8" && info.resultEncoding != "ansi")) {
+        return null, "无效的任务目录";
+    }
+    return makeTask(path, info, doc);
+};
+
+var journalPath = function(id) {
+    return ..io.getSpecial(0x1c, "aardio\com.cad\journal\" ++ id ++ ".txt");
+};
+
+var waitIdle = function(doc, timeout) {
+    if(!doc || !timeout) return;
+    var started = ..time.tick();
+    while(true) {
+        var ok, idle = call(function() { return ..com.cad.isQuiescent(doc.Application); });
+        if(ok && idle) return;
+        if(..time.tick() - started >= timeout) return;
+        ..thread.delay(50);
+    }
+};
+
+var finish = function(task, result, err, started, doc, idleTimeout) {
+    if(!result) {
+        result = { id = task.id; protocol = 1; state = "unknown"; phase = "receipt_unreadable"; terminal = false; ok = false };
+    }
+    if(idleTimeout === null) idleTimeout = 2000;
+    if(result.terminal) waitIdle(doc, idleTimeout);
+    result.taskPath = task.path;
+    var journal = journalPath(task.id);
+    if(..io.exists(journal)) result.journal = journal;
+    result.elapsed = ..time.tick() - started;
+    if(err && !result.error) result.error = err;
+    if(!result.ok && !result.error) result.error = "任务结束：" ++ result.state;
+    return result, err, task;
+};
+
+runTask = function(task, doc, options) {
+    if(!task) return null, "请传入已创建的任务";
+    if(options === null) options = {};
+    if(..type(options) != "table") return null, "options 必须是表", task;
+    var idleTimeout = options.idleTimeout;
+    if(idleTimeout === null) idleTimeout = 3000;
+    if(..type(idleTimeout) != "number" || idleTimeout - idleTimeout != 0 || idleTimeout < 0 || idleTimeout > 86400000) {
+        return null, "idleTimeout 必须是有限非负毫秒数（最大 86400000）", task;
+    }
+    var started = ..time.tick();
+    var journal = journalPath(task.id);
+    if(!..string.save(journal, task.path)) {
+        var err = "任务路径未能写入 journal，尚未提交";
+        var result = finish(task, (task.read()), err, started);
+        result.phase = "journal";
+        result.journalWritten = false;
+        return result, err, task;
+    }
+    waitIdle(doc, idleTimeout);
+    var sent, serr = task.submit();
+    if(!sent) return finish(task, (task.read()), serr, started);
+    var result, werr = task.wait();
+    return finish(task, result, werr, started, doc, idleTimeout);
+};
+
+run = function(code, args, doc, options, cad) {
+    var task, err = create(code, args, doc, options, cad);
+    if(!task) return null, err;
+    return runTask(task, doc, options);
+};
+
+resume = function(taskPath, timeout, doc) {
+    if(..type(taskPath) != "string" || !#taskPath) return null, "请传入任务目录 taskPath";
+    if(timeout !== null && (..type(timeout) != "number" || timeout - timeout != 0 || timeout < 0 || timeout > 86400000)) {
+        return null, "timeout 必须是有限非负毫秒数（最大 86400000）";
+    }
+    var task, err = open(taskPath, doc);
+    if(!task) return null, err;
+    var started = ..time.tick();
+    var result, werr = task.wait(timeout);
+    return finish(task, result, werr, started, doc);
+};

@@ -1,0 +1,348 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.stream（x86/x64 统一实现）
+
+import util.metaProperty;
+
+::Ole32 := ..raw.loadDll("ole32.dll");
+::Shlwapi := ..raw.loadDll("Shlwapi.dll");
+::CreateStreamOnHGlobal := ::Ole32.api("CreateStreamOnHGlobal", "int(ptr hGlobal, bool fDeleteOnRelease, pointer& ppstm)");
+::GetHGlobalFromStream  := ::Ole32.api("GetHGlobalFromStream", "int(pointer pstm, ptr& phglobal)");
+::SHCreateStreamOnFileW := ::Shlwapi.api("SHCreateStreamOnFileW", "int(ustring pszFile, INT grfMode, pointer& ppstm)");
+::SHCreateStreamOnFileEx := ::Shlwapi.api("SHCreateStreamOnFileEx", "int(ustring pszFile, INT grfMode, INT dwAttributes, bool fCreate, pointer pstmTemplate, pointer& ppstm)");
+
+namespace fsys;
+
+var makeIStreamWrapper = function(pIStream) {
+    if(!pIStream) return null;
+    var fnAddRef   = ..raw.vtableFn(pIStream, 1, "INT()");
+    var fnRelease  = ..raw.vtableFn(pIStream, 2, "INT()");
+    var fnRead     = ..raw.vtableFn(pIStream, 3, "int(pointer pv, INT cb, INT& pcbRead)");
+    var fnWrite    = ..raw.vtableFn(pIStream, 4, "int(pointer pv, INT cb, INT& pcbWritten)");
+    var fnSeek     = ..raw.vtableFn(pIStream, 5, "int(long64 dlibMove, INT dwOrigin, long64& plibNewPosition)");
+    var fnSetSize  = ..raw.vtableFn(pIStream, 6, "int(LONG libNewSize)");
+    var fnCopyTo   = ..raw.vtableFn(pIStream, 7, "int(pointer pstm, LONG cb, LONG& pcbRead, LONG& pcbWritten)");
+    var fnCommit   = ..raw.vtableFn(pIStream, 8, "int(INT grfCommitFlags)");
+    var fnRevert   = ..raw.vtableFn(pIStream, 9, "int()");
+    var fnStat     = ..raw.vtableFn(pIStream, 12, "int(struct& pstatstg, INT grfStatFlag)");
+    var fnClone    = ..raw.vtableFn(pIStream, 13, "int(pointer& ppstm)");
+
+    var wrapper = {
+        _ptr = pIStream;
+        AddRef = function() { return fnAddRef(); };
+        Release = function() { return fnRelease(); };
+        Read = function(pv, cb, pcbRead) {
+            return fnRead(pv, cb : 0, pcbRead : 0);
+        };
+        Write = function(pv, cb, pcbWritten) {
+            return fnWrite(pv, cb : 0, pcbWritten : 0);
+        };
+        Seek = function(dlibMove, dwOrigin, plibNewPos) {
+            return fnSeek(dlibMove : 0, dwOrigin : 0, plibNewPos : 0);
+        };
+        SetSize = function(libNewSize) {
+            return fnSetSize(libNewSize : 0);
+        };
+        CopyTo = function(pstm, cb, pcbRead, pcbWritten) {
+            return fnCopyTo(pstm, cb : 0, pcbRead : 0, pcbWritten : 0);
+        };
+        Commit = function(flags) {
+            return fnCommit(flags : 0);
+        };
+        Revert = function() {
+            return fnRevert();
+        };
+        Stat = function(pstatstg, grfStatFlag) {
+            return fnStat(pstatstg, grfStatFlag : 0);
+        };
+        Clone = function() {
+            return fnClone(null);
+        };
+    };
+    wrapper@ = {
+        _topointer = function() {
+            return owner._ptr;
+        };
+    };
+    return wrapper;
+};
+
+class stream {
+    ctor(str, len, grfMode) {
+        var pIStream = null;
+        if(..type(str) == "pointer") {
+            pIStream = str;
+            var w = makeIStreamWrapper(pIStream);
+            w.AddRef();
+            if(len) w.Release();
+            this.stream = w;
+        } elseif(..type(len) == "string") {
+            var mode = len;
+            var flags = grfMode;
+            if(flags === null) flags = 0x00000020; // STGM_SHARE_DENY_WRITE
+            var f = mode[1];
+            var seekend = false;
+            var fullPath = ..io.fullpath(str);
+
+            if(f == 'r'#) {
+                flags = flags | 0; // STGM_READ
+            } else {
+                if(f == 'w'#) {
+                    flags = flags | 0x00001000 | 1; // STGM_CREATE | STGM_WRITE
+                    if(..io.exist(fullPath)) ..io.remove(fullPath);
+                } else {
+                    flags = flags | 1; // STGM_WRITE
+                    if(!..io.exist(fullPath)) flags = flags | 0x00001000; // STGM_CREATE
+                    seekend = true;
+                }
+            }
+            if(..string.indexAny(mode, "+")) {
+                flags = flags | 2; // STGM_READWRITE
+            }
+
+            var hr;
+            hr, pIStream = ::SHCreateStreamOnFileW(fullPath, flags, null);
+            if(hr < 0 || !pIStream) return null;
+            this.stream = makeIStreamWrapper(pIStream);
+            if(seekend) this.stream.Seek(0, 2, 0);
+        } else {
+            var hMemory = null;
+            var strLen = str ? #str : 0;
+            if(strLen > 0 || (len && len > 0)) {
+                var allocLen = len ? ..math.max(len, strLen) : strLen;
+                hMemory = ::GlobalAlloc(0x2/*_GMEM_MOVEABLE*/, allocLen);
+                if(!hMemory) return null;
+                if(str && strLen > 0) {
+                    var pMemory = ::GlobalLock(hMemory);
+                    if(pMemory) {
+                        ::CopyMemory(pMemory, str, strLen);
+                        ::GlobalUnlock(hMemory);
+                    }
+                }
+            }
+
+            var hr;
+            hr, pIStream = ::CreateStreamOnHGlobal(hMemory, true, null);
+            if(hr < 0 || !pIStream) {
+                if(hMemory) ::GlobalFree(hMemory);
+                return null;
+            }
+            this.stream = makeIStreamWrapper(pIStream);
+        }
+        this.__isIStream = true;
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+    };
+}
+
+namespace stream {
+    _seekMode = {
+        cur     = 1; // STREAM_SEEK_CUR
+        ["end"] = 2; // STREAM_SEEK_END
+        set     = 0; // STREAM_SEEK_SET
+    };
+
+    class STATSTG {
+        pointer pwcsName;
+        INT type;
+        LONG cbSize;
+        struct mtime = ::FILETIME();
+        struct ctime = ::FILETIME();
+        struct atime = ::FILETIME();
+        INT grfMode;
+        INT grfLocksSupported;
+        struct clsid = { INT Data1; WORD Data2; WORD Data3; BYTE Data4[8]; };
+        INT grfStateBits;
+        INT reserved;
+    }
+
+    _metaProperty = ..util.metaProperty({
+        close = function() {
+            if(owner.stream) {
+                owner.stream.Release();
+                owner.stream = null;
+            }
+        };
+        readAll = function() {
+            owner.reset();
+            return owner.read(-1);
+        };
+        readLine = function() {
+            return owner.read();
+        };
+        lines = function() {
+            var f = owner;
+            return function() {
+                return f.read();
+            };
+        };
+        read = function(len) {
+            if(!owner.stream) return null;
+            if(len === null) {
+                var d = {};
+                var buf = ..raw.buffer(1);
+                while(true) {
+                    var hr, got = owner.stream.Read(buf, 1, 0);
+                    if(hr < 0 || !got || got == 0) break;
+                    var b = buf[1];
+                    if(b == '\n'#) return ..string.join(d);
+                    if(b != '\r'#) ..table.push(d, ..raw.tostring(buf, 1, 1));
+                }
+                if(#d > 0) return ..string.join(d);
+                return null;
+            }
+
+            if(..type(len) == "table" && len[["_struct"]]) {
+                var t = len;
+                var sz = ..raw.sizeof(t);
+                var buf = ..raw.buffer(sz);
+                var hr, got = owner.stream.Read(buf, sz, 0);
+                if(hr >= 0 && got == sz) return ..raw.convert(buf, t);
+                return null;
+            }
+
+            if(len === 0) {
+                var c = owner.seek();
+                var endPos = owner.seek("end", 0);
+                owner.seek("set", c);
+                return (c < endPos) ? "" : null;
+            }
+
+            if(len < 0) {
+                len = (owner.size() - owner.seek()) + len + 1;
+                if(len <= 0) return "";
+            }
+
+            var buf = ..raw.buffer(len);
+            var hr, got = owner.stream.Read(buf, len, 0);
+            if(hr >= 0) {
+                if(got <= 0) return "";
+                return ..raw.tostring(buf, 1, got);
+            }
+            return null;
+        };
+        readTo = function(ends) {
+            if(..type(ends) != "string" || #ends == 0) error("参数错误", 2);
+            if(!owner.stream) return null;
+            var lends = #ends;
+            var bytes = {};
+            var push = ..table.push;
+            var buf = ..raw.buffer(1);
+            while(true) {
+                var hr, got = owner.stream.Read(buf, 1, 0);
+                if(hr < 0 || !got || got == 0) break;
+                push(bytes, ..raw.tostring(buf, 1, 1));
+                if(buf[1] == ends[lends]) {
+                    var l = #bytes;
+                    if(l >= lends) {
+                        var matched = true;
+                        for(i = lends - 1; 1; -1) {
+                            var ch = bytes[l - lends + i];
+                            if(!ch || ch[1] != ends[i]) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if(matched) {
+                            for(k = 1; lends; 1) ..table.pop(bytes);
+                            return ..string.join(bytes);
+                        }
+                    }
+                }
+            }
+            return null;
+        };
+        readBuffer = function(buf, len) {
+            if(!owner.stream) return null;
+            if(len === null) len = #buf;
+            var hr, got = owner.stream.Read(buf, len, 0);
+            if(hr >= 0) return got;
+            return null;
+        };
+        write = function(str, len) {
+            if(!owner.stream) return null;
+            var data = str;
+            if(..type(data) == "table" && data[["_struct"]]) {
+                data = ..raw.buffer(data);
+            }
+            if(!len) len = #data;
+            var hr, written = owner.stream.Write(data, len, 0);
+            if(hr >= 0) {
+                var cur = owner.seek();
+                if(cur !== null && cur > owner.size()) owner.setSize(cur);
+                return written;
+            }
+            return null;
+        };
+        writeBuffer = function(buf, len) {
+            if(!owner.stream) return null;
+            if(len === null) len = #buf;
+            var hr, written = owner.stream.Write(buf, len, 0);
+            if(hr >= 0) {
+                var cur = owner.seek();
+                if(cur !== null && cur > owner.size()) owner.setSize(cur);
+                return written;
+            }
+            return null;
+        };
+        seek = function(org, move) {
+            if(!owner.stream) return null;
+            var origin = _seekMode[org : "cur"];
+            if(origin === null) origin = 1;
+            var hr, pos = owner.stream.Seek(move : 0, origin, 0);
+            if(hr >= 0) return pos;
+            return null;
+        };
+        setSize = function(size) {
+            if(!owner.stream) return null;
+            var hr = owner.stream.SetSize(size : 0);
+            if(hr >= 0) return size;
+            return null;
+        };
+        stat = function(flag) {
+            if(!owner.stream) return null;
+            var hr, s = owner.stream.Stat(STATSTG(), flag : 0);
+            if(hr >= 0) return s;
+            return null;
+        };
+        size = function() {
+            if(!owner.stream) return 0;
+            var c = owner.seek();
+            var endPos = owner.seek("end", 0);
+            owner.seek("set", c);
+            return endPos;
+        };
+        reset = function() {
+            owner.seek("set", 0);
+            return owner;
+        };
+        commit = function(flag) {
+            if(owner.stream) return owner.stream.Commit(flag : 0);
+        };
+        revert = function() {
+            if(owner.stream) return owner.stream.Revert();
+        };
+        flush = function(flag) {
+            if(owner.stream) return owner.stream.Commit(flag : 0);
+        };
+        lockPointer = function() {
+            if(!owner.stream) return null;
+            var hr, handle = ::GetHGlobalFromStream(owner.stream._ptr, null);
+            if(hr < 0 || !handle) return null;
+            var sz = ::GlobalSize(handle);
+            var ptr = ::GlobalLock(handle);
+            return ptr, sz;
+        };
+        unlockPointer = function() {
+            if(!owner.stream) return null;
+            var hr, handle = ::GetHGlobalFromStream(owner.stream._ptr, null);
+            if(hr < 0 || !handle) return null;
+            return !::GlobalUnlock(handle);
+        };
+        _topointer = function() {
+            return owner.stream ? owner.stream._ptr : null;
+        };
+        _serialize = function(kernelCall) {
+            return "null";
+        };
+        _type = "fsys.stream";
+    });
+}

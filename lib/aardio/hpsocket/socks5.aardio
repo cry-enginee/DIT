@@ -1,0 +1,251 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.socks5（RFC 1928 / RFC 1929 协议编解码与常量）
+import hpsocket;
+
+namespace hpsocket.socks5;
+
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+var _join  = ..string.join;
+var _push  = ..table.push;
+var _fmt   = ..string.format;
+
+// RFC 1928 Version & Auth Methods
+VER                = 0x05;
+AUTH_NONE          = 0x00;
+AUTH_GSSAPI        = 0x01;
+AUTH_USERPASS      = 0x02;
+AUTH_NO_ACCEPTABLE = 0xFF;
+
+// RFC 1929 Username/Password Subnegotiation Version
+USERPASS_VER       = 0x01;
+
+// RFC 1928 Commands
+CMD_CONNECT        = 0x01;
+CMD_BIND           = 0x02;
+CMD_UDP_ASSOCIATE  = 0x03;
+
+// RFC 1928 Address Types
+ATYP_IPV4          = 0x01;
+ATYP_DOMAIN        = 0x03;
+ATYP_IPV6          = 0x04;
+
+// RFC 1928 Reply Codes
+REP_OK                 = 0x00;
+REP_GENERAL_FAILURE    = 0x01;
+REP_NOT_ALLOWED        = 0x02;
+REP_NET_UNREACHABLE    = 0x03;
+REP_HOST_UNREACHABLE   = 0x04;
+REP_CONN_REFUSED       = 0x05;
+REP_TTL_EXPIRED        = 0x06;
+REP_CMD_NOT_SUPPORTED  = 0x07;
+REP_ATYP_NOT_SUPPORTED = 0x08;
+
+var _repMsgs = {
+    [0] = "succeeded";
+    [1] = "general SOCKS server failure";
+    [2] = "connection not allowed by ruleset";
+    [3] = "network unreachable";
+    [4] = "host unreachable";
+    [5] = "connection refused";
+    [6] = "TTL expired";
+    [7] = "command not supported";
+    [8] = "address type not supported";
+};
+
+replyMessage = function(code) {
+    return _repMsgs[code] : ("unknown SOCKS5 reply code " ++ ..tostring(code));
+};
+
+// Parse IPv4 string into 4 raw bytes, or null if not IPv4
+parseIpv4Bytes = function(host) {
+    if(!host || #host < 7 || #host > 15) return null;
+    var parts = ..string.split(host, ".");
+    if(#parts != 4) return null;
+    var b = {};
+    for(i = 1; 4; 1) {
+        var s = parts[i];
+        if(#s == 0 || #s > 3) return null;
+        for(j = 1; #s; 1) {
+            if(s[j] < 0x30 || s[j] > 0x39) return null;
+        }
+        var n = ..tonumber(s);
+        if(n === null || n < 0 || n > 255) return null;
+        b[i] = n;
+    }
+    return _pack(b[1], b[2], b[3], b[4]);
+};
+
+// Parse IPv6 string (supports '::' compression) into 16 raw bytes, or null
+parseIpv6Bytes = function(host) {
+    if(!host || !..string.indexOf(host, ":")) return null;
+    var s = ..string.trim(host);
+    if(#s >= 2 && s[1] == 0x5B && s[#s] == 0x5D) s = _slice(s, 2, #s - 1);
+    var dbl = ..string.indexOf(s, "::");
+    var leftParts = {};
+    var rightParts = {};
+    if(dbl) {
+        var ls = (dbl > 1) ? _slice(s, 1, dbl - 1) : "";
+        var rs = (dbl + 2 <= #s) ? _slice(s, dbl + 2) : "";
+        if(..string.indexOf(rs, "::")) return null;
+        if(#ls > 0) leftParts = ..string.split(ls, ":");
+        if(#rs > 0) rightParts = ..string.split(rs, ":");
+    } else {
+        leftParts = ..string.split(s, ":");
+    }
+    var fill = 8 - #leftParts - #rightParts;
+    if((dbl && fill < 1) || (!dbl && fill != 0)) return null;
+    var words = {};
+    for(i = 1; #leftParts; 1) {
+        var v = ..tonumber(leftParts[i], 16);
+        if(v === null || v < 0 || v > 0xFFFF) return null;
+        _push(words, v);
+    }
+    for(i = 1; fill; 1) _push(words, 0);
+    for(i = 1; #rightParts; 1) {
+        var v = ..tonumber(rightParts[i], 16);
+        if(v === null || v < 0 || v > 0xFFFF) return null;
+        _push(words, v);
+    }
+    if(#words != 8) return null;
+    var out = {};
+    for(i = 1; 8; 1) {
+        _push(out, _pack((words[i] >>> 8) & 0xFF, words[i] & 0xFF));
+    }
+    return _join(out, "");
+};
+
+formatIpv6Bytes = function(buf, pos) {
+    var parts = {};
+    for(i = 0; 7; 1) {
+        var p = pos + i * 2;
+        var w = (buf[p] << 8) | buf[p + 1];
+        _push(parts, _fmt("%x", w));
+    }
+    return _join(parts, ":");
+};
+
+// Encode ATYP || ADDR || PORT (big-endian uint16)
+encodeAddr = function(host, port) {
+    var h = ..string.trim(..tostring(host : "0.0.0.0"));
+    var p = port : 0;
+    var portBytes = _pack((p >>> 8) & 0xFF, p & 0xFF);
+    var v4 = parseIpv4Bytes(h);
+    if(v4) return _pack(ATYP_IPV4) ++ v4 ++ portBytes;
+    var v6 = parseIpv6Bytes(h);
+    if(v6) return _pack(ATYP_IPV6) ++ v6 ++ portBytes;
+    if(#h > 255) return null, "domain name exceeds 255 bytes";
+    return _pack(ATYP_DOMAIN, #h) ++ h ++ portBytes;
+};
+
+// Decode ATYP || ADDR || PORT starting at 1-based `pos`.
+// Returns: host, port, atyp, nextPos (or null, "incomplete"|"invalid")
+decodeAddr = function(buf, pos) {
+    var p = pos : 1;
+    var n = #buf;
+    if(p > n) return null, "incomplete";
+    var atyp = buf[p];
+    if(atyp == ATYP_IPV4) {
+        if(p + 6 > n) return null, "incomplete";
+        var host = _fmt("%d.%d.%d.%d", buf[p + 1], buf[p + 2], buf[p + 3], buf[p + 4]);
+        var port = (buf[p + 5] << 8) | buf[p + 6];
+        return host, port, atyp, p + 7;
+    }
+    if(atyp == ATYP_DOMAIN) {
+        if(p + 1 > n) return null, "incomplete";
+        var dlen = buf[p + 1];
+        if(p + 1 + dlen + 2 > n) return null, "incomplete";
+        var host = dlen > 0 ? _slice(buf, p + 2, p + 1 + dlen) : "";
+        var port = (buf[p + 2 + dlen] << 8) | buf[p + 3 + dlen];
+        return host, port, atyp, p + 4 + dlen;
+    }
+    if(atyp == ATYP_IPV6) {
+        if(p + 18 > n) return null, "incomplete";
+        var host = formatIpv6Bytes(buf, p + 1);
+        var port = (buf[p + 17] << 8) | buf[p + 18];
+        return host, port, atyp, p + 19;
+    }
+    return null, "unsupported address type: " ++ ..tostring(atyp);
+};
+
+// RFC 1928 §7 UDP Relay Datagram framing: RSV(2) || FRAG(1) || ATYP || DST.ADDR || DST.PORT || DATA
+encodeUdpPacket = function(dstHost, dstPort, payload) {
+    var addr, err = encodeAddr(dstHost, dstPort);
+    if(!addr) return null, err;
+    return '\0\0\0' ++ addr ++ ..tostring(payload : "");
+};
+
+decodeUdpPacket = function(raw) {
+    if(!raw || #raw < 10) return null, "UDP SOCKS5 datagram too short";
+    if(raw[1] != 0 || raw[2] != 0) return null, "invalid SOCKS5 UDP RSV bytes";
+    var frag = raw[3];
+    if(frag != 0) return null, "fragmented SOCKS5 UDP not supported";
+    var host, port, atyp, nextPos = decodeAddr(raw, 4);
+    if(!host) return null, port;
+    var data = (nextPos <= #raw) ? _slice(raw, nextPos) : "";
+    return {
+        host = host;
+        port = port;
+        atyp = atyp;
+        frag = frag;
+        data = data;
+    };
+};
+
+// Parse URL: "socks5://[user[:pass]@]host[:port]" or "socks5h://..."
+parseUrl = function(url) {
+    if(..type(url) == "table") return url;
+    var s = ..string.trim(..tostring(url : ""));
+    var remoteDns = true;
+    var rest = s;
+    var idx = ..string.indexOf(s, "://");
+    if(idx) {
+        var scheme = ..string.lower(_slice(s, 1, idx - 1));
+        if(scheme == "socks5") remoteDns = false;
+        elseif(scheme == "socks5h") remoteDns = true;
+        rest = _slice(s, idx + 3);
+    }
+    // Strip trailing path if any
+    var slash = ..string.indexOf(rest, "/");
+    if(slash) rest = _slice(rest, 1, slash - 1);
+
+    var user = null;
+    var password = null;
+    var at = ..string.lastIndexOf(rest, "@");
+    if(at) {
+        var authPart = _slice(rest, 1, at - 1);
+        rest = _slice(rest, at + 1);
+        var cp = ..string.indexOf(authPart, ":");
+        if(cp) {
+            user = _slice(authPart, 1, cp - 1);
+            password = _slice(authPart, cp + 1);
+        } else {
+            user = authPart;
+            password = "";
+        }
+    }
+
+    var host = rest;
+    var port = 1080;
+    if(#rest > 0 && rest[1] == 0x5B) {
+        var rb = ..string.indexOf(rest, "]");
+        if(rb) {
+            host = _slice(rest, 2, rb - 1);
+            if(rb + 1 <= #rest && rest[rb + 1] == 0x3A) {
+                port = ..tonumber(_slice(rest, rb + 2)) : 1080;
+            }
+        }
+    } else {
+        var cp = ..string.lastIndexOf(rest, ":");
+        if(cp) {
+            host = _slice(rest, 1, cp - 1);
+            port = ..tonumber(_slice(rest, cp + 1)) : 1080;
+        }
+    }
+    return {
+        host = (#host > 0) ? host : "127.0.0.1";
+        port = port;
+        user = user;
+        password = password;
+        remoteDns = remoteDns;
+    };
+};

@@ -1,0 +1,280 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.mediaFoundation.mp3Decoder（x86/x64 统一实现）
+
+import sys.mediaFoundation;
+
+namespace sys.mediaFoundation;
+
+var mf = ..sys.mediaFoundation;
+
+::Ole32 := ..raw.loadDll("Ole32.dll");
+var apiCoCreateInstance = ::Ole32.api("CoCreateInstance", "int(struct rclsid, pointer pUnkOuter, INT dwClsContext, struct riid, pointer& ppv)");
+
+var clsidMp3Dec = ..win.guid.fromString("{bbeea841-0a63-4f52-a7ab-a9b3a84ed38a}");
+
+// IMFTransform (mftransform.h)
+var IMFTransform = class {
+    ctor() {
+        this = ..com.interface.IUnknown();
+    };
+    pointer GetStreamLimits;
+    pointer GetStreamCount;
+    pointer GetStreamIDs;
+    pointer GetInputStreamInfo;
+    pointer GetOutputStreamInfo = "int(INT id, struct& info)";
+    pointer GetAttributes;
+    pointer GetInputStreamAttributes;
+    pointer GetOutputStreamAttributes;
+    pointer DeleteInputStream;
+    pointer AddInputStreams;
+    pointer GetInputAvailableType;
+    pointer GetOutputAvailableType;
+    pointer SetInputType = "int(INT id, pointer mediaType, INT flags)";
+    pointer SetOutputType = "int(INT id, pointer mediaType, INT flags)";
+    pointer GetInputCurrentType;
+    pointer GetOutputCurrentType;
+    pointer GetInputStatus;
+    pointer GetOutputStatus;
+    pointer SetOutputBounds;
+    pointer ProcessEvent;
+    pointer ProcessMessage = "int(INT message, ADDR parameter)";
+    pointer ProcessInput = "int(INT id, pointer sample, INT flags)";
+    pointer ProcessOutput = "int(INT flags, INT count, struct& buffers, INT& status)";
+};
+IMFTransform.IID = ..win.guid.fromString("{bf94c121-5b05-4e6f-8000-ba598961414d}");
+
+var validRates = {
+    [8000] = true; [11025] = true; [12000] = true; [16000] = true;
+    [22050] = true; [24000] = true; [32000] = true; [44100] = true; [48000] = true;
+};
+
+var makeSample = function(data, capacity) {
+    var hr, p = mf.api.MFCreateSample(null);
+    if(hr < 0 || !p) return null, mf.hresultText(hr, "MFCreateSample");
+    var sample = mf.wrap(p, mf.IMFSample);
+
+    var hr2, pBuf = mf.api.MFCreateMemoryBuffer(capacity, null);
+    if(hr2 < 0 || !pBuf) {
+        mf.release(sample);
+        return null, mf.hresultText(hr2, "MFCreateMemoryBuffer");
+    }
+    var buffer = mf.wrap(pBuf, mf.IMFMediaBuffer);
+
+    var hrOp = 0;
+    if(data) {
+        var code, ptrData, maxLen, curLen = buffer.Lock(null, 0, 0);
+        hrOp = code;
+        if(hrOp >= 0 && ptrData) {
+            ..raw.copy(ptrData, data, #data);
+            hrOp = buffer.Unlock();
+            if(hrOp >= 0) hrOp = buffer.SetCurrentLength(#data);
+        }
+    }
+    if(hrOp >= 0) hrOp = sample.AddBuffer(buffer);
+    if(hrOp < 0) {
+        mf.release(buffer);
+        mf.release(sample);
+        return null, mf.hresultText(hrOp, "创建音频样本");
+    }
+    return sample, buffer;
+};
+
+var releaseDecoder = function(obj) {
+    if(obj.$transform) {
+        obj.$transform.ProcessMessage(0/*FLUSH*/, 0);
+        obj.$transform.ProcessMessage(0x10000001/*END_STREAMING*/, 0);
+        mf.release(obj.$transform);
+        obj.$transform = null;
+    }
+    if(obj.$sample) {
+        mf.release(obj.$sample);
+        obj.$sample = null;
+    }
+    if(obj.$buffer) {
+        mf.release(obj.$buffer);
+        obj.$buffer = null;
+    }
+    if(obj.$startup) {
+        mf.shutdown();
+        obj.$startup = false;
+    }
+};
+
+var inputUnit = 16384;
+
+class mp3Decoder {
+    ctor(options) {
+        if(!mf.available) return null, "当前系统不支持 Media Foundation";
+        if(type(options) !== "table") return null, "参数必须是包含 sampleRate、channels 的表";
+
+        var rate = options.sampleRate;
+        var channels = options.channels;
+        if(type(rate) !== "number" || !validRates[rate]) {
+            return null, "sampleRate 必须是 MP3 采样率（8000、11025、12000、16000、22050、24000、32000、44100、48000）";
+        }
+        if(channels !== 1 && channels !== 2) {
+            return null, "channels 必须是 1 或 2";
+        }
+
+        this.format = { codec = "pcm"; sampleRate = rate; channels = channels; bitsPerSample = 16 };
+        this.inputBytes = 0;
+        this.pcmBytes = 0;
+        this.ended = false;
+
+        var ok, err = mf.startup();
+        if(!ok) return null, err;
+        this.$startup = true;
+
+        var hrCreate, pTrans = apiCoCreateInstance(clsidMp3Dec, null, 1/*CLSCTX_INPROC_SERVER*/, IMFTransform.IID, null);
+        if(hrCreate < 0 || !pTrans) {
+            releaseDecoder(this);
+            return null, "无法创建 Windows MP3 解码器";
+        }
+        this.$transform = mf.wrap(pTrans, IMFTransform);
+
+        var inputType, inErr = mf.createMediaType({
+            MF_MT_MAJOR_TYPE = "MFMediaType_Audio";
+            MF_MT_SUBTYPE = "MFAudioFormat_MP3";
+            MF_MT_AUDIO_SAMPLES_PER_SECOND = rate;
+            MF_MT_AUDIO_NUM_CHANNELS = channels;
+            MF_MT_AUDIO_BLOCK_ALIGNMENT = 1;
+        });
+        if(!inputType) {
+            releaseDecoder(this);
+            return null, inErr;
+        }
+        var hr = this.$transform.SetInputType(0, inputType, 0);
+        mf.release(inputType);
+        if(hr < 0) {
+            releaseDecoder(this);
+            return null, mf.hresultText(hr, "设置 MP3 输入格式");
+        }
+
+        var outputType, outErr = mf.createMediaType({
+            MF_MT_MAJOR_TYPE = "MFMediaType_Audio";
+            MF_MT_SUBTYPE = "MFAudioFormat_PCM";
+            MF_MT_AUDIO_SAMPLES_PER_SECOND = rate;
+            MF_MT_AUDIO_NUM_CHANNELS = channels;
+            MF_MT_AUDIO_BITS_PER_SAMPLE = 16;
+            MF_MT_AUDIO_AVG_BYTES_PER_SECOND = rate * channels * 2;
+            MF_MT_AUDIO_BLOCK_ALIGNMENT = channels * 2;
+        });
+        if(!outputType) {
+            releaseDecoder(this);
+            return null, outErr;
+        }
+        hr = this.$transform.SetOutputType(0, outputType, 0);
+        mf.release(outputType);
+        if(hr < 0) {
+            releaseDecoder(this);
+            return null, mf.hresultText(hr, "设置 PCM 输出格式");
+        }
+
+        var hrInfo, info = this.$transform.GetOutputStreamInfo(0, { INT flags; INT size; INT alignment });
+        if(hrInfo < 0 || !info || !info.size) {
+            releaseDecoder(this);
+            return null, mf.hresultText(hrInfo, "获取解码缓冲大小");
+        }
+
+        var sample, buffer = makeSample(null, info.size);
+        if(!sample) {
+            releaseDecoder(this);
+            return null, buffer;
+        }
+        this.$sample = sample;
+        this.$buffer = buffer;
+
+        hr = this.$transform.ProcessMessage(0x10000000/*BEGIN_STREAMING*/, 0);
+        if(hr >= 0) hr = this.$transform.ProcessMessage(0x10000003/*START_OF_STREAM*/, 0);
+        if(hr < 0) {
+            releaseDecoder(this);
+            return null, mf.hresultText(hr, "启动 MP3 解码");
+        }
+
+        this.$first = true;
+        ..table.gc(this, "close");
+    };
+
+    $fail = function(err) {
+        this.error = err;
+        return null, err;
+    };
+
+    $pull = function(chunks) {
+        for(guard = 1; 4096; 1) {
+            var hrClr = this.$buffer.SetCurrentLength(0);
+            if(hrClr < 0) return null, mf.hresultText(hrClr, "清理解码输出");
+
+            var packet = { INT id = 0; pointer sample = this.$sample.pUnknown; INT flags = 0; pointer events };
+            var hrOut, outPacket, status = this.$transform.ProcessOutput(0, 1, packet, 0);
+            if(outPacket && outPacket.events) mf.release(outPacket.events);
+            elseif(packet.events) mf.release(packet.events);
+
+            var uHr = (hrOut < 0) ? (hrOut + 0x100000000) : hrOut;
+            if(uHr == 0xC00D6D72/*MF_E_TRANSFORM_NEED_MORE_INPUT*/) return chunks;
+            if(uHr == 0xC00D6D61/*MF_E_TRANSFORM_STREAM_CHANGE*/) {
+                return null, "MP3 实际格式与 sampleRate/channels 参数不一致，或中途改变了格式";
+            }
+            if(hrOut < 0) return null, mf.hresultText(hrOut, "MP3 ProcessOutput");
+
+            var hrLock, pData, maxLen, curLen = this.$buffer.Lock(null, 0, 0);
+            if(hrLock < 0) return null, mf.hresultText(hrLock, "读取 PCM");
+            var pcmData = null;
+            if(curLen && curLen > 0 && pData) pcmData = ..raw.buffer(curLen, pData);
+            var hrUnl = this.$buffer.Unlock();
+            if(hrUnl < 0) return null, mf.hresultText(hrUnl, "释放 PCM 读取锁");
+            if(!pcmData) return null, "MP3 解码器未产生有效 PCM";
+
+            ..table.push(chunks, pcmData);
+            this.pcmBytes += curLen;
+        }
+        return null, "MP3 解码输出循环超限";
+    };
+
+    decode = function(data) {
+        if(this.error) return null, this.error;
+        if(!this.$transform) return null, "解码器已关闭";
+        if(this.ended) return null, "已结束输入，不能继续解码";
+        if(!type.isString(data)) return null, "MP3 数据必须是字符串或 buffer";
+
+        var chunks = {};
+        for(first = 1; #data; inputUnit) {
+            var last = ..math.min(first + inputUnit - 1, #data);
+            var part = (first > 1 || last < #data) ? ..raw.slice(data, first, last) : data;
+            var sample, buffer = makeSample(part, #part);
+            if(!sample) return this.$fail(buffer);
+            mf.release(buffer);
+
+            var hr = 0;
+            if(this.$first) hr = sample.SetSampleTime(0);
+            if(hr >= 0) hr = this.$transform.ProcessInput(0, sample, 0);
+            mf.release(sample);
+            if(hr < 0) return this.$fail(mf.hresultText(hr, "MP3 ProcessInput"));
+
+            this.$first = false;
+            this.inputBytes += #part;
+            var ok, err = this.$pull(chunks);
+            if(!ok) return this.$fail(err);
+        }
+        return chunks;
+    };
+
+    finish = function() {
+        if(this.error) return null, this.error;
+        if(this.ended) return {};
+        if(!this.$transform) return null, "解码器已关闭";
+
+        this.ended = true;
+        var hr = this.$transform.ProcessMessage(0x10000002/*END_OF_STREAM*/, 0);
+        if(hr >= 0) hr = this.$transform.ProcessMessage(1/*DRAIN*/, 0);
+        if(hr < 0) return this.$fail(mf.hresultText(hr, "结束 MP3 解码"));
+
+        var chunks, err = this.$pull({});
+        if(!chunks) return this.$fail(err);
+        return chunks;
+    };
+
+    close = function() {
+        releaseDecoder(this);
+        return true;
+    };
+}

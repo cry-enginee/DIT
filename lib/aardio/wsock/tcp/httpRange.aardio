@@ -1,0 +1,195 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.httpRange（x86/x64 统一实现）
+
+namespace wsock.tcp.httpRange;
+
+var isByteData = function(v) {
+    var t = type(v);
+    return t == "string" || t == "buffer";
+};
+
+var validSize = function(n) {
+    return type(n) == "number" && n >= 0 && n <= 9007199254740991 && n % 1 == 0;
+};
+
+var decimal = function(s) {
+    s = ..string.replace(s, "^0+", "");
+    if(!#s) return 0;
+    if(#s > 16 || (#s == 16 && s > "9007199254740991")) return 9007199254740992;
+    return tonumber(s);
+};
+
+var unsatisfied = function(total) {
+    return {
+        status = 416;
+        unsatisfiable = true;
+        contentRange = ..string.format("bytes */%.0f", total);
+    };
+};
+
+parse = function(header, total) {
+    if(..inet && ..inet[["httpRange"]] && ..inet.httpRange[["parse"]]) {
+        return ..inet.httpRange.parse(header, total);
+    }
+    if(!validSize(total)) return null, "Invalid total size";
+    if(header === null || header === "") {
+        return {
+            status = 200;
+            start = 0;
+            ["end"] = total - 1;
+            length = total;
+        };
+    }
+    if(type(header) != "string" || #header > 8192) return null, "Invalid single byte range";
+    var first, last = ..string.match(..string.lower(header), "^[ \t]*bytes[ \t]*=[ \t]*(\d*)\-[ \t]*(\d*)[ \t]*$");
+    if(first === null || last === null || (!#first && !#last)) return null, "Invalid single byte range";
+    var startPos, finishPos;
+    if(#first) {
+        startPos = decimal(first);
+        if(startPos >= total) return unsatisfied(total);
+        finishPos = total - 1;
+        if(#last) finishPos = ..math.min(decimal(last), finishPos);
+        if(finishPos < startPos) return unsatisfied(total);
+    } else {
+        var suffix = decimal(last);
+        if(!suffix || !total) return unsatisfied(total);
+        startPos = ..math.max(0, total - suffix);
+        finishPos = total - 1;
+    }
+    return {
+        status = 206;
+        start = startPos;
+        ["end"] = finishPos;
+        length = finishPos - startPos + 1;
+        contentRange = ..string.format("bytes %.0f-%.0f/%.0f", startPos, finishPos, total);
+    };
+};
+
+var flushHeaders = function(response) {
+    if(response.open) response.open();
+    if(response.flush) response.flush();
+};
+
+var reject = function(response, status, reason) {
+    response.status = status;
+    response.headers["Content-Length"] = 0;
+    response.headers["Content-Range"] = null;
+    response.headers["Transfer-Encoding"] = null;
+    flushHeaders(response);
+    return null, reason;
+};
+
+var selectRange = function(response, request, size, contentType) {
+    response.charset = "";
+    response.contentType = contentType;
+    response.headers["Content-Type"] = null;
+    response.headers["Transfer-Encoding"] = null;
+    response.headers["Content-Range"] = null;
+    response.headers["Accept-Ranges"] = "bytes";
+
+    if(request.method != "GET" && request.method != "HEAD") {
+        response.headers.Allow = "GET, HEAD";
+        return reject(response, 405, "Method not allowed");
+    }
+
+    var header = null;
+    if(request.method == "GET" && request.headers) {
+        header = request.headers[["range"]];
+    }
+    var ifRange = request.headers ? request.headers[["if-range"]] : null;
+    if(header && ifRange) {
+        var etag = response.headers.ETag : response.headers.Etag;
+        var etagMatch = type(etag) == "string" && ..string.match(etag, `^"[!#-~]*"$`) && ifRange === etag;
+        if(!etagMatch) {
+            var ifRangeDate = ..time.gmt ? ..time.gmt(ifRange) : null;
+            var lastModified = response.headers[["Last-Modified"]] : response.headers[["last-modified"]];
+            var lastModifiedDate = (lastModified && ..time.gmt) ? ..time.gmt(lastModified) : null;
+            if(!ifRangeDate || !lastModifiedDate || tonumber(lastModifiedDate) > tonumber(ifRangeDate)) {
+                header = null;
+            }
+        }
+    }
+
+    var range, err = parse(header, size);
+    if(!range || range.status == 416) {
+        response.status = 416;
+        response.headers["Content-Length"] = 0;
+        response.headers["Content-Range"] = ..string.format("bytes */%.0f", size);
+        flushHeaders(response);
+        return null, err : "Range not satisfiable";
+    }
+
+    if(range.status == 206) {
+        response.status = "206 Partial Content";
+    } else {
+        response.status = "200 OK";
+    }
+    response.headers["Content-Length"] = range.length;
+    response.headers["Content-Range"] = range.contentRange;
+    return range;
+};
+
+serveView = function(response, request, view, contentType = "application/octet-stream", isCancelled, options) {
+    if(type(view) != "table" || !validSize(view.size) || type(view.read) != "function") {
+        return reject(response, 500, "Invalid byte view");
+    }
+    if(type(contentType) != "string" || !#contentType) {
+        return reject(response, 500, "Invalid content type");
+    }
+    for(i = 1; #contentType; 1) {
+        if(contentType[i] < 32 || contentType[i] == 127) {
+            return reject(response, 500, "Invalid content type");
+        }
+    }
+    if(isCancelled !== null && type(isCancelled) != "function") {
+        return reject(response, 500, "Invalid cancellation predicate");
+    }
+
+    var chunkSize = options ? options[["chunkSize"]] : null;
+    if(chunkSize === null) chunkSize = 65536;
+    if(!validSize(chunkSize) || !chunkSize || chunkSize > 16 * 1024 * 1024) {
+        return reject(response, 500, "Invalid chunk size");
+    }
+    if(isCancelled && isCancelled()) return reject(response, 410, "Source cancelled");
+
+    var range, err = selectRange(response, request, view.size, contentType);
+    if(!range) return null, err;
+
+    if(request.method == "HEAD" || !range.length) {
+        flushHeaders(response);
+        return true;
+    }
+
+    var pos = range.start;
+    var rangeEnd = range["end"];
+    var abortRead = function(status, reason) {
+        if(pos == range.start) return reject(response, status, reason);
+        response.keepAlive = false;
+        return null, reason;
+    };
+
+    while(pos <= rangeEnd) {
+        if(isCancelled && isCancelled()) return abortRead(410, "Source cancelled");
+        var n = ..math.min(chunkSize, rangeEnd - pos + 1);
+        var body, readErr = view.read(pos, n);
+        if(isCancelled && isCancelled()) return abortRead(410, "Source cancelled");
+        if(!isByteData(body) || #body != n) return abortRead(502, readErr : "Source short read");
+        var ok, writeErr = response.writeBuffer(body, n);
+        if(!ok) {
+            response.keepAlive = false;
+            return null, writeErr : "Response write failed";
+        }
+        pos = pos + n;
+    }
+    return true;
+};
+
+serveBuffer = function(response, request, data, contentType = "application/octet-stream", isCancelled, options) {
+    if(!isByteData(data)) return reject(response, 500, "Expected string or buffer");
+    var view = {
+        size = #data;
+        read = function(pos, n) {
+            return ..raw.slice(data, pos + 1, pos + n);
+        };
+    };
+    return serveView(response, request, view, contentType, isCancelled, options);
+};

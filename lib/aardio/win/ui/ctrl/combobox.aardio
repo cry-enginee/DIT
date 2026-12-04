@@ -1,0 +1,411 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.combobox（x86/x64 统一实现）
+
+import win;
+import gdi;
+import win.ui;
+import win.backend;
+import win.ui.ctrl.metaProperty;
+import util.metaProperty;
+import win.ui.ctrl.edit;
+
+var _hasListboxCtrl = false;
+try {
+    import win.ui.ctrl.listbox;
+    if(..win && ..win.ui && ..win.ui.ctrl && ..win.ui.ctrl.listbox) {
+        _hasListboxCtrl = true;
+    }
+} catch(e) {}
+
+var _type = ..type;
+var _tonumber = ..tonumber;
+var _table = ..table;
+var _drvWnd = ..win.backend.current.wnd;
+
+// Import-time static binding to shared Direct FFI aliases (zero wrapper overhead)
+var apiSendMsgInt    = _drvWnd.sendMsgI32;
+var apiSendMsgAddr   = _drvWnd.sendMsgInt;
+var apiSendMsgStr    = _drvWnd.sendMsgStrI32;
+var apiSendMsgStruct = _drvWnd.sendMsgStructBool;
+var apiSendMsgByStr  = _drvWnd.sendMsgByStr;
+
+var makeCtrlMeta = ..win.ui.ctrl.metaProperty;
+
+// Lightweight fallback wrapper for child ComboLBox when win.ui.ctrl.listbox is not imported
+var fallbackListboxMeta = ..util.metaProperty({
+    count = {
+        _get = function() {
+            return owner.hwnd ? apiSendMsgInt(owner.hwnd, 0x018B/*_LB_GETCOUNT*/, 0, 0) : 0;
+        };
+    };
+    selIndex = {
+        _get = function() {
+            return owner.hwnd ? (apiSendMsgInt(owner.hwnd, 0x0188/*_LB_GETCURSEL*/, 0, 0) + 1) : 0;
+        };
+        _set = function(v) {
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0186/*_LB_SETCURSEL*/, (_tonumber(v) : 0) - 1, 0);
+        };
+    };
+    items = {
+        _get = function() {
+            var tab = {};
+            if(!owner.hwnd) return tab;
+            var cnt = apiSendMsgInt(owner.hwnd, 0x018B/*_LB_GETCOUNT*/, 0, 0);
+            for(i = 0; cnt - 1; 1) {
+                var len = apiSendMsgInt(owner.hwnd, 0x018A/*_LB_GETTEXTLEN*/, i, 0);
+                if(len >= 0) {
+                    var _, txt = apiSendMsgByStr(owner.hwnd, 0x0189/*_LB_GETTEXT*/, i, len + 1);
+                    _table.push(tab, txt : "");
+                }
+            }
+            return tab;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x0184/*_LB_RESETCONTENT*/, 0, 0);
+            if(_type(v) == "table") {
+                for(i = 1; #v; 1) {
+                    apiSendMsgStr(owner.hwnd, 0x0180/*_LB_ADDSTRING*/, 0, tostring(v[i]));
+                }
+            }
+        };
+    };
+    clear = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0184/*_LB_RESETCONTENT*/, 0, 0);
+    };
+    add = function(str) {
+        if(owner.hwnd) return apiSendMsgStr(owner.hwnd, 0x0180/*_LB_ADDSTRING*/, 0, tostring(str : ""));
+    };
+});
+
+namespace win.ui.ctrl;
+
+class combobox {
+    ctor(parent, tParam) {
+        if(tParam) {
+            tParam.style := 0;
+            tParam.exstyle := 0;
+            if(tParam.noIntegralHeight) {
+                tParam.style = tParam.style | 0x0400/*_CBS_NOINTEGRALHEIGHT*/;
+            } elseif(tParam.mode != "simple") {
+                if(tParam.bottom !== null) tParam.bottom += 100;
+            }
+
+            if((!tParam.mode || #tParam.mode == 0) || (tParam.mode == "dropdown")) {
+                tParam.style = tParam.style | 0x2/*_CBS_DROPDOWN*/;
+                this.onCreated = function() {
+                    this._hwndEdit = ..win.findEx(this.hwnd, 0, "Edit");
+                    apiSendMsgInt(this.hwnd, 0x014E/*_CB_SETCURSEL*/, 0, 0);
+                };
+                this._adjust = function(cx, cy, wParam) {
+                    if(owner._hwndEdit && owner._hwndEdit != ..win.getFocus()) {
+                        apiSendMsgInt(owner._hwndEdit, 0x00B1/*_EM_SETSEL*/, -1, -1);
+                    }
+                };
+            } elseif(tParam.mode == "dropdownlist") {
+                tParam.style = tParam.style | 0x3/*_CBS_DROPDOWNLIST*/;
+                this.onCreated = function() {
+                    apiSendMsgInt(this.hwnd, 0x014E/*_CB_SETCURSEL*/, 0, 0);
+                };
+            } elseif(tParam.mode == "simple") {
+                tParam.style = tParam.style | 0x1/*_CBS_SIMPLE*/;
+            }
+
+            if(tParam.ownerDraw) {
+                tParam.style = tParam.style | 0x220/*_CBS_OWNERDRAWVARIABLE | _CBS_HASSTRINGS*/;
+            }
+            if(tParam.edge) tParam.exstyle = tParam.exstyle | 0x200/*_WS_EX_CLIENTEDGE*/;
+            if(tParam.hscroll) tParam.style = tParam.style | 0x40/*_CBS_AUTOHSCROLL*/;
+
+            this._commandFuncnames = {
+                [1/*_CBN_SELCHANGE*/]   = "onSelChange";
+                [3/*_CBN_SETFOCUS*/]    = "onFocusGot";
+                [4/*_CBN_KILLFOCUS*/]   = "onFocusLost";
+                [5/*_CBN_EDITCHANGE*/]  = "onEditChange";
+                [7/*_CBN_DROPDOWN*/]    = "onDropDown";
+                [8/*_CBN_CLOSEUP*/]     = "onCloseUp";
+                [9/*_CBN_SELENDOK*/]    = "onOk";
+                [0xA/*_CBN_SELENDCANCEL*/] = "onCancel";
+            };
+        }
+    };
+    @_metaProperty;
+}
+
+combobox._metaProperty = makeCtrlMeta({
+    info = function() {
+        if(!owner.hwnd) return null;
+        var ci = {
+            INT cbSize;
+            struct rcItem = ::RECT();
+            struct rcButton = ::RECT();
+            INT stateButton;
+            addr hwndCombo;
+            addr hwndItem;
+            addr hwndList;
+        };
+        ci.cbSize = ..raw.sizeof(ci);
+        var ok;
+        ok, ci = apiSendMsgStruct(owner.hwnd, 0x0164/*_CB_GETCOMBOBOXINFO*/, 0, ci);
+        if(ok) return ci;
+        return null;
+    };
+    listBox = {
+        _get = function() {
+            if(owner.__listbox__) return owner.__listbox__;
+            var ci = owner.info();
+            var hwndList = ci ? ci.hwndList : 0;
+            if(hwndList) {
+                if(_hasListboxCtrl && ..win.ui.ctrl.listbox) {
+                    owner.__listbox__ = ..win.ui.ctrl.listbox();
+                    owner.__listbox__.hwnd = hwndList;
+                } else {
+                    owner.__listbox__ = { hwnd = hwndList; @fallbackListboxMeta };
+                }
+                return owner.__listbox__;
+            }
+            return null;
+        };
+    };
+    editBox = {
+        _get = function() {
+            if(!owner._hwndEdit && owner.hwnd) {
+                owner._hwndEdit = ..win.findEx(owner.hwnd, 0, "Edit");
+            }
+            if(!owner._hwndEdit) return null;
+            if(owner.__editbox__) return owner.__editbox__;
+            owner.__editbox__ = ..win.ui.ctrl.edit();
+            owner.__editbox__.hwnd = owner._hwndEdit;
+            return owner.__editbox__;
+        };
+    };
+    dir = function(path, flag) {
+        if(!owner.hwnd) return -1;
+        return apiSendMsgStr(owner.hwnd, 0x0145/*_CB_DIR*/, flag : 0, ..io.fullpath(path : "/*"));
+    };
+    count = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            var n = apiSendMsgInt(owner.hwnd, 0x0146/*_CB_GETCOUNT*/, 0, 0);
+            return n >= 0 ? n : 0;
+        };
+    };
+    limit = {
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x0141/*_CB_LIMITTEXT*/, v : 0, 0);
+        };
+    };
+    selIndex = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x0147/*_CB_GETCURSEL*/, 0, 0) + 1;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var idx = (v === null) ? -1 : ((_tonumber(v) : 1) - 1);
+            apiSendMsgInt(owner.hwnd, 0x014E/*_CB_SETCURSEL*/, idx, 0);
+        };
+    };
+    selText = {
+        _get = function() {
+            if(!owner.hwnd) return "";
+            var sel = apiSendMsgInt(owner.hwnd, 0x0147/*_CB_GETCURSEL*/, 0, 0);
+            if(sel < 0) return "";
+            var len = apiSendMsgInt(owner.hwnd, 0x0149/*_CB_GETLBTEXTLEN*/, sel, 0);
+            if(len <= 0) return "";
+            var _, txt = apiSendMsgByStr(owner.hwnd, 0x0148/*_CB_GETLBTEXT*/, sel, len + 1);
+            return txt : "";
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var ind = apiSendMsgStr(owner.hwnd, 0x0158/*_CB_FINDSTRINGEXACT*/, -1, tostring(v : ""));
+            if(ind != -1) {
+                apiSendMsgInt(owner.hwnd, 0x014E/*_CB_SETCURSEL*/, ind, 0);
+            }
+        };
+    };
+    add = function(str, ...) {
+        if(... !== null) return owner.addItems({ str; ... });
+        if(_type(str) == "table") return owner.addItems(str);
+        if(!owner.hwnd) return -1;
+        return apiSendMsgStr(owner.hwnd, 0x0143/*_CB_ADDSTRING*/, 0, tostring(str : ""));
+    };
+    insert = function(str, i) {
+        if(!owner.hwnd) return -1;
+        var pos = 0;
+        if(i !== null) {
+            pos = i > 0 ? (i - 1) : i;
+        }
+        return apiSendMsgStr(owner.hwnd, 0x014A/*_CB_INSERTSTRING*/, pos, tostring(str : ""));
+    };
+    find = function(v, ...) {
+        if(!owner.hwnd) return 0;
+        var ind = apiSendMsgStr(owner.hwnd, 0x014C/*_CB_FINDSTRING*/, -1, tostring(v : ""));
+        if(ind != -1) return ind + 1;
+        if(... !== null) return owner.find(...);
+        return 0;
+    };
+    findEx = function(str) {
+        if(!owner.hwnd) return 0;
+        var ind = apiSendMsgStr(owner.hwnd, 0x0158/*_CB_FINDSTRINGEXACT*/, -1, tostring(str : ""));
+        return ind != -1 ? (ind + 1) : 0;
+    };
+    selectString = function(v, indexStart) {
+        if(!owner.hwnd) return -1;
+        return apiSendMsgStr(owner.hwnd, 0x014D/*_CB_SELECTSTRING*/, (indexStart : 0) - 1, tostring(v : ""));
+    };
+    dropdown = {
+        _get = function() {
+            if(!owner.hwnd) return false;
+            return apiSendMsgInt(owner.hwnd, 0x0157/*_CB_GETDROPPEDSTATE*/, 0, 0) != 0;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x014F/*_CB_SHOWDROPDOWN*/, v ? 1 : 0, 0);
+        };
+    };
+    showDropDown = function(d) {
+        if(!owner.hwnd) return;
+        apiSendMsgInt(owner.hwnd, 0x014F/*_CB_SHOWDROPDOWN*/, (d || d === null) ? 1 : 0, 0);
+    };
+    autoComplete = function(items, selIndex) {
+        var eb = owner.editBox;
+        if(!eb) error("此函数仅适用于 dropdown 模式", 2);
+        var lb = owner.listBox;
+        if(!items || !#items) {
+            if(lb) lb.items = {};
+            owner.dropdown = false;
+            return;
+        }
+        var s = eb.text;
+        if(lb) {
+            lb.items = items;
+            lb.selIndex = selIndex : 1;
+        } else {
+            owner.items = items;
+            owner.selIndex = selIndex : 1;
+        }
+        var thisCtrl = owner;
+        thisCtrl.setTimeout(function() {
+            var onDD = thisCtrl.onDropDown;
+            thisCtrl.onDropDown = null;
+            thisCtrl.dropdown = true;
+            thisCtrl.onDropDown = onDD;
+            thisCtrl.editBox.text = s;
+            thisCtrl.editBox.setFocus();
+        }, 1);
+    };
+    clear = function() {
+        owner.$itemData = null;
+        owner.itemData = null;
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x014B/*_CB_RESETCONTENT*/, 0, 0);
+    };
+    delete = function(i) {
+        if(!i) i = owner.selIndex;
+        if(i && i > 0) {
+            if(owner.$itemData) owner.$itemData[i] = null;
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0144/*_CB_DELETESTRING*/, i - 1, 0);
+        }
+    };
+    items = {
+        _get = function() {
+            var tab = {};
+            if(!owner.hwnd) return tab;
+            var cnt = apiSendMsgInt(owner.hwnd, 0x0146/*_CB_GETCOUNT*/, 0, 0);
+            for(i = 0; cnt - 1; 1) {
+                var len = apiSendMsgInt(owner.hwnd, 0x0149/*_CB_GETLBTEXTLEN*/, i, 0);
+                if(len >= 0) {
+                    var _, txt = apiSendMsgByStr(owner.hwnd, 0x0148/*_CB_GETLBTEXT*/, i, len + 1);
+                    _table.push(tab, txt : "");
+                }
+            }
+            return tab;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x014B/*_CB_RESETCONTENT*/, 0, 0);
+            apiSendMsgInt(owner.hwnd, 0x014F/*_CB_SHOWDROPDOWN*/, 0, 0);
+            owner.$itemData = null;
+            owner.itemData = null;
+            if(_type(v) == "table") {
+                var hwnd = owner.hwnd;
+                for(i = 1; #v; 1) {
+                    apiSendMsgStr(hwnd, 0x0143/*_CB_ADDSTRING*/, 0, tostring(v[i]));
+                }
+            }
+        };
+    };
+    addItems = function(items) {
+        if(!owner.hwnd || _type(items) != "table") return;
+        for(i = 1; #items; 1) {
+            apiSendMsgStr(owner.hwnd, 0x0143/*_CB_ADDSTRING*/, 0, tostring(items[i]));
+        }
+    };
+    setItemData = function(idx, data) {
+        if(!idx) idx = owner.selIndex;
+        if(!owner.$itemData) {
+            owner.$itemData = {};
+            owner.itemData = owner.$itemData;
+        }
+        owner.$itemData[idx] = data;
+    };
+    getItemData = function(idx) {
+        if(!owner.$itemData) return null;
+        return owner.$itemData[idx];
+    };
+    setCueBannerText = function(s) {
+        owner.text = "";
+        if(owner.hwnd) {
+            apiSendMsgStr(owner.hwnd, 0x1703/*_CB_SETCUEBANNER*/, 0, tostring(s : ""));
+        }
+    };
+    getEditSel = function() {
+        if(!owner.hwnd) return 0;
+        var _, minVal, maxVal = ::SendMessageByInt(owner.hwnd, 0x0140/*_CB_GETEDITSEL*/, 0, 0);
+        if(minVal >= 0) {
+            if(minVal == maxVal) return minVal;
+            minVal = minVal + 1;
+        }
+        return minVal, maxVal;
+    };
+    setEditSel = function(min = 0, max) {
+        if(!owner.hwnd) return;
+        if(max === null) {
+            max = min;
+            if(max >= 0) min = max + 1;
+        } elseif((min > max) && (max > 0)) {
+            min, max = max, min;
+        }
+        if(min > 0) min = min - 1;
+        var lo = min & 0xFFFF;
+        var hi = max & 0xFFFF;
+        apiSendMsgInt(owner.hwnd, 0x0142/*_CB_SETEDITSEL*/, 0, (lo | (hi << 16)));
+    };
+    topIndex = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x015B/*_CB_GETTOPINDEX*/, 0, 0) + 1;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x015C/*_CB_SETTOPINDEX*/, (_tonumber(v) : 1) - 1, 0);
+        };
+    };
+    minVisible = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x1702/*_CB_GETMINVISIBLE*/, 0, 0);
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x1701/*_CB_SETMINVISIBLE*/, v : 0, 0);
+        };
+    };
+    onListChange = {
+        _set = function(v) {
+            owner.onSelChange = v;
+        };
+    };
+});
+
+combobox._metaProperty[["value"]] = combobox._metaProperty[["items"]];

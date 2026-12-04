@@ -1,0 +1,444 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：textkit.diff（x86/x64 统一实现）
+import fsys.file;
+namespace textkit.diff;
+
+var apiMultiByteToWideChar = ::Kernel32.api("MultiByteToWideChar","int(INT cp,INT flags,string mb,int cbMb,pointer wc,int cchWc)");
+var apiGetFileType = ::Kernel32.api("GetFileType","INT(pointer hFile)");
+
+var min,max,floor = ..math.min,..math.max,..math.floor;
+var indexOf,indexAny,slice = ..string.indexOf,..string.indexAny,..string.slice;
+var replaceLiteral,push = ..string.replaceLiteral,..table.push;
+var byteLimit,lineLimit = 16*1024*1024,250_000;
+
+var fail = lambda(code,message) {error=message;code=code};
+var tooLarge = lambda() fail("input_too_large","每份输入不能超过 16 MiB（原始字节及解码后的 UTF-8）。");
+var validUtf8 = lambda(s) !..string.isUtf16(s) && !indexOf(s,'\0')
+	&& (!#s || apiMultiByteToWideChar(65001,8/*MB_ERR_INVALID_CHARS*/,s,#s,null,0) > 0);
+
+var swapUtf16Bytes = function(bytes){
+	var n = #bytes;
+	var buf = ..raw.buffer(n);
+	for(i=1;n;2){
+		buf[i] = bytes[i+1];
+		buf[i+1] = bytes[i];
+	}
+	return ..raw.tostring(buf);
+}
+
+var encodeUtf16Le = function(text){
+	if(!#text) return "";
+	return ..raw.tostring(..raw.buffer(..string.toUtf16(text)));
+}
+
+var validLabel = function(label){
+	if(type(label)!="string" || !#label || #label>1024 || !validUtf8(label) || indexAny(label,'\\:'))
+		return false;
+	for(i=1;#label){
+		if(label[i]<32 || label[i]==127) return false;
+	}
+	var path = "/" ++ label ++ "/";
+	return !indexOf(path,"//") && !indexOf(path,"/./") && !indexOf(path,"/../");
+}
+
+var nonnegative = lambda(n) type(n)=="number" && n>=0 && n<1/0 && n==floor(n);
+var settings = function(opts){
+	if(opts===null) opts={};
+	if(type(opts)!="table") return null,fail("invalid_argument","options 必须是参数表。");
+	for name,value in opts {
+		if(name!=="format" && name!=="context" && name!=="maxBytes" && name!=="label")
+			return null,fail("invalid_argument","options 只支持 format、context、maxBytes 和 label。");
+	}
+	var format,context,limit,label = opts[["format"]],opts[["context"]],opts[["maxBytes"]],opts[["label"]];
+	if(format===null) format="autos";
+	if(format!=="autos" && format!=="unified")
+		return null,fail("invalid_argument","format 必须为 autos 或 unified。");
+	if(context===null) context=3;
+	if(!nonnegative(context) || (limit!==null && !nonnegative(limit)))
+		return null,fail("invalid_argument","context 和 maxBytes 必须为非负整数。");
+	if(label!==null && (format!=="unified" || !validLabel(label)))
+		return null,fail("invalid_argument","label 仅用于 unified，须为相对路径，目录用 / 分隔。");
+	if(limit===null) limit=(format=="autos") ? 8000 : 1/0;
+	return {unified=format=="unified";context=min(context,lineLimit);maxBytes=limit;label=label};
+}
+
+// 读取原始字节，不按 BOM 标记 aardio 字符串、不读取内嵌资源。
+var readBytes = function(path){
+	if(type(path)!="string" || !#path || !validUtf8(path))
+		return null,fail("invalid_argument","文件路径必须是非空 UTF-8 字符串。");
+	var f = ..fsys.file(path,0x80000000/*GENERIC_READ*/,7/*share read/write/delete*/,3/*OPEN_EXISTING*/,0x80);
+	if(!f) return null,fail("read_failed","无法打开文件；请检查路径与读权限。");
+	var size,bytes;
+	if(apiGetFileType(f.hfile)==1/*FILE_TYPE_DISK*/){
+		size=f.size();
+		if(size!==null && size>=0 && size<=byteLimit){
+			bytes=size ? f.read(size) : "";
+			if(f.size()!==size) bytes=null;
+		}
+	}
+	f.close();
+	if(size && size>byteLimit) return null,tooLarge();
+	if(bytes===null || #bytes!=size)
+		return null,fail("read_failed","无法完整读取普通文件；若文件正在写入，请稍后重试。");
+	return bytes;
+}
+
+var decode = function(bytes){
+	var text,charset,cp = bytes;
+	if(slice(bytes,1,3,false)==='\xEF\xBB\xBF'){
+		charset="utf-8-sig"; text=slice(bytes,4,-1,false);
+	}
+	elseif(slice(bytes,1,2,false)==='\xFF\xFE') charset,cp="utf-16",1200;
+	elseif(slice(bytes,1,2,false)==='\xFE\xFF') charset,cp="utf-16be",1201;
+	if(cp){
+		var payload=slice(bytes,3,-1,false);
+		if(#payload%2) return null,null,fail("invalid_text","UTF-16 数据不完整（BOM 后字节数为奇数）。");
+		text="";
+		if(#payload){
+			var lePayload = (cp == 1201) ? swapUtf16Bytes(payload) : payload;
+			text=..string.fromUtf16(lePayload,65001,#lePayload/2);
+			// 不允许转码器把未配对代理替换成 U+FFFD 后继续比较。
+			if(!#text || encodeUtf16Le(text)!==lePayload)
+				return null,null,fail("invalid_text","UTF-16 数据无效，无法无损转码。");
+		}
+	}
+	if(#text>byteLimit) return null,null,tooLarge();
+	if(!validUtf8(text)) return null,null,fail("invalid_text","不是有效的 UTF-8 文本、含 NUL 或使用了不支持的编码。");
+	return text,charset;
+}
+
+var fileError = function(err,side,path){
+	err.side=side;
+	if(type(path)=="string" && #path<=1024 && validUtf8(path)) err.path=path;
+	return err;
+}
+
+// 行包含行尾；缺末尾换行与有换行是不同的行。空文本没有行。
+var lineIds = function(text,ids,pool){
+	var rows,pos,n = [],1,#text;
+	while(pos<=n){
+		if(#rows>=lineLimit) return null;
+		var stop=indexOf(text,'\n',pos) : n;
+		var line=slice(text,pos,stop,false);
+		var id=ids[line];
+		if(!id){
+			id=#pool+1; pool[id]=line; ids[line]=id;
+		}
+		push(rows,id);
+		pos=stop+1;
+	}
+	return rows;
+}
+
+// 改动区间为 [a0,a1,b0,b1]，两侧都是 1 基、右开。间隔部分必定等长且相同。
+var trim = function(a,b,a0,a1,b0,b1){
+	while(a0<a1 && b0<b1 && a[a0]==b[b0]){a0++; b0++;}
+	while(a0<a1 && b0<b1 && a[a1-1]==b[b1-1]){a1--; b1--;}
+	return a0,a1,b0,b1;
+}
+
+// Myers：第 d 层只存 d+1 条对角线，j=(k+d)/2+1，v[j] 是最远的 x。
+// 限制 trace 深度与总工作量（包括 snake 上的相同行）；失败不改动 out。
+var myers = function(a,b,a0,a1,b0,b1,out,maxD,work){
+	var n,m = a1-a0,b1-b0;
+	if(..math.abs(n-m)>maxD) return false;
+	var trace,prev,left = [],[0],work.left;
+	for(d=0;min(n+m,maxD)){
+		var v=[];
+		for(j=1;d+1){
+			var k=2*(j-1)-d;
+			var x=prev[j];
+			if(j>1 && (j>d || prev[j-1]>=x)) x=prev[j-1]+1;
+			var y,begin,stop = x-k,x,min(n,m+k,x+left);
+			while(x<stop && a[a0+x]==b[b0+y]){x++; y++;}
+			left-=x-begin+1;
+			if(left<0){work.left=0; return false;}
+			v[j]=x;
+			if(x>=n && y>=m){
+				work.left=left;
+				// 逆着最短路径走，遇到相同的行段就封闭当前改动区间。
+				var reverse,ae,be = [],n,m;
+				x,y=n,m;
+				for(l=d;1;-1){
+					var old=trace[l];
+					k=x-y; j=(k+l)/2+1;
+					var px,py,sx,sy;
+					if(j==1 || (j<=l && old[j-1]<old[j])){
+						px=old[j]; py=px-k-1; sx,sy=px,py+1;
+					}
+					else {
+						px=old[j-1]; py=px-k+1; sx,sy=px+1,py;
+					}
+					if(x>sx){
+						if(x<ae || y<be) push(reverse,[a0+x,a0+ae,b0+y,b0+be]);
+						ae,be=sx,sy;
+					}
+					x,y=px,py;
+				}
+				if(x<ae || y<be) push(reverse,[a0+x,a0+ae,b0+y,b0+be]);
+				for(i=#reverse;1;-1) push(out,reverse[i]);
+				return true;
+			}
+		}
+		trace[d+1]=v; prev=v;
+	}
+	work.left=left;
+	return false;
+}
+
+// Patience 锚点：仅用两侧各出现一次的公共行，在新文件的坐标上求 LIS。
+var anchors = function(a,b,a0,a1,b0,b1){
+	var old,fresh,shared = {},{},false;
+	for(i=a0;a1-1){
+		var id=a[i];
+		if(old[id]===null) old[id]=i; else old[id]=0;
+	}
+	for(i=b0;b1-1){
+		var id=b[i];
+		if(old[id]!==null){
+			shared=true;
+			if(fresh[id]===null) fresh[id]=i; else fresh[id]=0;
+		}
+	}
+	var xs,ys,prev,tails = [],[],[],[];
+	for(i=a0;a1-1){
+		var id=a[i];
+		var y=fresh[id];
+		if(old[id]!==i || !y) continue;
+		var lo,hi = 1,#tails+1;
+		if(#tails && ys[tails[#tails]]<y) lo=hi;
+		while(lo<hi){
+			var mid=floor((lo+hi)/2);
+			if(ys[tails[mid]]<y) lo=mid+1; else hi=mid;
+		}
+		var t=#xs+1;
+		xs[t]=i; ys[t]=y; prev[t]=tails[lo-1] : 0; tails[lo]=t;
+	}
+	var pairs=[],t=tails[#tails];
+	while(t){
+		push(pairs,xs[t],ys[t]);
+		t=prev[t];
+	}
+	return pairs,shared;
+}
+
+var changes = function(a,b){
+	var out=[];
+	var a0,a1,b0,b1=trim(a,b,1,#a+1,1,#b+1);
+	if(a0==a1 || b0==b1){
+		if(a0<a1 || b0<b1) push(out,[a0,a1,b0,b1]);
+		return out;
+	}
+	if(myers(a,b,a0,a1,b0,b1,out,128,{left=300_000})) return out;
+	var pairs,shared=anchors(a,b,a0,a1,b0,b1);
+	if(!shared){push(out,[a0,a1,b0,b1]); return out;}
+	var work,approximate={left=2_000_000},false;
+	var gap = function(ap,bp){
+		var af,ae,bf,be=trim(a,b,a0,ap,b0,bp);
+		if(af==ae && bf==be) return;
+		if(af<ae && bf<be){
+			if(myers(a,b,af,ae,bf,be,out,512,work)) return;
+			approximate=true;
+		}
+		push(out,[af,ae,bf,be]);
+	};
+	for(i=#pairs-1;1;-2){
+		gap(pairs[i],pairs[i+1]);
+		a0,b0=pairs[i]+1,pairs[i+1]+1;
+	}
+	gap(a1,b1);
+	return out,approximate;
+}
+
+// 跳过已是 LF 的文本；Windows 行尾使用字面替换，长行不经过逐字符转换。
+var normalize = function(s){
+	var cr,lf=indexOf(s,'\r'),indexOf(s,'\n');
+	if(!cr) return s,lf ? "LF" : "none";
+	if(!lf) return (replaceLiteral(s,'\r','\n')),"CR";
+	var folded=replaceLiteral(s,'\r\n','\n');
+	var normalized=replaceLiteral(folded,'\r','\n');
+	if(normalized===folded && s===(replaceLiteral(folded,'\n','\r\n'))) return normalized,"CRLF";
+	return normalized,"mixed";
+}
+
+// Autos 长行在换行前裁剪。若替换块中有对应行，尽量保留第一个不同字符附近。
+var continuation = lambda(s,i) s[i] !== null && (s[i] & 0xC0)==0x80;
+var previewLine = function(line,n,peer){
+	if(n<=240) return slice(line,1,n,false);
+	var first=1;
+	if(peer){
+		var p,len=1,min(n,#peer);
+		while(p+4095<=len && slice(line,p,p+4095,false)===slice(peer,p,p+4095,false)) p+=4096;
+		while(p<=len && line[p]==peer[p]) p++;
+		first=max(1,min(p-80,n-233));
+		while(first>1 && continuation(line,first)) first--;
+	}
+	var left=(first>1) ? "…" : "";
+	var last=first+239-#left;
+	if(last>=n) return left ++ slice(line,first,n,false);
+	last-=3;
+	while(last>=first && continuation(line,last+1)) last--;
+	return left ++ slice(line,first,last,false) ++ "…";
+}
+
+var rangeLabel = function(first,past){
+	var count=past-first;
+	if(count==1) return tostring(first);
+	if(!count) first--;
+	return first ++ "," ++ count;
+}
+
+var render = function(a,b,pool,blocks,opt,r){
+	var parts,used,full = [],0,false;
+	var emit = function(prefix,line="",suffix=""){
+		var size=#prefix+#line+#suffix;
+		if(used+size>opt.maxBytes){full=true; return false;}
+		used+=size;
+		push(parts,prefix,line,suffix);
+		return true;
+	};
+	if(#blocks && opt.unified){
+		var label=opt.label : "text";
+		var tail=indexOf(label," ") ? '\t\n' : '\n';
+		emit("--- a/" ++ label ++ tail ++ "+++ b/" ++ label ++ tail);
+	}
+	var width,space;
+	var row = function(mark,id,newLine,peerId){
+		var line=pool[id];
+		var lf=line[#line]==10;
+		if(opt.unified){
+			var suffix=lf ? "" : '\n\\ No newline at end of file\n';
+			return emit(mark,line,suffix);
+		}
+		var n=#line;
+		if(lf) n--;
+		if(n>240) r.truncated=true;
+		var prefix=space ++ mark;
+		if(newLine){
+			var num=tostring(newLine);
+			prefix=..string.repeat(width-#num," ") ++ num ++ mark;
+		}
+		return emit(prefix,previewLine(line,n,pool[peerId]),'\n');
+	};
+	var hunk = function(i,j,af,ae,bf,be){
+		var x,y=af,bf;
+		var header="@@ -" ++ rangeLabel(af,ae) ++ " +" ++ rangeLabel(bf,be) ++ ' @@\n';
+		var before=#parts;
+		if(!emit(header)) return;
+		width=#tostring(max(bf,be-1)); space=..string.repeat(width," ");
+		var contextMark=opt.unified ? " " : "|";
+		for(k=i;j+1){
+			var block=blocks[k];
+			var stop=(k<=j) ? block[1] : ae;
+			while(x<stop){
+				if(!row(contextMark,b[y],y)) break;
+				x++; y++;
+			}
+			if(full || k>j) break;
+			var al,bl=block[2]-block[1],block[4]-block[3];
+			for(offset=0;al-1){
+				var peer;
+				if(offset<bl) peer=b[y+offset];
+				if(!row("-",a[x+offset],null,peer)) break;
+			}
+			if(full) break;
+			for(offset=0;bl-1){
+				var peer;
+				if(offset<al) peer=a[x+offset];
+				if(!row("+",b[y+offset],y+offset,peer)) break;
+			}
+			if(full) break;
+			x,y=block[2],block[4];
+		}
+		if(full && #parts==before+3) ..table.pop(parts,3); // 不留下没有正文的块头
+	};
+	var i,c=1,opt.context;
+	while(i<=#blocks){
+		var j=i;
+		while(j<#blocks && blocks[j+1][1]-blocks[j][2]<=2*c) j++;
+		r.hunks++;
+		if(!full){
+			var first,last=blocks[i],blocks[j];
+			var lead=min(c,first[1]-1,first[3]-1);
+			var trail=min(c,#a+1-last[2],#b+1-last[4]);
+			hunk(i,j,first[1]-lead,last[2]+trail,first[3]-lead,last[4]+trail);
+		}
+		i=j+1;
+	}
+	if(full){
+		if(opt.unified) return fail("output_too_large","Unified Diff 超过 maxBytes，未返回不完整的补丁。");
+		r.truncated=true;
+	}
+	r.diff=..string.join(parts);
+	return r;
+}
+
+var compare = function(oldText,newText,identical,opt,charset){
+	var r={identical=identical;contentIdentical=true;added=0;removed=0;hunks=0;diff="";charset=charset};
+	if(identical){r.summary="Identical"; return r;}
+	if(oldText===newText){r.summary="Same text; encoding or BOM differs"; return r;}
+	var oldNorm,eolOld=normalize(oldText);
+	var newNorm,eolNew=normalize(newText);
+	r.contentIdentical=oldNorm===newNorm;
+	if(eolOld!==eolNew || (r.contentIdentical && eolOld=="mixed")) r.eol=eolOld ++ "->" ++ eolNew;
+	var oldEnds,newEnds=oldNorm[#oldNorm]==10,newNorm[#newNorm]==10;
+	if(oldEnds!==newEnds) r.trailingNewline=newEnds ? "added" : "removed";
+	if(!opt.unified){
+		if(r.contentIdentical){r.summary="Same text; line endings differ"; return r;}
+		oldText,newText=oldNorm,newNorm;
+	}
+	var ids,pool={},[];
+	var a=lineIds(oldText,ids,pool);
+	var b=lineIds(newText,ids,pool);
+	if(!a || !b) return fail("too_many_lines","需计算行差异时，每份输入最多 250,000 行。");
+	var blocks,approximate=changes(a,b);
+	if(approximate) r.approximate=true;
+	for(i=1;#blocks){
+		var x=blocks[i];
+		r.removed+=x[2]-x[1]; r.added+=x[4]-x[3];
+	}
+	r=render(a,b,pool,blocks,opt,r);
+	if(!r.error) r.summary="+" ++ r.added ++ " -" ++ r.removed ++ " lines (" ++ r.hunks ++ (r.hunks==1 ? " hunk)" : " hunks)");
+	return r;
+}
+
+files = function(oldPath,newPath,options){
+	var opt,err=settings(options);
+	if(err) return err;
+	var oldBytes,err=readBytes(oldPath);
+	if(err) return fileError(err,"old",oldPath);
+	var oldText,oldCharset,err=decode(oldBytes);
+	if(err) return fileError(err,"old",oldPath);
+	var newBytes,err=readBytes(newPath);
+	if(err) return fileError(err,"new",newPath);
+	var identical=oldBytes===newBytes;
+	var newText,newCharset=oldText,oldCharset;
+	if(!identical){
+		newText,newCharset,err=decode(newBytes);
+		if(err) return fileError(err,"new",newPath);
+	}
+	if(opt.unified && !opt.label){
+		var name=..io.splitpath(newPath).file;
+		if(validLabel(name)) opt.label=name;
+	}
+	var charset;
+	if(oldCharset || newCharset) charset=(oldCharset : "utf-8") ++ "->" ++ (newCharset : "utf-8");
+	return compare(oldText,newText,identical,opt,charset);
+}
+
+self@={_call=function(oldText,newText,options){
+	var opt,err=settings(options);
+	if(err) return err;
+	if(type(oldText)!="string" || type(newText)!="string")
+		return fail("invalid_argument","oldText 和 newText 必须是字符串；比较文件请用 textkit.diff.files。");
+	if(#oldText>byteLimit || #newText>byteLimit) return tooLarge();
+	var identical=oldText===newText;
+	if(!validUtf8(oldText) || (!identical && !validUtf8(newText)))
+		return fail("invalid_text","输入必须为有效的 UTF-8 字符串且不能含 NUL。");
+	return compare(oldText,newText,identical,opt);
+}};
+
+/*****intellisense()
+textkit.diff = 按行对比两段文本或两个文件。默认返回带新文件行号的 Autos 预览；format="unified" 生成标准补丁。不改动文件、不依赖 Git。
+textkit.diff(.(oldText,newText,options?) = 对比 UTF-8 文本 → 单个结果表。\n失败有 error；成功用 diff、summary、identical、contentIdentical 查看结果。\noptions：format="autos"（默认）或 "unified"；context=3；maxBytes（Autos 默认 8000）；label（Unified 的目标相对路径）。
+textkit.diff.files(.(oldPath,newPath,options?) = 只读对比两个文件 → 单个结果表。\n默认 UTF-8；识别 UTF-8/UTF-16LE/UTF-16BE BOM 并转 UTF-8。任一侧有 BOM 才返回 charset="旧编码->新编码"。\n选项与 textkit.diff 相同；Unified 补丁针对解码后的 UTF-8 文本，不修改编码/BOM。
+end intellisense*****/

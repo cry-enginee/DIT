@@ -1,0 +1,498 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：winex.accObject（x86/x64 统一实现）
+
+import com;
+
+namespace winex;
+
+::OleAut32 := ..raw.loadDll("OleAut32.dll");
+::OleAcc := ..raw.loadDll("OleAcc.dll");
+
+var is64 = (.._PTR_SIZE == 8);
+var variantSize = is64 ? 24 : 16;
+
+var apiAccessibleChildren = ::OleAcc.api("AccessibleChildren", "int(pointer paccContainer, int iChildStart, int cChildren, pointer rgvarChildren, int& pcObtained)");
+var apiAccessibleObjectFromWindow = ::OleAcc.api("AccessibleObjectFromWindow", "int(addr hwnd, INT dwId, pointer riid, struct& ppvObject)");
+var apiWindowFromAccessibleObject = ::OleAcc.api("WindowFromAccessibleObject", "int(pointer pacc, struct& phwnd)");
+var apiGetRoleTextW = ::OleAcc.api("GetRoleTextW", "INT(INT lRole, pointer lpszRole, INT cchRoleMax)");
+var apiGetStateTextW = ::OleAcc.api("GetStateTextW", "INT(INT lStateBit, pointer lpszState, INT cchStateBitMax)");
+var apiGetOleaccVersionInfo = ::OleAcc.api("GetOleaccVersionInfo", "void(struct& pVer, struct& pBuild)");
+var apiVariantClear = ::OleAut32.api("VariantClear", "int(pointer pvarg)");
+var apiGetForegroundWindow = ::User32.api("GetForegroundWindow", "addr()");
+
+var apiAccessibleObjectFromPoint;
+if(is64) {
+    apiAccessibleObjectFromPoint = ::OleAcc.api("AccessibleObjectFromPoint", "int(LONG64 pt, struct& ppacc, pointer pvarChild)");
+} else {
+    apiAccessibleObjectFromPoint = ::OleAcc.api("AccessibleObjectFromPoint", "int(int x, int y, struct& ppacc, pointer pvarChild)");
+}
+
+var packPoint64 = function(x, y) {
+    var px = (x : 0) & 0xFFFFFFFF;
+    var py = (y : 0) & 0xFFFFFFFF;
+    return px | (py << 32);
+};
+
+class accObject {
+    ctor(accObj, childId) {
+        this = ..winex.accObject.element(accObj, childId);
+        if(!childId) {
+            this.unkAccessible = ..com.GetIUnknown(this.accObject, "{618736E0-3C3D-11CF-810C-00AA00389B71}");
+            this.type = "object";
+        }
+    };
+
+    release = function() {
+        if(this.accObject) {
+            ..com.Release(this.accObject);
+            this.accObject = null;
+        }
+        this.unkAccessible = null;
+    };
+
+    selection = function() {
+        var r;
+        try { r = this.accObject.accSelection(); }
+
+        var result = {};
+        if(..type(r) == "number") {
+            ..table.push(result, ..winex.accObject.element(this.accObject, r));
+        } elseif(..com.IsObject(r)) {
+            ..table.push(result, ..winex.accObject(r));
+        } elseif(r) {
+            for(index, item in ..com.each(r)) {
+                if(..type(item) == "number") {
+                    ..table.push(result, ..winex.accObject.element(this.accObject, item));
+                } elseif(..com.IsObject(item)) {
+                    ..table.push(result, ..winex.accObject(item));
+                }
+            }
+        } else {
+            return;
+        }
+        return result;
+    };
+
+    hitTest = function(x, y) {
+        var r;
+        try { r = this.accObject.accHitTest(x, y); }
+
+        if(..type(r) == "number") {
+            return ..winex.accObject.element(this.accObject, r);
+        } elseif(..com.IsObject(r)) {
+            return ..winex.accObject(r);
+        } else {
+            return r;
+        }
+    };
+
+    focus = function() {
+        var r;
+        try { r = this.accObject.accFocus(); }
+
+        if(..type(r) == "number") {
+            return ..winex.accObject.element(this.accObject, r);
+        } elseif(..com.IsObject(r)) {
+            return ..winex.accObject(r);
+        } else {
+            return r;
+        }
+    };
+
+    childCount = function() {
+        var cnt = 0;
+        try { cnt = this.accObject.accChildCount; }
+        return cnt : 0;
+    };
+
+    each = function(options) {
+        var cnt = this.childCount();
+        if(!cnt || cnt <= 0 || !this.unkAccessible) {
+            return function() {};
+        }
+
+        var children = ..raw.buffer(variantSize * cnt);
+        var hr, size = apiAccessibleChildren(this.unkAccessible, 0, cnt, children, 0);
+        if(hr < 0 || !size || size <= 0) {
+            return function() {};
+        }
+
+        var i = 0;
+        var accSelf = this;
+        var nextChild = function() {
+            i++;
+            if(i > size) return;
+
+            var p = ..raw.toPointer(children, variantSize * (i - 1));
+            var variant = ..com.Variant(p, true);
+            apiVariantClear(p);
+
+            if(variant.vt != 9/*_VT_DISPATCH*/) {
+                var ret = ..winex.accObject.element(accSelf.accObject, variant.value);
+                variant.clear();
+                return ret;
+            } else {
+                var accChild = ..com.QueryObject(variant.pdispVal);
+                variant.clear();
+                if(accChild) {
+                    return ..winex.accObject(accChild);
+                }
+            }
+        };
+
+        var optStateType = options ? ..type(options.state) : null;
+        var optRoleType = options ? ..type(options.role) : null;
+
+        return function() {
+            while(true) {
+                var accChild = nextChild();
+                if(!accChild) return;
+                if(!options) return accChild;
+
+                if(options.name && #options.name && !..string.match(accChild.name() : "", options.name)) {
+                    continue;
+                }
+                if(optStateType == "number" && (accChild.state() != options.state)) {
+                    continue;
+                }
+                if(optStateType == "string" && !..string.match(accChild.stateText() : "", options.state)) {
+                    continue;
+                }
+                if(optRoleType == "number" && (accChild.role() != options.role)) {
+                    continue;
+                }
+                if(optRoleType == "string" && !..string.match(accChild.roleText() : "", options.role)) {
+                    continue;
+                }
+                if(options.value && #options.value && !..string.match(accChild.value() : "", options.value)) {
+                    continue;
+                }
+                if(options.shortcut && #options.shortcut && !..string.match(accChild.keyboardShortcut() : "", options.shortcut)) {
+                    continue;
+                }
+                if(options.number) {
+                    options.lastNumber = (options.lastNumber : 0) + 1;
+                    if(options.number != options.lastNumber) {
+                        continue;
+                    }
+                }
+                return accChild;
+            }
+        };
+    };
+
+    find = function(options) {
+        var accResult;
+        if(options) options.lastNumber = 0;
+
+        this.enum(function(accChild, accParent) {
+            accResult = accChild;
+            return false;
+        }, options);
+
+        return accResult;
+    };
+}
+
+namespace accObject {
+    IID_IAccessible = '\xE0\x36\x87\x61\x3D\x3C\xCF\x11\x81\x0C\x00\xAA\x00\x38\x9B\x71';
+
+    class element {
+        ctor(accObj, varElement) {
+            this.accObject = accObj;
+            this.childId = varElement : 0/*_CHILDID_SELF*/;
+            this.type = "element";
+        };
+
+        name = function() {
+            var r;
+            try { r = this.accObject.accName(this.childId); }
+            return r;
+        };
+
+        setName = function(value) {
+            var r;
+            try {
+                this.accObject.setAccName(this.childId, value);
+                r = true;
+            }
+            return r;
+        };
+
+        value = function() {
+            var r;
+            try { r = this.accObject.accValue(this.childId); }
+            return r;
+        };
+
+        setValue = function(value) {
+            var r;
+            try {
+                this.accObject.setAccValue(this.childId, value);
+                r = true;
+            }
+            return r;
+        };
+
+        role = function() {
+            var r;
+            try { r = this.accObject.accRole(this.childId); }
+            return r;
+        };
+
+        roleText = function() {
+            var text;
+            try {
+                var r = this.accObject.accRole(this.childId);
+                if(r) {
+                    var len = apiGetRoleTextW(r, null, 0);
+                    if(len > 0) {
+                        var buf = ..raw.buffer((len + 1) * 2);
+                        apiGetRoleTextW(r, buf, len + 1);
+                        text = ..string.fromUtf16(buf);
+                    }
+                }
+            }
+            return text;
+        };
+
+        state = function() {
+            var r;
+            try { r = this.accObject.accState(this.childId); }
+            return r;
+        };
+
+        stateText = function() {
+            var text;
+            try {
+                var st = this.accObject.accState(this.childId);
+                if(st) {
+                    var len = apiGetStateTextW(st, null, 0);
+                    if(len > 0) {
+                        var buf = ..raw.buffer((len + 1) * 2);
+                        apiGetStateTextW(st, buf, len + 1);
+                        text = ..string.fromUtf16(buf);
+                    }
+                }
+            }
+            return text;
+        };
+
+        location = function() {
+            var x, y, cx, cy;
+            try {
+                x, y, cx, cy = this.accObject.accLocation(0, 0, 0, 0, this.childId);
+            }
+            return x, y, cx, cy;
+        };
+
+        keyboardShortcut = function() {
+            var k;
+            try { k = this.accObject.accKeyboardShortcut(this.childId); }
+            return k;
+        };
+
+        takeFocus = function() {
+            return this.takeSelection(1/*_SELFLAG_TAKEFOCUS*/);
+        };
+
+        takeSelection = function(flags) {
+            if(flags === null) flags = 2/*_SELFLAG_TAKESELECTION*/;
+            var r;
+            try {
+                this.accObject.accSelect(flags, this.childId);
+                r = true;
+            }
+            return r;
+        };
+
+        extendSelection = function() {
+            return this.takeSelection(4/*_SELFLAG_EXTENDSELECTION*/);
+        };
+
+        addSelection = function() {
+            return this.takeSelection(8/*_SELFLAG_ADDSELECTION*/);
+        };
+
+        removeSelection = function() {
+            return this.takeSelection(0x10/*_SELFLAG_REMOVESELECTION*/);
+        };
+
+        selection = function() {};
+        focus = function() {};
+        hitTest = function() {};
+
+        doDefaultAction = function() {
+            var r;
+            try { r = this.accObject.accDoDefaultAction(this.childId); }
+            return r;
+        };
+
+        defaultAction = function() {
+            var r;
+            try { r = this.accObject.accDefaultAction(this.childId); }
+            return r;
+        };
+
+        childCount = function() {
+            return 0;
+        };
+
+        parent = function() {
+            var r;
+            try { r = this.accObject.accParent(); }
+            if(r) return ..winex.accObject(r);
+        };
+
+        focusElement = function() {
+            var r;
+            var nextObj = owner.focus();
+            while(nextObj) {
+                r = nextObj;
+                nextObj = nextObj.focus();
+            }
+            return r;
+        };
+
+        each = function(options) {
+            return function() {};
+        };
+
+        enum = function(proc, options, parentObj) {
+            if(false === __enumCallback(proc, options, this, parentObj)) {
+                return false;
+            }
+            if(this.childId) return;
+
+            for(accChild in owner.each()) {
+                if(false === accChild.enum(proc, options, this)) return false;
+            }
+        };
+
+        hwnd = function() {
+            if(this["(hwnd)"]) return this["(hwnd)"];
+
+            if(!this.unkAccessible && this.accObject) {
+                this.unkAccessible = ..com.GetIUnknown(this.accObject, "{618736E0-3C3D-11CF-810C-00AA00389B71}");
+            }
+            if(!this.unkAccessible) return null;
+
+            var phwnd = { addr value = 0 };
+            var hr;
+            hr, phwnd = apiWindowFromAccessibleObject(this.unkAccessible, phwnd);
+            if(hr == 0 && phwnd.value) {
+                this["(hwnd)"] = phwnd.value;
+                return this["(hwnd)"];
+            }
+        };
+
+        release = function() {};
+    }
+
+    namespace element {
+        __enumCallback = function(proc, options, accChild, accParent) {
+            if(!options) return proc(accChild, accParent);
+
+            if(options.name && #options.name && !..string.match(accChild.name() : "", options.name)) {
+                return;
+            }
+            if(options.value && #options.value && !..string.match(accChild.value() : "", options.value)) {
+                return;
+            }
+
+            var optStateType = ..type(options.state);
+            if(optStateType == "number" && (accChild.state() != options.state)) {
+                return;
+            }
+            if(optStateType == "string" && !..string.match(accChild.stateText() : "", options.state)) {
+                return;
+            }
+
+            var optRoleType = ..type(options.role);
+            if(optRoleType == "number" && (accChild.role() != options.role)) {
+                return;
+            }
+            if(optRoleType == "string" && !..string.match(accChild.roleText() : "", options.role)) {
+                return;
+            }
+
+            if(options.shortcut && #options.shortcut && !..string.match(accChild.keyboardShortcut() : "", options.shortcut)) {
+                return;
+            }
+            if(options.type && #options.type && (accChild.type !== options.type)) {
+                return;
+            }
+
+            if(options.number) {
+                options.lastNumber = (options.lastNumber : 0) + 1;
+                if(options.number != options.lastNumber) {
+                    return;
+                }
+            }
+
+            return proc(accChild, accParent);
+        };
+    }
+
+    fromWindow = function(hwnd, iid, objId) {
+        if(!hwnd) {
+            hwnd = apiGetForegroundWindow();
+        }
+        if(!hwnd) return null;
+
+        var pvObject = { ptr p = null };
+        var hr;
+        hr, pvObject = apiAccessibleObjectFromWindow(hwnd, objId !== null ? objId : 0, iid : IID_IAccessible, pvObject);
+        if(hr == 0 && pvObject.p) {
+            var accObj = ..com.QueryObjectR(pvObject.p);
+            if(accObj) return ..winex.accObject(accObj);
+        }
+    };
+
+    getCaret = function(hwnd, iid) {
+        var rc;
+        try {
+            var accObj = fromWindow(hwnd, iid, 0xFFFFFFF8/*_OBJID_CARET*/);
+            if(accObj) {
+                var x, y, cx, cy = accObj.location();
+                accObj.release();
+                if(y !== null && cx && cy) {
+                    rc = ::RECT(x, y, x + cx, y + cy);
+                    rc.hwnd = hwnd;
+                }
+            }
+        }
+        return rc;
+    };
+
+    focus = function() {
+        var obj = fromWindow();
+        if(obj) {
+            return obj.focusElement();
+        }
+    };
+
+    fromPoint = function(x, y) {
+        var pvObject = { ptr p = null };
+        var varElement = ..com.Variant(0);
+        var hr;
+        if(is64) {
+            hr, pvObject = apiAccessibleObjectFromPoint(packPoint64(x, y), pvObject, varElement);
+        } else {
+            hr, pvObject = apiAccessibleObjectFromPoint(x : 0, y : 0, pvObject, varElement);
+        }
+        if(hr == 0 && pvObject.p) {
+            var accObj = ..com.QueryObject(pvObject.p);
+            ..com.Release(pvObject.p);
+            if(accObj) {
+                return ..winex.accObject(accObj, varElement.value);
+            }
+        }
+    };
+
+    version = function() {
+        var ver = { WORD minor = 0; WORD major = 0 };
+        var build = { WORD minor = 0; WORD major = 0 };
+        ver, build = apiGetOleaccVersionInfo(ver, build);
+        return tostring(ver.major) ++ "." ++ tostring(ver.minor) ++ "." ++ tostring(build.major) ++ "." ++ tostring(build.minor);
+    };
+}

@@ -1,0 +1,342 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：zlib.zip（x86/x64 统一纯 aardio 实现，零外部 DLL）
+import util.metaProperty;
+import zlib;
+import zlib.unzip;
+import fsys;
+import fsys.file;
+import raw.pack;
+
+if(..type(..global.zlib) == "function") ..global.zlib = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.zlib); elseif(..type(..global.zlib) != "table" && ..type(..global.zlib) != "class") ..global.zlib = {};
+if(..type(..global.zlib.zip) == "function") ..global.zlib.zip = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.zlib.zip); elseif(..type(..global.zlib.zip) != "table" && ..type(..global.zlib.zip) != "class") ..global.zlib.zip = {};
+
+namespace ..zlib;
+
+var wrU16 = function(buf, pos, v) {
+    buf[pos] = v & 0xFF;
+    buf[pos + 1] = (v >>> 8) & 0xFF;
+};
+
+var wrU32 = function(buf, pos, v) {
+    buf[pos] = v & 0xFF;
+    buf[pos + 1] = (v >>> 8) & 0xFF;
+    buf[pos + 2] = (v >>> 16) & 0xFF;
+    buf[pos + 3] = (v >>> 24) & 0xFF;
+};
+
+var makeLocalHeader = function(name, flags, method, dosTime, dosDate, crcInt, compSize, uncompSize) {
+    var hdr = ..raw.buffer(30);
+    hdr[1] = 0x50; hdr[2] = 0x4B; hdr[3] = 0x03; hdr[4] = 0x04;
+    wrU16(hdr, 5, 20);
+    wrU16(hdr, 7, flags);
+    wrU16(hdr, 9, method);
+    wrU16(hdr, 11, dosTime);
+    wrU16(hdr, 13, dosDate);
+    wrU32(hdr, 15, crcInt);
+    wrU32(hdr, 19, compSize);
+    wrU32(hdr, 23, uncompSize);
+    wrU16(hdr, 27, #name);
+    wrU16(hdr, 29, 0);
+    return ..tostring(hdr) ++ name;
+};
+
+var makeCentralHeader = function(rec) {
+    var hdr = ..raw.buffer(46);
+    hdr[1] = 0x50; hdr[2] = 0x4B; hdr[3] = 0x01; hdr[4] = 0x02;
+    wrU16(hdr, 5, 20);
+    wrU16(hdr, 7, 20);
+    wrU16(hdr, 9, rec.flags);
+    wrU16(hdr, 11, rec.method);
+    wrU16(hdr, 13, rec.dosTime);
+    wrU16(hdr, 15, rec.dosDate);
+    wrU32(hdr, 17, rec.crcInt);
+    wrU32(hdr, 21, rec.compSize);
+    wrU32(hdr, 25, rec.uncompSize);
+    wrU16(hdr, 29, #rec.name);
+    wrU16(hdr, 31, 0);
+    wrU16(hdr, 33, 0);
+    wrU16(hdr, 35, 0);
+    wrU16(hdr, 37, 0);
+    wrU32(hdr, 39, rec.extAttr : 0);
+    wrU32(hdr, 43, rec.offset);
+    return ..tostring(hdr) ++ rec.name;
+};
+
+var makeEocd = function(count, cdSize, cdOffset) {
+    var eocd = ..raw.buffer(22);
+    eocd[1] = 0x50; eocd[2] = 0x4B; eocd[3] = 0x05; eocd[4] = 0x06;
+    wrU16(eocd, 5, 0);
+    wrU16(eocd, 7, 0);
+    wrU16(eocd, 9, count);
+    wrU16(eocd, 11, count);
+    wrU32(eocd, 13, cdSize);
+    wrU32(eocd, 17, cdOffset);
+    wrU16(eocd, 21, 0);
+    return ..tostring(eocd);
+};
+
+// Default DOS timestamp: 2026-01-01 00:00:00
+var DEFAULT_DOS_TIME = 0;
+var DEFAULT_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
+
+var prev_zip = ..type(self.zip) == "table" ? self.zip : null;
+class zip {
+    ctor(path, localDir, append) {
+        this.props = {};
+        this.path = path ? ..io.fullpath(..tostring(path)) : null;
+        this.localDir = localDir ? ..io.fullpath(..tostring(localDir)) : null;
+        this.chunks = {};
+        this.records = {};
+        this.offset = 0;
+        this.closed = false;
+        this.curEntry = null;
+        this.lastError = null;
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+        if(append && this.path && ..io.exist(this.path)) {
+            var oldU = ..zlib.unzip(this.path);
+            if(oldU) {
+                var list = oldU.listEntries();
+                for(i = 1; #list; 1) {
+                    var re = oldU.readRawEntry(list[i].name);
+                    if(re) this.writeRawData(re.name, re.rawData, re.method, re.crcInt, re.uncompressedSize, re.dosTime, re.dosDate, re.flags);
+                }
+                oldU.close();
+            }
+        }
+    };
+}
+if(prev_zip) { for(k, v in prev_zip) if(zip[k] === null) zip[k] = v; }
+
+namespace zip {
+    self._metaProperty = ..util.metaProperty({
+        writeRawData = function(name, rawCompressedData, method, crcInt, uncompSize, dosTime, dosDate, flags) {
+            if(!owner || owner.closed) return false, "zip closed";
+            var normName = ..string.replace(..tostring(name), "\\", "/");
+            if(..string.startWith(normName, "/")) normName = ..string.sub(normName, 2);
+            var payload = rawCompressedData !== null ? ..tostring(rawCompressedData) : "";
+            var m = method : 0;
+            var fl = 0x0800;
+            if(flags !== null) fl = flags;
+            var dt = DEFAULT_DOS_TIME;
+            if(dosTime !== null) dt = dosTime;
+            var dd = DEFAULT_DOS_DATE;
+            if(dosDate !== null) dd = dosDate;
+            var localOff = owner.offset;
+            var lhdr = makeLocalHeader(normName, fl, m, dt, dd, crcInt, #payload, uncompSize);
+            ..table.push(owner.chunks, lhdr);
+            if(#payload > 0) ..table.push(owner.chunks, payload);
+            owner.offset = localOff + #lhdr + #payload;
+            ..table.push(owner.records, {
+                name = normName;
+                flags = fl;
+                method = m;
+                dosTime = dt;
+                dosDate = dd;
+                crcInt = crcInt;
+                compSize = #payload;
+                uncompSize = uncompSize;
+                offset = localOff;
+                extAttr = ..string.endWith(normName, "/") ? 0x10 : 0;
+            });
+            return true;
+        };
+        writeData = function(name, data, level) {
+            if(!owner || owner.closed) return false, "zip closed";
+            var s = data !== null ? ..tostring(data) : "";
+            var lv = 6;
+            if(level !== null) lv = level;
+            var crcInt = ..zlib.crc32Int(s);
+            var method = 0;
+            var payload = s;
+            if(lv > 0 && #s >= 32) {
+                var def = ..zlib.deflateRaw(s, lv);
+                if(def !== null && #def < #s) {
+                    method = 8;
+                    payload = def;
+                }
+            }
+            return owner.writeRawData(name, payload, method, crcInt, #s, DEFAULT_DOS_TIME, DEFAULT_DOS_DATE, 0x0800);
+        };
+        beginWriteData = function(name, level, dateTime) {
+            if(!owner || owner.closed) return false;
+            owner.curEntry = { name = name; level = level; parts = {}; };
+            return true;
+        };
+        beginWrite = function(fileName, password, level) {
+            return owner.beginWriteData(fileName, level);
+        };
+        writeBuffer = function(buffer, l) {
+            if(!owner || !owner.curEntry || !buffer) return false;
+            var s = ..tostring(buffer);
+            if(l !== null && l < #s) s = ..string.left(s, l);
+            ..table.push(owner.curEntry.parts, s);
+            return true;
+        };
+        endWrite = function() {
+            if(!owner || !owner.curEntry) return null, "no active zip entry";
+            var cur = owner.curEntry;
+            owner.curEntry = null;
+            return owner.writeData(cur.name, ..string.join(cur.parts, ""), cur.level);
+        };
+        writeDir = function(pathInfo, password) {
+            var nm = ..string.replace(..tostring(pathInfo), "\\", "/");
+            if(!..string.endWith(nm, "/")) nm = nm ++ "/";
+            return owner.writeRawData(nm, "", 0, 0, 0, DEFAULT_DOS_TIME, DEFAULT_DOS_DATE, 0x0800);
+        };
+        eachWriteFile = function(pathInfo, password, bufSize, level) {
+            var full = ..io.fullpath(..tostring(pathInfo));
+            var data = ..string.load(full);
+            if(data === null) return null, "unable to read file: " ++ full;
+            var rel = ..io.splitpath(full).file;
+            if(owner.localDir) {
+                var lowFull = ..string.lower(full);
+                var lowBase = ..string.lower(owner.localDir);
+                if(..string.startWith(lowFull, lowBase)) {
+                    rel = ..string.sub(full, #owner.localDir + 1);
+                    while(..string.startWith(rel, '\\') || ..string.startWith(rel, "/")) rel = ..string.sub(rel, 2);
+                }
+            }
+            var step = (bufSize && bufSize > 0) ? bufSize : 0xA00000;
+            var pos = 1;
+            var total = #data;
+            var selfObj = owner;
+            var writtenAll = false;
+            return function() {
+                if(writtenAll) return null;
+                if(total == 0) {
+                    writtenAll = true;
+                    selfObj.writeData(rel, "", level);
+                    return 0;
+                }
+                var endP = pos + step - 1;
+                if(endP >= total) {
+                    endP = total;
+                    writtenAll = true;
+                    selfObj.writeData(rel, data, level);
+                }
+                var chunkLen = endP - pos + 1;
+                pos = endP + 1;
+                return chunkLen;
+            };
+        };
+        compress = function(compressPath, proc, password, level, bufSize) {
+            var srcPath = compressPath;
+            var targetPrefix = "";
+            if(..type(compressPath) == "table") {
+                srcPath = compressPath.from || compressPath[1];
+                targetPrefix = compressPath.to : "";
+            }
+            if(!srcPath) return false;
+            var full = ..io.fullpath(..tostring(srcPath));
+            var normPrefix = ..string.replace(targetPrefix, "\\", "/");
+            while(..string.startWith(normPrefix, "/")) normPrefix = ..string.sub(normPrefix, 2);
+            if(#normPrefix > 0 && !..string.endWith(normPrefix, "/")) normPrefix = normPrefix ++ "/";
+
+            var selfObj = owner;
+            var lv = 6;
+            if(level !== null) lv = level;
+            if(..io.isFile(full)) {
+                var data = ..string.load(full) : "";
+                var rel = normPrefix ++ ..io.splitpath(full).file;
+                selfObj.writeData(rel, data, lv);
+                if(proc) proc(#data, rel);
+                return true;
+            }
+            if(..io.isDir(full)) {
+                var baseDir = ..string.trimright(full, "\\/");
+                var walkDir;
+                walkDir = function(dirPath, relPrefix) {
+                    ..fsys.enum(dirPath, "*.*", function(dname, fname, fpath) {
+                        if(fname) {
+                            var entryName = relPrefix ++ fname;
+                            var data = ..string.load(fpath) : "";
+                            selfObj.writeData(entryName, data, lv);
+                            if(proc) proc(#data, entryName);
+                        } elseif(dname) {
+                            var subRel = relPrefix ++ dname ++ "/";
+                            selfObj.writeDir(subRel);
+                            walkDir(fpath, subRel);
+                        }
+                    }, false);
+                };
+                walkDir(baseDir, normPrefix);
+                return true;
+            }
+            owner.lastError = "compress source not found: " ++ full;
+            return false;
+        };
+        toString = function() {
+            if(!owner) return null;
+            var parts = {};
+            for(i = 1; #owner.chunks; 1) ..table.push(parts, owner.chunks[i]);
+            var cdOffset = owner.offset;
+            var cdSize = 0;
+            for(i = 1; #owner.records; 1) {
+                var ch = makeCentralHeader(owner.records[i]);
+                ..table.push(parts, ch);
+                cdSize += #ch;
+            }
+            ..table.push(parts, makeEocd(#owner.records, cdSize, cdOffset));
+            return ..string.join(parts, "");
+        };
+        close = function() {
+            if(!owner || owner.closed) return true;
+            if(owner.curEntry) owner.endWrite();
+            var bytes = owner.toString();
+            owner.closed = true;
+            owner.chunks = null;
+            owner.records = null;
+            if(owner.path) {
+                var dir = ..io.splitpath(owner.path).dir;
+                if(dir && #dir > 0) ..fsys.createDir(dir);
+                var ok = ..string.save(owner.path, bytes);
+                return ok ? true : false;
+            }
+            owner.resultBytes = bytes;
+            return true;
+        };
+    });
+}
+
+namespace ..zlib.zip;
+
+var prev_zip_fileinfo = ..type(self.zip_fileinfo) == "table" ? self.zip_fileinfo : null;
+class zip_fileinfo {
+    ctor(...) {};
+    struct tmz_date = {
+        INT second;
+        INT minute;
+        INT hour;
+        INT day;
+        INT month;
+        INT year;
+    };
+    INT dosDate;
+    INT internal_fa;
+    INT external_fa;
+}
+if(prev_zip_fileinfo) { for(k, v in prev_zip_fileinfo) if(zip_fileinfo[k] === null) zip_fileinfo[k] = v; }
+
+self.packStore = function(entries, maxBytes) {
+    if(!entries) return null, "entries required";
+    var z = ..zlib.zip(null);
+    var total = 0;
+    for(i = 1; #entries; 1) {
+        var e = entries[i];
+        var nm = e.name || e[1];
+        var dt = e.data !== null ? e.data : (e[2] : "");
+        total += #dt;
+        if(maxBytes !== null && total > maxBytes) return null, "packStore exceeds maxBytes";
+        z.writeData(nm, dt, 0);
+    }
+    var bytes = z.toString();
+    z.closed = true;
+    return bytes;
+};
+
+// Preserve FFI symbol slots
+if(..global.zlib.zip.zipClose === null) ..global.zlib.zip.zipClose = function(...) { return 0; };
+if(..global.zlib.zip.zipCloseFileInZip === null) ..global.zlib.zip.zipCloseFileInZip = function(...) { return 0; };
+if(..global.zlib.zip.zipOpen64 === null) ..global.zlib.zip.zipOpen64 = function(...) { return null; };
+if(..global.zlib.zip.zipOpenNewFileInZip4_64 === null) ..global.zlib.zip.zipOpenNewFileInZip4_64 = function(...) { return 0; };
+if(..global.zlib.zip.zipWriteInFileInZip === null) ..global.zlib.zip.zipWriteInFileInZip = function(...) { return 0; };

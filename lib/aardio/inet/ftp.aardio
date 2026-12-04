@@ -1,0 +1,382 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：inet.ftp（x86/x64 统一实现）
+import inet;
+import fsys;
+
+namespace inet;
+
+class ftp {
+    ctor(server, user, password, port = 21, pasv = true, agent = "Mozilla/4.0", proxy, proxyBypass = "", flags = 0) {
+        port = ..tonumber(port, 10) : 21;
+
+        if(proxy && #proxy > 0) {
+            this.session = ::InternetOpen(agent, 0x3/*_INTERNET_OPEN_TYPE_PROXY*/, proxy, proxyBypass, flags);
+        } else {
+            var accessType = 0x0/*_INTERNET_OPEN_TYPE_PRECONFIG*/;
+            if(proxy === false || proxy === null) accessType = 0x1/*_INTERNET_OPEN_TYPE_DIRECT*/;
+            this.session = ::InternetOpen(agent, accessType, null, null, flags);
+        }
+        if(!this.session) {
+            ..error("inet.ftp 初始化失败", 2);
+        }
+
+        var connFlags = 0;
+        if(pasv) connFlags = 0x08000000/*_INTERNET_FLAG_PASSIVE*/;
+        this.connect = ::InternetConnect(
+            this.session,
+            server,
+            port,
+            user,
+            password,
+            1/*_INTERNET_SERVICE_FTP*/,
+            connFlags,
+            0
+        );
+
+        if(!this.connect) {
+            ::InternetCloseHandle(this.session);
+            this.session = null;
+            return null, "连接 FTP 服务器失败";
+        }
+
+        ..table.gc(this, "close");
+    };
+
+    close = function() {
+        if(this.connect) {
+            ::InternetCloseHandle(this.connect);
+            this.connect = null;
+        }
+        if(this.session) {
+            ::InternetCloseHandle(this.session);
+            this.session = null;
+        }
+    };
+
+    command = function(cmdStr, flags = 2/*_FTP_TRANSFER_TYPE_BINARY*/) {
+        if(..type(cmdStr) != "string") {
+            ..error("参数 @1 必须是字符串", 2);
+        }
+
+        var cmd = ..string.match(cmdStr, "\s*(\a+)");
+        if(cmd) {
+            cmd = ..string.upper(cmd);
+            if(..inet.ftp._DATA_CONNECTION_COMMANDS[cmd]) {
+                var ok, hFile = FtpCommand(this.connect, true, flags, cmdStr, 0, null);
+                if(ok && hFile) {
+                    return file(this.connect, hFile);
+                }
+                return null;
+            }
+        }
+
+        var ok = FtpCommand(this.connect, false, flags, cmdStr, 0, null);
+        if(ok) {
+            return ..inet.lastResponse() || "";
+        }
+        return null;
+    };
+
+    upload = function(path, remotePath, flags = 0) {
+        if(!..io.exist(path)) {
+            return false, "上传出错:本地文件不存在", path;
+        }
+        remotePath = ..string.replace(remotePath, "\\", "/");
+        return FtpPutFile(this.connect, ..io.fullpath(path), remotePath, flags, 0);
+    };
+
+    download = function(localPath, remotePath, failIfExists = false, flags = 0) {
+        return FtpGetFile(this.connect, remotePath, ..io.fullpath(localPath), failIfExists, 0x80/*_FILE_ATTRIBUTE_NORMAL*/, flags, 0);
+    };
+
+    delete = function(path) {
+        path = ..string.replace(path, "\\", "/");
+        return FtpDeleteFile(this.connect, path);
+    };
+
+    deleteDir = function(path) {
+        return FtpRemoveDirectory(this.connect, canonicalizeDirectory(path));
+    };
+
+    createDir = function(path) {
+        if(!path) ..error("目录不能为空", 2);
+        path = canonicalizeDirectory(path);
+        var parent, last = ..string.match(path, "(.+)/([^/]+/)");
+        if(parent && last) {
+            owner.createDir(parent);
+        }
+        return FtpCreateDirectory(this.connect, path);
+    };
+
+    createParentDir = function(path) {
+        if(!path) ..error("路径参数不能为空", 2);
+        var pdir = getParentDir(path);
+        if(pdir) return this.createDir(pdir);
+        return false;
+    };
+
+    rename = function(path, newPath) {
+        return FtpRenameFile(this.connect, ..string.replace(path, "\\", "/"), ..string.replace(newPath, "\\", "/"));
+    };
+
+    getCurDir = function() {
+        var charCount = 0x104/*_MAX_PATH*/;
+        var buf = ..raw.buffer(charCount * 2);
+        var ok, outLen = FtpGetCurrentDirectory(this.connect, buf, charCount);
+        if(ok) {
+            var path = ..string.fromUtf16(buf, 65001, -1);
+            return canonicalizeDirectory(path);
+        }
+        return null;
+    };
+
+    setCurDir = function(path) {
+        if(!path) ..error("目录不能为空", 2);
+        return FtpSetCurrentDirectory(this.connect, canonicalizeDirectory(path));
+    };
+
+    eachDir = function(dir, p = "*.*") {
+        var oldCurDir = this.getCurDir();
+        dir = canonicalizeDirectory(dir);
+        FtpSetCurrentDirectory(this.connect, dir);
+        dir = this.getCurDir() || dir;
+
+        var hFile = null;
+        var findData = ..fsys.WIN32_FIND_DATA();
+        var freeItor = function() {
+            if(hFile) {
+                ::InternetCloseHandle(hFile);
+                hFile = null;
+                if(oldCurDir) FtpSetCurrentDirectory(this.connect, oldCurDir);
+            }
+        };
+        var gcFile = null;
+
+        return function() {
+            if(hFile) {
+                var ok, nextData = InternetFindNextFile(gcFile, findData);
+                if(!ok) return null;
+                if(nextData) findData = nextData;
+            } else {
+                var h, firstData = FtpFindFirstFile(this.connect, p, findData, 0, 0);
+                if(!h) return null;
+                hFile = h;
+                if(firstData) findData = firstData;
+                gcFile = ..gcdata(_gc = freeItor; _topointer = hFile);
+            }
+
+            var fileName = ..string.fromUtf16(findData.cFileName, 65001, -1);
+            if(findData.dwFileAttributes & 0x10/*_FILE_ATTRIBUTE_DIRECTORY*/) {
+                return fileName, null, findData, dir;
+            } else {
+                return dir, fileName, findData, dir;
+            }
+        }, freeItor;
+    };
+
+    enumDir = function(dir, p = "*.*", proc) {
+        if(..type(proc) != "function") ..error("请指定回调函数", 2);
+        var queue = { dir };
+        var filter = { ["."] = 1; [".."] = 1 };
+
+        while(#queue > 0) {
+            var curDir = ..table.pop(queue);
+            for dirName, fileName, findData, rootDir in this.eachDir(curDir, p) {
+                var fullpath;
+                if(!fileName) {
+                    if(!filter[dirName]) {
+                        fullpath = rootDir ++ dirName;
+                        ..table.push(queue, fullpath);
+                    } else {
+                        continue;
+                    }
+                } else {
+                    fullpath = dirName ++ fileName;
+                }
+                if(proc(dirName, fileName, fullpath, findData) === false) break;
+            }
+        }
+    };
+
+    open = function(path, mode, flag) {
+        return file(this.connect, path, mode, flag);
+    };
+
+    lastResponse = ..inet.lastResponse;
+}
+
+namespace ftp {
+    canonicalizeDirectory = function(path) {
+        if(!path) ..error("目录不能为空", 2);
+        path = ..string.replace(path, "\\", "/");
+        if(!..string.endsWith(path, "/")) path = path ++ "/";
+        return path;
+    };
+
+    getParentDir = function(path) {
+        if(!path || #path == 0) return null;
+        path = ..string.replace(path, "\\", "/");
+        if(path == "/") return null;
+        if(..string.endsWith(path, "/")) path = ..string.left(path, -2);
+        if(#path == 0) return null;
+        var pdir = ..string.match(path, ".*[/\\]");
+        if(pdir && #pdir > 0) return pdir;
+        return "./";
+    };
+
+    FtpGetFile = ::Wininet.api("FtpGetFileW", "bool(pointer hConnect, ustring remoteFile, ustring newFile, bool failIfExists, INT dwFlagsAndAttributes, INT dwFlags, ADDR dwContext)");
+    FtpPutFile = ::Wininet.api("FtpPutFileW", "bool(pointer hConnect, ustring localFile, ustring remoteFile, INT dwFlags, ADDR dwContext)");
+    FtpRenameFile = ::Wininet.api("FtpRenameFileW", "bool(pointer hConnect, ustring lpszExisting, ustring lpszNew)");
+    FtpDeleteFile = ::Wininet.api("FtpDeleteFileW", "bool(pointer hConnect, ustring lpszFileName)");
+    FtpRemoveDirectory = ::Wininet.api("FtpRemoveDirectoryW", "bool(pointer hConnect, ustring lpszFileName)");
+    FtpFindFirstFile = ::Wininet.api("FtpFindFirstFileW", "pointer(pointer hFtpSession, ustring lpszSearchFile, struct& lpFindFileData, INT dwFlags, ADDR dwContext)");
+    InternetFindNextFile = ::Wininet.api("InternetFindNextFileW", "bool(pointer hFind, struct& lpvFindData)");
+    FtpSetCurrentDirectory = ::Wininet.api("FtpSetCurrentDirectoryW", "bool(pointer hFtpSession, ustring dir)");
+    FtpGetCurrentDirectory = ::Wininet.api("FtpGetCurrentDirectoryW", "bool(pointer hConnect, pointer dir, INT& len)");
+    FtpCommand = ::Wininet.api("FtpCommandW", "bool(pointer hConnect, bool expectResponse, INT flags, ustring command, ADDR context, pointer& phFtpCommand)");
+    FtpCreateDirectory = ::Wininet.api("FtpCreateDirectoryW", "bool(pointer hConnect, ustring dir)");
+
+    var apiInternetReadFile = ::Wininet.api("InternetReadFile", "bool(pointer hFile, pointer buf, INT bytesToRead, INT& bytesRead)");
+    var apiInternetWriteFile = ::Wininet.api("InternetWriteFile", "bool(pointer hFile, pointer buf, INT bytesToWrite, INT& bytesWritten)");
+
+    var readBufHelper = function(hFile, buffer, len) {
+        if(!hFile || !buffer) return null;
+        var n = len : #buffer;
+        if(n > #buffer) n = #buffer;
+        if(n <= 0) return null;
+        var ok, readSize = apiInternetReadFile(hFile, buffer, n, 0);
+        if(ok && readSize && readSize > 0) return readSize;
+        return null;
+    };
+
+    var writeBufHelper = function(hFile, buffer, len) {
+        if(!hFile || !buffer) return 0;
+        var n = len : #buffer;
+        if(n > #buffer) n = #buffer;
+        if(n <= 0) return 0;
+        var ok, written = apiInternetWriteFile(hFile, buffer, n, 0);
+        if(ok) return written : 0;
+        return 0;
+    };
+
+    var readFileHelper = function(hFile, bufferSize) {
+        var sz = bufferSize : 0x4000;
+        if(sz <= 0) sz = 0x4000;
+        var buf = ..raw.buffer(sz);
+        var n = readBufHelper(hFile, buf, sz);
+        if(n && n > 0) {
+            return ..raw.tostring(buf, 1, n);
+        }
+        return null;
+    };
+
+    var writeFileHelper = function(hFile, ...) {
+        var args = { ... };
+        var total = 0;
+        for(i = 1; #args; 1) {
+            var s = args[i];
+            if(s !== null) {
+                var str = ..tostring(s);
+                if(#str > 0) {
+                    var buf = ..raw.buffer(str);
+                    var w = writeBufHelper(hFile, buf, #buf);
+                    if(!w || w <= 0) return total;
+                    total += w;
+                }
+            }
+        }
+        return total;
+    };
+
+    class file {
+        ctor(hConnect, fileName, mode = "rb", flags = 0) {
+            var hFile = null;
+            if(..type(fileName) == "pointer") {
+                hFile = fileName;
+            } else {
+                var transferFlag = 1/*_FTP_TRANSFER_TYPE_ASCII*/;
+                if(..string.find(mode, "b")) transferFlag = 2/*_FTP_TRANSFER_TYPE_BINARY*/;
+                flags = flags | transferFlag;
+
+                if(!fileName || #fileName == 0) return null, "fileName 不能为空";
+                fileName = ..string.replace(fileName, "\\", "/");
+
+                var accessMode = 0x40000000/*_GENERIC_WRITE*/;
+                if(mode[1] == 'r'#) accessMode = 0x80000000/*_GENERIC_READ*/;
+                hFile = FtpOpenFile(hConnect, fileName, accessMode, flags, 0);
+                if(!hFile) {
+                    return null, ..inet.lastResponse();
+                }
+            }
+            this.hFile = hFile;
+            ..table.gc(this, "close");
+        };
+
+        write = function(...) {
+            return writeFileHelper(this.hFile, ...);
+        };
+
+        read = function(bufferSize) {
+            if(bufferSize != -1) {
+                return readFileHelper(this.hFile, bufferSize);
+            }
+            return this.readAll();
+        };
+
+        readAll = function(bufferSize) {
+            var ret = [];
+            for data in this.eachRead(bufferSize) {
+                ..table.push(ret, data);
+            }
+            return ..string.join(ret);
+        };
+
+        eachRead = function(bufferSize) {
+            return function() {
+                return readFileHelper(this.hFile, bufferSize);
+            };
+        };
+
+        writeBuffer = function(buffer, len) {
+            return writeBufHelper(this.hFile, buffer, len);
+        };
+
+        readBuffer = function(buffer, len) {
+            return readBufHelper(this.hFile, buffer, len);
+        };
+
+        eachReadBuffer = function(buffer, len) {
+            return function() {
+                return readBufHelper(this.hFile, buffer, len);
+            };
+        };
+
+        size64 = function() {
+            var low, high = FtpGetFileSize(this.hFile, 0);
+            return ..math.size64(low : 0, high : 0);
+        };
+
+        size = function() {
+            var low, high = FtpGetFileSize(this.hFile, 0);
+            return ..tonumber(..math.size64(low : 0, high : 0));
+        };
+
+        close = function() {
+            if(this.hFile) {
+                var h = this.hFile;
+                this.hFile = null;
+                ::InternetCloseHandle(h);
+            }
+        };
+    }
+
+    namespace file {
+        FtpOpenFile = ::Wininet.api("FtpOpenFileW", "pointer(pointer hConnect, ustring fileName, INT dwAccess, INT flags, ADDR context)");
+        FtpGetFileSize = ::Wininet.api("FtpGetFileSize", "INT(pointer hFile, INT& sizeHigh)");
+    }
+
+    self._DATA_CONNECTION_COMMANDS = {
+        ["LIST"] = 1; ["NLST"] = 1; ["MLSD"] = 1;
+        ["RETR"] = 1;
+        ["STOR"] = 1; ["APPE"] = 1; ["STOU"] = 1;
+    };
+}

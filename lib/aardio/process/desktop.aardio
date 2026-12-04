@@ -1,0 +1,190 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.desktop（x86/x64 统一实现）
+
+import process;
+import win;
+import win.guid;
+
+namespace process;
+
+var apiCreateDesktopW = ::User32.api("CreateDesktopW", "pointer(ustring desktop, pointer device, pointer devmode, INT flags, INT access, pointer sa)");
+var apiCloseDesktop = ::User32.api("CloseDesktop", "bool(pointer hDesktop)");
+var apiEnumDesktopWindows = ::User32.api("EnumDesktopWindows", "bool(pointer hDesktop, pointer lpfn, addr lParam)");
+var apiGetProcessWindowStation = ::User32.api("GetProcessWindowStation", "pointer()");
+var apiGetUserObjectInformationW = ::User32.api("GetUserObjectInformationW", "bool(pointer hObj, int nIndex, pointer pvInfo, INT nLength, INT& lpnLengthNeeded)");
+var apiGetWindowTextLengthW = ::User32.api("GetWindowTextLengthW", "int(addr hwnd)");
+var apiGetWindowTextW = ::User32.api("GetWindowTextW", "int(addr hwnd, pointer buf, int maxCount)");
+var apiIsWindow = ::User32.api("IsWindow", "bool(addr hwnd)");
+
+var apiGetLastError = ::Kernel32.api("GetLastError", "INT()");
+var apiSetLastError = ::Kernel32.api("SetLastError", "void(INT code)");
+var apiGetCurrentProcess = ::Kernel32.api("GetCurrentProcess", "pointer()");
+var apiDuplicateHandle = ::Kernel32.api("DuplicateHandle", "bool(pointer hSrcProc, pointer hSrc, pointer hDstProc, pointer& hDst, INT access, bool inherit, INT opts)");
+var apiWaitForSingleObject = ::Kernel32.api("WaitForSingleObject", "INT(pointer h, INT ms)");
+var apiTerminateProcess = ::Kernel32.api("TerminateProcess", "bool(pointer h, INT code)");
+
+var systemError = function(code) {
+    if(code === null) code = apiGetLastError();
+    return null, ..lasterr(code), code;
+};
+
+var caption = function(hwnd) {
+    var length = apiGetWindowTextLengthW(hwnd);
+    if(!length || length <= 0) return "";
+    var buf = ..raw.buffer((length + 1) * 2);
+    var chars = apiGetWindowTextW(hwnd, buf, length + 1);
+    if(!chars || chars <= 0) return "";
+    return ..string.fromUtf16(buf, 65001, chars);
+};
+
+class desktop {
+    ctor() {
+        var station = apiGetProcessWindowStation();
+        if(!station) return systemError();
+
+        var buf = ..raw.buffer(512);
+        var ok, needed = apiGetUserObjectInformationW(station, 2/*UOI_NAME*/, buf, #buf, 0);
+        if(!ok || !needed || needed < 2) {
+            return systemError();
+        }
+        var stationName = ..string.fromUtf16(buf, 65001, ..math.floor(needed / 2) - 1);
+        var guidText = ..string.trim(tostring(..win.guid.create()), "{}");
+        this.name = "aardio_" ++ guidText;
+        this.path = stationName ++ "\" ++ this.name;
+
+        // READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS
+        this.handle = apiCreateDesktopW(this.name, null, null, 0, 0xC3, null);
+        if(!this.handle) return systemError();
+
+        this.$processes = {};
+        ..table.gc(this, "close");
+    };
+
+    start = function(exe, args, startInfo) {
+        if(!this.handle) return null, "桌面已关闭";
+        var info = ..table.assign({}, startInfo);
+        info.desktop = this.path;
+        if(info.waitInputTimeout === null) info.waitInputTimeout = 0;
+        if(info.showWindow === null) info.showWindow = 1;
+
+        var p, err = ..process(exe, args, info);
+        if(!p) return null, err;
+
+        var current = apiGetCurrentProcess();
+        var dupOk, dupHandle = apiDuplicateHandle(current, p.handle, current, null, 0, false, 2/*DUPLICATE_SAME_ACCESS*/);
+        if(!dupOk || !dupHandle) {
+            var code = apiGetLastError();
+            p.terminate(1);
+            return systemError(code);
+        }
+        ..table.push(this.$processes, dupHandle);
+        return p;
+    };
+
+    list = function() {
+        if(!this.handle) return null, "桌面已关闭";
+        var hwnds = {};
+        var callback = ..raw.tostdcall(function(hwnd, param) {
+            ..table.push(hwnds, hwnd);
+            return 1;
+        }, "int(addr,addr)");
+
+        apiSetLastError(0);
+        var ok = apiEnumDesktopWindows(this.handle, callback, 0);
+        var code = apiGetLastError();
+        if(!ok && code) return systemError(code);
+        return hwnds;
+    };
+
+    each = function(cls, title, prcs) {
+        var pid = prcs;
+        if(type(prcs) == type.table) {
+            pid = prcs.id;
+            if(!pid) return null, "进程对象已释放或无效";
+        }
+        var hwnds, err, code = this.list();
+        if(!hwnds) return null, err, code;
+
+        var index = 0;
+        return function() {
+            while(index < #hwnds) {
+                index += 1;
+                var hwnd = hwnds[index];
+                var tid, processId = ..win.getThreadProcessId(hwnd);
+                if(!tid || (pid && pid != processId)) continue;
+                if(cls && #cls > 0 && !..string.find(..win.getClass(hwnd) : "", cls)) continue;
+                var text = caption(hwnd);
+                if(title !== null) {
+                    if(title === "") {
+                        if(text !== "") continue;
+                    } elseif(!..string.find(text, title)) {
+                        continue;
+                    }
+                }
+                if(!apiIsWindow(hwnd)) continue;
+                return hwnd, text, tid, processId;
+            }
+        };
+    };
+
+    find = function(cls, title, prcs) {
+        var iterator, err, code = this.each(cls, title, prcs);
+        if(!iterator) return null, err, code;
+        var hwnd, text, tid, pid = iterator();
+        if(hwnd) return hwnd, tid, pid;
+        return null;
+    };
+
+    wait = function(cls, title, prcs, timeout = 8000) {
+        var started = ..time.tick();
+        timeout = ..math.max(0, timeout);
+        while(true) {
+            if(type(prcs) == type.table) {
+                if(!prcs.handle || apiWaitForSingleObject(prcs.handle, 0) != 258/*WAIT_TIMEOUT*/) {
+                    return null, "目标进程已退出或已释放";
+                }
+            }
+            var hwnd, tid, pid = this.find(cls, title, prcs);
+            if(hwnd || tid) return hwnd, tid, pid;
+            var remaining = timeout - (..time.tick() - started);
+            if(remaining <= 0) return null, "等待窗口超时", 258;
+            ..sleep(..math.min(50, remaining));
+        }
+    };
+
+    close = function() {
+        if(this.handle) {
+            if(!apiCloseDesktop(this.handle)) return systemError();
+            this.handle = null;
+        }
+        for(i = 1; #this.$processes; 1) {
+            ..raw.closeHandle(this.$processes[i]);
+        }
+        this.$processes = {};
+        return true;
+    };
+
+    dispose = function(timeout = 2000) {
+        var started = ..time.tick();
+        timeout = ..math.max(0, timeout);
+        var firstError;
+
+        for(i = 1; #this.$processes; 1) {
+            var handle = this.$processes[i];
+            if(apiWaitForSingleObject(handle, 0) == 258/*WAIT_TIMEOUT*/) {
+                if(!apiTerminateProcess(handle, 1) && !firstError) {
+                    firstError = apiGetLastError();
+                }
+            }
+        }
+        for(i = 1; #this.$processes; 1) {
+            var handle = this.$processes[i];
+            var remaining = ..math.max(0, timeout - (..time.tick() - started));
+            var status = apiWaitForSingleObject(handle, remaining);
+            if(status != 0) {
+                if(status == 258) return null, "进程清理超时，可重试 dispose", 258;
+                return systemError(firstError : apiGetLastError());
+            }
+        }
+        return this.close();
+    };
+}

@@ -1,0 +1,197 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：crypt.jwt（x86/x64 统一实现）
+import JSON;
+import crypt;
+import crypt.hmac;
+import crypt.rsa;
+import crypt.bin;
+
+namespace ..crypt;
+
+var prevJwt = null;
+if(..type(self.jwt) == "table") {
+    prevJwt = self.jwt;
+}
+
+class jwt {
+    ctor(key, expiresIn) {
+        this.key = key;
+        this.expiresIn = expiresIn;
+    };
+
+    encode = function(data, key, algorithm) {
+        if(this.expiresIn && ..type(data) == "table" && data.exp === null) {
+            data.exp = tonumber(..time().addSeconds(this.expiresIn));
+        }
+        return encode(data, key || this.key, algorithm);
+    };
+
+    decode = function(token, key, algorithm) {
+        return decode(token, key, algorithm);
+    };
+
+    verify = function(token, key, algorithm) {
+        var useKey = key !== null ? key : this.key;
+        if(useKey === null || useKey === false || useKey === "") return null;
+        return decode(token, useKey, algorithm);
+    };
+
+    sign = this.encode;
+}
+
+if(prevJwt) {
+    for(k, v in prevJwt) {
+        if(jwt[k] === null) jwt[k] = v;
+    }
+}
+
+namespace jwt {
+    var hmacDigest = function(alg, key, msg) {
+        var mac;
+        if(alg == "HS256") {
+            mac = ..crypt.hmac.sha256(key, msg);
+        } elseif(alg == "HS512") {
+            mac = ..crypt.hmac.sha512(key, msg);
+        } elseif(alg == "HS1") {
+            mac = ..crypt.hmac.sha1(key, msg);
+        } else {
+            return null;
+        }
+        if(..type(mac) == "table" && mac.getValue) return mac.getValue();
+        return mac;
+    };
+
+    encode = function(data, key, algorithm) {
+        if(..type(data) != "table") error("JWT payload 必须为表对象", 2);
+        if(data.iat === null) {
+            data.iat = tonumber(..time());
+        } else {
+            data.iat = tonumber(data.iat);
+        }
+        if(algorithm === null) algorithm = "HS256";
+
+        var header = ..crypt.bin.encodeUrlBase64(..JSON.stringify({ alg = tostring(algorithm); typ = "JWT" }));
+        var payload = ..crypt.bin.encodeUrlBase64(..JSON.stringify(data));
+        var signingInput = header ++ "." ++ payload;
+        var sig;
+
+        if(algorithm == "HS256" || algorithm == "HS512") {
+            var digest = hmacDigest(algorithm, key, signingInput);
+            sig = ..crypt.bin.encodeUrlBase64(digest);
+        } elseif(algorithm == "RS256") {
+            var rsa = ..crypt.rsa();
+            if(!rsa) error("无法初始化 RSA 签名上下文", 2);
+            var okImp = rsa.importPemKey(key);
+            if(!okImp) {
+                rsa.release();
+                error("导入 RSA 私钥失败", 2);
+            }
+            rsa.createHashBySha256(signingInput);
+            sig = rsa.signToUrlBase64();
+            rsa.release();
+        } elseif(algorithm == "none") {
+            sig = "";
+        } else {
+            var algEntry = self.algorithm[algorithm];
+            var signFunc = algEntry ? algEntry[["sign"]] : null;
+            if(signFunc) {
+                sig = signFunc(key, signingInput);
+                if(sig) sig = ..crypt.encodeUrlBase64(sig);
+                else error("签名函数应返回签名结果", 2);
+            } else {
+                error('不支持该算法! 请添加算法\ncrypt.jwt.algorithm["' ++ tostring(algorithm) ++ '"].sign = function(key, payload){ return signature; }', 2);
+            }
+        }
+
+        return ..string.format("%s.%s.%s", header, payload, sig);
+    };
+
+    decode = function(token, key, algorithm) {
+        if(..type(token) != "string" || #token == 0) return null;
+        token = ..string.match(token, "[Bb]earer\s+(\S+)") : token;
+        if(algorithm === null) algorithm = "HS256";
+
+        var parts = ..string.split(token, ".", 3);
+        if(!parts || #parts != 3) return null;
+
+        var headerJson = ..crypt.bin.decodeUrlBase64(parts[1]);
+        var payloadJson = ..crypt.bin.decodeUrlBase64(parts[2]);
+        var headerObj = ..JSON.tryParse(headerJson);
+        if(!headerObj) return null;
+
+        if(key !== null && key !== false) {
+            var alg = headerObj[["alg"]];
+            if(alg != algorithm) return null;
+
+            var signingInput = parts[1] ++ "." ++ parts[2];
+            if(alg == "HS256" || alg == "HS512") {
+                var expected = ..crypt.bin.encodeUrlBase64(hmacDigest(alg, key, signingInput));
+                if(..crypt.constEq) {
+                    if(!..crypt.constEq(parts[3], expected)) return null;
+                } elseif(parts[3] !== expected) {
+                    return null;
+                }
+            } elseif(alg == "RS256") {
+                var rsa = ..crypt.rsa();
+                if(!rsa) return null;
+                var okImp = rsa.importPemKey(key);
+                if(!okImp) {
+                    rsa.release();
+                    return null;
+                }
+                rsa.createHashBySha256(signingInput);
+                var verified = rsa.verifyFromUrlBase64(parts[3]);
+                rsa.release();
+                if(!verified) return null;
+            } elseif(alg == "none") {
+                if(parts[3] != "") return null;
+            } else {
+                var algEntry = self.algorithm[algorithm];
+                var verifyFunc = algEntry ? algEntry[["verify"]] : null;
+                if(verifyFunc) {
+                    if(!verifyFunc(key, ..crypt.decodeUrlBase64(parts[3]), signingInput)) return null;
+                } else {
+                    error('不支持该算法! 请添加算法\ncrypt.jwt.algorithm["' ++ tostring(algorithm) ++ '"].verify = function(key, signature, payload){}', 2);
+                }
+            }
+        }
+
+        var payloadObj = ..JSON.tryParse(payloadJson);
+        if(!payloadObj) return null;
+
+        var ret = {
+            header = headerObj;
+            payload = payloadObj;
+            sign = ..crypt.bin.decodeUrlBase64(parts[3]);
+        };
+
+        if(ret.payload[["exp"]] !== null) {
+            ret.payload[["exp"]] = ..time(ret.payload[["exp"]]);
+            if(key && ret.payload[["exp"]] <= ..time()) {
+                return null;
+            }
+        }
+
+        if(ret.payload[["iat"]] !== null) {
+            ret.payload[["iat"]] = ..time(ret.payload[["iat"]]);
+        }
+
+        if(ret.payload[["nbf"]] !== null) {
+            ret.payload[["nbf"]] = ..time(ret.payload[["nbf"]]);
+            if(key && ret.payload[["nbf"]] > ..time()) {
+                return null;
+            }
+        }
+
+        return ret;
+    };
+
+    if(..type(self.algorithm) != "table") {
+        self.algorithm = {};
+    }
+
+    sign = encode;
+    verify = function(token, key, algorithm) {
+        if(key === null || key === false || key === "") return null;
+        return decode(token, key, algorithm);
+    };
+}

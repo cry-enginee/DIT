@@ -1,0 +1,701 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh.transport（RFC 4253 传输层 + KEX + AEAD/CTR 加解密，基于 hpsocket.tcpPullClient）
+import hpsocket.tcpPullClient;
+import hpsocket.socks5Client;
+import ssh.wire;
+import ssh.key;
+import ssh.knownHosts;
+
+namespace ssh;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _c     = ..crypto;
+var _wire  = ..ssh.wire;
+var _key   = ..ssh.key;
+var _kh    = ..ssh.knownHosts;
+var _slice = ..string.slice;
+var _pack  = ..string.pack;
+
+// Message type constants (RFC 4253)
+var kMsgDISCONNECT      = 1;
+var kMsgIGNORE          = 2;
+var kMsgUNIMPLEMENTED   = 3;
+var kMsgDEBUG           = 4;
+var kMsgSERVICE_REQUEST = 5;
+var kMsgSERVICE_ACCEPT  = 6;
+var kMsgEXT_INFO        = 7;
+var kMsgKEXINIT         = 20;
+var kMsgNEWKEYS         = 21;
+var kMsgKEX_ECDH_INIT   = 30;
+var kMsgKEX_ECDH_REPLY  = 31;
+MSG_DISCONNECT      = kMsgDISCONNECT;
+MSG_IGNORE          = kMsgIGNORE;
+MSG_UNIMPLEMENTED   = kMsgUNIMPLEMENTED;
+MSG_DEBUG           = kMsgDEBUG;
+MSG_SERVICE_REQUEST = kMsgSERVICE_REQUEST;
+MSG_SERVICE_ACCEPT  = kMsgSERVICE_ACCEPT;
+MSG_EXT_INFO        = kMsgEXT_INFO;
+MSG_KEXINIT         = kMsgKEXINIT;
+MSG_NEWKEYS         = kMsgNEWKEYS;
+MSG_KEX_ECDH_INIT   = kMsgKEX_ECDH_INIT;
+MSG_KEX_ECDH_REPLY  = kMsgKEX_ECDH_REPLY;
+
+// RFC 3526 Group 14 (2048-bit MODP prime, big-endian raw bytes)
+var hexToBin = function(hex) {
+    var out = {};
+    for(i = 1; #hex; 2) {
+        ..table.push(out, _pack(..tonumber(_slice(hex, i, i + 1), 16)));
+    }
+    return ..string.join(out, "");
+};
+
+var DH_G14_P = hexToBin(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1" ++
+    "29024E088A67CC74020BBEA63B139B22514A08798E3404DD" ++
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245" ++
+    "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED" ++
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D" ++
+    "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F" ++
+    "83655D23DCA3AD961C62F356208552BB9ED529077096966D" ++
+    "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B" ++
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9" ++
+    "DE2BCBF6955817183995497CEA956AE515D2261898FA0510" ++
+    "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+);
+
+var KEX_ALGS  = "curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group14-sha256,ext-info-c";
+var HOST_ALGS = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256,ssh-rsa";
+var ENC_ALGS  = "chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr";
+var MAC_ALGS  = "hmac-sha2-256-etm@openssh.com,hmac-sha2-256,hmac-sha2-512-etm@openssh.com,hmac-sha2-512,hmac-sha1";
+var COMP_ALGS = "none";
+
+var firstMatch = function(clientList, serverList) {
+    var smap = {};
+    for(i = 1; #serverList; 1) smap[serverList[i]] = true;
+    for(i = 1; #clientList; 1) {
+        if(smap[clientList[i]]) return clientList[i];
+    }
+    return null;
+};
+
+var macInfo = function(name) {
+    if(name == "hmac-sha2-256-etm@openssh.com") return "sha256", 32, true;
+    if(name == "hmac-sha2-256")                 return "sha256", 32, false;
+    if(name == "hmac-sha2-512-etm@openssh.com") return "sha512", 64, true;
+    if(name == "hmac-sha2-512")                 return "sha512", 64, false;
+    if(name == "hmac-sha1-etm@openssh.com")     return "sha1",   20, true;
+    if(name == "hmac-sha1")                     return "sha1",   20, false;
+    return null, 0, false;
+};
+
+var cipherKeyLen = function(name) {
+    if(name == "chacha20-poly1305@openssh.com") return 64, 0, 8;
+    if(name == "aes256-ctr")                    return 32, 16, 16;
+    if(name == "aes128-ctr")                    return 16, 16, 16;
+    return 0, 0, 8;
+};
+
+var deriveKey = function(kMpint, H, letter, sessionId, needLen) {
+    var out = _c.sha256(kMpint ++ H ++ letter ++ sessionId);
+    while(#out < needLen) {
+        out = out ++ _c.sha256(kMpint ++ H ++ out);
+    }
+    return _slice(out, 1, needLen);
+};
+
+class transport {
+    ctor(opt) {
+        var o = opt : {};
+        this.clientVersion = o.clientVersion : "SSH-2.0-DIT_SSH_1.0";
+        this.serverVersion = "";
+        this.host = "";
+        this.port = 22;
+        this.timeout = o.timeout : 10000;
+        this.hostKeyPolicy = o.hostKeyPolicy : "tofu"; // "strict" | "tofu" | "ignore"
+        this.knownHostsFile = o.knownHostsFile;
+        this.onHostKey = o.onHostKey;
+        this.proxy = o.proxy; // optional SOCKS5 proxy ("socks5://..." or { host, port, user, password })
+
+        this.cli = null;
+        this.connected = false;
+        this.closed = false;
+        this.lastErr = "";
+
+        this.rxQueue = {}; // decoded inbound SSH message payloads
+        this.bannerBuf = "";
+        this.bannerDone = false;
+
+        this.txSeq = 0;
+        this.rxSeq = 0;
+        this.sessionId = null;
+        this.serverSigAlgs = null;
+        this.hostKeyType = null;
+        this.hostKeyBlob = null;
+        this.hostKeyFingerprint = null;
+
+        this.txEnc = null; // { name, key, iv, blockSize, macAlgo, macLen, etm, macKey }
+        this.rxEnc = null;
+        this.rxHoldForNewkeys = false;
+        this.rxPendingLen = null;
+        this.rxPendingEncLen4 = null;
+    };
+
+    isConnected = function() { return this.connected && !this.closed; };
+
+    pollStep = function(ms) {
+        _aio.poll(ms : 5);
+    };
+
+    // Parse as many complete SSH packets from hpsocket.tcpPullClient as available
+    drainPull = function() {
+        var cli = this.cli;
+        if(!cli) return;
+
+        if(!this.bannerDone) {
+            while(#cli.hpPullBuf > 0) {
+                var idx = ..string.indexOf(cli.hpPullBuf, '\n');
+                if(!idx) return;
+                var line = cli.fetchString(idx);
+                if(!line) return;
+                line = ..string.trimright(line, '\r\n');
+                if(..string.startWith(line, "SSH-")) {
+                    this.serverVersion = line;
+                    this.bannerDone = true;
+                    break;
+                }
+            }
+            if(!this.bannerDone) return;
+        }
+
+        while(true) {
+            if(this.rxHoldForNewkeys) return;
+            var rx = this.rxEnc;
+            if(!rx) {
+                // Plaintext framing: u32 pktLen || u8 padLen || payload || padding
+                if(#cli.hpPullBuf < 4) return;
+                var hdr = cli.peekString(4);
+                var plen = _wire.r32(hdr, 1);
+                if(plen < 2 || plen > 350000) {
+                    this.lastErr = "invalid plaintext SSH packet length: " ++ ..tostring(plen);
+                    this.close();
+                    return;
+                }
+                if(#cli.hpPullBuf < 4 + plen) return;
+                cli.fetchString(4);
+                var body = cli.fetchString(plen);
+                var padLen = body[1];
+                var payloadLen = plen - 1 - padLen;
+                if(payloadLen < 0) { this.lastErr = "invalid padding"; this.close(); return; }
+                var payload = payloadLen > 0 ? _slice(body, 2, 1 + payloadLen) : "";
+                this.rxSeq = (this.rxSeq + 1) % 4294967296.0;
+                ..table.push(this.rxQueue, payload);
+                // Hold draining after NEWKEYS until rxEnc is activated (RFC 8308 EXT_INFO arrives encrypted right after)
+                if(#payload > 0 && payload[1] == kMsgNEWKEYS) {
+                    this.rxHoldForNewkeys = true;
+                    return;
+                }
+            } elseif(rx.name == "chacha20-poly1305@openssh.com") {
+                if(this.rxPendingLen === null) {
+                    if(#cli.hpPullBuf < 4) return;
+                    var enc4 = cli.peekString(4);
+                    var plen = _c.sshChaChaDecryptLen(rx.key, this.rxSeq, enc4);
+                    if(plen < 2 || plen > 350000) {
+                        this.lastErr = "invalid chacha20 packet length: " ++ ..tostring(plen);
+                        this.close();
+                        return;
+                    }
+                    this.rxPendingLen = plen;
+                }
+                var total = 4 + this.rxPendingLen + 16;
+                if(#cli.hpPullBuf < total) return;
+                var frame = cli.fetchString(total);
+                var pt = _c.sshChaChaDecryptPayload(rx.key, this.rxSeq, frame);
+                this.rxPendingLen = null;
+                if(!pt) {
+                    this.lastErr = "chacha20-poly1305 MAC verification failed";
+                    this.close();
+                    return;
+                }
+                var padLen = pt[1];
+                var payloadLen = #pt - 1 - padLen;
+                if(payloadLen < 0) { this.lastErr = "invalid decrypted padding"; this.close(); return; }
+                var payload = payloadLen > 0 ? _slice(pt, 2, 1 + payloadLen) : "";
+                this.rxSeq = (this.rxSeq + 1) % 4294967296.0;
+                ..table.push(this.rxQueue, payload);
+            } else {
+                // AES-CTR + HMAC (ETM or standard Encrypt-and-MAC)
+                if(rx.etm) {
+                    if(this.rxPendingLen === null) {
+                        if(#cli.hpPullBuf < 4) return;
+                        var hdr = cli.peekString(4);
+                        var plen = _wire.r32(hdr, 1);
+                        if(plen < 2 || plen > 350000) {
+                            this.lastErr = "invalid ETM packet length";
+                            this.close();
+                            return;
+                        }
+                        this.rxPendingLen = plen;
+                    }
+                    var total = 4 + this.rxPendingLen + rx.macLen;
+                    if(#cli.hpPullBuf < total) return;
+                    var raw = cli.fetchString(total);
+                    var encPart = _slice(raw, 1, 4 + this.rxPendingLen);
+                    var gotMac  = _slice(raw, 5 + this.rxPendingLen);
+                    var expMac  = _c.hmac(rx.macAlgo, rx.macKey, _wire.u32(this.rxSeq) ++ encPart, false);
+                    this.rxPendingLen = null;
+                    if(!_c.constEq(expMac, gotMac)) {
+                        this.lastErr = "ETM HMAC verification failed";
+                        this.close();
+                        return;
+                    }
+                    var ct = _slice(encPart, 5);
+                    var pt, nextIv = _c.aesCtr(rx.key, rx.iv, ct);
+                    rx.iv = nextIv;
+                    var padLen = pt[1];
+                    var payloadLen = #pt - 1 - padLen;
+                    if(payloadLen < 0) { this.lastErr = "invalid ETM padding"; this.close(); return; }
+                    var payload = payloadLen > 0 ? _slice(pt, 2, 1 + payloadLen) : "";
+                    this.rxSeq = (this.rxSeq + 1) % 4294967296.0;
+                    ..table.push(this.rxQueue, payload);
+                } else {
+                    // Standard Encrypt-and-MAC: first block (16B) decrypts pktLen
+                    if(this.rxPendingLen === null) {
+                        if(#cli.hpPullBuf < rx.blockSize) return;
+                        var blk0 = cli.fetchString(rx.blockSize);
+                        var pt0, nextIv = _c.aesCtr(rx.key, rx.iv, blk0);
+                        rx.iv = nextIv;
+                        var plen = _wire.r32(pt0, 1);
+                        var minPlen = (rx.blockSize > 4) ? (rx.blockSize - 4) : 2;
+                        if(plen < minPlen || plen > 350000) {
+                            this.lastErr = "invalid CTR packet length";
+                            this.close();
+                            return;
+                        }
+                        this.rxPendingLen = plen;
+                        this.rxPendingEncLen4 = pt0; // already decrypted first block
+                    }
+                    var needRem = (4 + this.rxPendingLen) - #this.rxPendingEncLen4;
+                    if(needRem < 0) { this.lastErr = "invalid CTR remainder"; this.close(); return; }
+                    if(#cli.hpPullBuf < needRem + rx.macLen) return;
+                    var ptFull = this.rxPendingEncLen4;
+                    if(needRem > 0) {
+                        var ctRem = cli.fetchString(needRem);
+                        var ptRem, nextIv = _c.aesCtr(rx.key, rx.iv, ctRem);
+                        rx.iv = nextIv;
+                        ptFull = ptFull ++ ptRem;
+                    }
+                    var gotMac = cli.fetchString(rx.macLen);
+                    var expMac = _c.hmac(rx.macAlgo, rx.macKey, _wire.u32(this.rxSeq) ++ ptFull, false);
+                    this.rxPendingLen = null;
+                    this.rxPendingEncLen4 = null;
+                    if(!_c.constEq(expMac, gotMac)) {
+                        this.lastErr = "HMAC verification failed";
+                        this.close();
+                        return;
+                    }
+                    var padLen = ptFull[5];
+                    var payloadLen = (#ptFull - 5) - padLen;
+                    if(payloadLen < 0) { this.lastErr = "invalid CTR padding"; this.close(); return; }
+                    var payload = payloadLen > 0 ? _slice(ptFull, 6, 5 + payloadLen) : "";
+                    this.rxSeq = (this.rxSeq + 1) % 4294967296.0;
+                    ..table.push(this.rxQueue, payload);
+                }
+            }
+        }
+    };
+
+    sendPacket = function(payload) {
+        if(!this.cli || this.closed) return false, (#this.lastErr > 0 ? this.lastErr : "transport closed");
+        var tx = this.txEnc;
+        var blockSize = tx ? tx.blockSize : 8;
+        var headerInBlock = (!tx || (tx.name != "chacha20-poly1305@openssh.com" && !tx.etm));
+        var unpadded = (headerInBlock ? 5 : 1) + #payload;
+        var padLen = blockSize - (unpadded % blockSize);
+        if(padLen < 4) padLen += blockSize;
+        var padding = _c.randomBytes(padLen);
+        var inner = _pack(padLen) ++ payload ++ padding;
+        var plen4 = _wire.u32(#inner);
+        var wireBytes;
+
+        if(!tx) {
+            wireBytes = plen4 ++ inner;
+        } elseif(tx.name == "chacha20-poly1305@openssh.com") {
+            wireBytes = _c.sshChaChaEncrypt(tx.key, this.txSeq, plen4, inner);
+        } elseif(tx.etm) {
+            var ct, nextIv = _c.aesCtr(tx.key, tx.iv, inner);
+            tx.iv = nextIv;
+            var enc = plen4 ++ ct;
+            var mac = _c.hmac(tx.macAlgo, tx.macKey, _wire.u32(this.txSeq) ++ enc, false);
+            wireBytes = enc ++ mac;
+        } else {
+            var plain = plen4 ++ inner;
+            var mac = _c.hmac(tx.macAlgo, tx.macKey, _wire.u32(this.txSeq) ++ plain, false);
+            var ct, nextIv = _c.aesCtr(tx.key, tx.iv, plain);
+            tx.iv = nextIv;
+            wireBytes = ct ++ mac;
+        }
+
+        this.txSeq = (this.txSeq + 1) % 4294967296.0;
+        if(!this.cli.send(wireBytes)) {
+            this.lastErr = "socket send failed";
+            return false, this.lastErr;
+        }
+        return true;
+    };
+
+    // Pop next non-transport-housekeeping packet (handles IGNORE/DEBUG/EXT_INFO/DISCONNECT)
+    recvPacket = function(timeoutMs) {
+        var deadline = _hp.nowMs() + (timeoutMs : this.timeout);
+        while(true) {
+            while(#this.rxQueue > 0) {
+                var pkt = ..table.remove(this.rxQueue, 1);
+                if(!pkt || #pkt == 0) continue;
+                var mtype = pkt[1];
+                if(mtype == kMsgIGNORE || mtype == kMsgDEBUG) continue;
+                if(mtype == kMsgEXT_INFO) {
+                    var r = _wire.Reader(pkt, 2);
+                    var cnt = r.readU32() : 0;
+                    if(cnt > 1024) cnt = 1024;
+                    for(i = 1; cnt; 1) {
+                        var ename = r.readStr();
+                        var eval  = r.readStr();
+                        if(ename === null) break;
+                        if(ename == "server-sig-algs" && eval) {
+                            this.serverSigAlgs = ..string.split(eval, ",");
+                        }
+                    }
+                    continue;
+                }
+                if(mtype == kMsgDISCONNECT) {
+                    var r = _wire.Reader(pkt, 2);
+                    var code = r.readU32() : 0;
+                    var desc = r.readStr() : "";
+                    this.lastErr = "peer disconnected (" ++ ..tostring(code) ++ "): " ++ desc;
+                    this.close();
+                    return null, this.lastErr;
+                }
+                return pkt;
+            }
+            if(this.closed) return null, this.lastErr : "connection closed";
+            if(_hp.nowMs() >= deadline) return null, "SSH read timeout";
+            this.pollStep(10);
+            this.drainPull();
+        }
+    };
+
+    connectAndHandshake = function(connectIp, port, origHost) {
+        this.host = origHost : connectIp;
+        this.port = port : 22;
+        var me = this;
+        var connectDone = false;
+
+        var cli = ..hpsocket.tcpPullClient({ readChunk = 32768 });
+        this.cli = cli;
+        cli.onConnect = function() {
+            me.connected = true;
+            connectDone = true;
+            return _hp.HR_OK;
+        };
+        cli.onPullReceive = function() {
+            me.drainPull();
+            return _hp.HR_OK;
+        };
+        cli.onClose = function(c) {
+            me.closed = true;
+            me.connected = false;
+            connectDone = true;
+            if(#me.lastErr == 0) {
+                var ec, desc = c.lasterr();
+                me.lastErr = desc : ("socket closed " ++ ..tostring(ec));
+            }
+            return _hp.HR_OK;
+        };
+
+        if(this.proxy) {
+            var s5 = ..hpsocket.socks5Client(this.proxy);
+            s5.timeout = this.timeout;
+            var sok, serr = s5.connect(connectIp, this.port);
+            if(!sok) {
+                this.lastErr = "SOCKS5 proxy connect failed: " ++ ..tostring(serr);
+                return false, this.lastErr;
+            }
+            var rawConn, preBuf = s5.takeAioConn();
+            if(!cli.attachConn(rawConn, preBuf, connectIp, this.port)) {
+                this.lastErr = "failed to attach SOCKS5 tunnel";
+                return false, this.lastErr;
+            }
+        } else {
+            if(!cli.start(connectIp, this.port, true)) {
+                this.lastErr = "TCP connect start failed";
+                return false, this.lastErr;
+            }
+        }
+        var deadline = _hp.nowMs() + this.timeout;
+        while(!connectDone && _hp.nowMs() < deadline) {
+            this.pollStep(10);
+        }
+        if(!this.connected) {
+            cli.stop();
+            return false, this.lastErr : "TCP connect timeout";
+        }
+
+        // 1. Version banner exchange (RFC 4253 §4.2)
+        cli.send(this.clientVersion ++ '\r\n');
+        while(!this.bannerDone && !this.closed && _hp.nowMs() < deadline) {
+            this.pollStep(10);
+            this.drainPull();
+        }
+        if(!this.bannerDone) {
+            this.close();
+            return false, this.lastErr : "failed to receive SSH server banner";
+        }
+
+        // 2. KEXINIT exchange
+        var clientCookie = _c.randomBytes(16);
+        var clientKexPayload = _wire.Writer()
+            .byte(kMsgKEXINIT)
+            .raw(clientCookie)
+            .nameList(KEX_ALGS)
+            .nameList(HOST_ALGS)
+            .nameList(ENC_ALGS)
+            .nameList(ENC_ALGS)
+            .nameList(MAC_ALGS)
+            .nameList(MAC_ALGS)
+            .nameList(COMP_ALGS)
+            .nameList(COMP_ALGS)
+            .nameList("")
+            .nameList("")
+            .bool(false)
+            .u32(0)
+            .build();
+        var ok, serr = this.sendPacket(clientKexPayload);
+        if(!ok) return false, serr;
+
+        var srvKexPkt, rerr = this.recvPacket(this.timeout);
+        if(!srvKexPkt || srvKexPkt[1] != kMsgKEXINIT) {
+            this.close();
+            return false, rerr : "expected SSHkMsgKEXINIT";
+        }
+
+        var sr = _wire.Reader(srvKexPkt, 2);
+        sr.readRaw(16); // server cookie
+        var sKex  = sr.readNameList();
+        var sHost = sr.readNameList();
+        var sEncC = sr.readNameList();
+        var sEncS = sr.readNameList();
+        var sMacC = sr.readNameList();
+        var sMacS = sr.readNameList();
+        sr.readNameList(); sr.readNameList(); // comp
+
+        if(!sKex || !sHost || !sEncC || !sEncS || !sMacC || !sMacS) {
+            this.close();
+            return false, "malformed server KEXINIT";
+        }
+
+        var kexAlg  = firstMatch(..string.split(KEX_ALGS, ","), sKex);
+        var hostAlg = firstMatch(..string.split(HOST_ALGS, ","), sHost);
+        var encC2S  = firstMatch(..string.split(ENC_ALGS, ","), sEncC);
+        var encS2C  = firstMatch(..string.split(ENC_ALGS, ","), sEncS);
+        var macC2S  = (encC2S == "chacha20-poly1305@openssh.com") ? "none" : firstMatch(..string.split(MAC_ALGS, ","), sMacC);
+        var macS2C  = (encS2C == "chacha20-poly1305@openssh.com") ? "none" : firstMatch(..string.split(MAC_ALGS, ","), sMacS);
+
+        if(!kexAlg || kexAlg == "ext-info-c" || !hostAlg || !encC2S || !encS2C || !macC2S || !macS2C) {
+            this.close();
+            return false, "no common SSH algorithms negotiated";
+        }
+
+        // 3. Key Exchange (curve25519-sha256 or diffie-hellman-group14-sha256)
+        var sharedK, hostKeyBlob, sigBlob, H;
+        if(kexAlg == "curve25519-sha256" || kexAlg == "curve25519-sha256@libssh.org") {
+            var qC, privC = _c.x25519Keypair();
+            var initPkt = _wire.Writer().byte(kMsgKEX_ECDH_INIT).str(qC).build();
+            ok, serr = this.sendPacket(initPkt);
+            if(!ok) return false, serr;
+
+            var rep, kerr = this.recvPacket(this.timeout);
+            if(!rep || rep[1] != kMsgKEX_ECDH_REPLY) {
+                this.close();
+                return false, kerr : "expected KEX_ECDH_REPLY";
+            }
+            var rr = _wire.Reader(rep, 2);
+            hostKeyBlob = rr.readStr();
+            var qS = rr.readStr();
+            sigBlob = rr.readStr();
+            if(!hostKeyBlob || !qS || #qS != 32 || !sigBlob) {
+                this.close();
+                return false, "malformed KEX_ECDH_REPLY";
+            }
+            sharedK = _c.x25519(privC, qS);
+            if(!sharedK) { this.close(); return false, "invalid x25519 peer public key"; }
+
+            var hInput = _wire.Writer()
+                .str(this.clientVersion)
+                .str(this.serverVersion)
+                .str(clientKexPayload)
+                .str(srvKexPkt)
+                .str(hostKeyBlob)
+                .str(qC)
+                .str(qS)
+                .mpint(sharedK)
+                .build();
+            H = _c.sha256(hInput);
+        } else {
+            // diffie-hellman-group14-sha256
+            var xPriv = _c.randomBytes(32);
+            var ePub = _c.modPow('\2', xPriv, DH_G14_P);
+            var initPkt = _wire.Writer().byte(kMsgKEX_ECDH_INIT).mpint(ePub).build();
+            ok, serr = this.sendPacket(initPkt);
+            if(!ok) return false, serr;
+
+            var rep, kerr = this.recvPacket(this.timeout);
+            if(!rep || rep[1] != kMsgKEX_ECDH_REPLY) {
+                this.close();
+                return false, kerr : "expected KEXDH_REPLY";
+            }
+            var rr = _wire.Reader(rep, 2);
+            hostKeyBlob = rr.readStr();
+            var fPub = rr.readMpint();
+            sigBlob = rr.readStr();
+            if(!hostKeyBlob || !fPub || !sigBlob) {
+                this.close();
+                return false, "malformed KEXDH_REPLY";
+            }
+            // Validate 2 <= fPub <= DH_G14_P - 2 (RFC 4253 §8)
+            var fpTrim = fPub;
+            while(#fpTrim > 0 && fpTrim[1] == 0) fpTrim = _slice(fpTrim, 2);
+            var dhValid = false;
+            if(#fpTrim > 0 && #fpTrim <= #DH_G14_P) {
+                var isSmall = (#fpTrim == 1 && fpTrim[1] <= 1);
+                if(!isSmall) {
+                    if(#fpTrim < #DH_G14_P) {
+                        dhValid = true;
+                    } else {
+                        // Compare against P - 1 (last byte of DH_G14_P is 0xFF, so P - 1 ends in 0xFE)
+                        var ltPminus1 = false;
+                        for(bi = 1; #DH_G14_P; 1) {
+                            var pb = (bi == #DH_G14_P) ? (DH_G14_P[bi] - 1) : DH_G14_P[bi];
+                            if(fpTrim[bi] < pb) { ltPminus1 = true; break; }
+                            if(fpTrim[bi] > pb) break;
+                        }
+                        dhValid = ltPminus1;
+                    }
+                }
+            }
+            if(!dhValid) {
+                this.close();
+                return false, "invalid DH peer public value (out of range)";
+            }
+            sharedK = _c.modPow(fPub, xPriv, DH_G14_P);
+            var hInput = _wire.Writer()
+                .str(this.clientVersion)
+                .str(this.serverVersion)
+                .str(clientKexPayload)
+                .str(srvKexPkt)
+                .str(hostKeyBlob)
+                .mpint(ePub)
+                .mpint(fPub)
+                .mpint(sharedK)
+                .build();
+            H = _c.sha256(hInput);
+        }
+
+        // 4. Verify server host key signature (and negotiated algorithm match) + known_hosts policy
+        var sigReader = _wire.Reader(sigBlob);
+        var sigAlg = sigReader.readStr();
+        if(!sigAlg || sigAlg != hostAlg) {
+            this.close();
+            return false, "host key signature algorithm mismatch: expected " ++ ..tostring(hostAlg) ++ ", got " ++ ..tostring(sigAlg);
+        }
+        var sigOk, sigErr = _key.verifySignature(hostKeyBlob, H, sigBlob);
+        if(!sigOk) {
+            this.close();
+            return false, "host key signature verification failed: " ++ ..tostring(sigErr);
+        }
+        var hkr = _wire.Reader(hostKeyBlob);
+        this.hostKeyType = hkr.readStr();
+        this.hostKeyBlob = hostKeyBlob;
+        this.hostKeyFingerprint = _key.fingerprint(hostKeyBlob);
+
+        if(..type(this.onHostKey) == "function") {
+            if(!this.onHostKey(this.host, this.port, this.hostKeyType, this.hostKeyBlob, this.hostKeyFingerprint)) {
+                this.close();
+                return false, "host key rejected by callback";
+            }
+        } elseif(this.hostKeyPolicy != "ignore") {
+            if(!this.knownHostsFile) {
+                if(this.hostKeyPolicy == "strict") {
+                    this.close();
+                    return false, "strict host key policy requires knownHostsFile or onHostKey";
+                }
+            } else {
+                var entries = _kh.loadFile(this.knownHostsFile);
+                var st = _kh.checkEntries(entries, this.host, this.port, this.hostKeyType, this.hostKeyBlob);
+                if(st == "mismatch") {
+                    this.close();
+                    return false, "HOST KEY MISMATCH for " ++ this.host ++ " (" ++ this.hostKeyFingerprint ++ ")";
+                }
+                if(st == "unknown") {
+                    if(this.hostKeyPolicy == "strict") {
+                        this.close();
+                        return false, "unknown host key (strict policy): " ++ this.hostKeyFingerprint;
+                    }
+                    _kh.appendFile(this.knownHostsFile, this.host, this.port, this.hostKeyType, this.hostKeyBlob);
+                }
+            }
+        }
+
+        if(!this.sessionId) this.sessionId = H;
+
+        // 5. NEWKEYS exchange & key derivation (RFC 4253 §7.2)
+        ok, serr = this.sendPacket(_pack(kMsgNEWKEYS));
+        if(!ok) return false, serr;
+
+        var nkPkt, nkErr = this.recvPacket(this.timeout);
+        if(!nkPkt || nkPkt[1] != kMsgNEWKEYS) {
+            this.close();
+            return false, nkErr : "expected SSHkMsgNEWKEYS";
+        }
+
+        var kMpint = _wire.putMpint(sharedK);
+        var cKLen, cIvLen, cBlk = cipherKeyLen(encC2S);
+        var sKLen, sIvLen, sBlk = cipherKeyLen(encS2C);
+        var cMacAlgo, cMacLen, cEtm = macInfo(macC2S);
+        var sMacAlgo, sMacLen, sEtm = macInfo(macS2C);
+
+        this.txEnc = {
+            name      = encC2S;
+            blockSize = cBlk;
+            iv        = cIvLen > 0 ? deriveKey(kMpint, H, "A", this.sessionId, cIvLen) : "";
+            key       = deriveKey(kMpint, H, "C", this.sessionId, cKLen);
+            macAlgo   = cMacAlgo;
+            macLen    = cMacLen;
+            etm       = cEtm;
+            macKey    = cMacLen > 0 ? deriveKey(kMpint, H, "E", this.sessionId, cMacLen) : "";
+        };
+        this.rxEnc = {
+            name      = encS2C;
+            blockSize = sBlk;
+            iv        = sIvLen > 0 ? deriveKey(kMpint, H, "B", this.sessionId, sIvLen) : "";
+            key       = deriveKey(kMpint, H, "D", this.sessionId, sKLen);
+            macAlgo   = sMacAlgo;
+            macLen    = sMacLen;
+            etm       = sEtm;
+            macKey    = sMacLen > 0 ? deriveKey(kMpint, H, "F", this.sessionId, sMacLen) : "";
+        };
+
+        // Release hold and drain any encrypted packets (such as RFC 8308 EXT_INFO) that arrived right after NEWKEYS
+        this.rxHoldForNewkeys = false;
+        this.drainPull();
+        return true;
+    };
+
+    close = function() {
+        this.closed = true;
+        this.connected = false;
+        if(this.cli) {
+            this.cli.stop();
+            this.cli = null;
+        }
+        return true;
+    };
+}

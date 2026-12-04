@@ -1,0 +1,105 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dns.do53（传统 UDP 53 + TC=1 自动回退 TCP 53）
+import hpsocket.udpClient;
+import hpsocket.tcpPullClient;
+import dns.message;
+
+namespace dns.do53;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _msg   = ..dns.message;
+var _pack  = ..string.pack;
+
+queryTcp = function(serverIp, port, wireQuery, timeoutMs) {
+    var p = port : 53;
+    var to = timeoutMs : 5000;
+    var result = null;
+    var errMsg = null;
+    var done = false;
+
+    var cli = ..hpsocket.tcpPullClient();
+    cli.onConnect = function(me) {
+        var frame = _pack((#wireQuery >>> 8) & 0xFF, #wireQuery & 0xFF) ++ wireQuery;
+        me.send(frame);
+        return _hp.HR_OK;
+    };
+    cli.onPullReceive = function(me, cid, totalLen) {
+        if(totalLen < 2) return _hp.HR_OK;
+        var hdr = me.peekString(2);
+        if(!hdr) return _hp.HR_OK;
+        var need = (hdr[1] << 8) | hdr[2];
+        if(totalLen < 2 + need) return _hp.HR_OK;
+        me.fetchString(2);
+        result = me.fetchString(need);
+        done = true;
+        me.stop();
+        return _hp.HR_OK;
+    };
+    cli.onClose = function(me) {
+        if(!done) {
+            errMsg = me.lasterr();
+            done = true;
+        }
+        return _hp.HR_OK;
+    };
+
+    if(!cli.start(serverIp, p, true)) {
+        return null, "TCP DNS start failed";
+    }
+    var deadline = _hp.nowMs() + to;
+    while(!done && _hp.nowMs() < deadline) {
+        _aio.poll(10);
+    }
+    if(!done) {
+        cli.stop();
+        return null, "TCP DNS timeout";
+    }
+    if(!result) return null, errMsg : "TCP DNS empty response";
+    return _msg.decodeResponse(result);
+};
+
+queryUdp = function(serverIp, port, wireQuery, expectId, timeoutMs) {
+    var p = port : 53;
+    var to = timeoutMs : 3000;
+    var result = null;
+    var done = false;
+
+    var cli = ..hpsocket.udpClient({ maxDatagramSize = 4096 });
+    cli.onReceive = function(me, cid, data) {
+        if(data && #data >= 12) {
+            var rid = (data[1] << 8) | data[2];
+            var isResp = (data[3] & 0x80) != 0;
+            if(isResp && (expectId === null || rid == expectId)) {
+                result = data;
+                done = true;
+                me.stop();
+            }
+        }
+        return _hp.HR_OK;
+    };
+    cli.onClose = function() {
+        done = true;
+        return _hp.HR_OK;
+    };
+
+    if(!cli.start(serverIp, p)) {
+        return null, "UDP DNS start failed";
+    }
+    cli.send(wireQuery);
+    var deadline = _hp.nowMs() + to;
+    while(!done && _hp.nowMs() < deadline) {
+        _aio.poll(10);
+    }
+    if(!done) {
+        cli.stop();
+        return null, "UDP DNS timeout";
+    }
+    if(!result) return null, "UDP DNS empty response";
+    var resp, derr = _msg.decodeResponse(result);
+    if(!resp) return null, derr;
+    // RFC 1035: TC=1 (truncated) automatically falls back to TCP 53
+    if(resp.tc) {
+        return queryTcp(serverIp, p, wireQuery, to);
+    }
+    return resp;
+};

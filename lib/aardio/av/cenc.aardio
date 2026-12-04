@@ -1,0 +1,151 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.cenc（x86/x64 统一实现）
+
+import crypt.aes;
+
+namespace av.cenc;
+
+var toBytesString = function(v) {
+    if(..type(v) == "buffer") return ..raw.tostring(v, 1, #v);
+    return tostring(v : "");
+};
+
+// CENC AES-128-CTR: 8-byte nonce + 8-byte big-endian block counter.
+cryptCtr = function(input, key, nonce, offset) {
+    if(offset === null) offset = 0;
+    if(!key || #key != 16) return null, "CENC key must be 16 bytes";
+    if(!nonce || #nonce != 8) return null, "CENC nonce must be 8 bytes";
+    if(offset < 0) return null, "CENC offset must not be negative";
+
+    var inputSize = input ? #input : 0;
+    if(inputSize == 0) return ..raw.buffer(0);
+
+    var keyStr = toBytesString(key);
+    var nonceStr = toBytesString(nonce);
+    var inStr = toBytesString(input);
+
+    var blockIndex = ..math.floor(offset / 16);
+    var skip = offset % 16;
+
+    var counterBytes = {};
+    for(i = 1; 8; 1) {
+        counterBytes[i] = nonceStr[i];
+    }
+    var rem = blockIndex;
+    for(i = 16; 9; -1) {
+        counterBytes[i] = rem % 256;
+        rem = ..math.floor(rem / 256);
+    }
+    var iv16 = ..string.pack(..table.unpack(counterBytes));
+
+    var workInput = skip > 0 ? (..string.repeat(skip, '\0') ++ inStr) : inStr;
+    var encrypted = ..crypt.aes.ctr(keyStr, iv16, workInput);
+    if(!encrypted || #encrypted < skip + inputSize) {
+        return null, "AES-CTR keystream generation failed";
+    }
+
+    var resultStr = skip > 0 ? ..string.slice(encrypted, skip + 1, skip + inputSize) : encrypted;
+    return ..raw.buffer(inputSize, resultStr);
+};
+
+decryptSample = cryptCtr;
+encryptSample = cryptCtr;
+
+decryptSampleRange = function(data, sample, key, start, length, dataBase) {
+    if(start === null) start = 0;
+    if(dataBase === null) dataBase = 0;
+    if(!sample || sample.offset === null || sample.size === null) {
+        return null, "CENC sample is invalid";
+    }
+    if(!sample.iv) return null, "CENC sample IV is missing";
+    if(start < 0 || start > sample.size) return null, "CENC sample start is invalid";
+    if(length === null) length = sample.size - start;
+    if(length < 0 || start + length > sample.size) {
+        return null, "CENC sample range is invalid";
+    }
+    if(length == 0) return ..raw.buffer(0);
+
+    var pos = sample.offset + start - dataBase;
+    if(pos < 0 || pos + length > #data) return null, "CENC sample data is truncated";
+    var output = ..raw.slice(data, pos + 1, pos + length);
+    var subsamples = sample.subsamples;
+    if(!subsamples) return cryptCtr(output, key, sample.iv, start);
+
+    var cursor = 0;
+    var encryptedOffset = 0;
+    for(subsampleNo = 1; #subsamples; 1) {
+        var sub = subsamples[subsampleNo];
+        var clearSize = sub.clearSize;
+        var encryptedSize = sub.encryptedSize;
+        if(clearSize < 0 || encryptedSize < 0 || cursor + clearSize + encryptedSize > sample.size) {
+            return null, "CENC subsample range is invalid";
+        }
+
+        var encryptedStart = cursor + clearSize;
+        var encryptedEnd = encryptedStart + encryptedSize;
+        var overlapStart = ..math.max(start, encryptedStart);
+        var overlapEnd = ..math.min(start + length, encryptedEnd);
+        if(overlapEnd > overlapStart) {
+            var partLength = overlapEnd - overlapStart;
+            var partOffset = overlapStart - start;
+            var encryptedPart = ..raw.slice(output, partOffset + 1, partOffset + partLength);
+            var clear, err = cryptCtr(encryptedPart, key, sample.iv, encryptedOffset + overlapStart - encryptedStart);
+            if(!clear) return null, err;
+            ..raw.copy2(output, overlapStart - start, clear, 0, partLength);
+        }
+
+        cursor = encryptedEnd;
+        encryptedOffset = encryptedOffset + encryptedSize;
+    }
+    if(cursor != sample.size) return null, "CENC subsamples do not cover sample";
+    return output;
+};
+
+decryptSamples = function(data, index, key) {
+    if(index === null || index.samples === null) return null, "CENC sample index is required";
+    if(!key || #key != 16) return null, "CENC key must be 16 bytes";
+
+    var output = ..raw.buffer(#data, data);
+    for(sampleNo = 1; #index.samples; 1) {
+        var sample = index.samples[sampleNo];
+        if(sample.offset < 0 || sample.size < 0 || sample.offset + sample.size > #data) {
+            return null, "CENC sample range is outside media data";
+        }
+        if(!sample.iv) return null, "CENC sample IV is missing";
+
+        var subsamples = sample.subsamples;
+        if(!subsamples) {
+            var encrypted = ..raw.slice(data, sample.offset + 1, sample.offset + sample.size);
+            var clear, err = cryptCtr(encrypted, key, sample.iv, 0);
+            if(!clear) return null, err;
+            ..raw.copy2(output, sample.offset, clear, 0, sample.size);
+        } else {
+            var cursor = 0;
+            var encryptedOffset = 0;
+            for(subsampleNo = 1; #subsamples; 1) {
+                var sub = subsamples[subsampleNo];
+                var clearSize = sub.clearSize;
+                var encryptedSize = sub.encryptedSize;
+                if(clearSize < 0 || encryptedSize < 0 || cursor + clearSize + encryptedSize > sample.size) {
+                    return null, "CENC subsample range is invalid";
+                }
+                cursor = cursor + clearSize;
+                if(encryptedSize > 0) {
+                    var encrypted = ..raw.slice(data, sample.offset + cursor + 1, sample.offset + cursor + encryptedSize);
+                    var clear, err = cryptCtr(encrypted, key, sample.iv, encryptedOffset);
+                    if(!clear) return null, err;
+                    ..raw.copy2(output, sample.offset + cursor, clear, 0, encryptedSize);
+                    encryptedOffset = encryptedOffset + encryptedSize;
+                }
+                cursor = cursor + encryptedSize;
+            }
+            if(cursor != sample.size) return null, "CENC subsamples do not cover sample";
+        }
+    }
+    return output;
+};
+
+toString = function(data) {
+    if(!data) return "";
+    if(..type(data) == "string") return data;
+    return ..raw.tostring(data, 1, #data);
+};

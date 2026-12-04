@@ -1,0 +1,162 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.httpStreamMp3（x86/x64 统一实现）
+
+import wsock.tcp.simpleHttpServer;
+import thread.table;
+import thread.event;
+import win.guid;
+
+namespace wsock.tcp;
+
+class httpStreamMp3 {
+    ctor(options) {
+        if(options === null) options = {};
+        assert(type(options) === "table", "options 必须是表");
+
+        var port = options.port;
+        if(port === null) port = 0;
+        var threadNum = options.threadNum;
+        if(threadNum === null) threadNum = 1;
+        var maxBytes = options.maxBytes;
+        if(maxBytes === null) maxBytes = 33554432;
+
+        assert(type(port) === "number" && port >= 0 && port <= 65535 && port == ..math.floor(port), "port 必须是 0 到 65535 的整数");
+        assert(type(threadNum) === "number" && threadNum >= 1 && threadNum == ..math.floor(threadNum), "threadNum 必须是正整数");
+        assert(type(maxBytes) === "number" && maxBytes >= 1 && maxBytes == ..math.floor(maxBytes), "maxBytes 必须是正整数字节数");
+
+        var changed, err = ..thread.event();
+        if(!changed) return null, err;
+
+        var store = ..thread.table();
+        store.assign({ blocks = {}; size = 0; state = "open"; });
+
+        var uid = ..string.lower(..string.replace(tostring(..win.guid.create()), "[\-\{\}]", ""));
+        var path = "/" ++ uid ++ "/audio.mp3";
+
+        var server = ..wsock.tcp.simpleHttpServer.mainThread(function(response, request) {
+            var cfg = global.httpStreamMp3Config;
+            response.charset = "";
+            response.contentType = "audio/mpeg";
+            response.headers["Cache-Control"] = "no-store";
+            response.headers["Accept-Ranges"] = "none";
+            request.sessionId = null;
+
+            if(request.pathInfo !== cfg.path) {
+                response.status = 404;
+                response.headers["Content-Length"] = 0;
+                return;
+            }
+            if(request.method !== "GET" && request.method !== "HEAD") {
+                response.status = 405;
+                response.headers.Allow = "GET, HEAD";
+                response.headers["Content-Length"] = 0;
+                return;
+            }
+
+            var readBlock = function(name, index) {
+                var st = global[name];
+                if(!st) return null, "closed", 0;
+                if(st.state == "failed") return null, "failed", st.size;
+                return st.blocks[index], st.state, st.size;
+            };
+
+            var index = 1;
+            var block, state, size = ..thread.call(readBlock, null, cfg.name, index);
+            if(state == "closed" || state == "failed") {
+                response.status = (state == "closed") ? 404 : 503;
+                response.headers["Content-Length"] = 0;
+                return;
+            }
+
+            var chunked = false;
+            if(state == "finished") {
+                response.headers["Content-Length"] = size;
+            } elseif(request.method !== "HEAD" && request.protocol === "HTTP/1.1") {
+                chunked = true;
+                response.headers["Transfer-Encoding"] = "chunked";
+            }
+
+            response.open();
+            if(request.method === "HEAD") return;
+
+            while(true) {
+                if(state == "closed" || state == "failed") return;
+                if(block !== null) {
+                    var ok;
+                    if(chunked) ok = response.write(..string.format('%x\r\n', #block), block, '\r\n');
+                    else ok = response.write(block);
+                    if(!ok) return;
+                    index = index + 1;
+                } elseif(state == "finished") {
+                    if(chunked) response.write('0\r\n\r\n');
+                    return;
+                } else {
+                    cfg.changed.wait(100);
+                }
+                block, state, size = ..thread.call(readBlock, null, cfg.name, index);
+            }
+        });
+
+        server.threadNum = threadNum;
+        server.codeFileMode = "deny";
+        server.threadGlobal = { httpStreamMp3Config = { name = store.name; path = path; changed = changed; }; };
+
+        var ok, startErr = server.start("127.0.0.1", port);
+        if(!ok) {
+            store.release();
+            changed.close();
+            return null, startErr;
+        }
+
+        this.$store = store;
+        this.$changed = changed;
+        this.$server = server;
+        this.maxBytes = maxBytes;
+        this.url = server.getUrl(path);
+        this.size = 0;
+        this.state = "open";
+        ..table.gc(this, "close");
+    };
+
+    write = function(data) {
+        if(this.state !== "open") return null, this.error : "音频流已结束或关闭";
+        if(!type.isString(data)) return null, "data 必须是字符串或 buffer";
+        if(!#data) return true;
+        if(this.size + #data > this.maxBytes) {
+            this.finish("音频流超过 maxBytes，已停止接收");
+            return null, this.error;
+        }
+        if(type(data) === "buffer") data = ..raw.tostring(data);
+        ..thread.call(function(name, chunk) {
+            var st = global[name];
+            if(st) {
+                ..table.push(st.blocks, chunk);
+                st.size = st.size + #chunk;
+            }
+        }, null, this.$store.name, data);
+        this.size = this.size + #data;
+        this.$changed.set();
+        return true;
+    };
+
+    finish = function(err) {
+        if(this.state === "finished") return true;
+        if(this.state !== "open") return null, this.error : "音频流已关闭";
+        this.error = err;
+        if(err !== null && err !== false) this.state = "failed";
+        else this.state = "finished";
+        this.$store.state = this.state;
+        this.$changed.set();
+        return true;
+    };
+
+    close = function() {
+        if(this.state === "closed") return true;
+        this.state = "closed";
+        this.size = 0;
+        this.$store.release();
+        this.$changed.set();
+        this.$server.stop();
+        this.$changed.close();
+        return true;
+    };
+}

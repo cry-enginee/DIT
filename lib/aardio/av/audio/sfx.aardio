@@ -1,0 +1,980 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.audio.sfx（x86/x64 统一实现）
+
+namespace av.audio;
+
+if(!self.sampleRate) self.sampleRate = 48000;
+
+var noteBase = { C = 0; D = 2; E = 4; F = 5; G = 7; A = 9; B = 11 };
+
+if(!self.dbToAmp) {
+    self.dbToAmp = function(db) {
+        return 10 ** (db / 20);
+    };
+}
+
+if(!self.ampToDb) {
+    self.ampToDb = function(a) {
+        if(a > 1e-10) return 20 * ..math.log10(a);
+        return -200;
+    };
+}
+
+if(!self.midi) {
+    self.midi = function(note) {
+        if(..type(note) == "number") return note;
+        var l, acc, oct = ..string.match(tostring(note), "^\s*([A-Ga-g])([#b]?)(-?\d+)\s*$");
+        if(!l) ..error("无效的音名：" ++ tostring(note), 2);
+        var n = noteBase[..string.upper(l)];
+        if(acc == "#") n = n + 1;
+        elseif(acc == "b") n = n - 1;
+        return (tonumber(oct) + 1) * 12 + n;
+    };
+}
+
+if(!self.mtof) {
+    self.mtof = function(m) {
+        return 440 * (2 ** ((m - 69) / 12));
+    };
+}
+
+if(!self.freq) {
+    self.freq = function(note) {
+        if(..type(note) == "number") return note;
+        return self.mtof(self.midi(note));
+    };
+}
+
+if(!self.adsr) {
+    self.adsr = function(a, d, s, r, dur) {
+        if(a === null) a = 0.005;
+        if(d === null) d = 0.1;
+        if(r === null) r = 0.2;
+        if(s === null) s = 0.7;
+        if(dur === null) return { { 0; 0 }; { a; 1 }; { a + d; s; -4 } };
+        var hold = ..math.max(a + d, dur - r);
+        return { { 0; 0 }; { a; 1 }; { a + d; s; -4 }; { hold; s }; { hold + r; 0; -4 } };
+    };
+}
+
+if(!self.random01) {
+    self.random01 = function(a, b, c) {
+        var h = (((a : 0) * 7919 + (b : 0) * 104729 + (c : 0) * 1299709) % 2147483647);
+        if(h < 0) h = -h;
+        h = h + 1;
+        for(i = 1; 3; 1) h = (h * 48271) % 2147483647;
+        return h / 2147483647;
+    };
+}
+
+// Pure-aardio synthesis clip backing when native av.audio.clip is not loaded
+if(!self.clip) {
+    var evalCurve = function(spec, t, defVal) {
+        if(spec === null) return defVal;
+        var ts = ..type(spec);
+        if(ts == "number") return spec;
+        if(ts == "function") return spec(t);
+        if(ts == "table" && #spec > 0) {
+            var n = #spec;
+            if(t <= spec[1][1]) return spec[1][2];
+            if(t >= spec[n][1]) return spec[n][2];
+            for(i = 2; n; 1) {
+                var b = spec[i];
+                if(t <= b[1]) {
+                    var a = spec[i - 1];
+                    var span = b[1] - a[1];
+                    var p = span > 0 ? (t - a[1]) / span : 1;
+                    var sh = b[3];
+                    var va = a[2];
+                    var vb = b[2];
+                    if(sh == "exp" && va > 0 && vb > 0) {
+                        return va * ((vb / va) ** p);
+                    } elseif(sh == "sine" || sh == "smooth") {
+                        var sp = -(..math.cos(..math.pi * p) - 1) / 2;
+                        return va + (vb - va) * sp;
+                    } elseif(sh == "hold" || sh == "step") {
+                        return va;
+                    } elseif(..type(sh) == "number" && sh != 0) {
+                        var ex = (..math.exp(sh * p) - 1) / (..math.exp(sh) - 1);
+                        return va + (vb - va) * ex;
+                    }
+                    return va + (vb - va) * p;
+                }
+            }
+            return spec[n][2];
+        }
+        return defVal;
+    };
+
+    var makeZeroSamples = function(n) {
+        var s = {};
+        for(i = 1; n; 1) s[i] = 0;
+        return s;
+    };
+
+    var calcRange = function(c, opt) {
+        var sr = c.sampleRate;
+        var s = 0;
+        var n = c.frames;
+        if(opt) {
+            if(opt.start) s = ..math.round(opt.start * sr);
+            if(opt.dur !== null) n = ..math.round(opt.dur * sr);
+            else n = c.frames - s;
+        }
+        if(s < 0) { n = n + s; s = 0; }
+        if(s + n > c.frames) n = c.frames - s;
+        if(n < 0) n = 0;
+        return s, n;
+    };
+
+    class clip {
+        ctor(duration, channels, sr, frames) {
+            this.sampleRate = sr : ..av.audio.sampleRate;
+            this.channels = channels : 1;
+            if(this.channels != 1 && this.channels != 2) ..error("声道数只能是 1 或 2", 2);
+            if(frames === null) frames = ..math.round((duration : 0) * this.sampleRate);
+            if(frames < 0) frames = 0;
+            this.frames = frames;
+            this.samples = {};
+            for(ch = 1; this.channels; 1) {
+                this.samples[ch] = makeZeroSamples(frames);
+            }
+            this.anchor = 0;
+        };
+
+        osc = function(wave, freqSpec, opt) {
+            var s, n = calcRange(this, opt);
+            if(n <= 0) return this;
+            var sr = this.sampleRate;
+            var ampSpec = opt ? opt.amp : 1;
+            var pw = (opt && opt.pw !== null) ? opt.pw : 0.5;
+            var twoPi = 2 * ..math.pi;
+            var phase = 0;
+
+            for(i = 0; n - 1; 1) {
+                var t = i / sr;
+                var f = evalCurve(freqSpec, t, 440);
+                var a = evalCurve(ampSpec, t, 1);
+                phase = phase + f / sr;
+                phase = phase - ..math.floor(phase);
+
+                var v = 0;
+                if(wave == "sine") {
+                    v = ..math.sin(twoPi * phase);
+                } elseif(wave == "tri" || wave == "triangle") {
+                    v = 1 - 4 * ..math.abs(phase - 0.5);
+                } elseif(wave == "saw") {
+                    v = 2 * phase - 1;
+                } else {
+                    v = phase < pw ? 1 : -1;
+                }
+                v = v * a;
+                var idx = s + i + 1;
+                for(ch = 1; this.channels; 1) {
+                    this.samples[ch][idx] = this.samples[ch][idx] + v;
+                }
+            }
+            return this;
+        };
+
+        noise = function(kind, opt) {
+            var s, n = calcRange(this, opt);
+            if(n <= 0) return this;
+            var sr = this.sampleRate;
+            var ampSpec = opt ? opt.amp : 1;
+            var state = ((opt && opt.seed !== null) ? opt.seed : 1) * 1664525 + 1013904223;
+            var b0 = 0;
+            var b1 = 0;
+            var b2 = 0;
+            var brown = 0;
+
+            for(i = 0; n - 1; 1) {
+                state = (state * 1664525 + 1013904223) & 0x7FFFFFFF;
+                var w = (state / 0x3FFFFFFF) - 1;
+                var v = w;
+                if(kind == "pink") {
+                    b0 = 0.997 * b0 + w * 0.029;
+                    b1 = 0.985 * b1 + w * 0.032;
+                    b2 = 0.950 * b2 + w * 0.048;
+                    v = (b0 + b1 + b2 + w * 0.184) * 2.5;
+                } elseif(kind == "brown") {
+                    brown = (brown + 0.02 * w) / 1.02;
+                    v = brown * 3.5;
+                }
+                var a = evalCurve(ampSpec, i / sr, 1);
+                v = v * a;
+                var idx = s + i + 1;
+                for(ch = 1; this.channels; 1) {
+                    this.samples[ch][idx] = this.samples[ch][idx] + v;
+                }
+            }
+            return this;
+        };
+
+        modal = function(baseFreq, partials, opt) {
+            var s, n = calcRange(this, opt);
+            if(n <= 0 || !partials) return this;
+            var sr = this.sampleRate;
+            var twoPi = 2 * ..math.pi;
+
+            for(p = 1; #partials; 1) {
+                var part = partials[p];
+                var freq = baseFreq * part[1];
+                var amp = part[2];
+                var dec = part[3];
+                if(freq > sr * 0.45 || dec <= 0) continue;
+                var k = 6.907755 / dec;
+                for(i = 0; n - 1; 1) {
+                    var t = i / sr;
+                    var env = amp * ..math.exp(-k * t);
+                    if(env < 1e-5) break;
+                    var v = env * ..math.sin(twoPi * freq * t);
+                    var idx = s + i + 1;
+                    for(ch = 1; this.channels; 1) {
+                        this.samples[ch][idx] = this.samples[ch][idx] + v;
+                    }
+                }
+            }
+            return this;
+        };
+
+        fm = function(carrierFreq, opt) {
+            var s, n = calcRange(this, opt);
+            if(n <= 0) return this;
+            var sr = this.sampleRate;
+            var ratio = (opt && opt.ratio !== null) ? opt.ratio : 1;
+            var idxSpec = opt ? opt.index : 1;
+            var ampSpec = opt ? opt.amp : 1;
+            var twoPi = 2 * ..math.pi;
+
+            for(i = 0; n - 1; 1) {
+                var t = i / sr;
+                var fc = evalCurve(carrierFreq, t, 440);
+                var ind = evalCurve(idxSpec, t, 1);
+                var a = evalCurve(ampSpec, t, 1);
+                var v = a * ..math.sin(twoPi * fc * t + ind * ..math.sin(twoPi * fc * ratio * t));
+                var idx = s + i + 1;
+                for(ch = 1; this.channels; 1) {
+                    this.samples[ch][idx] = this.samples[ch][idx] + v;
+                }
+            }
+            return this;
+        };
+
+        _biquad = function(kind, freqSpec, qVal, gainDb) {
+            var sr = this.sampleRate;
+            var q = qVal : 0.7071;
+            var n = this.frames;
+            if(n <= 0) return this;
+            var twoPi = 2 * ..math.pi;
+
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                var x1 = 0; var x2 = 0;
+                var y1 = 0; var y2 = 0;
+                var b0 = 1; var b1 = 0; var b2 = 0;
+                var a1 = 0; var a2 = 0;
+
+                for(i = 1; n; 1) {
+                    if(i == 1 || (i % 64 == 1 && ..type(freqSpec) != "number")) {
+                        var fc = evalCurve(freqSpec, (i - 1) / sr, 1000);
+                        if(fc < 20) fc = 20;
+                        if(fc > sr * 0.45) fc = sr * 0.45;
+                        var w0 = twoPi * fc / sr;
+                        var cw = ..math.cos(w0);
+                        var sw = ..math.sin(w0);
+                        var alpha = sw / (2 * q);
+                        var a0 = 1 + alpha;
+                        if(kind == "lp") {
+                            b0 = (1 - cw) / 2 / a0;
+                            b1 = (1 - cw) / a0;
+                            b2 = b0;
+                            a1 = (-2 * cw) / a0;
+                            a2 = (1 - alpha) / a0;
+                        } elseif(kind == "hp") {
+                            b0 = (1 + cw) / 2 / a0;
+                            b1 = -(1 + cw) / a0;
+                            b2 = b0;
+                            a1 = (-2 * cw) / a0;
+                            a2 = (1 - alpha) / a0;
+                        } elseif(kind == "bp") {
+                            b0 = alpha / a0;
+                            b1 = 0;
+                            b2 = -alpha / a0;
+                            a1 = (-2 * cw) / a0;
+                            a2 = (1 - alpha) / a0;
+                        } else {
+                            var A = 10 ** ((gainDb : 0) / 40);
+                            a0 = 1 + alpha / A;
+                            b0 = (1 + alpha * A) / a0;
+                            b1 = (-2 * cw) / a0;
+                            b2 = (1 - alpha * A) / a0;
+                            a1 = (-2 * cw) / a0;
+                            a2 = (1 - alpha / A) / a0;
+                        }
+                    }
+
+                    var x0 = arr[i];
+                    var y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                    x2 = x1; x1 = x0;
+                    y2 = y1; y1 = y0;
+                    arr[i] = y0;
+                }
+            }
+            return this;
+        };
+
+        lp = function(freqSpec, q) { return this._biquad("lp", freqSpec, q); };
+        hp = function(freqSpec, q) { return this._biquad("hp", freqSpec, q); };
+        bp = function(freqSpec, q) { return this._biquad("bp", freqSpec, q : 1); };
+        eq = function(freqSpec, gainDb, q) { return this._biquad("eq", freqSpec, q : 1, gainDb); };
+
+        amp = function(envSpec) {
+            var sr = this.sampleRate;
+            for(i = 1; this.frames; 1) {
+                var a = evalCurve(envSpec, (i - 1) / sr, 1);
+                for(ch = 1; this.channels; 1) {
+                    this.samples[ch][i] = this.samples[ch][i] * a;
+                }
+            }
+            return this;
+        };
+
+        stereo = function() {
+            if(this.channels == 1) {
+                var r = {};
+                var l = this.samples[1];
+                for(i = 1; this.frames; 1) r[i] = l[i];
+                this.samples[2] = r;
+                this.channels = 2;
+            }
+            return this;
+        };
+
+        pan = function(panSpec) {
+            this.stereo();
+            var sr = this.sampleRate;
+            var halfPi = ..math.pi / 2;
+            var l = this.samples[1];
+            var r = this.samples[2];
+            for(i = 1; this.frames; 1) {
+                var p = evalCurve(panSpec, (i - 1) / sr, 0);
+                if(p < -1) p = -1;
+                if(p > 1) p = 1;
+                var ang = (p + 1) * 0.5 * halfPi;
+                l[i] = l[i] * ..math.cos(ang);
+                r[i] = r[i] * ..math.sin(ang);
+            }
+            return this;
+        };
+
+        mix = function(src, startSec, opt) {
+            if(!src || src.frames <= 0) return this;
+            var offset = ..math.round((startSec : 0) * this.sampleRate);
+            var g = (opt && opt.gain !== null) ? ..av.audio.dbToAmp(opt.gain) : 1;
+            var p = (opt && opt.pan !== null) ? opt.pan : 0;
+            var gl = g;
+            var gr = g;
+            if(this.channels == 2 && p != 0) {
+                var ang = (p + 1) * 0.5 * (..math.pi / 2);
+                gl = g * ..math.cos(ang);
+                gr = g * ..math.sin(ang);
+            }
+
+            for(i = 1; src.frames; 1) {
+                var dstIdx = offset + i;
+                if(dstIdx < 1 || dstIdx > this.frames) continue;
+                if(this.channels == 2) {
+                    var sl = src.samples[1][i];
+                    var srVal = src.channels == 2 ? src.samples[2][i] : sl;
+                    this.samples[1][dstIdx] = this.samples[1][dstIdx] + sl * gl;
+                    this.samples[2][dstIdx] = this.samples[2][dstIdx] + srVal * gr;
+                } else {
+                    var sv = src.samples[1][i];
+                    if(src.channels == 2) sv = (sv + src.samples[2][i]) * 0.5;
+                    this.samples[1][dstIdx] = this.samples[1][dstIdx] + sv * g;
+                }
+            }
+            return this;
+        };
+
+        drive = function(amount) {
+            var d = amount : 1;
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                for(i = 1; this.frames; 1) {
+                    var x = arr[i] * d;
+                    var ex = ..math.exp(2 * x);
+                    arr[i] = (ex - 1) / (ex + 1);
+                }
+            }
+            return this;
+        };
+
+        crush = function(bits, step) {
+            var levels = 2 ** (bits : 8);
+            var holdStep = (step && step >= 1) ? ..math.floor(step) : 1;
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                var held = 0;
+                for(i = 1; this.frames; 1) {
+                    if((i - 1) % holdStep == 0) {
+                        held = ..math.round(arr[i] * levels) / levels;
+                    }
+                    arr[i] = held;
+                }
+            }
+            return this;
+        };
+
+        reverb = function(opt) {
+            var mixVal = (opt && opt.mix !== null) ? opt.mix : 0.2;
+            if(mixVal <= 0 || this.frames <= 0) return this;
+            var room = (opt && opt.room !== null) ? opt.room : 0.6;
+            var fb = 0.25 + room * 0.55;
+            var d1 = ..math.floor(this.sampleRate * 0.0297);
+            var d2 = ..math.floor(this.sampleRate * 0.0371);
+
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                var n = this.frames;
+                var wet = makeZeroSamples(n);
+                var delay = (ch == 1) ? d1 : d2;
+                for(i = 1; n; 1) {
+                    var prev = (i > delay) ? wet[i - delay] : 0;
+                    wet[i] = arr[i] + prev * fb;
+                    arr[i] = arr[i] * (1 - mixVal) + wet[i] * mixVal;
+                }
+            }
+            return this;
+        };
+
+        resize = function(newFrames) {
+            if(newFrames < 0) newFrames = 0;
+            for(ch = 1; this.channels; 1) {
+                var old = this.samples[ch];
+                var arr = makeZeroSamples(newFrames);
+                var lim = ..math.min(this.frames, newFrames);
+                for(i = 1; lim; 1) arr[i] = old[i];
+                this.samples[ch] = arr;
+            }
+            this.frames = newFrames;
+            return this;
+        };
+
+        reverse = function() {
+            var n = this.frames;
+            var half = ..math.floor(n / 2);
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                for(i = 1; half; 1) {
+                    var j = n - i + 1;
+                    var tmp = arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = tmp;
+                }
+            }
+            return this;
+        };
+
+        fade = function(inSec, outSec) {
+            var inN = ..math.round((inSec : 0) * this.sampleRate);
+            var outN = ..math.round((outSec : 0) * this.sampleRate);
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                for(i = 1; ..math.min(inN, this.frames); 1) {
+                    arr[i] = arr[i] * (i / inN);
+                }
+                for(i = 0; ..math.min(outN, this.frames) - 1; 1) {
+                    var idx = this.frames - i;
+                    arr[idx] = arr[idx] * (i / outN);
+                }
+            }
+            return this;
+        };
+
+        gain = function(db) {
+            var g = ..av.audio.dbToAmp(db : 0);
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                for(i = 1; this.frames; 1) {
+                    arr[i] = arr[i] * g;
+                }
+            }
+            return this;
+        };
+
+        peak = function() {
+            var pk = 0;
+            for(ch = 1; this.channels; 1) {
+                var arr = this.samples[ch];
+                for(i = 1; this.frames; 1) {
+                    var a = ..math.abs(arr[i]);
+                    if(a > pk) pk = a;
+                }
+            }
+            return ..av.audio.ampToDb(pk);
+        };
+
+        loudness = function() {
+            if(this.frames <= 0) return -200, -200;
+            var sumSq = 0;
+            var winN = ..math.min(this.frames, ..math.round(0.4 * this.sampleRate));
+            var maxWin = 0;
+            var curWin = 0;
+            var ring = {};
+
+            for(i = 1; this.frames; 1) {
+                var sq = 0;
+                for(ch = 1; this.channels; 1) {
+                    var s = this.samples[ch][i];
+                    sq = sq + s * s;
+                }
+                sumSq = sumSq + sq;
+                ring[i] = sq;
+                curWin = curWin + sq;
+                if(i > winN) curWin = curWin - ring[i - winN];
+                if(curWin > maxWin) maxWin = curWin;
+            }
+
+            var meanI = sumSq / this.frames;
+            var meanM = winN > 0 ? (maxWin / winN) : meanI;
+            var toLufs = function(z) {
+                if(z > 1e-20) return -0.691 + 10 * ..math.log10(z);
+                return -200;
+            };
+            return toLufs(meanI), toLufs(meanM);
+        };
+
+        duration = function() {
+            return this.frames / this.sampleRate;
+        };
+    }
+}
+
+namespace ..av.audio.sfx;
+
+var clip = ..av.audio.clip;
+var math = ..math;
+
+var num = function(v, def) {
+    if(v === null) return def;
+    return v;
+};
+
+var pm = function(o) {
+    return 2 ** (num(o.pitch, 0) / 12);
+};
+
+var rnd = function(o, i, j) {
+    return ..av.audio.random01(o.seed, i : 0, j : 0);
+};
+
+var layer = function(dur) {
+    return clip(dur, 1);
+};
+
+var noteFreq = function(o, def) {
+    var f = ..av.audio.freq(o.note : def);
+    return f * pm(o);
+};
+
+var barPartials = function(decay) {
+    return {
+        { 1; 1; decay };
+        { 1.0027; 0.35; decay * 0.9 };
+        { 2.756; 0.32; decay * 0.42 };
+        { 5.404; 0.14; decay * 0.2 };
+        { 8.933; 0.06; decay * 0.1 };
+    };
+};
+
+var marimbaPartials = function(decay) {
+    return {
+        { 1; 1; decay };
+        { 3.93; 0.25; decay * 0.25 };
+        { 9.2; 0.08; decay * 0.08 };
+    };
+};
+
+var strike = function(o, len, freq, q, seedOffset) {
+    return layer(len).noise("white", {
+        seed = o.seed + (seedOffset : 17);
+        amp = { { 0; 0 }; { 0.0004; 1 }; { len; 0; -6 } };
+    }).bp(freq, q : 1.2);
+};
+
+var space = function(c, o, mixVal, room, extra) {
+    var m = num(o.reverb, mixVal);
+    if(m > 0) {
+        var p = { mix = m; room = room : 0.6; damp = 0.5 };
+        if(extra) ..table.assign(p, extra);
+        c.reverb(p);
+    }
+    return c;
+};
+
+presets = {
+    whoosh = function(o) {
+        var dur = num(o.dur, 0.8);
+        var pt = dur * num(o.peak, 0.6);
+        var p = pm(o);
+        var c = layer(dur).noise("pink", { seed = o.seed });
+        c.bp({ { 0; 260 * p }; { pt; 1900 * p; "exp" }; { dur; 420 * p; "exp" } }, 1.3);
+        var air = layer(dur).noise("white", { seed = o.seed + 1 });
+        air.bp({ { 0; 2200 * p }; { pt; 7500 * p; "exp" }; { dur; 2600 * p; "exp" } }, 1.8);
+        c.mix(air, 0, { gain = -10 });
+        c.amp({ { 0; 0 }; { pt; 1; 2.5 }; { dur; 0; -3.5 } });
+        var d = num(o.dir, 1);
+        if(d) c.pan({ { 0; -0.65 * d }; { dur; 0.65 * d; "sine" } });
+        else c.stereo();
+        space(c, o, 0.1, 0.5);
+        c.anchor = pt;
+        return c;
+    };
+
+    swish = function(o) {
+        var dur = num(o.dur, 0.28);
+        var pt = dur * num(o.peak, 0.55);
+        var p = pm(o);
+        var c = layer(dur).noise("white", { seed = o.seed });
+        c.bp({ { 0; 900 * p }; { pt; 5200 * p; "exp" }; { dur; 1800 * p; "exp" } }, 1.6);
+        c.amp({ { 0; 0 }; { pt; 1; 2 }; { dur; 0; -3 } });
+        var d = num(o.dir, 1);
+        if(d) c.pan({ { 0; -0.5 * d }; { dur; 0.5 * d; "sine" } });
+        else c.stereo();
+        space(c, o, 0.08, 0.4);
+        c.anchor = pt;
+        return c;
+    };
+
+    pop = function(o) {
+        var p = pm(o);
+        var c = layer(0.16);
+        c.osc("sine", { { 0; 950 * p }; { 0.03; 280 * p; "exp" }; { 0.16; 210 * p; "exp" } }, { amp = { { 0; 0 }; { 0.0015; 1 }; { 0.15; 0; -6 } } });
+        c.osc("sine", { { 0; 1900 * p }; { 0.03; 560 * p; "exp" } }, { amp = { { 0; 0 }; { 0.001; 0.25 }; { 0.04; 0; -5 } } });
+        c.mix(strike(o, 0.006, 4000 * p, 0.8), 0, { gain = -12 });
+        c.drive(1.4);
+        space(c, o, 0.06, 0.3);
+        return c;
+    };
+
+    bubble = function(o) {
+        var p = pm(o);
+        var c = layer(0.14);
+        c.osc("sine", { { 0; 380 * p }; { 0.05; 1250 * p; "exp" }; { 0.14; 1400 * p; "exp" } }, { amp = { { 0; 0 }; { 0.002; 1 }; { 0.12; 0; -5 } } });
+        space(c, o, 0.1, 0.4);
+        return c;
+    };
+
+    click = function(o) {
+        var p = pm(o);
+        var c = layer(0.05);
+        c.osc("sine", 3100 * p, { amp = { { 0; 0 }; { 0.0003; 1 }; { 0.014; 0; -6 } } });
+        c.osc("sine", 5200 * p, { amp = { { 0; 0 }; { 0.0002; 0.35 }; { 0.006; 0; -6 } } });
+        c.mix(strike(o, 0.005, 4500 * p, 1.5), 0, { gain = -2 });
+        c.hp(700);
+        return c;
+    };
+
+    tick = function(o) {
+        var p = pm(o);
+        var c = layer(0.1);
+        c.modal(1650 * p, { { 1; 1; 0.05 }; { 2.57; 0.45; 0.03 }; { 4.2; 0.2; 0.018 } });
+        c.mix(strike(o, 0.004, 3000 * p, 1), 0, { gain = -6 });
+        c.hp(400);
+        return c;
+    };
+
+    blip = function(o) {
+        var f = noteFreq(o, "A5");
+        var dur = num(o.dur, 0.11);
+        var c = layer(dur + 0.02);
+        var env = ..av.audio.adsr(0.003, 0.04, 0.6, 0.04, dur);
+        c.osc("sine", { { 0; f }; { 0.03; f * 1.03; "exp" } }, { amp = env });
+        c.osc("tri", { { 0; f * 2 }; { 0.03; f * 2.06; "exp" } }, { amp = { { 0; 0 }; { 0.003; 0.18 }; { dur; 0; -4 } } });
+        space(c, o, 0.08, 0.3);
+        return c;
+    };
+
+    ding = function(o) {
+        var f = noteFreq(o, "C6");
+        var decay = num(o.decay, 1.6);
+        var c = layer(decay * 1.1);
+        c.modal(f, barPartials(decay));
+        c.mix(strike(o, 0.004, f * 3, 2), 0, { gain = -14 });
+        c.hp(200);
+        space(c, o, 0.18, 0.7);
+        return c;
+    };
+
+    chime = function(o) {
+        var f = noteFreq(o, "C6");
+        var notes = o.notes : { 0; 4; 7; 12 };
+        var gap = num(o.gap, 0.07);
+        var decay = num(o.decay, 1.1);
+        var c = clip(gap * #notes + decay * 1.1, 2);
+        for(i = 1; #notes; 1) {
+            var n = layer(decay * 1.1).modal(f * (2 ** (notes[i] / 12)), barPartials(decay));
+            var pan = 0;
+            if(#notes > 1) pan = (i - 1) / (#notes - 1) * 0.6 - 0.3;
+            c.mix(n, (i - 1) * gap, { pan = pan; gain = -(i - 1) * 0.8 });
+        }
+        c.hp(250);
+        space(c, o, 0.25, 0.75);
+        return c;
+    };
+
+    sparkle = function(o) {
+        var dur = num(o.dur, 0.9);
+        var count = num(o.count, 16);
+        var p = pm(o);
+        var scale = { 0; 2; 4; 7; 9 };
+        var c = clip(dur + 0.6, 2);
+        for(i = 1; count; 1) {
+            var u = rnd(o, i, 1);
+            var t = dur * (i - 1) / count * (0.6 + 0.4 * u);
+            var step = scale[math.floor(rnd(o, i, 2) * 5) + 1] + 12 * math.floor(rnd(o, i, 3) * 2);
+            var f = 2093 * p * (2 ** (step / 12));
+            var d = 0.12 + 0.3 * rnd(o, i, 4);
+            var n = layer(d * 1.2).modal(f, { { 1; 1; d }; { 2.756; 0.25; d * 0.4 } });
+            c.mix(n, t, { pan = rnd(o, i, 5) * 1.6 - 0.8; gain = -(i - 1) / count * 9 });
+        }
+        var sh = clip(dur, 2).noise("white", { seed = o.seed + 3 }).hp(7000).amp({ { 0; 0 }; { dur * 0.2; 0.08; 2 }; { dur; 0; -3 } });
+        c.mix(sh, 0);
+        space(c, o, 0.3, 0.8);
+        return c;
+    };
+
+    success = function(o) {
+        var f = noteFreq(o, "G5");
+        var c = layer(1.0);
+        c.mix(layer(0.5).modal(f, marimbaPartials(0.45)), 0);
+        c.mix(layer(0.9).modal(f * (2 ** (5 / 12)), marimbaPartials(0.8)), 0.09, { gain = 1 });
+        c.mix(layer(0.9).modal(f * 2, marimbaPartials(0.6)), 0.09, { gain = -10 });
+        space(c, o, 0.15, 0.6);
+        return c;
+    };
+
+    notify = function(o) {
+        var f = noteFreq(o, "E6");
+        var c = layer(1.0);
+        var tone = function(fr, len) {
+            return layer(len).fm(fr, {
+                ratio = 1;
+                index = { { 0; 1.2 }; { len; 0.1; -3 } };
+                amp = { { 0; 0 }; { 0.006; 1 }; { len; 0; -4 } };
+            });
+        };
+        c.mix(tone(f, 0.35), 0);
+        c.mix(tone(f * (2 ** (-4 / 12)), 0.8), 0.12);
+        space(c, o, 0.2, 0.6);
+        return c;
+    };
+
+    ["error"] = function(o) {
+        var p = pm(o);
+        var c = layer(0.45);
+        var tone = function(fr, start, len) {
+            c.osc("square", fr, { amp = { { 0; 0 }; { 0.004; 0.5 }; { len - 0.02; 0.4 }; { len; 0 } }; start = start; dur = len });
+            c.osc("square", fr * 1.006, { amp = { { 0; 0 }; { 0.004; 0.5 }; { len - 0.02; 0.4 }; { len; 0 } }; start = start; dur = len });
+        };
+        tone(233 * p, 0, 0.12);
+        tone(165 * p, 0.15, 0.22);
+        c.lp(1400, 0.9);
+        space(c, o, 0.06, 0.3);
+        return c;
+    };
+
+    coin = function(o) {
+        var f = noteFreq(o, "B5");
+        var c = layer(0.5);
+        c.osc("square", f, { pw = 0.25; amp = { { 0; 0 }; { 0.002; 0.4 }; { 0.07; 0.4 }; { 0.075; 0 } }; dur = 0.075 });
+        c.osc("square", f * (2 ** (5 / 12)), { pw = 0.25; start = 0.075; amp = { { 0; 0 }; { 0.002; 0.4 }; { 0.4; 0; -3 } } });
+        c.lp(6000);
+        space(c, o, 0.08, 0.4);
+        return c;
+    };
+
+    impact = function(o) {
+        var dur = num(o.dur, 1.4);
+        var p = pm(o);
+        var c = layer(dur);
+        c.osc("sine", { { 0; 120 * p }; { 0.07; 52 * p; "exp" }; { 0.7; 38 * p; "exp" } }, { amp = { { 0; 0 }; { 0.002; 1 }; { dur * 0.7; 0; -4 } } });
+        var body = layer(0.45).noise("white", { seed = o.seed }).lp({ { 0; 7000 }; { 0.25; 350; "exp" } }).amp({ { 0; 0 }; { 0.001; 1 }; { 0.3; 0; -6 } });
+        c.mix(body, 0, { gain = -5 });
+        var crack = layer(0.05).noise("white", { seed = o.seed + 1 }).hp(2500).amp({ { 0; 0 }; { 0.0004; 1 }; { 0.035; 0; -6 } });
+        c.mix(crack, 0, { gain = -9 });
+        c.drive(1.8);
+        space(c, o, 0.22, 0.8, { lowcut = 120; damp = 0.6 });
+        return c;
+    };
+
+    boom = function(o) {
+        var dur = num(o.dur, 3);
+        var p = pm(o);
+        var c = layer(dur);
+        c.osc("sine", { { 0; 80 * p }; { 0.4; 34 * p; "exp" }; { dur; 26 * p; "exp" } }, { amp = { { 0; 0 }; { 0.004; 1 }; { dur; 0; -3 } } });
+        var rumble = layer(dur).noise("brown", { seed = o.seed }).lp({ { 0; 900 }; { dur; 120; "exp" } }).amp({ { 0; 0 }; { 0.01; 1 }; { dur; 0; -3 } });
+        c.mix(rumble, 0, { gain = -3 });
+        var crack = layer(0.08).noise("white", { seed = o.seed + 1 }).lp(3000).amp({ { 0; 0 }; { 0.001; 1 }; { 0.07; 0; -5 } });
+        c.mix(crack, 0, { gain = -10 });
+        c.drive(1.5);
+        space(c, o, 0.3, 0.92, { lowcut = 80; damp = 0.7 });
+        return c;
+    };
+
+    drop = function(o) {
+        var dur = num(o.dur, 1.2);
+        var p = pm(o);
+        var c = layer(dur);
+        c.osc("sine", { { 0; 110 * p }; { dur; 30 * p; "exp" } }, { amp = { { 0; 0 }; { 0.01; 1 }; { dur; 0; -2 } } });
+        c.drive(2.2).lp(500);
+        space(c, o, 0, 0.5);
+        return c;
+    };
+
+    riser = function(o) {
+        var dur = num(o.dur, 2);
+        var p = pm(o);
+        var c = clip(dur, 2).noise("white", { seed = o.seed });
+        c.bp({ { 0; 350 * p }; { dur; 7500 * p; "exp" } }, 1.1);
+        var tone = clip(dur, 2).osc("saw", { { 0; 110 * p }; { dur; 440 * p; "exp" } }, { unison = 5; spread = 16; seed = o.seed });
+        tone.lp({ { 0; 500 }; { dur; 7000; "exp" } }, 1.4);
+        c.mix(tone, 0, { gain = -7 });
+        c.amp({ { 0; 0 }; { dur - 0.015; 1; 3 }; { dur; 0 } });
+        space(c, o, 0.18, 0.7);
+        c.anchor = dur;
+        return c;
+    };
+
+    downer = function(o) {
+        var dur = num(o.dur, 1.5);
+        var p = pm(o);
+        var c = clip(dur, 2).noise("white", { seed = o.seed });
+        c.bp({ { 0; 6500 * p }; { dur; 300 * p; "exp" } }, 1.1);
+        var tone = clip(dur, 2).osc("saw", { { 0; 440 * p }; { dur; 110 * p; "exp" } }, { unison = 5; spread = 16; seed = o.seed });
+        tone.lp({ { 0; 6000 }; { dur; 400; "exp" } }, 1.2);
+        c.mix(tone, 0, { gain = -8 });
+        c.amp({ { 0; 0 }; { 0.01; 1 }; { dur; 0; -2.5 } });
+        space(c, o, 0.2, 0.7);
+        return c;
+    };
+
+    swell = function(o) {
+        var dur = num(o.dur, 1.5);
+        var c = clip(dur, 2).noise("white", { seed = o.seed });
+        c.hp(3500).eq(8000, 4, 0.8).amp({ { 0; 0 }; { 0.002; 1 }; { dur; 0; -5 } });
+        c.reverb({ mix = 0.6; room = 0.85; tail = 0.1; predelay = 0.005 });
+        c.resize(math.round(dur * c.sampleRate));
+        c.reverse();
+        c.fade(0, 0.01);
+        c.anchor = dur;
+        return c;
+    };
+
+    glitch = function(o) {
+        var dur = num(o.dur, 0.35);
+        var c = layer(dur);
+        var t = 0;
+        var i = 0;
+        while(t < dur - 0.012) {
+            i++;
+            var len = math.min(dur - t, 0.012 + 0.03 * rnd(o, i, 1));
+            var kind = math.floor(rnd(o, i, 2) * 4);
+            var env = { { 0; 0 }; { 0.001; 1 }; { len - 0.002; 1 }; { len; 0 } };
+            if(kind == 0) {
+                var s = layer(len).osc("square", 180 + 1800 * rnd(o, i, 3), { amp = env }).crush(4, 3);
+                c.mix(s, t, { gain = -4 });
+            } elseif(kind == 1) {
+                var s = layer(len).noise("white", { seed = o.seed + i; amp = env }).crush(3, 6);
+                c.mix(s, t, { gain = -8 });
+            } elseif(kind == 2) {
+                var f = 400 + 3000 * rnd(o, i, 4);
+                var s = layer(len).osc("saw", { { 0; f }; { len; f * 0.5; "exp" } }, { amp = env }).crush(5, 2);
+                c.mix(s, t, { gain = -6 });
+            }
+            t = t + len;
+        }
+        c.hp(150);
+        return c.pan(num(o.pan, 0));
+    };
+
+    ["type"] = function(o) {
+        var p = pm(o) * (0.92 + 0.16 * rnd(o, 1, 1));
+        var c = layer(0.07);
+        var k = layer(0.07).noise("white", { seed = o.seed; amp = { { 0; 0 }; { 0.0003; 1 }; { 0.012; 0; -6 } } });
+        k.bp(2600 * p * (0.85 + 0.3 * rnd(o, 1, 2)), 1.4);
+        c.mix(k, 0);
+        c.osc("sine", { { 0; 260 * p }; { 0.03; 170 * p; "exp" } }, { amp = { { 0; 0 }; { 0.001; 0.5 }; { 0.035; 0; -5 } } });
+        var r = layer(0.03).noise("white", { seed = o.seed + 9; amp = { { 0; 0 }; { 0.0003; 0.4 }; { 0.006; 0; -5 } } }).hp(5000);
+        c.mix(r, 0.028 + 0.012 * rnd(o, 1, 3));
+        c.hp(120);
+        return c;
+    };
+
+    typing = function(o) {
+        var iv = num(o.interval, 0.085);
+        var count = o.count;
+        if(!count) count = o.dur ? math.max(1, math.round(o.dur / iv)) : 8;
+        var c = layer(count * iv * 1.3 + 0.1);
+        var t = 0;
+        for(i = 1; count; 1) {
+            var k = ..av.audio.sfx.presets["type"]({ seed = o.seed * 31 + i; pitch = (i % 6 == 0) ? -3 : num(o.pitch, 0) });
+            c.mix(k, t, { gain = -2 * rnd(o, i, 7) });
+            t = t + iv * (0.7 + 0.6 * rnd(o, i, 8));
+        }
+        return c;
+    };
+
+    shutter = function(o) {
+        var p = pm(o);
+        var c = layer(0.2);
+        var clk = function(t, f, g) {
+            var s = layer(0.03).noise("white", { seed = o.seed + math.round(t * 1000); amp = { { 0; 0 }; { 0.0003; 1 }; { 0.02; 0; -6 } } });
+            s.bp(f, 1.8);
+            c.mix(s, t, { gain = g });
+        };
+        clk(0, 2400 * p, 0);
+        clk(0.065, 1900 * p, -3);
+        var w = layer(0.06).noise("white", { seed = o.seed + 5; amp = { { 0; 0 }; { 0.02; 0.15 }; { 0.06; 0 } } }).bp(4200 * p, 2);
+        c.mix(w, 0.005);
+        c.osc("sine", { { 0; 180 * p }; { 0.03; 110 * p; "exp" } }, { amp = { { 0; 0 }; { 0.001; 0.15 }; { 0.04; 0; -5 } } });
+        c.hp(150);
+        space(c, o, 0.06, 0.3);
+        return c;
+    };
+};
+
+levels = {
+    whoosh = -17; swish = -19; pop = -18; bubble = -19; click = -22; tick = -22; blip = -20;
+    ding = -18; chime = -18; sparkle = -20; success = -18; notify = -19; ["error"] = -19; coin = -19;
+    impact = -13; boom = -14; drop = -16; riser = -17; downer = -18; swell = -18; glitch = -19;
+    ["type"] = -23; typing = -22; shutter = -20;
+};
+
+names = {};
+for(k, v in presets) ..table.push(names, k);
+..table.sort(names);
+
+self@ = {
+    _call = function(name, opt) {
+        var f = presets[name];
+        if(!f) ..error("未知的音效：" ++ tostring(name) ++ "，可用：" ++ ..string.join(names, ","), 2);
+        var o = ..table.assign({}, opt);
+        if(o.seed === null) o.seed = 1;
+        var c = f(o);
+        if(o.normalize !== false) {
+            var I, M = c.loudness();
+            var pk = c.peak();
+            if(M > -150) {
+                var g = (levels[name] : -18) - M;
+                if(pk + g > -1) g = -1 - pk;
+                c.gain(g);
+            }
+        }
+        if(o.gain) c.gain(o.gain);
+        if(o.pan && name != "glitch") c.pan(o.pan);
+        c.name = name;
+        return c;
+    };
+};

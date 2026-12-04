@@ -1,0 +1,375 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.dotnet（x86/x64 统一实现）
+
+import process.popen;
+import process.mutex;
+import win.path;
+import JSON;
+
+var createSdk;
+
+namespace process;
+
+class dotnet {
+    ctor(version, options) {
+        return createSdk(version, options);
+    };
+}
+
+namespace dotnet {
+    var preferredPath;
+    var cache = {};
+
+    var parseVersion = function(value) {
+        if(type(value) != "string") return null;
+        var major, minor, patch = ..string.match(value, "^(\d+)\.(\d+)\.(\d+)$");
+        if(!major) return null;
+        return {
+            major = tonumber(major);
+            minor = tonumber(minor);
+            patch = tonumber(patch);
+            version = value;
+        };
+    };
+
+    var newer = function(a, b) {
+        if(!b) return true;
+        if(a.major != b.major) return a.major > b.major;
+        if(a.minor != b.minor) return a.minor > b.minor;
+        return a.patch > b.patch;
+    };
+
+    var requestVersion = function(value) {
+        if(value === null) return { key = "auto" };
+        if(type(value) == "number") value = tostring(value);
+        if(type(value) != "string") return null, "SDK 版本应为 8、8.0、完整版本号或 latest。";
+        value = ..string.trim(value);
+        if(..string.lower(value) == "latest") return { key = "latest" };
+        if(..string.match(value, "^\d+$")) value = value ++ ".0";
+
+        var major, minor = ..string.match(value, "^(\d+)\.(\d+)$");
+        if(major) {
+            if(tonumber(major) < 8) return null, "仅支持 .NET 8 及以上的稳定 SDK。";
+            return { key = value; major = tonumber(major); minor = tonumber(minor) };
+        }
+        var v = parseVersion(value);
+        if(!v || v.major < 8) return null, "仅支持 .NET 8+ 稳定 SDK：请指定 8.0、10.0.401 等版本或 latest。";
+        v.key = value;
+        return v;
+    };
+
+    var matches = function(v, request) {
+        if(!v || v.major < 8) return false;
+        if(!request.major) return true;
+        if(v.major != request.major || v.minor != request.minor) return false;
+        return request.patch === null || v.patch == request.patch;
+    };
+
+    var selectSdk = function(items, request) {
+        if(!items) return null;
+        var best = null;
+        for(i = 1; #items; 1) {
+            var item = items[i];
+            if(matches(item, request) && newer(item, best)) best = item;
+        }
+        return best;
+    };
+
+    var buildEnvironment = function(custom) {
+        if(custom !== null && type(custom) != "table") return custom;
+        var env = {
+            DOTNET_CLI_TELEMETRY_OPTOUT = "1";
+            DOTNET_NOLOGO = "1";
+            DOTNET_GENERATE_ASPNET_CERTIFICATE = "false";
+            DOTNET_CLI_FORCE_UTF8_ENCODING = "1";
+        };
+        if(custom) {
+            for(name, value in custom) {
+                env[..string.upper(name)] = value;
+            }
+        }
+        return env;
+    };
+
+    launch = function(path, sdkDll, defaultDir, parameters, startupInfo, ...) {
+        var stType = type(startupInfo);
+        if(stType == type.string || stType == type.number || stType == type.boolean) {
+            parameters = { parameters; startupInfo; ... };
+            startupInfo = null;
+        }
+
+        startupInfo = ..table.assign({}, startupInfo);
+        startupInfo.workDir = ..io.fullpath(startupInfo.workDir : defaultDir : "/");
+        startupInfo.environment = buildEnvironment(startupInfo.environment);
+
+        var dir, err = ..io.createDir(startupInfo.workDir);
+        if(!dir) return null, err : "无法创建命令工作目录。";
+
+        var cmdStr = ..process.cmdArgs(parameters) : "";
+        if(sdkDll) {
+            var prefix = ..process.cmdArgs({ "exec"; sdkDll });
+            if(#cmdStr > 0) cmdStr = prefix ++ " " ++ cmdStr;
+            else cmdStr = prefix;
+        }
+
+        var pipe, popenErr = ..process.popen(path, cmdStr, startupInfo);
+        if(!pipe) return null, popenErr;
+        pipe.codepage = 65001;
+        return pipe;
+    };
+
+    var parseSdks = function(output, path) {
+        var list = {};
+        if(!output) return list;
+        for version, dir in ..string.each(output, "^(\d+\.\d+\.\d+)\s+\[([^\]]+)\]\s*$") {
+            var v = parseVersion(version);
+            if(v && v.major >= 8) {
+                v.path = path;
+                v.sdkDir = ..io.joinpath(dir, version);
+                v.sdkDll = ..io.joinpath(v.sdkDir, "dotnet.dll");
+                ..table.push(list, v);
+            }
+        }
+        return list;
+    };
+
+    var probe = function(path) {
+        if(!path || !..io.exists(path)) return {};
+        var pipe, err = launch(path, null, ..io.splitpath(path).dir, "--list-sdks");
+        if(!pipe) return null, err;
+        var output, stderr, exitCode = pipe.readAll();
+        if(exitCode !== 0) return null, output : stderr;
+        var items = {};
+        var parsed = parseSdks(output, path);
+        for(i = 1; #parsed; 1) {
+            var sdk = parsed[i];
+            if(..io.exists(sdk.sdkDll)) ..table.push(items, sdk);
+        }
+        return items;
+    };
+
+    var candidates = function(options, installDir) {
+        var paths = {};
+        var seen = {};
+        var add = function(p) {
+            if(!p || #p == 0) return;
+            p = ..io.fullpath(p);
+            var key = ..string.lower(p);
+            if(!seen[key]) {
+                seen[key] = true;
+                ..table.push(paths, p);
+            }
+        };
+
+        var explicitPath = options.path : preferredPath;
+        if(explicitPath) {
+            add(explicitPath);
+        } else {
+            add(..io.joinpath(installDir, "dotnet.exe"));
+            var roots = {
+                ..string.getenv("DOTNET_ROOT_X64");
+                ..string.getenv("DOTNET_ROOT");
+                ..string.getenv("ProgramW6432");
+                ..string.getenv("ProgramFiles");
+            };
+            for(i = 1; #roots; 1) {
+                var root = roots[i];
+                if(root && #root > 0) {
+                    if(i <= 2) add(..io.joinpath(root, "dotnet.exe"));
+                    else add(..io.joinpath(root, "dotnet", "dotnet.exe"));
+                }
+            }
+            add(..io.appData("Microsoft\dotnet\dotnet.exe"));
+            var profile = ..string.getenv("USERPROFILE");
+            if(profile && #profile > 0) add(..io.joinpath(profile, ".dotnet", "dotnet.exe"));
+            add(..win.path.search("dotnet.exe"));
+        }
+        return paths;
+    };
+
+    var chooseLatest = function(data) {
+        var best = null;
+        var indexList = data[["releases-index"]];
+        if(indexList) {
+            for(i = 1; #indexList; 1) {
+                var release = indexList[i];
+                var phase = release["support-phase"];
+                var v = parseVersion(release["latest-sdk"]);
+                if(v && v.major >= 8 && (phase == "active" || phase == "maintenance") && newer(v, best)) {
+                    best = v;
+                }
+            }
+        }
+        if(!best) return null, "微软发布索引未包含可用的 .NET 8+ 稳定 SDK。";
+        best.key = best.version;
+        return best;
+    };
+
+    var latestVersion = function() {
+        import web.rest.client;
+        var text, err = ..web.rest.client().get("https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json");
+        if(!text) return null, err;
+        var data, parseErr = ..JSON.tryParse(text);
+        if(!data) return null, parseErr;
+        return chooseLatest(data);
+    };
+
+    var installCore = function(request, options, dir) {
+        var exePath = ..io.joinpath(dir, "dotnet.exe");
+        var current = probe(exePath);
+        var sdk = selectSdk(current, request);
+        if(sdk) return sdk;
+
+        var ok, err = ..io.createDir(dir);
+        if(!ok) return null, err : "无法创建 SDK 安装目录。", { phase = "install"; path = dir };
+
+        import web.rest.client;
+        var script = ..io.tmpname("aardio-dotnet-", ".ps1");
+        var file, dlErr = ..web.rest.client().download(script, "https://dot.net/v1/dotnet-install.ps1");
+        if(!file) {
+            ..io.remove(script);
+            return null, dlErr : "下载 dotnet-install.ps1 失败。", { phase = "download" };
+        }
+
+        var args = { "-NoLogo"; "-NoProfile"; "-NonInteractive"; "-ExecutionPolicy"; "Bypass"; "-File"; file; "-InstallDir"; dir; "-NoPath" };
+        if(request.patch !== null) {
+            ..table.push(args, "-Version", request.version);
+        } else {
+            ..table.push(args, "-Channel", request.key, "-Quality", "GA");
+        }
+        var newest = selectSdk(current, {});
+        if(newest && newer(newest, { major = request.major; minor = request.minor; patch = request.patch : 0 })) {
+            ..table.push(args, "-SkipNonVersionedFiles");
+        }
+
+        var ps, psErr = ..process.popen.ps(args, { workDir = dir });
+        if(!ps) {
+            ..io.remove(script);
+            return null, psErr, { phase = "install" };
+        }
+
+        var output = {};
+        for all, out, stderr in ps.each(100) {
+            ..table.push(output, all);
+            if(options.echo && ..print) ..print(out, stderr);
+        }
+        var exitCode = ps.getExitCode();
+        ps.close();
+        ..io.remove(script);
+
+        var log = ..string.join(output);
+        if(exitCode !== 0) {
+            return null, ".NET SDK 安装失败：" ++ log, { phase = "install"; exitCode = exitCode; output = log; path = dir };
+        }
+
+        var items, probeErr = probe(exePath);
+        sdk = selectSdk(items, request);
+        if(!sdk) {
+            return null, "安装后未找到所需 SDK：" ++ request.key, { phase = "verify"; output = log; error = probeErr; path = dir };
+        }
+        sdk.installLog = log;
+        return sdk;
+    };
+
+    var installSdk = function(request, options, dir) {
+        if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+            return null, "测试模式已禁止在线安装 .NET SDK", { phase = "install" };
+        }
+        import crypt;
+        var lockDir = ..string.trimRight(..io.fullpath(dir), "/\");
+        var name = "aardio.dotnet.install3." ++ ..crypt.sha256(..string.lower(lockDir));
+
+        var mutex = ..process.mutex(name, false);
+        if(!mutex) return null, ..lasterr(), { phase = "install-lock" };
+        if(!mutex.waitOne(600000)) {
+            mutex.close();
+            return null, "等待另一个 .NET SDK 安装任务超时。", { phase = "install-lock" };
+        }
+
+        var ok, sdk, err, info = call(installCore, null, request, options, dir);
+        mutex.release();
+        mutex.close();
+        if(!ok) return null, tostring(sdk), { phase = "install" };
+        return sdk, err, info;
+    };
+
+    var resolve = function(request, options) {
+        var dir = ..io.fullpath(options.installDir : ..io.appData("Microsoft\dotnet"));
+        var key = ..string.join({ request.key; options.path : preferredPath : ""; dir }, '\n');
+        var saved = cache[key];
+        if(saved && ..io.exists(saved.path) && ..io.exists(saved.sdkDll)) {
+            return ..table.assign({}, saved);
+        }
+
+        if(request.key == "latest") {
+            var r, err = latestVersion();
+            if(!r) return null, err, { phase = "metadata" };
+            request = r;
+        }
+
+        var found = {};
+        var errors = {};
+        var paths = candidates(options, dir);
+        for(i = 1; #paths; 1) {
+            var p = paths[i];
+            var items, err = probe(p);
+            if(items) {
+                for(j = 1; #items; 1) ..table.push(found, items[j]);
+            } elseif(err) {
+                ..table.push(errors, { path = p; error = err });
+            }
+        }
+
+        var sdk = selectSdk(found, request);
+        if(!sdk) {
+            if(options.install === false) {
+                return null, "未找到所需 .NET SDK：" ++ request.key, { phase = "discovery"; paths = paths; errors = errors };
+            }
+            if(request.key == "auto") {
+                var r, err = latestVersion();
+                if(!r) return null, err, { phase = "metadata"; errors = errors };
+                request = r;
+            }
+            var err, info;
+            sdk, err, info = installSdk(request, options, dir);
+            if(!sdk) return null, err, info;
+        }
+
+        cache[key] = ..table.assign({}, sdk);
+        cache[key].installLog = null;
+        return sdk;
+    };
+
+    setPath = function(path) {
+        if(path) preferredPath = ..io.fullpath(path);
+        else preferredPath = null;
+        cache = {};
+    };
+
+    createSdk = function(version, options) {
+        options = options : {};
+        if(type(options) != "table") return null, "SDK 选项必须是表。", { phase = "options" };
+
+        var request, err = requestVersion(version);
+        if(!request) return null, err, { phase = "version" };
+
+        var sdk, resErr, info = resolve(request, options);
+        if(!sdk) return null, resErr, info;
+
+        sdk = ..table.assign({}, sdk);
+        var exePath = sdk.path;
+        var sdkDll = sdk.sdkDll;
+        sdk.workDir = options.workDir : self.workDir : "/";
+
+        sdk.run = function(...) {
+            return launch(exePath, sdkDll, sdk.workDir, ...);
+        };
+        sdk@ = { _call = sdk.run };
+        return sdk;
+    };
+
+    getPath = function(echo) {
+        var sdk, err, info = createSdk(null, { echo = echo });
+        if(!sdk) return null, err, info;
+        return sdk.path;
+    };
+}

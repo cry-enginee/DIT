@@ -1,0 +1,286 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dotNet.sslTunnel.server（x86/x64 统一实现）
+import dotNet;
+
+if(..type(..global.dotNet) != "table" && ..type(..global.dotNet) != "class") {
+    ..global.dotNet = {};
+}
+if(..type(..global.dotNet.sslTunnel) != "table") {
+    ..global.dotNet.sslTunnel = {};
+}
+
+namespace ..dotNet.sslTunnel;
+
+var sslServerTunnelClass = null;
+
+var ensureServerTunnelClass = function() {
+    if(sslServerTunnelClass) return sslServerTunnelClass;
+    var compiler = ..dotNet.createCompiler("C#");
+    if(!compiler) ..error("无法创建 .NET C# 编译器", 2);
+    compiler.Parameters.CompilerOptions = "/optimize";
+    compiler.Reference("System.dll");
+    compiler.Reference("System.Core.dll");
+    compiler.Source = /*
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace aardio.dotNet
+{
+    public class SslTunnelServer : IDisposable
+    {
+        private TcpListener _listener;
+        private CancellationTokenSource _cts;
+        private X509Certificate2 _cert;
+        private int _targetPort;
+        private string _targetHost;
+        private readonly ConcurrentQueue<string> _logs = new ConcurrentQueue<string>();
+        private readonly ConcurrentQueue<string> _errors = new ConcurrentQueue<string>();
+
+        public int LocalPort { get; private set; }
+        public string LastError { get; private set; }
+        public Action<string> OnLog;
+        public Action<string> OnError;
+
+        public void Start(string bindIp, int listenPort, string targetHost, int targetPort, byte[] certData, string certPassword)
+        {
+            if (_listener != null) throw new InvalidOperationException("Server already running.");
+            if (certData == null || certData.Length == 0)
+                throw new ArgumentException("Certificate data is empty.");
+
+            try
+            {
+                _cert = new X509Certificate2(certData, certPassword ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException("Certificate load failed: " + ex.Message);
+            }
+
+            _targetHost = string.IsNullOrEmpty(targetHost) ? "127.0.0.1" : targetHost;
+            _targetPort = targetPort;
+            _cts = new CancellationTokenSource();
+
+            string ipText = string.IsNullOrEmpty(bindIp) ? "0.0.0.0" : bindIp;
+            IPAddress localAddr = IPAddress.Parse(ipText);
+            _listener = new TcpListener(localAddr, listenPort);
+            _listener.Start();
+            LocalPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+            Log(string.Format("SSL Tunnel started: {0}:{1} -> {2}:{3}", ipText, LocalPort, _targetHost, _targetPort));
+            Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+
+        public void Stop()
+        {
+            if (_cts != null)
+            {
+                try { _cts.Cancel(); } catch {}
+                if (_listener != null)
+                {
+                    try { _listener.Stop(); } catch {}
+                    _listener = null;
+                }
+                _cts.Dispose();
+                _cts = null;
+                Log("SSL Tunnel stopped.");
+            }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            if (_cert != null)
+            {
+                _cert.Dispose();
+                _cert = null;
+            }
+        }
+
+        public string DequeueLog()
+        {
+            string msg;
+            return _logs.TryDequeue(out msg) ? msg : null;
+        }
+
+        public string DequeueError()
+        {
+            string msg;
+            return _errors.TryDequeue(out msg) ? msg : null;
+        }
+
+        private void Log(string msg)
+        {
+            _logs.Enqueue(msg);
+            if (OnLog != null) OnLog(msg);
+        }
+
+        private void Error(string msg)
+        {
+            LastError = msg;
+            _errors.Enqueue(msg);
+            if (OnError != null) OnError(msg);
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                bool errorOccurred = false;
+                try
+                {
+                    var listener = _listener;
+                    if (listener == null) break;
+                    var acceptTask = listener.AcceptTcpClientAsync();
+                    var completedTask = await Task.WhenAny(acceptTask, Task.Delay(-1, token));
+                    if (completedTask == acceptTask)
+                    {
+                        var client = await acceptTask;
+                        var task = Task.Run(() => HandleClientAsync(client, token));
+                        if (task == null) break;
+                    }
+                }
+                catch (ObjectDisposedException) { break; }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    Error("Accept loop error: " + ex.Message);
+                    errorOccurred = true;
+                }
+
+                if (errorOccurred)
+                {
+                    try { await Task.Delay(100, token); } catch { break; }
+                }
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client, CancellationToken token)
+        {
+            using (client)
+            {
+                try
+                {
+                    using (var sslStream = new SslStream(client.GetStream(), false))
+                    {
+                        const SslProtocols protocol = (SslProtocols)3072; // Tls12
+                        var authTask = sslStream.AuthenticateAsServerAsync(_cert, false, protocol, false);
+                        var timeoutTask = Task.Delay(5000, token);
+
+                        if (await Task.WhenAny(authTask, timeoutTask) != authTask)
+                        {
+                            return;
+                        }
+                        await authTask;
+
+                        using (var target = new TcpClient())
+                        {
+                            var connectTask = target.ConnectAsync(_targetHost, _targetPort);
+                            if (await Task.WhenAny(connectTask, Task.Delay(5000, token)) != connectTask)
+                            {
+                                Error("Connect to backend timeout.");
+                                return;
+                            }
+                            await connectTask;
+
+                            using (var targetStream = target.GetStream())
+                            {
+                                var task1 = sslStream.CopyToAsync(targetStream, 81920, token);
+                                var task2 = targetStream.CopyToAsync(sslStream, 81920, token);
+                                await Task.WhenAny(task1, task2);
+                            }
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+    }
+}
+*/;
+    var asm = compiler.CompileOrFail();
+    sslServerTunnelClass = asm[["import"]]("aardio.dotNet.SslTunnelServer");
+    return sslServerTunnelClass;
+};
+
+class server {
+    ctor() {
+        var tunnelCls = ensureServerTunnelClass();
+        this.$tunnel = tunnelCls();
+        this.localPort = 0;
+        ..table.gc(this, "close");
+    };
+
+    flushLogs = function() {
+        if(!this.$tunnel) return;
+        while(true) {
+            var msg = this.$tunnel.DequeueLog();
+            if(!msg) break;
+            if(this.onLog) this.onLog(msg);
+        }
+        while(true) {
+            var errMsg = this.$tunnel.DequeueError();
+            if(!errMsg) break;
+            if(this.onError) this.onError(errMsg);
+        }
+    };
+
+    start = function(listenPort, targetPort, certPath, certPassword, targetHost = "127.0.0.1", bindIp = "0.0.0.0") {
+        var certData = certPath;
+        if(..type(certPath) == "string") {
+            if(..io.exists(certPath)) {
+                certData = ..string.loadBuffer(certPath);
+            } elseif(#certPath < 2000) {
+                ..error("Certificate invalid: " ++ certPath, 2);
+            } else {
+                certData = ..raw.buffer(certPath);
+            }
+        }
+
+        var err = null;
+        try {
+            this.$tunnel.Start(
+                bindIp,
+                listenPort : 0,
+                targetHost,
+                targetPort,
+                certData,
+                certPassword : ""
+            );
+            this.localPort = this.$tunnel.LocalPort;
+            this.flushLogs();
+        } catch(e) {
+            err = e;
+            if(this.onError) this.onError(e);
+        }
+
+        if(err) return false, err;
+        return true;
+    };
+
+    stop = function() {
+        if(this.$tunnel) {
+            this.$tunnel.Stop();
+            this.flushLogs();
+        }
+    };
+
+    close = function() {
+        this.stop();
+        if(this.$tunnel) {
+            this.$tunnel.Dispose();
+            this.$tunnel = null;
+        }
+    };
+
+    onLog = function(msg) { ..io.print(msg); };
+    onError = function(msg) { ..io.stderr.write(msg, '\n'); };
+}

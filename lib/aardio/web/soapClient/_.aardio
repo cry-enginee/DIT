@@ -1,0 +1,341 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.soapClient（x86/x64 统一实现）
+import com;
+import inet.http;
+import time.zone;
+import web.msxml;
+
+namespace web;
+
+class soapClient {
+    ctor(url, username, password, useragent, proxy, proxyBypass, flags) {
+        this.http = ..inet.http(useragent, proxy, proxyBypass, flags);
+        this.http.username = username;
+        this.http.password = password;
+
+        var wsdlUrl = ..string.indexOf(url, "?") ? url : (url ++ "?wsdl");
+        var wsdl = _wsdlCache[wsdlUrl];
+        if(!wsdl) {
+            wsdl = ..web.msxml(wsdlUrl);
+            if(wsdl.document && wsdl.document.parseError && #(wsdl.document.parseError.reason : "") > 0) {
+                return null, wsdl.document.parseError.reason;
+            }
+            _wsdlCache[wsdlUrl] = wsdl;
+        }
+
+        this.wsdl = wsdl;
+        this.soapUrl = url;
+
+        var attr = wsdl.documentElement ? wsdl.documentElement.attributes.getNamedItem("targetNamespace") : null;
+        this.soapTargetNamespace = attr ? attr.nodeValue : "";
+
+        this.bindService = function(serviceName) {
+            var service = null;
+            if(serviceName) {
+                var matches = this.wsdl.queryNodes({
+                    name = "^" ++ serviceName ++ "$";
+                    tagName = "^<\w+\:>?service$";
+                });
+                service = matches ? matches[1] : null;
+            } else {
+                var services = this.wsdl.queryNodes({ tagName = "^<\w+\:>?service$" });
+                service = services ? services[1] : null;
+            }
+
+            if(!service) ..error("打开 SOAP 服务失败: 未找到 service 定义", 2);
+            this.soapServiceName = service.getAttribute("name");
+
+            var soapAddress = null;
+            var ports = service.getElementsByTagName("*");
+            for(i = 1; ports.length; 1) {
+                var node = ports(i - 1);
+                if(..string.match(node.nodeName, "address$") && node.getAttribute("location")) {
+                    soapAddress = node;
+                    break;
+                }
+            }
+
+            if(soapAddress) {
+                this.soapUrl = soapAddress.getAttribute("location");
+                this.soapPortNode = soapAddress.parentNode;
+                this.soapPortName = this.soapPortNode.getAttribute("name");
+            }
+
+            if(!(this.soapUrl && this.soapPortName)) ..error("获取SOAP接口地址失败", 2);
+
+            var bindingRef = this.soapPortNode.getAttribute("binding");
+            var bindingName = bindingRef;
+            if(..string.find(bindingRef, "\:")) bindingName = ..string.match(bindingRef, "\:(.+)$");
+
+            var bindingNode = this.wsdl.queryNodes({
+                name = "^" ++ bindingName ++ "$";
+                tagName = "^<\w+\:>?binding$";
+            });
+            this.soapPortNode = bindingNode ? bindingNode[1] : null;
+            if(!this.soapPortNode) ..error("打开SOAP服务接口失败: 未找到 binding 定义 [" ++ ..tostring(bindingName) ++ "]", 2);
+            this.soapOperations = this.soapPortNode.getElementsByTagName("*");
+        };
+        this.bindService();
+    };
+
+    _invoke = function(method, param, resultType, resultComplexType) {
+        var sr = '<?xml version="1.0" encoding="utf-8"?>'
+            ++ '<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            ++ 'xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
+            ++ 'xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            ++ "<soap:Body>"
+            ++ "<" ++ method ++ ' xmlns="' ++ this.soapTargetNamespace ++ '">'
+            ++ param.toXml()
+            ++ "</" ++ method ++ "></soap:Body></soap:Envelope>";
+
+        var soapaction = this.soapTargetNamespace;
+        if(soapaction && #soapaction > 0 && !..string.endsWith(soapaction, "/")) {
+            soapaction = soapaction ++ "/";
+        }
+        soapaction = soapaction ++ method;
+
+        if(this.soapOperations) {
+            for(i = 1; this.soapOperations.length; 1) {
+                var op = this.soapOperations(i - 1);
+                if(..string.match(op.nodeName, "^<\w+\:>?operation$") && op.getAttribute("name") == method) {
+                    var children = op.getElementsByTagName("*");
+                    for(k = 1; children.length; 1) {
+                        if(..string.match(children(k - 1).nodeName, "operation$")) {
+                            var action = children(k - 1).getAttribute("soapAction");
+                            if(action !== null) soapaction = action;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        var header = 'SOAPAction: "' ++ soapaction ++ '"\r\nContent-Type:text/xml; charset=utf-8\r\n';
+        var retRaw, err = this.http.post(this.soapUrl, sr, header);
+        if(!retRaw) return null, err;
+
+        var ret = ..web.msxml(retRaw);
+        if(ret.document && ret.document.parseError && #(ret.document.parseError.reason : "") > 0) {
+            return null, ret.document.parseError.reason;
+        }
+
+        var resultNode = null;
+        var nd = ret.documentElement.getElementsByTagName(method ++ "Result");
+        if(nd.length == 0) nd = ret.documentElement.getElementsByTagName(method ++ "return");
+
+        if(nd.length > 0) {
+            resultNode = nd(0);
+        } else {
+            var found = false;
+            for i, child in ..com.each(ret.documentElement.childNodes) {
+                if(child.baseName == "Body") {
+                    for k, bodyChild in ..com.each(child.childNodes) {
+                        if(..string.endsWith(bodyChild.baseName : "", "Response")) {
+                            for m, responseChild in ..com.each(bodyChild.childNodes) {
+                                if(responseChild.baseName == method ++ "Result" || responseChild.baseName == method ++ "return") {
+                                    resultNode = responseChild;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if(!found && (bodyChild.baseName == method ++ "Result" || bodyChild.baseName == method ++ "return")) {
+                            resultNode = bodyChild;
+                            found = true;
+                        }
+                        if(found) break;
+                    }
+                }
+                if(found) break;
+            }
+        }
+
+        if(!resultNode) {
+            var fc = ret.faultcode;
+            if(fc && fc.length > 0) {
+                ..error(ret.faultstring(0).childNodes(0).nodeValue, 2);
+            }
+            return null;
+        }
+
+        this.lastResultXml = resultNode;
+        return _wsdlParseObject(resultNode, resultType, resultComplexType);
+    };
+
+    @_meta;
+}
+
+namespace soapClient {
+    _wsdlCache = ..table.cache();
+
+    var tzInfo = ..time.zone.getInfo();
+    var timeBias = tzInfo ? tzInfo.bias : 0;
+    var formatTimeZone = ..string.format(
+        "%s%02d:%02d",
+        timeBias < 0 ? "+" : "-",
+        ..math.floor(..math.abs(timeBias) / 60),
+        ..math.abs(timeBias) % 60
+    );
+
+    var serializeParam = null;
+    serializeParam = function(o) {
+        var s = "";
+        var t = ..type(o);
+        if(t == "string") {
+            s = ..string.replace(o, `[\&\<\>\"\']`, {
+                ["&"] = "&amp;";
+                ["<"] = "&lt;";
+                [">"] = "&gt;";
+                ["'"] = "&apos;";
+                ['"'] = "&quot;";
+            });
+        } elseif(t == "number" || t == "boolean") {
+            s = ..tostring(o);
+        } elseif(t == "table") {
+            if(..time.is(o)) {
+                o.format = "!%Y-%m-%dT%H:%M:%S";
+                s = ..tostring(o) ++ ..string.format(".%03d", o.milliseconds : 0) ++ formatTimeZone;
+            } elseif(#o > 0) {
+                for(i = 1; #o; 1) {
+                    var v = o[i];
+                    var itemType = ..type(v);
+                    var tagName = null;
+                    if(itemType == "string") tagName = "string";
+                    elseif(itemType == "number") tagName = ..math.isInteger(v) ? "int" : "double";
+                    elseif(itemType == "boolean") tagName = "boolean";
+                    elseif(itemType == "table" && ..time.is(v)) tagName = "DateTime";
+                    if(tagName) s = s ++ "<" ++ tagName ++ ">" ++ serializeParam(v) ++ "</" ++ tagName ++ ">";
+                }
+            } else {
+                for(p, v in o) {
+                    if(..type(p) == "string") {
+                        s = s ++ "<" ++ p ++ ">" ++ serializeParam(v) ++ "</" ++ p ++ ">";
+                    }
+                }
+            }
+        }
+        return s;
+    };
+
+    class parameters {
+        ctor() {
+            var paramList = {};
+            this.add = function(name, value) {
+                paramList[name] = value;
+                return this;
+            };
+            this.toXml = function() {
+                var xml = "";
+                for(p, v in paramList) {
+                    xml = xml ++ "<" ++ p ++ ">" ++ serializeParam(v) ++ "</" ++ p ++ ">";
+                }
+                return xml;
+            };
+        };
+    }
+
+    _wsdlGetComplexType = function(wsdl, method) {
+        var methodWsdl = wsdl.queryNodes({
+            name = "^" ++ method ++ "$";
+            tagName = "^<\w+\:>?element$";
+        });
+        if(!methodWsdl || #methodWsdl == 0) return null;
+
+        var ns = ..string.match(methodWsdl[1].nodeName, "^(<\w+\:>)") : "";
+        var complexType = methodWsdl[1].getElementsByTagName(ns ++ "complexType");
+        if(complexType.length > 0) {
+            var sequence = complexType(0).getElementsByTagName(ns ++ "sequence");
+            if(sequence.length > 0 && sequence(0).hasChildNodes()) {
+                return sequence(0).childNodes;
+            }
+        }
+        return null;
+    };
+
+    _wsdlParseObject = null;
+    _wsdlParseComplexObject = function(node, resultType, resultComplexType) {
+        if(!node) return null;
+        if(node.childNodes.length == 1) {
+            var child = node.childNodes(0);
+            if(child.nodeType == 3 || child.nodeType == 4) {
+                return _wsdlParseObject(child, resultType, resultComplexType);
+            }
+        }
+
+        var obj = {};
+        var hasChild = false;
+        for index, child in ..com.each(node.childNodes) {
+            if(child.nodeType == 1) {
+                hasChild = true;
+                var name = child.baseName;
+                var parsedValue = _wsdlParseObject(child, resultType, resultComplexType);
+                if(obj[name] !== null) {
+                    if(..type(obj[name]) != "table" || #obj[name] == 0) {
+                        obj[name] = { obj[name] };
+                    }
+                    ..table.push(obj[name], parsedValue);
+                } else {
+                    obj[name] = parsedValue;
+                }
+            }
+        }
+
+        if(!hasChild) return null;
+        if(..table.count(obj) == 1) {
+            var k, v = ..table.next(obj);
+            if(..type(v) == "table" && #v > 0) return v;
+        }
+        return obj;
+    };
+
+    _wsdlParseObject = function(node, resultType, resultComplexType) {
+        if(!node) return null;
+        if(node.nodeType == 3 || node.nodeType == 4) {
+            var value = node.nodeValue;
+            if(resultType == "string") return (value !== null) ? value : "";
+            if(resultType == "boolean") return value == "true";
+            if(resultType == "int" || resultType == "long" || resultType == "double" || resultType == "decimal" || resultType == "float" || resultType == "unsignedLong") {
+                return (value !== null) ? ..tonumber(value) : 0;
+            }
+            if(resultType == "datetime") {
+                if(value) return ..time(value, "%Y-%m-%dT%H:%M:%S");
+                return null;
+            }
+            return value;
+        }
+        return _wsdlParseComplexObject(node, resultType, resultComplexType);
+    };
+
+    _meta = {
+        _get = function(method) {
+            var argsWsdl = _wsdlGetComplexType(owner.wsdl, method);
+            var resultType = null;
+            var resultComplexType = null;
+            var resultWsdl = owner.wsdl.queryNodes({
+                name = "^" ++ method ++ "Result$";
+                tagName = "^<\w+\:>?element$";
+            });
+            if(resultWsdl && #resultWsdl > 0 && resultWsdl[1].getAttribute("type")) {
+                resultType = ..string.match(resultWsdl[1].getAttribute("type"), "\:?(\w+)$");
+            } else {
+                resultComplexType = _wsdlGetComplexType(owner.wsdl, method ++ "Result");
+            }
+
+            owner[[method]] = function(...) {
+                var param = parameters();
+                if(argsWsdl) {
+                    var args = { ... };
+                    for(i = 1; #args; 1) {
+                        if((i - 1) < argsWsdl.length) {
+                            var argNode = argsWsdl(i - 1);
+                            if(argNode.nodeType == 1) {
+                                param.add(argNode.getAttribute("name"), args[i]);
+                            }
+                        }
+                    }
+                }
+                return owner._invoke(method, param, resultType, resultComplexType);
+            };
+            return owner[[method]];
+        };
+    };
+}

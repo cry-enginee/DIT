@@ -1,0 +1,625 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.lnk（x86/x64 统一实现）
+
+import fsys;
+import util.metaProperty;
+import inet.url;
+import com;
+
+namespace fsys;
+
+::Ole32 := ..raw.loadDll("Ole32.dll");
+
+var apiCoInitialize     = ::Ole32.api("CoInitialize", "int(pointer pvReserved)");
+var apiCLSIDFromString  = ::Ole32.api("CLSIDFromString", "int(ustring lpsz, struct& pclsid)");
+var apiCoCreateInstance = ::Ole32.api("CoCreateInstance", "int(struct rclsid, pointer pUnkOuter, INT dwClsContext, struct riid, pointer& ppv)");
+
+var comInitialized = false;
+var ensureComInit = function() {
+    if(!comInitialized) {
+        apiCoInitialize(null);
+        comInitialized = true;
+    }
+};
+
+var makeGuid = function(s) {
+    var g = { INT Data1; WORD Data2; WORD Data3; BYTE Data4[8] };
+    var hr, out = apiCLSIDFromString(s, g);
+    if(hr < 0) return null;
+    return out : g;
+};
+
+var CLSID_ShellLink    = makeGuid("{00021401-0000-0000-C000-000000000046}");
+var IID_IShellLinkW    = makeGuid("{000214F9-0000-0000-C000-000000000046}");
+var IID_IPersistFile   = makeGuid("{0000010b-0000-0000-C000-000000000046}");
+
+var versionDll = null;
+var apiGetFileVersionInfoSizeW = null;
+var apiGetFileVersionInfoW     = null;
+var apiVerQueryValueW          = null;
+
+var initVersionApi = function() {
+    if(versionDll !== null) return apiVerQueryValueW != null;
+    try {
+        versionDll = ..raw.loadDll("Version.dll");
+        if(versionDll) {
+            apiGetFileVersionInfoSizeW = versionDll.api("GetFileVersionInfoSizeW", "INT(ustring lptstrFilename, INT& lpdwHandle)");
+            apiGetFileVersionInfoW     = versionDll.api("GetFileVersionInfoW", "bool(ustring lptstrFilename, INT dwHandle, INT dwLen, pointer lpData)");
+            apiVerQueryValueW          = versionDll.api("VerQueryValueW", "bool(pointer pBlock, ustring lpSubBlock, pointer& lplpBuffer, INT& puLen)");
+        }
+    } catch(e) {
+        versionDll = false;
+    }
+    return apiVerQueryValueW != null;
+};
+
+var getVersionInfo = function(filePath) {
+    if(!filePath || !..io.exists(filePath)) return null;
+    if(!initVersionApi()) return null;
+
+    var sz = apiGetFileVersionInfoSizeW(filePath, 0);
+    if(!sz || sz <= 0) return null;
+
+    var buf = ..raw.buffer(sz);
+    if(!apiGetFileVersionInfoW(filePath, 0, sz, buf)) return null;
+
+    var langHex = "040904B0";
+    var okTr, ptrTr, lenTr = apiVerQueryValueW(buf, "\VarFileInfo\Translation", null, 0);
+    if(okTr && ptrTr && lenTr >= 4) {
+        var tr = ..raw.convert(ptrTr, { WORD lang; WORD cp });
+        langHex = ..string.format("%04X%04X", tr.lang, tr.cp);
+    }
+
+    var queryStr = function(key) {
+        var okQ, ptrVal, lenVal = apiVerQueryValueW(buf, "\StringFileInfo\" ++ langHex ++ "\" ++ key, null, 0);
+        if(okQ && ptrVal && lenVal && lenVal > 0) {
+            return ..string.fromUtf16(ptrVal, 65001, -1);
+        }
+        return null;
+    };
+
+    return {
+        fileDescription = queryStr("FileDescription");
+        productName     = queryStr("ProductName");
+    };
+};
+
+var wrapShellLink = function(pSL) {
+    var fnQI            = ..raw.vtableFn(pSL, 0,  "int(struct iid, pointer& ppv)");
+    var fnRelease       = ..raw.vtableFn(pSL, 2,  "INT()");
+    var fnGetPath       = ..raw.vtableFn(pSL, 3,  "int(pointer pszFile, int cch, pointer pfd, INT fFlags)");
+    var fnGetDesc       = ..raw.vtableFn(pSL, 6,  "int(pointer pszName, int cch)");
+    var fnSetDesc       = ..raw.vtableFn(pSL, 7,  "int(ustring pszName)");
+    var fnGetWorkDir    = ..raw.vtableFn(pSL, 8,  "int(pointer pszDir, int cch)");
+    var fnSetWorkDir    = ..raw.vtableFn(pSL, 9,  "int(ustring pszDir)");
+    var fnGetArgs       = ..raw.vtableFn(pSL, 10, "int(pointer pszArgs, int cch)");
+    var fnSetArgs       = ..raw.vtableFn(pSL, 11, "int(ustring pszArgs)");
+    var fnGetHotkey     = ..raw.vtableFn(pSL, 12, "int(WORD& pwHotkey)");
+    var fnSetHotkey     = ..raw.vtableFn(pSL, 13, "int(WORD wHotkey)");
+    var fnGetShowCmd    = ..raw.vtableFn(pSL, 14, "int(int& piShowCmd)");
+    var fnSetShowCmd    = ..raw.vtableFn(pSL, 15, "int(int iShowCmd)");
+    var fnGetIconLoc    = ..raw.vtableFn(pSL, 16, "int(pointer pszIconPath, int cch, int& piIcon)");
+    var fnSetIconLoc    = ..raw.vtableFn(pSL, 17, "int(ustring pszIconPath, int iIcon)");
+    var fnResolve       = ..raw.vtableFn(pSL, 19, "int(addr hwnd, INT fFlags)");
+    var fnSetPath       = ..raw.vtableFn(pSL, 20, "int(ustring pszFile)");
+
+    return {
+        pUnknown = pSL;
+        QueryInterface = function(iid) {
+            var hr, ppv = fnQI(iid);
+            return hr, ppv;
+        };
+        Release = function() {
+            if(owner.pUnknown) {
+                fnRelease();
+                owner.pUnknown = null;
+            }
+        };
+        GetPath = function(cch, flags) {
+            var buf = ..raw.buffer(cch * 2);
+            var fdata = ..raw.buffer(592);
+            var hr = fnGetPath(buf, cch, fdata, flags : 0);
+            if(hr >= 0) return hr, ..string.fromUtf16(buf, 65001, -1);
+            return hr, null;
+        };
+        SetPath = function(psz) {
+            return fnSetPath(psz : "");
+        };
+        GetDescription = function(cch) {
+            var buf = ..raw.buffer(cch * 2);
+            var hr = fnGetDesc(buf, cch);
+            if(hr >= 0) return hr, ..string.fromUtf16(buf, 65001, -1);
+            return hr, null;
+        };
+        SetDescription = function(psz) {
+            return fnSetDesc(psz : "");
+        };
+        GetWorkingDirectory = function(cch) {
+            var buf = ..raw.buffer(cch * 2);
+            var hr = fnGetWorkDir(buf, cch);
+            if(hr >= 0) return hr, ..string.fromUtf16(buf, 65001, -1);
+            return hr, null;
+        };
+        SetWorkingDirectory = function(psz) {
+            return fnSetWorkDir(psz : "");
+        };
+        GetArguments = function(cch) {
+            var buf = ..raw.buffer(cch * 2);
+            var hr = fnGetArgs(buf, cch);
+            if(hr >= 0) return hr, ..string.fromUtf16(buf, 65001, -1);
+            return hr, null;
+        };
+        SetArguments = function(psz) {
+            return fnSetArgs(psz : "");
+        };
+        GetHotkey = function() {
+            return fnGetHotkey(0);
+        };
+        SetHotkey = function(wHotkey) {
+            return fnSetHotkey(wHotkey : 0);
+        };
+        GetShowCmd = function() {
+            return fnGetShowCmd(0);
+        };
+        SetShowCmd = function(cmd) {
+            return fnSetShowCmd(cmd : 1);
+        };
+        GetIconLocation = function(cch) {
+            var buf = ..raw.buffer(cch * 2);
+            var hr, idx = fnGetIconLoc(buf, cch, 0);
+            if(hr >= 0) return hr, ..string.fromUtf16(buf, 65001, -1), idx;
+            return hr, null, 0;
+        };
+        SetIconLocation = function(psz, idx) {
+            return fnSetIconLoc(psz : "", idx : 0);
+        };
+        Resolve = function(hwnd, flags) {
+            return fnResolve(hwnd : 0, flags : 0);
+        };
+    };
+};
+
+var wrapPersistFile = function(pPF) {
+    var fnRelease = ..raw.vtableFn(pPF, 2, "INT()");
+    var fnLoad    = ..raw.vtableFn(pPF, 5, "int(ustring pszFileName, INT dwMode)");
+    var fnSave    = ..raw.vtableFn(pPF, 6, "int(ustring pszFileName, bool fRemember)");
+
+    return {
+        pUnknown = pPF;
+        Release = function() {
+            if(owner.pUnknown) {
+                fnRelease();
+                owner.pUnknown = null;
+            }
+        };
+        Load = function(pszFileName, mode) {
+            return fnLoad(pszFileName, mode : 0);
+        };
+        Save = function(pszFileName, remember) {
+            return fnSave(pszFileName, remember ? true : false);
+        };
+    };
+};
+
+class lnk {
+    ctor() {
+        ensureComInit();
+        var hr, pSL = apiCoCreateInstance(CLSID_ShellLink, null, 1/*_CLSCTX_INPROC_SERVER*/, IID_IShellLinkW);
+        if(hr < 0 || !pSL) {
+            return null, ..lasterr(hr);
+        }
+
+        var sl = wrapShellLink(pSL);
+        var hr2, pPF = sl.QueryInterface(IID_IPersistFile);
+        if(hr2 < 0 || !pPF) {
+            sl.Release();
+            return null, ..lasterr(hr2);
+        }
+
+        this.$shellLink   = sl;
+        this.$persistFile = wrapPersistFile(pPF);
+        this.$defaultExt  = ".lnk";
+        ..table.gc(this, "free");
+        this@ = _metaProperty;
+    };
+}
+
+lnk._metaProperty = ..util.metaProperty({
+    load = function(path) {
+        if(!path) error("请指定快捷方式文件路径", 2);
+        if(!owner.$persistFile) return false, "对象已释放";
+
+        var hr = owner.$persistFile.Load(..io.fullpath(path), 0);
+        if(hr < 0) return false, ..lasterr(hr);
+
+        owner.filename = ..io.splitpath(path).file;
+        owner.filepath = path;
+        return owner;
+    };
+
+    save = function(path) {
+        if(!owner.$persistFile) return false, "对象已释放";
+
+        if(!path || #path == 0) {
+            path = owner.filepath;
+            if(!path || #path == 0) error("请指定存储路径", 2);
+        }
+
+        if(..fsys.isDir(path)) {
+            var filename = owner.filename;
+            if(!filename || #filename == 0) error("未指定快捷方式存储文件名或目标路径", 2);
+            path = ..io.joinpath(path, filename);
+        }
+
+        var hr = owner.$persistFile.Save(..io.fullpath(path), true);
+        if(hr < 0) return false, ..lasterr(hr);
+
+        owner.filepath = path;
+        return true;
+    };
+
+    getIcon = function() {
+        if(!owner.$shellLink) return false, "对象已释放";
+        var hr, location, index = owner.$shellLink.GetIconLocation(1024);
+        if(hr < 0) return false, ..lasterr(hr);
+        return location, index;
+    };
+
+    setIcon = function(location, index) {
+        if(!owner.$shellLink) return false, "对象已释放";
+        if(location && ..io.localpath(location)) {
+            location = ..io.fullpath(location);
+        }
+        var hr = owner.$shellLink.SetIconLocation(location, index : 0);
+        if(hr < 0) return false, ..lasterr(hr);
+        return true;
+    };
+
+    resolve = function(hwnd, flags) {
+        if(!owner.$shellLink) return false, "对象已释放";
+        var hr = owner.$shellLink.Resolve(hwnd : 0, flags : 0);
+        if(hr < 0) return false, ..lasterr(hr);
+        return true;
+    };
+
+    description = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetDescription(1024);
+            if(hr >= 0) return value;
+            return null;
+        };
+        _set = function(value) {
+            if(owner.$shellLink) owner.$shellLink.SetDescription(value);
+        };
+    };
+
+    arguments = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetArguments(1024);
+            if(hr >= 0) return value;
+            return null;
+        };
+        _set = function(value) {
+            if(owner.$shellLink) owner.$shellLink.SetArguments(value);
+        };
+    };
+
+    path = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetPath(1024, 0x2/*_SLGP_UNCPRIORITY*/);
+            if(hr >= 0) {
+                value = (value && #value > 0) ? value : owner[["(urlpath)"]];
+                if(value && ..string.indexOf(value, " (x86)\") && !..io.exists(value)) {
+                    value = ..string.replace(value, "@ (x86)\", "\");
+                }
+                return value;
+            }
+            return null;
+        };
+        _set = function(target) {
+            owner[["(urlpath)"]] = null;
+            if(target && #target > 0) {
+                if(..io.exists(target)) {
+                    if(..io.localpath(target)) target = ..io.fullpath(target);
+
+                    var curWorkDir = owner.workDir;
+                    if(!curWorkDir || #curWorkDir == 0) {
+                        var sp = ..io.splitpath(target);
+                        if(sp && sp.dir) owner.$shellLink.SetWorkingDirectory(sp.dir);
+                    }
+
+                    var curDesc = owner.description;
+                    if(!curDesc || #curDesc == 0) {
+                        var versionInfo = getVersionInfo(target);
+                        if(versionInfo && versionInfo.fileDescription) {
+                            owner.description = versionInfo.fileDescription;
+                        }
+                    }
+                } elseif(..inet.url.is(target, 0x0/*_URLIS_URL*/)) {
+                    owner[["(urlpath)"]] = target;
+                }
+            }
+            if(owner.$shellLink) owner.$shellLink.SetPath(target);
+        };
+    };
+
+    filename = {
+        _get = function() {
+            var targetPath = owner.path;
+            if(!targetPath || #targetPath == 0) return null;
+
+            if(..inet.url.is(targetPath, 0x0/*_URLIS_URL*/)) {
+                var turl = ..inet.url.split(targetPath);
+                if(turl) {
+                    if(!turl.path || turl.path == "" || turl.path == "/") {
+                        return ..string.concat(turl.host, owner.$defaultExt);
+                    }
+                    var sp = ..io.splitpath(..string.trimRight(turl.path, "/"));
+                    return ..string.concat((sp && sp.name && #sp.name > 0) ? sp.name : turl.host, owner.$defaultExt);
+                }
+            }
+
+            var versionInfo = getVersionInfo(targetPath);
+            var productName = (versionInfo && versionInfo.productName) ? ..fsys.path.validName(versionInfo.productName) : null;
+            if(!productName || #productName == 0) {
+                var sp = ..io.splitpath(targetPath);
+                return (sp && sp.name ? sp.name : "shortcut") ++ owner.$defaultExt;
+            }
+            return productName ++ owner.$defaultExt;
+        };
+        _set = function(value) {
+            if(value) {
+                if(!..string.endsWith(value, owner.$defaultExt, true)) {
+                    value = value ++ owner.$defaultExt;
+                }
+            }
+            owner[["filename"]] = value;
+        };
+    };
+
+    workDir = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetWorkingDirectory(1024);
+            if(hr >= 0) return value;
+            return null;
+        };
+        _set = function(value) {
+            if(owner.$shellLink) owner.$shellLink.SetWorkingDirectory(value);
+        };
+    };
+
+    hotkey = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetHotkey();
+            if(hr >= 0) return value;
+            return null;
+        };
+        _set = function(value) {
+            if(owner.$shellLink) owner.$shellLink.SetHotkey(value);
+        };
+    };
+
+    showCmd = {
+        _get = function() {
+            if(!owner.$shellLink) return null;
+            var hr, value = owner.$shellLink.GetShowCmd();
+            if(hr >= 0) return value;
+            return null;
+        };
+        _set = function(value) {
+            if(owner.$shellLink) owner.$shellLink.SetShowCmd(value);
+        };
+    };
+
+    pinToDesktop = function(pin, allUsers) {
+        var filename = owner.filename;
+        if(!filename || #filename == 0) error("未指定快捷方式存储文件名或目标路径", 2);
+
+        var commonPath = ..fsys.getSpecial(0x19/*_CSIDL_COMMON_DESKTOPDIRECTORY*/, filename);
+        var userPath   = ..fsys.getSpecial(0/*_CSIDL_DESKTOP*/, filename);
+
+        if(pin) {
+            if(allUsers && commonPath) {
+                if(userPath) ..fsys.delete(userPath);
+                return owner.save(commonPath);
+            } else {
+                if(commonPath) ..fsys.delete(commonPath);
+                return owner.save(userPath);
+            }
+        } else {
+            if(commonPath) ..fsys.delete(commonPath);
+            if(userPath) ..fsys.delete(userPath);
+            return !(commonPath && ..io.exists(commonPath));
+        }
+    };
+
+    pinToPrograms = function(pin, subdir, allUsers) {
+        var filename = owner.filename;
+        if(!filename || #filename == 0) error("未指定快捷方式存储文件名或目标路径", 2);
+
+        var commonPath = ..fsys.getSpecial(0x17/*_CSIDL_COMMON_PROGRAMS*/, subdir);
+        var userPath   = ..fsys.getSpecial(0x2/*_CSIDL_PROGRAMS*/, subdir);
+        var userDelPath   = (subdir && #subdir > 0) ? userPath : ..io.joinpath(userPath, filename);
+        var commonDelPath = (subdir && #subdir > 0) ? commonPath : ..io.joinpath(commonPath, filename);
+
+        if(pin) {
+            if(allUsers) {
+                return owner.save(..fsys.createDir(commonPath));
+            } else {
+                return owner.save(..fsys.createDir(userPath));
+            }
+        } else {
+            if(commonDelPath) ..fsys.delete(commonDelPath);
+            if(userDelPath) ..fsys.delete(userDelPath);
+            return !(commonDelPath && ..io.exists(commonDelPath));
+        }
+    };
+
+    pinToTaskbar = function() {
+        return false;
+    };
+
+    pinToStartMenu = function() {
+        return false;
+    };
+
+    free = function() {
+        if(owner.$persistFile) {
+            owner.$persistFile.Release();
+            owner.$persistFile = null;
+        }
+        if(owner.$shellLink) {
+            owner.$shellLink.Release();
+            owner.$shellLink = null;
+        }
+        if(owner.$uniformResourceLocator) {
+            ..com.Release(owner.$uniformResourceLocator);
+            owner.$uniformResourceLocator = null;
+        }
+    };
+});
+
+namespace lnk {
+    var msiDll = null;
+    var apiMsiGetShortcutTargetW = null;
+    var apiMsiGetComponentPathW  = null;
+
+    var initMsi = function() {
+        if(msiDll !== null) return apiMsiGetShortcutTargetW != null;
+        try {
+            msiDll = ..raw.loadDll("msi.dll");
+            if(msiDll) {
+                apiMsiGetShortcutTargetW = msiDll.api("MsiGetShortcutTargetW", "INT(ustring szShortcutTarget, pointer szProductCode, pointer szFeatureId, pointer szComponentCode)");
+                apiMsiGetComponentPathW  = msiDll.api("MsiGetComponentPathW", "int(pointer szProduct, pointer szComponent, pointer lpPathBuf, INT& pcchBuf)");
+            }
+        } catch(e) {
+            msiDll = false;
+        }
+        return apiMsiGetShortcutTargetW != null;
+    };
+
+    getMsiTarget = function(lnkPath) {
+        if(!lnkPath || !initMsi()) return null;
+        var product   = ..raw.buffer(78);
+        var component = ..raw.buffer(78);
+        if(0 == apiMsiGetShortcutTargetW(..io.fullpath(lnkPath), product, null, component)) {
+            var target = ..raw.buffer(0x208/*_MAX_PATH_U16*/);
+            var r = apiMsiGetComponentPathW(product, component, target, 0x104);
+            if(r == 3/*INSTALLSTATE_LOCAL*/ || r == 4/*INSTALLSTATE_SOURCE*/) {
+                return ..string.fromUtf16(target, 65001, -1);
+            }
+        }
+        return null;
+    };
+
+    getTarget = function(lnkPath) {
+        var target = getMsiTarget(lnkPath);
+        if(!target) {
+            var obj = ..fsys.lnk();
+            if(obj) {
+                if(obj.load(lnkPath)) {
+                    target = obj.path;
+                }
+                obj.free();
+            }
+        }
+        return target;
+    };
+
+    enum = function(proc, dirClsId, ...) {
+        var subloop = (dirClsId == 0x17/*_CSIDL_COMMON_PROGRAMS*/) || (dirClsId == 2/*_CSIDL_PROGRAMS*/);
+        var dir = (type(dirClsId) == "number") ? ..fsys.getSpecial(dirClsId, ...) : dirClsId;
+        if(!dir) return;
+
+        var obj = ..fsys.lnk();
+        if(!obj) return;
+
+        ..fsys.enum(
+            dir,
+            "*.lnk",
+            function(curDir, filename, fullpath) {
+                if(filename) {
+                    var arguments = null;
+                    var target = getMsiTarget(fullpath);
+                    if(!target) {
+                        if(obj.load(fullpath)) {
+                            target    = obj.path;
+                            arguments = obj.arguments;
+                        }
+                    }
+                    if(target) {
+                        return proc(curDir, ..string.lower(filename), fullpath, target, arguments);
+                    }
+                }
+            },
+            subloop
+        );
+
+        obj.free();
+    };
+
+    searchLnk = function(pTarget, pLabel, dirClsId, ...) {
+        pTarget = pTarget ? ..string.lower(pTarget) : null;
+        pLabel  = pLabel ? ..string.lower(pLabel) : null;
+
+        var dir = (type(dirClsId) == "number") ? ..fsys.getSpecial(dirClsId, ...) : dirClsId;
+        if(dir && pTarget && !pLabel) {
+            var direct = ..io.joinpath(dir, pTarget);
+            if(..io.exists(direct)) return direct;
+        }
+
+        var ret, retArguments;
+        enum(
+            function(curDir, filename, fullpath, target, arguments) {
+                var targetLow = ..string.lower(target);
+                if(pTarget) {
+                    var targetFile = ..io.splitpath(targetLow).file;
+                    if(!..string.cmpMatch(targetFile, pTarget)
+                        && (!arguments || !..string.cmpMatch(arguments, pTarget))) {
+                        return;
+                    }
+                }
+                if(pLabel) {
+                    if(!..string.cmpMatch(filename, pLabel)) return;
+                }
+                ret = target;
+                retArguments = arguments;
+                return false;
+            },
+            dirClsId, ...
+        );
+        return ret, retArguments;
+    };
+
+    search = function(pTarget, pLabel) {
+        if(type(pTarget) == "table") {
+            for(i = 1; #pTarget; 1) {
+                var r, a = search(pTarget[i], pLabel);
+                if(r) return r, a;
+            }
+            return null;
+        }
+
+        if(pTarget && !pLabel) {
+            var path = ..fsys.searchFile(pTarget);
+            if(path) return path;
+        }
+
+        var dirs = { 0/*_CSIDL_DESKTOP*/; 0x19/*_CSIDL_COMMON_DESKTOPDIRECTORY*/; 2/*_CSIDL_PROGRAMS*/; 0x17/*_CSIDL_COMMON_PROGRAMS*/ };
+        for(i = 1; #dirs; 1) {
+            var path, args = searchLnk(pTarget, pLabel, dirs[i]);
+            if(path) return path, args;
+        }
+        return null;
+    };
+
+    searchInDesktop = function(pTarget, pLabel) {
+        var path, args = searchLnk(pTarget, pLabel, 0/*_CSIDL_DESKTOP*/);
+        if(path) return path, args;
+        return searchLnk(pTarget, pLabel, 0x19/*_CSIDL_COMMON_DESKTOPDIRECTORY*/);
+    };
+}

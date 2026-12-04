@@ -1,0 +1,1046 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.aiImage（x86/x64 统一实现）
+import web.rest.jsonClient;
+import web.rest.client;
+import base64;
+import fsys;
+import inet.url;
+
+namespace ..web.rest;
+
+var _decodeEscape2 = function(t) {
+    if(type(t) != "string" || #t == 0) return t;
+    if(t[1] != 0 || #t < 2 || t[2] == 0) {
+        if(..string.find(t, "^\\0<\\\d+>+$")) {
+            var t2 = ..string.unescape(t);
+            if(!t2 || #t2 < 2 || t2[1] != 0 || t2[2] == 0) return t;
+            t = t2;
+        } else {
+            return t;
+        }
+    }
+    var p = t[2];
+    var out = ..raw.buffer(#t - 2);
+    for(i = 3; #t; 1) {
+        out[i - 2] = t[i] ^ p;
+    }
+    return tostring(out);
+};
+
+var _urlGetScheme = function(url) {
+    var t = ..inet.url.split(url);
+    return t ? t.scheme : null;
+};
+
+var _urlGetHost = function(url) {
+    var t = ..inet.url.split(url);
+    return t ? t.host : null;
+};
+
+var _urlGetQuery = function(url) {
+    var t = ..inet.url.split(url);
+    if(t && t.extraInfo && #t.extraInfo > 0) {
+        if(t.extraInfo[1] == '?'#) return ..string.slice(t.extraInfo, 2);
+        return t.extraInfo;
+    }
+    return null;
+};
+
+var _mimeByExt = {
+    png  = "image/png";
+    jpg  = "image/jpeg";
+    jpeg = "image/jpeg";
+    webp = "image/webp";
+    gif  = "image/gif";
+    heic = "image/heic";
+    heif = "image/heif";
+};
+
+var _mimeFromPath = function(path) {
+    if(!path) return "application/octet-stream";
+    var ext = ..string.match(path, "\.(\w+)$");
+    if(ext) {
+        var m = _mimeByExt[..string.lower(ext)];
+        if(m) return m;
+    }
+    return "application/octet-stream";
+};
+
+// 只检查固定长度文件头，不加载位图、不解码像素；不替代调用方的完整图像验证。
+var imageFormat = function(bytes, allowHeif = false) {
+    if(type(bytes) != "string" && type(bytes) != "buffer") return;
+    if(#bytes >= 33 && ..string.left(bytes, 8) == '\x89PNG\r\n\x1A\n'
+        && ..string.slice(bytes, 9, 16, false) == '\0\0\0\x0DIHDR') {
+        return "png", "image/png";
+    }
+    if(#bytes >= 16 && bytes[1] == 0xFF && bytes[2] == 0xD8 && bytes[3] == 0xFF) {
+        return "jpg", "image/jpeg";
+    }
+    if(#bytes >= 20 && ..string.left(bytes, 4) == "RIFF" && ..string.slice(bytes, 9, 12, false) == "WEBP") {
+        var chunk = ..string.slice(bytes, 13, 16, false);
+        if(chunk == "VP8 " || chunk == "VP8L" || chunk == "VP8X") {
+            return "webp", "image/webp";
+        }
+    }
+    if(#bytes >= 13) {
+        var signature = ..string.left(bytes, 6);
+        if(signature == "GIF87a" || signature == "GIF89a") {
+            return "gif", "image/gif";
+        }
+    }
+    if(allowHeif && #bytes >= 24 && ..string.slice(bytes, 5, 8, false) == "ftyp") {
+        var brand = ..string.slice(bytes, 9, 12, false);
+        if(brand == "heic" || brand == "heix" || brand == "hevc" || brand == "hevx") {
+            return "heic", "image/heic";
+        }
+        if(brand == "mif1" || brand == "msf1") {
+            return "heif", "image/heif";
+        }
+    }
+};
+
+var normalizeOutputFormat = function(fmt) {
+    if(type(fmt) == "string") {
+        fmt = ..string.lower(fmt);
+        if(fmt == "jpg") fmt = "jpeg";
+    }
+    return fmt;
+};
+
+var normalizeQuality = function(quality) {
+    if(type(quality) != "string") return quality;
+    quality = ..string.lower(quality);
+    if(quality == "none") return "low";
+    if(quality == "standard") return "auto";
+    if(quality == "hd") return "high";
+    return quality;
+};
+
+var fileImageFormat = function(path, allowHeif = false) {
+    var bytes, err = ..io.file.read(path, 48);
+    if(!bytes) return null, err : "无法读取图像文件";
+    var format, mime = imageFormat(bytes, allowHeif);
+    if(!format) return null, "文件头无效或过短，必须是 PNG/JPEG/WebP/GIF 图像（MiniMax 还接受 HEIC/HEIF）";
+    return format, mime;
+};
+
+var decodeBase64Strict = function(encoded) {
+    if(type(encoded) != "string" || #encoded == 0) return null, "图像 Base64 为空";
+    var cleaned = ..string.replace(encoded, "[\r\n\t ]", "");
+    if(#cleaned == 0 || (#cleaned % 4 != 0 && !..string.find(cleaned, "^[A-Za-z0-9+/]+={0,2}$"))) {
+        return null, "图像 Base64 格式无效";
+    }
+    if(!..string.find(cleaned, "^[A-Za-z0-9+/]+={0,2}$")) {
+        return null, "图像 Base64 包含非法字符";
+    }
+    var bytes = ..base64.decode(cleaned);
+    if(!bytes || #bytes == 0) return null, "图像 Base64 解码失败";
+    return bytes;
+};
+
+var dataImage = function(url, headerOnly = false, allowHeif = false) {
+    var sep = ..string.indexOf(url, ";base64,");
+    if(!sep || sep + 8 > #url) return null, "无效的图像 Data URL";
+    var mime = ..string.lower(..string.slice(url, 6, sep - 1));
+    if(mime == "image/jpg") mime = "image/jpeg";
+    var encoded = ..string.slice(url, sep + 8);
+    if(headerOnly) encoded = ..string.left(encoded, 64);
+    var bytes, err = decodeBase64Strict(encoded);
+    if(!bytes) return null, err : "图像 Base64 解码失败";
+    var format, actualMime = imageFormat(bytes, allowHeif);
+    if(!format || actualMime != mime) return null, "图像 Data URL 的文件头无效或与 MIME 不符";
+    return bytes, format, mime;
+};
+
+var protocolOf = function(cfg) {
+    var protocol = cfg.protocol;
+    if(protocol === null) protocol = "auto";
+    if(type(protocol) != "string") error("protocol 必须是字符串", 2);
+    protocol = ..string.lower(..string.trim(protocol));
+    if(protocol != "auto") {
+        var supported = {
+            openai = true;
+            openrouter = true;
+            google = true;
+            modelscope = true;
+            fal = true;
+            volcengine = true;
+            minimax = true;
+        };
+        if(!supported[protocol]) error("不支持的图像协议：" ++ protocol, 2);
+        return protocol;
+    }
+    if(..string.indexOf(..string.lower(cfg.url), "openai")) return "openai";
+    var host = ..string.lower(_urlGetHost(cfg.url) : "");
+    var domains = {
+        { "openrouter.ai"; "openrouter" };
+        { "generativelanguage.googleapis.com"; "google" };
+        { "modelscope.cn"; "modelscope" };
+        { "minimax.cn"; "minimax" };
+        { "minimaxi.com"; "minimax" };
+        { "minimax.io"; "minimax" };
+        { "volces.com"; "volcengine" };
+        { "volcengine.com"; "volcengine" };
+        { "fal.run"; "fal" };
+        { "fal.ai"; "fal" };
+    };
+    for(i = 1; #domains; 1) {
+        var item = domains[i];
+        if(host == item[1] || ..string.endsWith(host, "." ++ item[1])) {
+            return item[2];
+        }
+    }
+    return "openai";
+};
+
+var positiveInteger = function(n) {
+    return type(n) == "number" && n >= 1 && n < (1 / 0) && n == ..math.floor(n);
+};
+
+var outputNamesValid = function(names) {
+    if(names === null) return true;
+    if(!..table.isArrayLike(names)) return null, "fileNames 必须是文件名数组";
+    var used = {};
+    for i, name in ..table.eachIndex(names) {
+        if(name === null || name === "") continue;
+        if(type(name) != "string" || !#..string.trim(name)) return null, "fileNames 中的文件名必须是字符串";
+        if(#..string.fromto(name, 65001, 1200) > 510) return null, "输出文件名超过 255 个 UTF-16 单位";
+        if(name == "." || name == ".." || ..string.endsWith(name, ".") || ..string.endsWith(name, " ")) {
+            return null, "无效的输出文件名：" ++ name;
+        }
+        for(j = 1; #name; 1) {
+            if(name[j] < 32 || ..string.indexOf(`\/:*?"<>|`, name[[j]])) {
+                return null, "fileNames 只能包含文件名，不能包含路径或非法字符";
+            }
+        }
+        var base = ..string.upper((..string.splitLiteral(name, "."))[1]);
+        if(base == "CON" || base == "PRN" || base == "AUX" || base == "NUL"
+            || ..string.match(base, "^COM[1-9]$") || ..string.match(base, "^LPT[1-9]$")) {
+            return null, "无效的输出文件名：" ++ name;
+        }
+        var key = ..string.lower(name);
+        if(used[key]) return null, "fileNames 包含重复文件名：" ++ name;
+        used[key] = true;
+    }
+    return true;
+};
+
+var imageError = function(e) {
+    if(type(e) == "string") return e;
+    if(type(e) == "table") return e[["message"]] : e[["code"]];
+    return null;
+};
+
+// Supports strings, {value=...}, "@path", {path, filename, mime}, {data, filename, mime}, and arrays
+var buildMultipartStream = function(fields) {
+    var boundary = "----DITAiImageBoundary" ++ ..string.format("%08X%08X", ..time.tick(), ..math.random(1, 0x7FFFFFFF));
+    var parts = {};
+
+    var addOne = function(k, v) {
+        if(v === null) return;
+        var sk = tostring(k);
+        var tv = type(v);
+        if(tv == "table") {
+            if(v.data !== null) {
+                var fname = v.filename : "file.bin";
+                var mime = v.mime : "application/octet-stream";
+                var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"; filename="' ++ fname ++ '"\r\nContent-Type: ' ++ mime ++ '\r\n\r\n';
+                ..table.push(parts, hdr, tostring(v.data), '\r\n');
+                return;
+            }
+            if(v.path !== null) {
+                var fp = v.path;
+                var sp = ..io.splitpath(fp);
+                var fname = v.filename : ((sp && sp.file) ? sp.file : "file.bin");
+                var mime = v.mime : _mimeFromPath(fp);
+                var data = ..string.load(fp) : "";
+                var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"; filename="' ++ fname ++ '"\r\nContent-Type: ' ++ mime ++ '\r\n\r\n';
+                ..table.push(parts, hdr, data, '\r\n');
+                return;
+            }
+            if(v.value !== null) {
+                var sv = tostring(v.value);
+                var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"\r\n\r\n';
+                ..table.push(parts, hdr, sv, '\r\n');
+                return;
+            }
+        }
+
+        var sv = tostring(v);
+        if(#sv > 1 && sv[1] == '@'#) {
+            var fp = ..string.slice(sv, 2);
+            var sp = ..io.splitpath(fp);
+            var fname = (sp && sp.file) ? sp.file : "file.bin";
+            var mime = _mimeFromPath(fp);
+            var data = ..string.load(fp) : "";
+            var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"; filename="' ++ fname ++ '"\r\nContent-Type: ' ++ mime ++ '\r\n\r\n';
+            ..table.push(parts, hdr, data, '\r\n');
+        } else {
+            var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"\r\n\r\n';
+            ..table.push(parts, hdr, sv, '\r\n');
+        }
+    };
+
+    for(k, v in fields) {
+        if(type(v) == "table" && v.data === null && v.path === null && v.value === null && ..table.isArrayLike(v)) {
+            for(i = 1; #v; 1) {
+                addOne(k, v[i]);
+            }
+        } else {
+            addOne(k, v);
+        }
+    }
+
+    ..table.push(parts, "--" ++ boundary ++ '--\r\n');
+    var payload = ..string.join(parts);
+    var pos = 1;
+    var totalLen = #payload;
+
+    return {
+        contentType = function() { return "multipart/form-data; boundary=" ++ boundary; };
+        size = function() { return totalLen; };
+        read = function(blockSize) {
+            if(pos > totalLen) return null;
+            var ed = pos + (blockSize : 8192) - 1;
+            if(ed > totalLen) ed = totalLen;
+            var chunk = ..string.slice(payload, pos, ed);
+            pos = ed + 1;
+            return chunk;
+        };
+        close = function() {
+            payload = "";
+            pos = 1;
+            totalLen = 0;
+        };
+    };
+};
+
+class aiImage {
+    ctor(cfg) {
+        if(type(cfg) != "table") error("config 必须是参数表", 2);
+        cfg = ..table.assign({}, cfg);
+        if(type(cfg.url) != "string" || !#..string.trim(cfg.url)) error("config 必须指定非空 url", 2);
+        cfg.url = ..string.trim(cfg.url);
+        var scheme = ..string.lower(_urlGetScheme(cfg.url) : "");
+        if((scheme != "http" && scheme != "https") || !#(_urlGetHost(cfg.url) : "")) {
+            error("url 必须是完整 HTTP(S) 地址", 2);
+        }
+        if(!cfg.quality && type(cfg.reasoning) == "table") cfg.quality = cfg.reasoning[["effort"]];
+        cfg.quality = normalizeQuality(cfg.quality);
+        cfg.outputFormat = normalizeOutputFormat(cfg.outputFormat);
+        var protocol = protocolOf(cfg);
+
+        this = ..web.rest.jsonClient(cfg);
+
+        this._protocol = protocol;
+        this.lastImages = {};
+        this.lastSaveDir = null;
+        this.lastRequestCount = 0;
+
+        this.setTimeouts(15000, 300000, 300000);
+        if(protocol == "minimax") {
+            this.setTimeouts(15000, 600000, 600000);
+        }
+
+        // 下载端不继承模型密钥、API 请求头、参数或引用页。
+        this.downloadHttp = ..web.rest.client({
+            userAgent = cfg.userAgent;
+            proxy = cfg.proxy;
+            proxyBypass = cfg.proxyBypass;
+            httpFlags = cfg.httpFlags;
+        });
+        this.downloadHttp.setTimeouts(15000, 60000, 60000);
+        this.downloadHttp.referer = "";
+
+        var closeClient = this.close;
+        this.close = function() {
+            invoke(closeClient, this);
+            if(this.downloadHttp) this.downloadHttp.close();
+        };
+
+        if(cfg.key) {
+            var key = _decodeEscape2(cfg.key);
+            if(key) {
+                if(protocol == "google") {
+                    this.setHeaders({ ["x-goog-api-key"] = key });
+                } elseif(protocol == "fal") {
+                    this.setHeaders({ Authorization = "Key " ++ key });
+                } else {
+                    this.setAuthToken(key);
+                }
+            }
+        }
+    };
+
+    imageUrl = function(isEdit) {
+        var cfg = this.config;
+        var query = _urlGetQuery(cfg.url);
+        var basePart = ..string.match(cfg.url, "^[^?#]+") : cfg.url;
+        var url = ..string.replace(basePart, "/+$", "");
+        var finish = function(path) {
+            if(query !== null && #query > 0) return path ++ "?" ++ query;
+            return path;
+        };
+
+        if(this._protocol == "fal") {
+            if(url == "https://fal.run" || url == "http://fal.run") {
+                url = url ++ "/" ++ cfg.model;
+            }
+            return finish(url);
+        }
+        if(this._protocol == "google") {
+            if(!..string.endsWith(url, ":generateContent")) {
+                url = url ++ "/models/" ++ ..string.replace(cfg.model, "^models/", "") ++ ":generateContent";
+            }
+            return finish(url);
+        }
+        if(this._protocol == "openrouter") {
+            if(url == "https://openrouter.ai") url = url ++ "/api/v1";
+            if(!..string.endsWith(url, "/images")) url = url ++ "/images";
+            return finish(url);
+        }
+        if(this._protocol == "volcengine") {
+            if(url == "https://ark.cn-beijing.volces.com") url = url ++ "/api/v3";
+            if(..string.endsWith(url, "/images/edits")) {
+                url = ..string.replace(url, "/images/edits$", "/images/generations");
+            } elseif(!..string.endsWith(url, "/images/generations")) {
+                url = url ++ "/images/generations";
+            }
+            return finish(url);
+        }
+
+        var endpoint = "/images/generations";
+        if(isEdit && this._protocol != "modelscope") endpoint = "/images/edits";
+        if(..string.endsWith(url, "/images/generations") || ..string.endsWith(url, "/images/edits")) {
+            url = ..string.replace(url, "/images/<generations>|<edits>$", endpoint);
+        } else {
+            if(url == "https://api.openai.com" || (this._protocol == "minimax" && ..string.match(url, "^https?\://[^/]+$"))) {
+                url = url ++ "/v1";
+            }
+            url = url ++ endpoint;
+        }
+        return finish(url);
+    };
+
+    prepareImages = function(inputs) {
+        if(!..table.isArrayLike(inputs) || !..table.len(inputs)) {
+            return null, "originalImages 必须是非空图像数组";
+        }
+        var count = ..table.len(inputs);
+        if(this._protocol == "modelscope" && count > 3) return null, "魔搭最多支持 3 张原图";
+        if(this._protocol == "minimax" && count > 16) return null, "MiniMax 最多支持 16 张原图";
+
+        var multipart = (this._protocol == "openai");
+        var allowHeif = (this._protocol == "minimax");
+        var images = {};
+
+        for(i = 1; count; 1) {
+            var image = inputs[i];
+            if(type(image) == "table" && type(image.saveToBuffer) == "function") {
+                var bytes, err = image.saveToBuffer(".png");
+                if(!bytes) return null, err : "原图位图编码失败";
+                if(type(bytes) == "string") bytes = ..raw.buffer(bytes);
+                image = bytes;
+            }
+            if(type(image) == "string") {
+                if(allowHeif && ..string.startsWith(image, "mm_file://")) {
+                    if(#image <= 10) return null, "MiniMax mm_file:// 必须指定 file_id";
+                    ..table.push(images, image);
+                    continue;
+                }
+                if(..string.startsWith(image, "https://") || ..string.startsWith(image, "http://")) {
+                    if(!#(_urlGetHost(image) : "")) return null, "原图 URL 必须是完整 HTTP(S) 地址";
+                    if(!multipart && this._protocol != "google") {
+                        ..table.push(images, image);
+                        continue;
+                    }
+                    var bytes, err = this.downloadHttp.get(image);
+                    if(!bytes) return null, err : "下载原图失败";
+                    image = ..raw.buffer(bytes);
+                } elseif(..string.startsWith(image, "data:")) {
+                    var bytes, format, mime = dataImage(image, !multipart, allowHeif);
+                    if(!bytes) return null, format;
+                    if(multipart) {
+                        ..table.push(images, { data = bytes; filename = "input-" ++ i ++ "." ++ format; mime = mime });
+                    } else {
+                        var sep = ..string.indexOf(image, ";base64,");
+                        if(..string.slice(image, 6, sep - 1) != mime) {
+                            image = "data:" ++ mime ++ ..string.slice(image, sep);
+                        }
+                        ..table.push(images, image);
+                    }
+                    continue;
+                } else {
+                    if(!..io.exists(image) || ..io.isDir(image)) {
+                        return null, "原图文件不存在或不是文件：" ++ image;
+                    }
+                    var path = ..io.fullpath(image);
+                    if(multipart && ..io.isFile(path)) {
+                        var format, mime = fileImageFormat(path);
+                        if(!format) return null, mime;
+                        if(_mimeFromPath(path) == mime) {
+                            ..table.push(images, "@" ++ path);
+                        } else {
+                            ..table.push(images, { path = path; filename = "input-" ++ i ++ "." ++ format; mime = mime });
+                        }
+                        continue;
+                    }
+                    var err;
+                    image, err = ..string.loadBuffer(image);
+                    if(!image) return null, err : "读取原图文件失败";
+                }
+            }
+
+            if(type(image) != "buffer") {
+                return null, "原图必须是网址、本地路径、图像 buffer 或 gdip.bitmap";
+            }
+            var format, mime = imageFormat(image, allowHeif);
+            if(!format) {
+                return null, "原图文件头无效或过短，必须是 PNG/JPEG/WebP/GIF 图像（MiniMax 还接受 HEIC/HEIF）";
+            }
+            if(multipart) {
+                ..table.push(images, { data = image; filename = "input-" ++ i ++ "." ++ format; mime = mime });
+            } else {
+                ..table.push(images, "data:" ++ mime ++ ";base64," ++ ..base64.encode(image, 0));
+            }
+        }
+
+        return images;
+    };
+
+    makeRequest = function(prompt, opts, inputImages) {
+        if(this.config.systemPrompt && #this.config.systemPrompt > 0) {
+            prompt = ..string.concat(this.config.systemPrompt, '\r\n', prompt);
+        }
+
+        var req = {};
+        var layers = { this.extraParameters; this.config.extraParameters; opts.extraParameters };
+        for(i = 1; 3; 1) {
+            if(type(layers[i]) == "table") ..table.assign(req, layers[i]);
+        }
+        req = ..table.clone(req);
+
+        var size = opts.size : this.config.size;
+        var quality = opts.quality : this.config.quality;
+        var fmt = normalizeOutputFormat(opts.outputFormat : this.config.outputFormat);
+        var background = opts.background : this.config.background;
+        var n = opts.n;
+        if(n === null) n = this.config.n;
+        if(n === null) n = 1;
+
+        if(this._protocol == "google") {
+            var gen = {};
+            var imageConfig = {};
+            for(i = 1; 3; 1) {
+                var extra = (type(layers[i]) == "table") ? layers[i][["generationConfig"]] : null;
+                if(type(extra) == "table") {
+                    ..table.assign(gen, ..table.clone(extra));
+                    if(type(extra.imageConfig) == "table") ..table.assign(imageConfig, extra.imageConfig);
+                }
+            }
+            if(gen.responseModalities === null) gen.responseModalities = { "TEXT"; "IMAGE" };
+            if(gen.imageConfig !== null) gen.imageConfig = imageConfig;
+
+            if(size && size != "auto") {
+                var w, h = ..string.match(size, "^(\d+)x(\d+)$");
+                w, h = tonumber(w), tonumber(h);
+                if(w && h && w > 0 && h > 0) {
+                    var r = w / h;
+                    var ratio = "1:1";
+                    if(r >= 1.65) ratio = "16:9";
+                    elseif(r >= 1.4) ratio = "3:2";
+                    elseif(r >= 1.15) ratio = "4:3";
+                    elseif(r <= 0.61) ratio = "9:16";
+                    elseif(r <= 0.71) ratio = "2:3";
+                    elseif(r <= 0.87) ratio = "3:4";
+                    if(imageConfig.aspectRatio === null) imageConfig.aspectRatio = ratio;
+                    gen.imageConfig = imageConfig;
+                }
+            }
+
+            req.contents = { { parts = { { text = prompt } } } };
+            if(inputImages) {
+                for(i = 1; #inputImages; 1) {
+                    var image = inputImages[i];
+                    var sep = ..string.indexOf(image, ";base64,");
+                    ..table.push(req.contents[1].parts, {
+                        inlineData = {
+                            mimeType = ..string.slice(image, 6, sep - 1);
+                            data = ..string.slice(image, sep + 8);
+                        };
+                    });
+                }
+            }
+            gen.candidateCount = n;
+            req.generationConfig = gen;
+        } else {
+            if(this._protocol == "openai" || this._protocol == "minimax") {
+                req.images = null;
+                req.image = null;
+                req["image[]"] = null;
+            } elseif(this._protocol == "openrouter") {
+                req.input_references = null;
+            } elseif(this._protocol == "modelscope") {
+                req.image_url = null;
+            } elseif(this._protocol == "volcengine") {
+                req.image = null;
+            }
+
+            req.prompt = prompt;
+            if(this._protocol != "fal") req.model = this.config.model;
+
+            if(this._protocol == "fal") {
+                if(req.image_size === null && size && size != "auto") {
+                    var w, h = ..string.match(size, "^(\d+)x(\d+)$");
+                    w, h = tonumber(w), tonumber(h);
+                    if(w && h && w > 0 && h > 0) {
+                        var r = w / h;
+                        if(r > 1.55) req.image_size = "landscape_16_9";
+                        elseif(r > 1.1) req.image_size = "landscape_4_3";
+                        elseif(r < 0.65) req.image_size = "portrait_16_9";
+                        elseif(r < 0.9) req.image_size = "portrait_4_3";
+                        elseif(w <= 512) req.image_size = "square";
+                        else req.image_size = "square_hd";
+                    } else {
+                        req.image_size = size;
+                    }
+                }
+            } elseif(this._protocol == "volcengine") {
+                if(inputImages) req.image = inputImages;
+                if(size && size != "auto") req.size = size;
+                if(fmt && fmt != "auto") req.output_format = fmt;
+                if(background && background != "auto") req.background = background;
+                if(n > 1) req.sequential_image_generation = "auto";
+                if(req.sequential_image_generation == "auto") {
+                    req.sequential_image_generation_options = ..table.assign({}, req.sequential_image_generation_options);
+                    req.sequential_image_generation_options.max_images = n;
+                }
+            } elseif(this._protocol == "minimax") {
+                if(size == "1K" || size == "2K" || size == "4K") {
+                    req.size = "auto";
+                    req.area = size;
+                } elseif(size) {
+                    req.size = size;
+                }
+                if(req.response_format === null) req.response_format = "url";
+            } elseif(this._protocol == "modelscope") {
+                if(inputImages) req.image_url = inputImages;
+                if(size && size != "auto") req.size = size;
+                if(req.steps === null && quality && quality != "auto") {
+                    var steps = { low = 15; medium = 30; high = 40; xhigh = 45; max = 50 };
+                    req.steps = steps[quality];
+                }
+            } else {
+                if(size && size != "auto") req.size = size;
+                if(quality && quality != "auto") {
+                    if(quality == "xhigh" || quality == "max") quality = "high";
+                    req.quality = quality;
+                }
+                if(fmt && fmt != "auto") req.output_format = fmt;
+                if(background && background != "auto") req.background = background;
+            }
+
+            if(inputImages && this._protocol == "openrouter") {
+                req.input_references = {};
+                for(i = 1; #inputImages; 1) {
+                    ..table.push(req.input_references, { ["type"] = "image_url"; image_url = { url = inputImages[i] } });
+                }
+            } elseif(inputImages && this._protocol == "openai") {
+                if(#req.prompt > 0 && req.prompt[1] == '@'#) req.prompt = { value = req.prompt };
+                if(#inputImages == 1) req.image = { inputImages[1] };
+                else req["image[]"] = inputImages;
+            } elseif(inputImages && this._protocol == "minimax") {
+                req.images = {};
+                for(i = 1; #inputImages; 1) {
+                    ..table.push(req.images, { image_url = inputImages[i] });
+                }
+            }
+        }
+
+        if(fmt && fmt != "auto" && this._protocol != "google") req.output_format = fmt;
+        req.output_format = normalizeOutputFormat(req.output_format);
+        if(this._protocol == "fal" || this._protocol == "google" || this._protocol == "volcengine") {
+            req.n = null;
+        }
+        if(this._protocol == "fal") {
+            req.num_images = n;
+        } elseif(this._protocol == "minimax") {
+            req.n = ..math.min(n, 10);
+        } elseif(this._protocol != "google" && this._protocol != "volcengine") {
+            req.n = n;
+        }
+
+        if(this._protocol == "openai" || this._protocol == "openrouter" || this._protocol == "volcengine" || this._protocol == "minimax") {
+            req.stream = false;
+        } else {
+            req.stream = null;
+        }
+
+        return req;
+    };
+
+    postImageRequest = function(url, req, inputImages, onUpload) {
+        if(this._protocol == "openai" && inputImages) {
+            var stream = buildMultipartStream(req);
+            var contentLength = 0;
+            this._http.onSendBegin = function() {
+                contentLength = stream.size();
+                if(onUpload) onUpload(null, 0, contentLength, contentLength);
+                return contentLength;
+            };
+            this._http.onSend = function(remainSize) {
+                var chunk = stream.read(0x2000);
+                if(onUpload) {
+                    var okCb, retCb = call(onUpload, this, chunk, chunk ? #chunk : 0, contentLength, remainSize);
+                    if(!okCb) {
+                        stream.close();
+                        error(retCb, 2);
+                    }
+                    if(retCb === false) return null;
+                }
+                return chunk;
+            };
+            this.contentType = stream.contentType();
+            this.lastRequestCount += 1;
+            var ok, result, err = call(this.post, this, url);
+            stream.close();
+            this._http.onSendBegin = null;
+            this._http.onSend = null;
+            this.contentType = this.defaultContentType;
+            if(!ok) error(result, 2);
+            return result, err;
+        }
+
+        this.lastRequestCount += 1;
+        return this.post(url, req);
+    };
+
+    waitModelScope = function(taskId) {
+        var endpoint = this.imageUrl();
+        var query = _urlGetQuery(endpoint);
+        var basePart = ..string.match(endpoint, "^[^?#]+") : endpoint;
+        var url = ..string.replace(basePart, "/images/generations$", "");
+        url = url ++ "/tasks/" ++ ..inet.url.encode(taskId);
+        if(query !== null && #query > 0) url = url ++ "?" ++ query;
+
+        var interval = this.config.pollIntervalMs : 3000;
+        var timeout = this.config.timeoutMs : 300000;
+        if(interval < 100) interval = 100;
+        var endTime = ..time.stamp() + timeout;
+
+        while(..time.stamp() < endTime) {
+            var remaining = endTime - ..time.stamp();
+            if(remaining <= 0) break;
+            ..thread.delay(..math.min(interval, remaining));
+            if(..time.stamp() >= endTime) break;
+            var result, err = this.get(url);
+            if(..time.stamp() >= endTime) break;
+            if(!result) return null, err;
+            var status = result[["task_status"]];
+            if(status == "SUCCEED") return result;
+            if(status == "FAILED" || status == "CANCELED") {
+                return null, result[["message"]] : ("魔搭生图任务失败：" ++ tostring(status));
+            }
+        }
+        return null, "魔搭生图任务超时 (task_id=" ++ tostring(taskId) ++ ")";
+    };
+
+    imageResults = function(result) {
+        if(type(result) != "table") {
+            return null, "接口未返回 JSON 图像对象：" ++ ..string.left(tostring(result), 256);
+        }
+        if(result[["error"]]) {
+            return null, imageError(result.error) : "生图请求失败";
+        }
+
+        var images = {};
+        if(this._protocol == "google") {
+            var candidates = result[["candidates"]];
+            if(..table.isArrayLike(candidates)) {
+                for i, candidate in ..table.eachIndex(candidates) {
+                    var content = (type(candidate) == "table") ? candidate[["content"]] : null;
+                    var parts = (type(content) == "table") ? content[["parts"]] : null;
+                    if(!..table.isArrayLike(parts)) continue;
+                    for j, part in ..table.eachIndex(parts) {
+                        if(type(part) != "table") continue;
+                        var item = part[["inlineData"]] : part[["inline_data"]];
+                        if(type(item) == "table" && item[["data"]]) {
+                            ..table.push(images, {
+                                b64 = item.data;
+                                mime = item[["mimeType"]] : item[["mime_type"]];
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            var items = result[["data"]];
+            if(this._protocol == "fal") {
+                items = result[["images"]];
+            } elseif(this._protocol == "modelscope" && result[["output_images"]] !== null) {
+                items = result.output_images;
+            }
+            if(..table.isArrayLike(items)) {
+                for i, item in ..table.eachIndex(items) {
+                    if(type(item) == "table" && item[["error"]]) {
+                        return null, "第 " ++ i ++ " 张图像生成失败：" ++ (imageError(item.error) : "未知错误");
+                    }
+                    var image;
+                    if(type(item) == "string") {
+                        image = { url = item };
+                    } elseif(type(item) == "table") {
+                        image = {
+                            url = item[["url"]];
+                            b64 = item[["b64_json"]] : item[["b64"]];
+                            mime = item[["content_type"]] : item[["media_type"]];
+                            revisedPrompt = item[["revised_prompt"]];
+                        };
+                    } else {
+                        return null, "第 " ++ i ++ " 项格式无效";
+                    }
+                    if(!image.url && !image.b64) return null, "第 " ++ i ++ " 项缺少图像数据或下载地址";
+                    ..table.push(images, image);
+                }
+            }
+        }
+
+        if(!#images) {
+            var pf = result[["promptFeedback"]];
+            var blockReason = (type(pf) == "table") ? pf[["blockReason"]] : null;
+            return null, result[["message"]] : blockReason : "接口未返回可用图像";
+        }
+        return images;
+    };
+
+    saveImages = function(images, opts, stage) {
+        var dir;
+        if(opts.saveDir === null) {
+            if(!stage.outputDir) stage.outputDir = ..io.tmpname("aiImage", "");
+            dir = ..io.createDir(stage.outputDir);
+        } else {
+            dir = ..io.createDir(opts.saveDir);
+        }
+        if(!dir) return null, "无法创建输出目录";
+
+        var paths = {};
+        var metadata = {};
+        var used = {};
+
+        for(i = 1; #images; 1) {
+            var image = images[i];
+            var bytes, partPath, format, err;
+            if(image.b64) {
+                if(type(image.b64) != "string") return null, "第 " ++ i ++ " 张图像：接口返回了无效的 Base64 图像";
+                bytes, err = decodeBase64Strict(image.b64);
+                if(!bytes) return null, "第 " ++ i ++ " 张图像：" ++ (err : "图像解码失败");
+                format = imageFormat(bytes);
+                if(!format) return null, "第 " ++ i ++ " 张图像：接口返回的文件头无效或过短，不是 PNG/JPEG/WebP/GIF 图像";
+            } else {
+                var url = image.url;
+                if(type(url) != "string") return null, "第 " ++ i ++ " 张图像：接口返回了无效的图像地址";
+                if(..string.startsWith(url, "data:")) {
+                    bytes, format = dataImage(url);
+                    if(!bytes) return null, "第 " ++ i ++ " 张图像：" ++ format;
+                } elseif(..string.startsWith(url, "https://") || ..string.startsWith(url, "http://")) {
+                    partPath = ..io.joinpath(dir, stage.partPrefix ++ "-" ++ i ++ ".part");
+                    ..table.push(stage.copied, partPath);
+                    var saved, dlErr = this.downloadHttp.download(partPath, url);
+                    if(!saved) return null, "第 " ++ i ++ " 张图像：" ++ (dlErr : "下载图像失败");
+                    format, err = fileImageFormat(partPath);
+                    if(!format) return null, "第 " ++ i ++ " 张图像：" ++ err;
+                } else {
+                    return null, "第 " ++ i ++ " 张图像：接口返回了不支持的图像地址";
+                }
+            }
+
+            var name = opts.fileNames ? opts.fileNames[[i]] : null;
+            if(name === null || name === "") {
+                name = ..string.format("%03d.%s", i, format);
+            }
+            var path = ..io.fullpath(..io.joinpath(dir, name));
+            if(!path) return null, "输出路径过长或无效：" ++ name;
+            var key = ..string.lower(path);
+            if(used[key] || ..io.exists(path)) {
+                return null, "输出文件已存在或文件名重复：" ++ path;
+            }
+            used[key] = true;
+
+            if(partPath) {
+                if(!..io.move(partPath, path)) {
+                    return null, "无法写入输出文件（可能已存在）：" ++ path;
+                }
+            } else {
+                if(!..string.save(path, bytes)) {
+                    return null, "无法写入输出文件：" ++ path;
+                }
+            }
+
+            ..table.push(stage.copied, path);
+            ..table.push(paths, path);
+            ..table.push(metadata, {
+                path = path;
+                format = format;
+                protocol = this._protocol;
+                sourceUrl = image.url;
+                revisedPrompt = image.revisedPrompt;
+            });
+        }
+
+        this.lastSaveDir = dir;
+        this.lastImages = metadata;
+        return paths;
+    };
+
+    generate = function(prompt, opts) {
+        if(this.$generating) return null, "同一客户端不能重入 generate";
+        this.lastImages = {};
+        this.lastSaveDir = null;
+        this.lastRequestCount = 0;
+
+        if(type(prompt) != "string" || !#..string.trim(prompt)) return null, "prompt 不能为空";
+        if(opts === null) opts = {};
+        if(type(opts) != "table") return null, "opts 必须是参数表";
+        if(opts.originalImage !== null) return null, "originalImage 已移除，请使用 originalImages 数组";
+        if(opts.savePath !== null) return null, "savePath 已移除，请使用 saveDir 与 fileNames 数组";
+        opts = ..table.assign({}, opts);
+
+        var n = opts.n;
+        if(n === null) n = this.config.n;
+        if(n === null) n = 1;
+        if(!positiveInteger(n)) return null, "n 必须是大于等于 1 的整数";
+
+        var strOptNames = { "size"; "quality"; "outputFormat"; "background" };
+        for(i = 1; #strOptNames; 1) {
+            var name = strOptNames[i];
+            var value = opts[name];
+            if(value === null) value = this.config[name];
+            if(value !== null && (type(value) != "string" || !#..string.trim(value))) {
+                return null, name ++ " 必须是非空字符串";
+            }
+        }
+        opts.quality = normalizeQuality(opts.quality);
+        opts.outputFormat = normalizeOutputFormat(opts.outputFormat);
+
+        if((this.extraParameters !== null && type(this.extraParameters) != "table")
+            || (opts.extraParameters !== null && type(opts.extraParameters) != "table")) {
+            return null, "extraParameters 必须是参数表";
+        }
+        if(opts.onUpload === null) opts.onUpload = this.config.onUpload;
+        if(opts.onUpload !== null && type(opts.onUpload) != "function") {
+            return null, "onUpload 必须是回调函数";
+        }
+
+        var model = this.config.model;
+        if(model !== null && (type(model) != "string" || !#..string.trim(model))) {
+            return null, "model 必须是非空字符串";
+        }
+        if(model === null && this._protocol != "fal") return null, "必须指定 model";
+        if(model === null && ..string.match(this.config.url, "^https?\://fal\.run/?<\?[^#]*>?<#.*>?$")) {
+            return null, "fal.run 根路径必须指定 model";
+        }
+        if(opts.saveDir !== null && (type(opts.saveDir) != "string" || !#..string.trim(opts.saveDir))) {
+            return null, "saveDir 必须是非空目录路径";
+        }
+
+        var okNames, nameErr = outputNamesValid(opts.fileNames);
+        if(!okNames) return null, nameErr;
+        if(opts.fileNames !== null) opts.fileNames = ..table.clone(opts.fileNames);
+
+        if(opts.saveDir !== null) {
+            var dir = ..io.createDir(opts.saveDir);
+            if(!dir) return null, "无法创建输出目录：" ++ opts.saveDir;
+            opts.saveDir = dir;
+            if(opts.fileNames) {
+                for i, name in ..table.eachIndex(opts.fileNames) {
+                    if(type(name) == "string" && #name && ..io.exists(..io.joinpath(dir, name))) {
+                        return null, "输出文件已存在：" ++ name;
+                    }
+                }
+            }
+        }
+
+        var outputDir = opts.saveDir;
+        if(outputDir === null) outputDir = ..io.tmpname("aiImage", "");
+        if(!..io.fullpath(..io.joinpath(outputDir, "001.webp"))) {
+            return null, "输出目录路径过长或无效";
+        }
+        if(opts.fileNames) {
+            for i, name in ..table.eachIndex(opts.fileNames) {
+                if(type(name) == "string" && #name && !..io.fullpath(..io.joinpath(outputDir, name))) {
+                    return null, "输出路径过长或无效：" ++ name;
+                }
+            }
+        }
+
+        var stage = {
+            copied = {};
+            partPrefix = ".aiImage-" ++ ..time.tick() ++ "-" ++ ..string.random(6);
+        };
+        if(opts.saveDir === null) stage.outputDir = outputDir;
+
+        var extra = this.extraParameters;
+        var run = function() {
+            var inputs;
+            if(opts.originalImages !== null) {
+                if(this._protocol == "fal") return null, "fal 各模型编辑字段不同，尚不支持通用原图输入";
+                var prepErr;
+                inputs, prepErr = this.prepareImages(opts.originalImages);
+                if(!inputs) return null, prepErr;
+            }
+
+            var url = this.imageUrl(inputs !== null);
+            if(this._protocol == "modelscope") {
+                this.setHeaders({
+                    ["X-ModelScope-Async-Mode"] = "true";
+                    ["X-ModelScope-Task-Type"] = "image_generation";
+                });
+            }
+
+            var images = {};
+            var lowerModel = ..string.lower(model : "");
+            var single = (this._protocol == "google")
+                || (this._protocol == "volcengine"
+                    && ..string.indexOf(lowerModel, "seedream")
+                    && (..string.indexOf(lowerModel, "-flash-") || ..string.indexOf(lowerModel, "-pro-")));
+
+            while(#images < n) {
+                var requestOpts = ..table.assign({}, opts);
+                requestOpts.n = n - #images;
+                if(single) requestOpts.n = 1;
+
+                var req = this.makeRequest(prompt, requestOpts, inputs);
+                this.extraParameters = null;
+                var result, reqErr = this.postImageRequest(url, req, inputs, opts.onUpload);
+                if(result && this._protocol == "modelscope" && type(result) == "table" && result[["task_id"]]) {
+                    result, reqErr = this.waitModelScope(result.task_id);
+                }
+                this.extraParameters = extra;
+
+                if(!result) {
+                    return null, "生成请求失败（已收到 " ++ #images ++ "/" ++ n ++ " 张）：" ++ (reqErr : "未知错误");
+                }
+                var batch, resErr = this.imageResults(result);
+                if(!batch) {
+                    return null, "生成请求失败（已收到 " ++ #images ++ "/" ++ n ++ " 张）：" ++ resErr;
+                }
+                ..table.append(images, batch);
+            }
+
+            return this.saveImages(images, opts, stage);
+        };
+
+        this.$generating = true;
+        var ok, paths, err = call(run, null);
+        this.extraParameters = extra;
+        if(!ok || !paths) {
+            for(i = 1; #stage.copied; 1) {
+                ..io.remove(stage.copied[i]);
+            }
+            if(stage.outputDir) ..fsys.delete(stage.outputDir);
+            this.lastImages = {};
+            this.lastSaveDir = null;
+        }
+        this.$generating = false;
+        if(!ok) return null, paths;
+        return paths, err;
+    };
+}

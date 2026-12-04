@@ -1,0 +1,226 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.device（x86/x64 统一实现）
+
+import win.reg;
+
+namespace sys;
+
+class device {
+    ctor(classGuid, enumerator, flags = 2/*_DIGCF_PRESENT*/, hwndParent) {
+        if(!apiSetupDiGetClassDevsW) return null, "Setupapi.dll unavailable";
+
+        var guidPtr = null;
+        if(classGuid === null) {
+            flags = flags | 4; // _DIGCF_ALLCLASSES
+        } elseif(type.isString(classGuid)) {
+            var parsed = parseGuid(classGuid);
+            if(!parsed) return null, "invalid class GUID";
+            guidPtr = ..raw.buffer(parsed);
+        } elseif(type(classGuid) == "table" && classGuid._struct) {
+            guidPtr = ..raw.buffer(classGuid);
+        } elseif(type(classGuid) == "buffer" || type(classGuid) == "pointer") {
+            guidPtr = classGuid;
+        }
+
+        var h = apiSetupDiGetClassDevsW(guidPtr, enumerator, hwndParent : 0, flags);
+        if(!h || h == INVALID_HANDLE) return null, ..lasterr();
+
+        this.hDevInfo = h;
+        ..table.gc(this, "destroy");
+    };
+
+    each = function(...) {
+        var idx = 0;
+        var propertyType = { ... };
+        var nProps = #propertyType;
+
+        return function() {
+            if(!this.hDevInfo) return null;
+
+            var adapterData = SP_DEVINFO_DATA();
+            if(apiSetupDiEnumDeviceInfo(this.hDevInfo, idx, adapterData)) {
+                var property = {};
+
+                for(i = 1; nProps; 1) {
+                    var propKey = propertyType[i];
+                    if(type.isString(propKey)) {
+                        var hkey = apiSetupDiOpenDevRegKey(
+                            this.hDevInfo,
+                            adapterData,
+                            1, // _DICS_FLAG_GLOBAL
+                            0,
+                            1, // _DIREG_DEV
+                            1  // _KEY_QUERY_VALUE
+                        );
+                        if(!hkey || hkey == -1 || hkey == 0xFFFFFFFF) continue;
+
+                        var reg = ..win.reg(hkey);
+                        if(reg) {
+                            property[i] = reg.queryValue(propKey);
+                            reg.close();
+                        }
+                        continue;
+                    }
+
+                    var ok, dataType, requiredSize = apiSetupDiGetDeviceRegistryPropertyW(
+                        this.hDevInfo, adapterData, propKey, 0, null, 0, 0
+                    );
+                    if(requiredSize && requiredSize > 0) {
+                        var buf = ..raw.buffer(requiredSize);
+                        var ok2, dataType2, requiredSize2 = apiSetupDiGetDeviceRegistryPropertyW(
+                            this.hDevInfo, adapterData, propKey, 0, buf, requiredSize, 0
+                        );
+                        if(ok2) {
+                            var actualSize = (requiredSize2 && requiredSize2 > 0 && requiredSize2 <= requiredSize) ? requiredSize2 : requiredSize;
+                            select(dataType2) {
+                                case 0x1, 0x2 { // _REG_SZ, _REG_EXPAND_SZ
+                                    var s = ..string.fromUtf16(buf, 65001, ..math.floor(actualSize / 2));
+                                    property[i] = ..string.trimRight(s, '\0');
+                                }
+                                case 0x4 { // _REG_DWORD
+                                    property[i] = ..raw.convert(buf, { INT v }).v;
+                                }
+                                case 0x5 { // _REG_DWORD_BIG_ENDIAN
+                                    property[i] = ..raw.swap(..raw.convert(buf, { INT v }).v, "INT");
+                                }
+                                case 0x3 { // _REG_BINARY
+                                    property[i] = ..raw.tostring(buf, 1, actualSize);
+                                }
+                                case 0x7 { // _REG_MULTI_SZ
+                                    var p = ..string.fromUtf16(buf, 65001, ..math.floor(actualSize / 2));
+                                    p = ..string.trimRight(p, '\0');
+                                    property[i] = (#p > 0) ? ..string.split(p, '\0') : {};
+                                }
+                                else {
+                                    property[i] = ..raw.tostring(buf, 1, actualSize);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                idx += 1;
+                property[nProps + 1] = adapterData;
+                return idx, ..table.unpack(property, 1, nProps + 1);
+            }
+        };
+    };
+
+    destroy = function() {
+        if(this.hDevInfo && this.hDevInfo != INVALID_HANDLE) {
+            apiSetupDiDestroyDeviceInfoList(this.hDevInfo);
+            this.hDevInfo = null;
+        }
+    };
+}
+
+namespace device {
+    INVALID_HANDLE = topointer(-1);
+
+    ::Setupapi := ..raw.loadDll("Setupapi.dll");
+
+    apiSetupDiGetClassDevsW              = null;
+    apiSetupDiEnumDeviceInfo             = null;
+    apiSetupDiGetDeviceRegistryPropertyW = null;
+    apiSetupDiOpenDevRegKey              = null;
+    apiSetupDiDestroyDeviceInfoList      = null;
+    SetupDiGetDeviceRegistryProperty     = null;
+
+    if(::Setupapi) {
+        apiSetupDiGetClassDevsW = ::Setupapi.api(
+            "SetupDiGetClassDevsW",
+            "pointer(pointer ClassGuid, ustring Enumerator, addr hwndParent, INT Flags)"
+        );
+        apiSetupDiEnumDeviceInfo = ::Setupapi.api(
+            "SetupDiEnumDeviceInfo",
+            "bool(pointer DeviceInfoSet, INT MemberIndex, struct& DeviceInfoData)"
+        );
+        apiSetupDiGetDeviceRegistryPropertyW = ::Setupapi.api(
+            "SetupDiGetDeviceRegistryPropertyW",
+            "bool(pointer DeviceInfoSet, struct DeviceInfoData, INT Property, INT& PropertyRegDataType, pointer PropertyBuffer, INT PropertyBufferSize, INT& RequiredSize)"
+        );
+        apiSetupDiOpenDevRegKey = ::Setupapi.api(
+            "SetupDiOpenDevRegKey",
+            "addr(pointer DeviceInfoSet, struct DeviceInfoData, INT Scope, INT HwProfile, INT KeyType, INT samDesired)"
+        );
+        apiSetupDiDestroyDeviceInfoList = ::Setupapi.api(
+            "SetupDiDestroyDeviceInfoList",
+            "bool(pointer DeviceInfoSet)"
+        );
+        SetupDiGetDeviceRegistryProperty = ::Setupapi.api(
+            "SetupDiGetDeviceRegistryPropertyW",
+            "bool(pointer deviceInfoSet, struct deviceInfoData, INT property, INT& dataType, string& propertyBuffer, INT propertyBufferSize, INT& requiredSize)"
+        );
+    }
+
+    var guidMeta = {
+        _tostring = function(lower, withBraces) {
+            var fmt = lower
+                ? "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x"
+                : "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X";
+            var d4 = owner.Data4;
+            var s = ..string.format(fmt,
+                owner.Data1, owner.Data2, owner.Data3,
+                d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7], d4[8]
+            );
+            if(withBraces) return "{" ++ s ++ "}";
+            return s;
+        };
+    };
+
+    class GUID {
+        INT Data1 = 0;
+        WORD Data2 = 0;
+        WORD Data3 = 0;
+        BYTE Data4[8];
+        @guidMeta;
+    }
+
+    parseGuid = function(str) {
+        if(!type.isString(str)) return null;
+        var s = ..string.trim(str);
+        if(#s >= 2 && s[1] == '{'# && s[#s] == '}'#) {
+            s = ..string.slice(s, 2, #s - 1);
+        }
+        var hex = ..string.replace(s, "-", "");
+        if(#hex != 32 || !..string.match(hex, "^[0-9A-Fa-f]+$")) return null;
+
+        var g = GUID();
+        g.Data1 = tonumber(..string.slice(hex, 1, 8), 16);
+        g.Data2 = tonumber(..string.slice(hex, 9, 12), 16);
+        g.Data3 = tonumber(..string.slice(hex, 13, 16), 16);
+        var b = {};
+        for(i = 0; 7; 1) {
+            var pos = 17 + i * 2;
+            b[i + 1] = tonumber(..string.slice(hex, pos, pos + 1), 16);
+        }
+        g.Data4 = ..string.pack(..table.unpack(b));
+        return g;
+    };
+
+    var guidCtor = GUID;
+    var spDevInfoSize = 28;
+    if(..raw.sizeof("pointer") == 8) {
+        spDevInfoSize = 32;
+    }
+
+    class SP_DEVINFO_DATA {
+        INT cbSize = spDevInfoSize;
+        struct classGuid = guidCtor();
+        INT devInst = 0;
+        ADDR reserved = 0;
+    }
+
+    manager = function(winform) {
+        var okDm, devmgr = ..call(..raw.loadDll, null, "devmgr.dll");
+        if(!okDm || !devmgr) return false;
+        var fn = devmgr.api("DeviceManager_ExecuteW", "void(addr hwnd, pointer hInst, ustring cmdLine, int nCmdShow)");
+        var hwnd = 0;
+        if(type(winform) == "table" && winform[["hwnd"]]) {
+            hwnd = winform[["hwnd"]];
+        } elseif(type(winform) == "number") {
+            hwnd = winform;
+        }
+        fn(hwnd, .._HINSTANCE : null, "", 5);
+        return true;
+    };
+}

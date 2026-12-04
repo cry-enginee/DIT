@@ -1,0 +1,171 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.actCtx（x86/x64 统一实现）
+import com;
+import win.guid;
+
+namespace com;
+
+::OleAut32 := ..raw.loadDll("OleAut32.dll");
+var apiLoadTypeLibEx = ::OleAut32.api("LoadTypeLibEx", "int(ustring szFile, int regkind, pointer& pptlib)");
+var apiSysFreeString = ::OleAut32.api("SysFreeString", "void(pointer bstr)");
+
+var readBstr = function(bstrPtr) {
+    if(!bstrPtr) return null;
+    var s = ..string.fromUtf16(bstrPtr, 65001, -1);
+    apiSysFreeString(bstrPtr);
+    return s;
+};
+
+var readCoClasses = function(path) {
+    var result = {};
+    var full = ..io.fullpath(path);
+    var hr, pTlib = apiLoadTypeLibEx(full, 2/*REGKIND_NONE*/, null);
+    if(hr < 0 || !pTlib) return result;
+
+    var fnReleaseLib  = ..raw.vtableFn(pTlib, 2, "INT()");
+    var fnGetCount    = ..raw.vtableFn(pTlib, 3, "INT()");
+    var fnGetTypeInfo = ..raw.vtableFn(pTlib, 4, "int(INT index, pointer& ppTInfo)");
+    var fnGetKind     = ..raw.vtableFn(pTlib, 5, "int(INT index, int& pTKind)");
+
+    var count = fnGetCount();
+    for(idx = 0; count - 1; 1) {
+        var hrKind, tkind = fnGetKind(idx, 0);
+        if(hrKind >= 0 && tkind == 5/*TKIND_COCLASS*/) {
+            var hrInfo, pInfo = fnGetTypeInfo(idx, null);
+            if(hrInfo >= 0 && pInfo) {
+                var fnReleaseInfo = ..raw.vtableFn(pInfo, 2, "INT()");
+                var fnGetTypeAttr = ..raw.vtableFn(pInfo, 3, "int(pointer& ppTypeAttr)");
+                var fnGetDoc      = ..raw.vtableFn(pInfo, 12, "int(int memid, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+                var fnReleaseAttr = ..raw.vtableFn(pInfo, 19, "void(pointer pTypeAttr)");
+
+                var hrAttr, pAttr = fnGetTypeAttr(null);
+                var guidStr = null;
+                if(hrAttr >= 0 && pAttr) {
+                    var g = ..raw.convert(pAttr, ..win.guid());
+                    guidStr = g.toString(false, true);
+                    fnReleaseAttr(pAttr);
+                }
+
+                var hrDoc, pName, pDoc, _, pHelp = fnGetDoc(-1/*MEMBERID_NIL*/, null, null, 0, null);
+                var nameStr = (hrDoc >= 0) ? readBstr(pName) : null;
+                if(hrDoc >= 0) {
+                    readBstr(pDoc);
+                    readBstr(pHelp);
+                }
+
+                fnReleaseInfo();
+
+                if(guidStr) {
+                    ..table.push(result, {
+                        GUID = guidStr;
+                        name = nameStr : "";
+                        typekind = "coclass";
+                    });
+                }
+            }
+        }
+    }
+
+    fnReleaseLib();
+    return result;
+};
+
+class actCtx {
+    ctor(dllPath) {
+        this.ax = ..com.CreateObject("Microsoft.Windows.ActCtx");
+        this.path = ..io.localpath(dllPath) || dllPath;
+
+        if(!..io.exists(this.path)) {
+            error("请指定正确的待加载组件路径", 2);
+        }
+
+        if(..io.exists(this.path ++ ".manifest")) {
+            this.manifest = this.path ++ ".manifest";
+        }
+    };
+
+    createDefaultManifest = function(outPath) {
+        if(!outPath && !#this.manifest) {
+            this.manifest = this.path ++ ".manifest";
+        }
+        return createDefaultManifest(this.path, outPath || this.manifest);
+    };
+
+    firstCoClassId = function() {
+        if(this.path) {
+            if(!this.$firstCoClassId) {
+                var attrs = readCoClasses(this.path);
+                if(#attrs > 0) {
+                    this.$firstCoClassId = attrs[1].GUID;
+                }
+            }
+            return this.$firstCoClassId;
+        }
+    };
+
+    createEmbed = function(winform, clsId, embedObject) {
+        if(!clsId) {
+            clsId = this.firstCoClassId();
+            if(!clsId) error("请指定CLSID参数", 2);
+        }
+
+        var obj = this.createObject(clsId);
+        return winform.createEmbed(obj, embedObject);
+    };
+
+    createEmbedEx = function(winform, clsId, embedObject) {
+        var embed = this.createEmbed(winform, clsId, embedObject);
+        embed@ = {
+            _get = embed._object;
+            _set = function(k, v) {
+                if(..type(v) === "function") owner[[k]] = v;
+                else owner._object[k] = v;
+            };
+        };
+        return embed;
+    };
+
+    createObject = function(progId) {
+        if(!#this.manifest) {
+            this.createDefaultManifest();
+        }
+        this.ax.Manifest = ..io.localpath(this.manifest) || this.manifest;
+        return this.ax.CreateObject(progId);
+    };
+
+    getObject = function(progId) {
+        if(!#this.manifest) {
+            this.createDefaultManifest();
+            if(this.manifestText) {
+                ..string.save(this.manifest, this.manifestText);
+            }
+        }
+        this.ax.Manifest = ..io.localpath(this.manifest) || this.manifest;
+        return this.ax.GetObject(progId);
+    };
+}
+
+namespace actCtx {
+    createDefaultManifest = function(path, outPath) {
+        var tPath = ..io.splitpath(path);
+        if(!tPath) return null, "输入文件路径错误";
+
+        var attrs = readCoClasses(path);
+        if(!#attrs) return null, "找不到类型库";
+
+        var enc = outPath ? "UTF-8" : "UTF-16";
+        var xml = '<?xml version="1.0" encoding="' ++ enc ++ '" standalone="yes"?>\n'
+            ++ '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
+            ++ '  <assemblyIdentity type="win32" name="COM" version="1.0.0.0"/>\n'
+            ++ '  <file name="' ++ tPath.file ++ '">';
+
+        for(i = 1; #attrs; 1) {
+            xml = xml ++ '\n    <comClass clsid="' ++ attrs[i].GUID ++ '" threadingModel="Both" progid="' ++ attrs[i].name ++ '"/>';
+        }
+        xml = xml ++ '\n  </file>\n</assembly>';
+
+        if(!outPath) {
+            return ..string.toUtf16(xml);
+        }
+        return ..string.save(outPath, xml);
+    };
+}

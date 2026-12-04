@@ -1,0 +1,206 @@
+// DIT 标准库 [第 0 阶段目标：核心启动层]：builtin.io（x86/x64 统一实现）
+
+namespace builtin.io;
+
+if(..win32 && ..win32.available && ..win32.available()) {
+    ::Shell32 = ..raw.loadDll("Shell32.dll");
+}
+
+..io.utf8 = true;
+
+var _fullpath  = ..io.fullpath;
+var _joinpath  = ..io.joinpath;
+var _splitpath = ..io.splitpath;
+var _exist     = ..io.exist;
+var _isDir     = ..io.isDir;
+var _isFile    = ..io.isFile;
+
+var apiSHGetSpecialFolderPathW, apiMoveFileExW, apiCopyFileW, apiGetTempPathW;
+var bindWinIo = function() {
+    if(apiMoveFileExW || !::Kernel32) return;
+    apiCopyFileW   = ::Kernel32.api("CopyFileW", "bool(ustring src, ustring dst, bool failIfExists)");
+    apiMoveFileExW = ::Kernel32.api("MoveFileExW", "bool(ustring src, ustring dst, INT flags)");
+    apiGetTempPathW = ::Kernel32.api("GetTempPathW", "INT(INT len, ustring& buf)");
+    if(::Shell32) {
+        apiSHGetSpecialFolderPathW = ::Shell32.api("SHGetSpecialFolderPathW", "bool(addr hwnd, ustring& path, int csidl, bool create)");
+    }
+};
+
+// io.dirname(p) -> directory component
+..io.dirname = function(p) {
+    if(!p) return null;
+    var sp = _splitpath(p);
+    return sp ? sp.dir : null;
+};
+
+// io.joinpath2(baseDir, path) -> returns path unchanged if already absolute
+..io.joinpath2 = function(baseDir, path) {
+    if(!path || #path == 0) return baseDir;
+    if(!baseDir || #baseDir == 0) return path;
+    // Absolute indicators: drive letter `X:`, UNC `\\`, `//`, `~\`, `~/`, or POSIX `/`
+    if((#path >= 2 && path[2] == 0x3A) || ..string.startsWith(path, "\\")
+       || ..string.startsWith(path, "//") || ..string.startsWith(path, "~\")
+       || ..string.startsWith(path, "~/") || (!::Kernel32 && path[1] == 0x2F)) {
+        return path;
+    }
+    return _joinpath(baseDir, path);
+};
+
+// io.fullpath2(path, baseDir?)
+..io.fullpath2 = function(path, baseDir) {
+    if(path === null) return null;
+    if(baseDir) return _fullpath(..io.joinpath2(baseDir, path));
+    return _fullpath(path);
+};
+
+// io.getSpecial(csidl, ...) -> special folder path joined with optional subpaths
+..io.getSpecial = function(id, ...) {
+    bindWinIo();
+    var base = null;
+    if(apiSHGetSpecialFolderPathW) {
+        var ok, buf = apiSHGetSpecialFolderPathW(0, 520, id : 0, true);
+        if(ok && buf && #buf > 0) base = buf;
+    }
+    if(!base) {
+        // Common CSIDL environment fallbacks (Windows + POSIX HOME/XDG)
+        if(id == 0x1C) base = ..string.getenv("LOCALAPPDATA") : ..string.getenv("XDG_DATA_HOME") : ..string.getenv("HOME");
+        elseif(id == 0x1A) base = ..string.getenv("APPDATA") : ..string.getenv("XDG_CONFIG_HOME") : ..string.getenv("HOME");
+        elseif(id == 0x23) base = ..string.getenv("PROGRAMDATA") : "/etc";
+        elseif(id == 0x05) base = ..string.getenv("USERPROFILE") : ..string.getenv("HOME");
+    }
+    if(!base) return null;
+    var subs = { ... };
+    if(#subs > 0) return _joinpath(base, ...);
+    return base;
+};
+
+// io.updateData(data, path, ...) -> write only if missing or content differs
+..io.updateData = function(data, path, ...) {
+    if(data === null || !path) return null;
+    var subs = { ... };
+    var target = #subs > 0 ? _joinpath(path, ...) : path;
+    target = _fullpath(target);
+    if(!target) return null;
+
+    var bin = type(data) == "buffer" ? ..raw.tostring(data, 1, #data) : tostring(data);
+    var cur = ..string.load(target);
+    if(cur !== null && #cur == #bin && cur == bin) {
+        return target;
+    }
+
+    var sp = _splitpath(target);
+    if(sp && sp.dir && !_isDir(sp.dir)) ..io.createDir(sp.dir);
+
+    if(..string.save(target, bin)) return target;
+
+    // Fallback when target is locked: write sidecar file with CRC32 suffix
+    var crc = ..string.crc32(bin);
+    var alt = sp.dir ++ sp.name ++ "." ++ ..string.format("%08X", crc >>> 0) ++ (sp.ext : "");
+    if(..string.save(alt, bin)) return alt;
+    return null;
+};
+
+// io.specialData(relPath, data?, csidl=0x1C)
+..io.specialData = function(p, d, id) {
+    var base = ..io.getSpecial(id === null ? 0x1C : id);
+    if(!base) return null;
+    var full = p ? _joinpath(base, p) : base;
+    if(d !== null) return ..io.updateData(d, full);
+    return full;
+};
+
+// io.appData(relPath, data?) -> %LocalAppData%\relPath
+..io.appData = function(p, d) {
+    return ..io.specialData(p, d, 0x1C);
+};
+
+// io.tmpname(prefix?, ext?) -> unique non-existent temp file path
+var _tmpSeq = 0;
+..io.tmpname = function(prefix, ext) {
+    bindWinIo();
+    var tmpDir = null;
+    if(apiGetTempPathW) {
+        var n, b = apiGetTempPathW(520, 520);
+        if(n && n > 0 && b) tmpDir = b;
+    }
+    tmpDir = tmpDir : ..string.getenv("TMP") : ..string.getenv("TEMP") : "/tmp/";
+    prefix = prefix ? tostring(prefix) : "dit";
+    ext = ext ? tostring(ext) : ".tmp";
+    if(#ext > 0 && ext[1] != 0x2E) ext = "." ++ ext;
+    var pid = ::Kernel32 ? ::Kernel32.GetCurrentProcessId() : ((..posix && ..posix.getpid) ? ..posix.getpid() : 0);
+    while(true) {
+        _tmpSeq += 1;
+        var cand = _joinpath(tmpDir, prefix ++ "_" ++ tostring(pid) ++ "_" ++ tostring(..time.tick()) ++ "_" ++ tostring(_tmpSeq) ++ ext);
+        if(!_exist(cand)) return cand;
+    }
+};
+
+// io.copy(oldPath, newPath, failIfExists?)
+..io.copy = function(o, n, failIfExists) {
+    if(!o || !n) return false;
+    var fo = _fullpath(o);
+    var fn = _fullpath(n);
+    bindWinIo();
+    if(apiCopyFileW) {
+        return apiCopyFileW(fo, fn, failIfExists ? true : false) ? true : false;
+    }
+    if(failIfExists && _exist(fn)) return false;
+    var d = ..string.load(fo);
+    if(d === null) return false;
+    return ..string.save(fn, d) ? true : false;
+};
+
+// io.move(oldPath, newPath, flags=2)
+..io.move = function(o, n, flags) {
+    if(!o || !n) return false;
+    var fo = _fullpath(o);
+    var fn = _fullpath(n);
+    bindWinIo();
+    if(apiMoveFileExW) {
+        // Default: MOVEFILE_COPY_ALLOWED (2); flags=true/1 enables MOVEFILE_REPLACE_EXISTING (1)
+        var f = 2;
+        if(flags === true) f = 3;
+        elseif(type(flags) == "number") f = flags;
+        return apiMoveFileExW(fo, fn, f) ? true : false;
+    }
+    return ..io.rename(fo, fn) ? true : false;
+};
+
+// io.file.write(path, ...) & io.file.read(path, modeOrLen?, ...)
+if(..io.file) {
+    ..io.file.write = function(p, ...) {
+        var f, err, code = ..io.file(p, "w+b");
+        if(!f) return null, err, code;
+        var ok, werr = f.write(...);
+        f.close();
+        if(!ok) return null, werr;
+        return true;
+    };
+
+    ..io.file.read = function(p, l, ...) {
+        var mode = "rb";
+        var readArg = l;
+        if(type(l) == "string" && (#l <= 4) && ..string.find(l, "^[rwa][+btx]*$")) {
+            mode = l;
+            var extra = { ... };
+            readArg = extra[1];
+        }
+        var f, err, code = ..io.file(p, mode);
+        if(!f) return null, err, code;
+        var data = (readArg === null) ? f.read(-1) : f.read(readArg);
+        f.close();
+        return data;
+    };
+
+    ..io.file.size = ..io.getSize;
+}
+
+// Aliases (1 active + 8 deprecated)
+..io.readBytes  = ..string.loadBuffer;
+..io.fileSize   = ..io.getSize;
+..io.mkdir      = ..io.createDir;
+..io.readFile   = ..io.file ? ..io.file.read : null;
+..io.read       = ..io.readFile;
+..io.writeFile  = ..io.file ? ..io.file.write : null;
+..io.writeBytes = ..io.writeFile;
+..io.write      = ..io.writeFile;

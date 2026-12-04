@@ -1,0 +1,606 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sqlServer（x86/x64 统一实现）
+import com;
+import string.list;
+import time.ole;
+
+class sqlServer {
+    ctor(param, ...) {
+        var connectionString = null;
+        if(..type(param) == "table") {
+            var tList = ..string.list(null, ";", "=");
+            tList.mixin(param);
+
+            if(!tList.find("DSN")) {
+                if(!tList.find("Provider")) tList.Provider = "SQLOLEDB.1";
+                if(!tList.find("Data Source", "Server")) tList["Data Source"] = ".";
+                if(!tList.find("Integrated Security", "Password", "PWD")) {
+                    tList["Integrated Security"] = "SSPI";
+                }
+            }
+
+            connectionString = ..tostring(tList);
+        } else {
+            if(!param) error("请指定数据库连接串", 2);
+            if(... !== null) {
+                connectionString = ..string.format(param, ...);
+            } else {
+                connectionString = param;
+            }
+        }
+
+        var conn = ..com.CreateObject("ADODB.Connection");
+        conn.ConnectionString = connectionString;
+        var ok, err = call(conn.Open, conn);
+        if(!ok) return null, "打开数据库连接失败:" ++ ..tostring(err);
+
+        this.connection = conn;
+        this.connectionString = connectionString;
+        ..com.SetPreferredArrayType(this.connection, 0xC/*_VT_VARIANT*/);
+
+        this._tables = { @{ _weak = "kv" } };
+        this.codepage = 0;
+
+        ..table.gc(this, "close");
+    };
+
+    getCatalog = function() {
+        if(this.catalog) return this.catalog;
+        this.catalog = ..com.CreateObject("ADOX.Catalog");
+        this.catalog.ActiveConnection = this.connection;
+        return this.catalog;
+    };
+
+    eachTableObject = function() {
+        var cat = this.getCatalog();
+        var next, free = ..com.each(cat.Tables);
+        return function() {
+            var idx, tbl = next();
+            if(tbl) return tbl.Name, tbl.Type, tbl;
+        }, free;
+    };
+
+    firstTableName = function(dType) {
+        var tbl = this.firstTableObject(dType);
+        if(tbl) return tbl.Name;
+    };
+
+    firstTableObject = function(dType, cache) {
+        var cat = this.getCatalog();
+        cat.Tables.Refresh();
+
+        if(!dType) dType = "TABLE";
+        for(index, tbl in ..com.each(cat.Tables)) {
+            if(tbl.Type == dType) {
+                if(cache) this._tables[tbl.Name] = tbl;
+                return tbl;
+            }
+        }
+    };
+
+    findTableObject = function(name, cache = true) {
+        if(cache && this._tables[name]) return this._tables[name];
+
+        var cat = this.getCatalog();
+        cat.Tables.Refresh();
+        for(index, tbl in ..com.each(cat.Tables)) {
+            if(tbl.Type == "TABLE" && tbl.Name == name) {
+                if(cache) this._tables[name] = tbl;
+                return tbl;
+            }
+        }
+    };
+
+    existsTable = function(name) {
+        return !!this.findTableObject(name);
+    };
+
+    findProcedureObject = function(name) {
+        var cat = this.getCatalog();
+        cat.Procedures.Refresh();
+
+        if(!..string.find(name, "\;\d+$")) name = name ++ ";1";
+        for(index, tbl in ..com.each(cat.Procedures)) {
+            if(tbl.Name == name) {
+                return tbl;
+            }
+        }
+    };
+
+    existsProcedure = function(name) {
+        return !!this.findProcedureObject(name);
+    };
+
+    exec = function(sql, ...) {
+        if(!sql) error("参数 @1 必须指定 SQL ，不能是 null 值！", 2);
+
+        if(... !== null) sql = format(sql, ...);
+        var ok, result, recordsAffected = call(this.connection.Execute, this.connection, sql, 0, 1 | 0x80/*_adCmdText | _adExecuteNoRecords*/);
+        if(!ok) error(result, 2);
+
+        return recordsAffected;
+    };
+
+    openRecordSet = function(sql, cursorType, lockType, ...) {
+        var rs = ..com.CreateObject("ADODB.RecordSet");
+        ..com.SetPreferredArrayType(rs, 0xC/*_VT_VARIANT*/);
+
+        if(... !== null) sql = format(sql, ...);
+        var cType = cursorType;
+        if(cType === null) cType = 0/*_adOpenForwardOnly*/;
+        var lType = lockType;
+        if(lType === null) lType = 1/*_adLockReadOnly*/;
+        var ok, err = call(rs.Open, rs, sql, this.connection, cType, lType);
+        if(!ok) return null, err;
+
+        return _recordSet(rs);
+    };
+
+    getRows = function(sql, ...) {
+        var rs, err = owner.openRecordSet(sql, null, null, ...);
+        if(!rs) error(err, 2);
+
+        return _getRows(rs, true);
+    };
+
+    getTable = function(sql, ...) {
+        var data = this.getRows(sql, ...);
+        if(data) return _rows2table(data);
+    };
+
+    stepQuery = function(...) {
+        var tab = this.getTable(...);
+        return tab ? tab[1] : null;
+    };
+
+    rowCount = function() {
+        var row = this.stepQuery("SELECT @@rowcount");
+        if(row) return row[1];
+    };
+
+    each = function(sql, ...) {
+        var rs, err = this.openRecordSet(sql, null, null, ...);
+        if(!rs) error(err, 2);
+        var first = true;
+
+        return function() {
+            if(!first) rs.MoveNext();
+            else first = false;
+
+            if(rs.EOF) return;
+            return rs;
+        }, function() {
+            rs.Close();
+        };
+    };
+
+    createCommand = function(sql, ...) {
+        var cmd = ..com.CreateObject("ADODB.Command");
+        ..com.SetPreferredArrayType(cmd, 0xC/*_VT_VARIANT*/);
+
+        cmd.ActiveConnection = this.connection;
+        cmd.CommandType = ..string.find(sql, "\s\S") ? 1/*adCmdText*/ : 4/*adCmdStoredProc*/;
+
+        if(... !== null) sql = format(sql, ...);
+        cmd.CommandText = sql;
+        cmd.NamedParameters = true;
+
+        var selfConn = this;
+        var getParameterType = function(value) {
+            var adType, adSize;
+            var t = ..type(value);
+
+            if(t == "string") {
+                if(..string.isUtf16(value)) {
+                    adType = 203/*adLongVarWChar*/;
+                    adSize = ..math.max(1, ..math.floor(#value / 2));
+                } else {
+                    adType = 129/*adChar*/;
+                    var ansi = ..string.fromto(value, 65001, selfConn.codepage);
+                    adSize = ..math.max(1, ansi ? #ansi : #value);
+                }
+            } elseif(t == "number") {
+                adType = 3/*adInteger*/;
+                adSize = 8;
+            } elseif(t == "buffer") {
+                adType = 204/*adVarBinary*/;
+                adSize = #value;
+            } elseif(t == "boolean") {
+                adType = 11/*adBoolean*/;
+                adSize = 1;
+            } elseif(t == "null") {
+                adType = 3/*adInteger*/;
+                adSize = 0;
+                value = ..com.Variant(null);
+            } elseif(..time.is(value) || ..time.isole(value)) {
+                adType = 7/*adDate*/;
+                adSize = 8;
+                value = ..tonumber(..time.ole(value));
+            } else {
+                error("自动识别类型遇到错误: " ++ ..tostring(t), 3);
+            }
+
+            return adType, adSize, value;
+        };
+
+        cmd[["addParameter"]] = function(name, value, opt = 1/*_adParamInput*/, adType, adSize) {
+            var detType, detSize, detVal = getParameterType(value);
+            if(adType === null) adType = detType;
+            if(adSize === null) adSize = detSize;
+            var param = cmd.CreateParameter("@" ++ name, adType, opt, adSize, detVal);
+            cmd.Parameters.Append(param);
+            return param;
+        };
+
+        cmd[["bind"]] = function(parameters) {
+            if(..type(parameters) == "table") {
+                if(cmd.Parameters.Count && cmd.Parameters.Count > 0) {
+                    for(i = 1; cmd.Parameters.Count; 1) {
+                        var p = cmd.Parameters(i - 1);
+                        var n = p.Name;
+                        if(n && #n > 0 && n[1] == '@'#) n = ..string.right(n, -2);
+                        var v = parameters[n];
+
+                        if(v === null) {
+                            p.Value = ..com.Variant(null);
+                            continue;
+                        }
+
+                        if(cmd.CommandType != 4) {
+                            var dt, ds, dv = getParameterType(v);
+                            p.Type = dt;
+                            p.Size = ds;
+                            v = dv;
+                        }
+                        p.Value = v;
+                    }
+                    return cmd;
+                }
+
+                if(cmd.CommandType == 4) {
+                    for(name, value in parameters) {
+                        cmd.addParameter(name, value);
+                    }
+                    return cmd;
+                }
+
+                cmd.CommandText = ..string.replace(sql, '[\@\\?]([\\w\x80-\xFF]+)',
+                    function(name) {
+                        cmd.addParameter(name, parameters[name]);
+                        return "?";
+                    }
+                );
+                return cmd;
+            }
+
+            return {
+                parameters = function(tParam) { return cmd.bind(tParam); };
+            };
+        };
+
+        var execCmd = function(...) {
+            var args = { ... };
+            if(#args == 0) {
+                return pcall(function() { return cmd.Execute(); });
+            }
+            return pcall(function() { return cmd.Execute(..table.unpack(args)); });
+        };
+
+        cmd[["executeNoRecords"]] = function(ra, parameters) {
+            return cmd.Execute(ra, parameters, 0x80/*_adExecuteNoRecords*/);
+        };
+
+        cmd[["executeRecords"]] = function(ra, parameters) {
+            var rs;
+            if(ra === null && parameters === null) rs = cmd.Execute();
+            elseif(parameters === null) rs = cmd.Execute(ra);
+            else rs = cmd.Execute(ra, parameters);
+            if(rs) return _recordSet(rs);
+        };
+
+        cmd[["executeStream"]] = function(ra, parameters) {
+            return cmd.Execute(ra, parameters, 0x400/*_adExecuteStream*/);
+        };
+
+        cmd[["getRows"]] = function(...) {
+            var ok, rs = execCmd(...);
+            if(!ok || !rs) error(rs || "执行命令失败", 2);
+            return _getRows(rs, true);
+        };
+
+        cmd[["getTable"]] = function(...) {
+            var data = cmd.getRows(...);
+            if(data) return _rows2table(data);
+        };
+
+        cmd[["stepQuery"]] = function(...) {
+            var tab = cmd.getTable(...);
+            return tab ? tab[1] : null;
+        };
+
+        cmd[["rowCount"]] = function() {
+            var row = selfConn.stepQuery("SELECT @@rowcount");
+            if(row) return row[1];
+        };
+
+        cmd[["each"]] = function(...) {
+            var ok, rs = execCmd(...);
+            if(!ok || !rs) error(rs || "执行命令失败", 2);
+            var first = true;
+
+            return function() {
+                if(!first) rs.MoveNext();
+                else first = false;
+
+                if(rs.EOF) return;
+                return rs;
+            }, function() {
+                rs.Close();
+            };
+        };
+
+        return cmd;
+    };
+
+    beginTrans = function() {
+        return this.connection.BeginTrans();
+    };
+
+    commitTrans = function() {
+        return this.connection.CommitTrans();
+    };
+
+    rollbackTrans = function() {
+        return this.connection.RollbackTrans();
+    };
+
+    close = function() {
+        if(this.catalog) {
+            ..com.Release(this.catalog);
+            this.catalog = null;
+        }
+        if(this.connection) {
+            pcall(function() { this.connection.Close(); });
+            ..com.Release(this.connection);
+            this.connection = null;
+        }
+    };
+
+    @_meta;
+}
+
+namespace sqlServer {
+    _adoConstants = {
+        adOpenUnspecified = -1;
+        adOpenForwardOnly = 0;
+        adOpenKeyset = 1;
+        adOpenDynamic = 2;
+        adOpenStatic = 3;
+        adLockReadOnly = 1;
+        adLockPessimistic = 2;
+        adLockOptimistic = 3;
+        adLockBatchOptimistic = 4;
+        adCmdText = 1;
+        adCmdTable = 2;
+        adCmdStoredProc = 4;
+        adExecuteNoRecords = 0x80;
+        adExecuteStream = 0x400;
+        adUseServer = 2;
+        adUseClient = 3;
+        adStateClosed = 0;
+        adStateOpen = 1;
+        adBookmarkCurrent = 0;
+        adBookmarkFirst = 1;
+        adBookmarkLast = 2;
+        adParamInput = 1;
+        adParamOutput = 2;
+        adParamInputOutput = 3;
+        adParamReturnValue = 4;
+        adInteger = 3;
+        adDouble = 5;
+        adDate = 7;
+        adBoolean = 11;
+        adChar = 129;
+        adLongVarWChar = 203;
+        adVarBinary = 204;
+    };
+
+    _meta = {
+        _get = function(k) {
+            if(..type(k) == "string" && ..string.cmp(k, "ad", 2) == 0) {
+                var val = null;
+                if(owner.connection) {
+                    var ok, v = pcall(function() { return owner.connection[k]; });
+                    if(ok && v !== null) val = v;
+                }
+                if(val === null) val = _adoConstants[k];
+                if(val !== null) {
+                    owner[[k]] = val;
+                    return val;
+                }
+            }
+        };
+    };
+
+    escapeId = function(id) {
+        if(..type(id) === "table") {
+            if(#id) {
+                var ret = {};
+                for(i = 1; #id; 1) {
+                    ..table.push(ret, escapeId(id[i]));
+                }
+                return ..string.join(ret, ",");
+            } else {
+                var ret = {};
+                for(k, v in id) {
+                    if(..type(v) != "table") {
+                        ..table.push(ret, escapeId(k) ++ " = " ++ escape(v));
+                    } else {
+                        ..table.push(ret, escapeId(k) ++ " IN " ++ escape(v, true));
+                    }
+                }
+                return ..string.join(ret, " AND ");
+            }
+        }
+
+        return '[' ++ ..string.replace(..tostring(id), "\.", '].[') ++ ']';
+    };
+
+    escape = function(v, nested) {
+        var t = ..type(v);
+
+        if(t == "string") {
+            return "'" ++ ..string.replace(v, "'", "''") ++ "'";
+        } elseif(t == "number") {
+            return ..tostring(v);
+        } elseif(t == "boolean") {
+            return v ? "1" : "0";
+        } elseif(t == "table") {
+            if(..time.is(v) || ..time.isole(v)) {
+                var f = v.format;
+                v.format = "%Y-%m-%d %H:%M:%S";
+                var ret = "'" ++ ..tostring(v) ++ "'";
+                v.format = f;
+                return ret;
+            } elseif(#v) {
+                var ret = {};
+                for(i = 1; #v; 1) {
+                    ..table.push(ret, escape(v[i], true));
+                }
+                var joined = ..string.join(ret, ",");
+                if(nested) joined = "(" ++ joined ++ ")";
+                return joined;
+            } elseif(v@ && v@[["_toSqlString"]]) {
+                return invoke(v@[["_toSqlString"]], v, 'mssql');
+            } else {
+                var ret = {};
+                for(k, vv in v) {
+                    ..table.push(ret, escapeId(k) ++ " = " ++ escape(vv));
+                }
+                return ..string.join(ret, ",");
+            }
+        } elseif(t == "buffer") {
+            return ..string.concat("0x", ..string.hex(v, ""));
+        } elseif(t == "null") {
+            return "NULL";
+        }
+        return ..string.replace(..tostring(v), "\p", "");
+    };
+
+    format = function(sql, ...) {
+        var param = ...;
+        if(..type(param) == "table") {
+            if(#param) {
+                var i = 0;
+                return (..string.replace(sql, '(\\?\\?|\\?|\\@[\\w\x80-\xFF]+)',
+                    function(name) {
+                        if(name[1] == '@'#) {
+                            return escape(param[..string.right(name, -2)]);
+                        }
+                        i += 1;
+                        if(name == "?") return escape(param[i]);
+                        return escapeId(param[i]);
+                    }
+                ));
+            }
+
+            return (..string.replace(sql, '\\@([\\w\x80-\xFF]+)',
+                function(name) { return escape(param[name]); }
+            ));
+        }
+        return ..string.format(sql, ...);
+    };
+
+    formatSqlParameters = format;
+
+    _getRows = function(rs, rsClose) {
+        var recordCount = 0;
+
+        var closed = (rs.State == 0);
+        var eof = closed || rs.EOF;
+        var data = {};
+        data@ = {};
+
+        var fields = {};
+        var fCount = 0;
+        if(!closed) fCount = rs.Fields.Count : 0;
+        for(i = 1; fCount; 1) {
+            var name = rs.Fields(i - 1).Name;
+            data[i] = {};
+            if(name && #name) {
+                fields[i] = name;
+                data[name] = data[i];
+            }
+        }
+
+        if(!eof && fCount > 0) {
+            while(!rs.EOF) {
+                recordCount += 1;
+                for(i = 1; fCount; 1) {
+                    data[i][recordCount] = rs.Fields(i - 1).Value;
+                }
+                rs.MoveNext();
+            }
+        }
+
+        if(rsClose && !closed) rs.Close();
+
+        data@.recordCount = recordCount;
+        data@.fields = fields;
+        return data;
+    };
+
+    _rows2table = function(data) {
+        var result = {};
+        var rowCount = (data@ && data@.recordCount) ? data@.recordCount : 0;
+        if(!rowCount) {
+            result.fields = (data@ && data@.fields) ? data@.fields : {};
+            return result;
+        }
+
+        var trim = ..string.trimRight;
+        var fields = data@.fields;
+        for(c = 1; #data; 1) {
+            var col = data[c];
+            var name = fields[c];
+            if(!name || !#name) name = c;
+
+            if(c > 1) {
+                for(r = 1; rowCount; 1) {
+                    var v = col[r];
+                    if(..type(v) == "string") v = trim(v);
+                    elseif(..time.is(v)) v = ..time.ole(v);
+                    result[r][name] = v;
+                }
+            } else {
+                for(r = 1; rowCount; 1) {
+                    var v = col[r];
+                    if(..type(v) == "string") v = trim(v);
+                    elseif(..time.is(v)) v = ..time.ole(v);
+                    result[r] = { [name] = v };
+                }
+            }
+        }
+
+        result.fields = fields;
+        return result;
+    };
+
+    _recordSet = function(rs) {
+        rs[["getTable"]] = function() {
+            var data = _getRows(rs, false);
+            if(data) return _rows2table(data);
+        };
+
+        rs[["stepQuery"]] = function(...) {
+            var tab = rs.getTable(...);
+            return tab ? tab[1] : null;
+        };
+
+        rs[["nextRecordset"]] = function() {
+            var nextRs = rs.NextRecordset();
+            if(nextRs) return _recordSet(nextRs);
+        };
+
+        return rs;
+    };
+}

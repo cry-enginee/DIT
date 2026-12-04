@@ -1,0 +1,724 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.client（x86/x64 统一实现）
+
+import wsock;
+import wsock.err;
+
+namespace wsock.tcp;
+
+class client {
+    ctor(bufferSize, hSocket, fromForeignThread) {
+        if(!..wsock.open()) {
+            error((..wsock.err.lasterr()), 2);
+        }
+
+        if(type(bufferSize) == "pointer") {
+            hSocket = bufferSize;
+            bufferSize = null;
+        }
+
+        if(hSocket !== null) {
+            hSocket = ..wsock.toSocket(hSocket);
+        } else {
+            hSocket = ..wsock.socket(2, 1, 6);
+        }
+
+        if(..wsock.isInvalidSocket(hSocket)) {
+            ..wsock.close();
+            return null, ..wsock.err.lasterr();
+        }
+
+        this._handle = hSocket;
+        this.hSocket = hSocket;
+        this.bufferSize = bufferSize : 0x100000;
+        this.readDelayInterval = 100;
+        this.readyState = 0;
+        this.sendbuffer10035 = {};
+        this._fromForeignThread = fromForeignThread;
+
+        ..table.gc(this, "close");
+    };
+
+    @_meta;
+}
+
+namespace client {
+
+    var bytesToString = function(bytes) {
+        var n = #bytes;
+        if(n == 0) return "";
+        var buf = ..raw.buffer(n);
+        for(i = 1; n; 1) buf[i] = bytes[i];
+        return ..raw.tostring(buf, 1, n);
+    };
+
+    var appendPtr = function(dst, srcPtr, len) {
+        if(!srcPtr || !len || len <= 0) return dst;
+        var tmp = ..raw.buffer(len, srcPtr);
+        return ..raw.append(dst, tmp, len);
+    };
+
+    _meta = {
+        _serialize = function(kernelCall) {
+            if(kernelCall) {
+                return ..string.format("global.import('wsock.tcp.client') : wsock.tcp.client(%d, topointer(0x%p), true)", owner.bufferSize, topointer(owner.hSocket));
+            }
+            return ..string.format("{bufferSize=%d;hSocket=topointer(0x%p)}", owner.bufferSize, topointer(owner.hSocket));
+        };
+        _topointer = function() {
+            if(owner.hSocket === null) return null;
+            return topointer(owner.hSocket);
+        };
+    };
+
+    _meta._get = {
+        getSocketError = function() {
+            if(owner.hSocket === null) return null;
+            var r, e = ..wsock.getsockoptByInt(owner.hSocket, 0xFFFF, 0x1007, 0, 4);
+            if(r != -1) return e;
+        };
+        asyncSelect = function(event, userMsgId, hwnd) {
+            if(owner.hSocket === null) return;
+
+            var lastSelectEvent = owner.lastSelectEvent : 0;
+            var targetHwnd = hwnd : owner.lastSelectHwnd;
+            var msgId = (userMsgId === null) ? owner.lastSelectMessageId : userMsgId;
+            var err = ..wsock.WSAAsyncSelect(owner.hSocket, targetHwnd, msgId, event);
+            if(err == -1) return false, err;
+
+            if(userMsgId !== null) owner.lastSelectMessageId = userMsgId;
+            if(hwnd) owner.lastSelectHwnd = hwnd;
+            owner.lastSelectEvent = event;
+            return true, lastSelectEvent;
+        };
+        bind = function(ip, port) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            if(..table.isArrayLike(port)) {
+                for(i, p in port) {
+                    if(owner.bind(ip, p)) return p;
+                }
+                return null;
+            }
+
+            var service = ..wsock.sockaddr_in(ip, port : 0);
+            if(!service) return null, "无效的地址参数";
+            service.sin_family = 2;
+            if(..wsock.bind(owner.hSocket, service, ..raw.sizeof(service)) == -1) {
+                return null, ..wsock.err.lasterr();
+            }
+            return true;
+        };
+        connect = function(ip, port) {
+            if((port === null) && (ip === null)) error("请指定IP或端口地址", 2);
+            if(owner.hSocket === null) {
+                error("不能使用已释放的套接字。\n请重新创建新的套接字。", 2);
+            }
+
+            var service = ..wsock.sockaddr_in(ip, port);
+            if(!service) return null, "无法解析主机地址";
+            service.sin_family = 2;
+
+            if(..wsock.connect(owner.hSocket, service, ..raw.sizeof(service)) == -1) {
+                return null, "连接服务端失败", ..wsock.WSAGetLastError();
+            }
+            owner.readyState = 1;
+            return true;
+        };
+        connectTimeout = function(ip, port, timeout) {
+            if((port === null) && (ip === null)) error("请指定IP或端口地址", 2);
+            if(owner.hSocket === null) {
+                error("不能使用已释放的套接字。\n请重新创建新的套接字。", 2);
+            }
+
+            var service = ..wsock.sockaddr_in(ip, port);
+            if(!service) return null, "无法解析主机地址";
+            service.sin_family = 2;
+
+            ..wsock.ioctlsocket(owner.hSocket, 0x8004667E, 1);
+            var states = ..wsock.connect(owner.hSocket, service, ..raw.sizeof(service));
+            if(states == -1) {
+                var connected = false;
+                var writefds = ..wsock.fd_set().set(owner.hSocket);
+                if(..wsock.select(0, null, writefds, null, timeout : 0.5) > 0) {
+                    connected = (owner.getSocketError() == 0);
+                }
+                ..wsock.ioctlsocket(owner.hSocket, 0x8004667E, 0);
+                if(connected) owner.readyState = 1;
+                return connected;
+            }
+            ..wsock.ioctlsocket(owner.hSocket, 0x8004667E, 0);
+            owner.readyState = 1;
+            return true;
+        };
+        eachRead = function(remainSize) {
+            var bufSize = owner.bufferSize;
+            var hSocket = owner.hSocket;
+            return function() {
+                if(hSocket === null) return;
+                if(remainSize !== null) {
+                    if(remainSize < bufSize) bufSize = remainSize;
+                    if(bufSize <= 0) return;
+                }
+                var reads, recvbuf = ..wsock.recv(hSocket, bufSize, bufSize, 0);
+                if(reads > 0) {
+                    if(remainSize !== null) remainSize = remainSize - reads;
+                    if(reads < bufSize) recvbuf = ..string.left(recvbuf, reads);
+                    return recvbuf, reads, remainSize;
+                }
+            };
+        };
+        eachReadBuffer = function(buffer, remainSize) {
+            var hSocket = owner.hSocket;
+            var readSize = #buffer;
+            return function() {
+                if(hSocket === null) return;
+                if(remainSize !== null) {
+                    if(remainSize < readSize) readSize = remainSize;
+                    if(readSize <= 0) return;
+                }
+                var reads = ..wsock.recvRaw(hSocket, buffer, readSize, 0);
+                if(reads > 0) {
+                    if(remainSize !== null) remainSize = remainSize - reads;
+                    return reads, remainSize;
+                }
+            };
+        };
+        unRead = function(v) {
+            if(v === null) return;
+            var size;
+            if(type(v) == "table" && v[["_struct"]]) {
+                size = ..raw.sizeof(v);
+            } else {
+                size = #v;
+            }
+            if(!size || size <= 0) return;
+            var ptr = ..raw.realloc(size, null, v);
+            return owner.unReadAlloc(ptr);
+        };
+        unReadAlloc = function(ptr) {
+            if(type(ptr) != "pointer") {
+                error("参数必须是动态指针", 2);
+            }
+            var pd = owner.unReadAllocData;
+            if(pd) {
+                var pdLen = ..raw.sizeof(pd);
+                ptr = appendPtr(ptr, pd, pdLen);
+                ..raw.realloc(0, pd);
+            }
+            owner.unReadAllocData = ptr;
+        };
+        readAlloc = function(len) {
+            if(owner.hSocket === null) return;
+
+            var realloc = ..raw.realloc;
+            var concat = ..raw.append;
+            var pResultData;
+            var cacheDataPtr;
+            var waitData = false;
+
+            if(type(len) == "pointer") {
+                cacheDataPtr = len;
+                len = null;
+            } elseif(len && len < 0) {
+                if(..win && ..win[["delay"]]) waitData = true;
+                len = ..math.abs(len);
+            }
+
+            if(owner.unReadAllocData) {
+                pResultData = owner.unReadAllocData;
+                owner.unReadAllocData = null;
+                if(len !== null) {
+                    var size = ..raw.sizeof(pResultData);
+                    if(len < size) {
+                        var remLen = size - len;
+                        var pRem = realloc(remLen);
+                        pRem = appendPtr(pRem, topointer(pResultData, len), remLen);
+                        owner.unReadAllocData = pRem;
+
+                        var pExact = realloc(len);
+                        pExact = appendPtr(pExact, pResultData, len);
+                        realloc(0, pResultData);
+                        return pExact, len;
+                    } elseif(len == size) {
+                        return pResultData, len;
+                    } else {
+                        pResultData = realloc(len, pResultData);
+                        len = len - size;
+                    }
+                } elseif(cacheDataPtr) {
+                    cacheDataPtr = appendPtr(cacheDataPtr, pResultData, ..raw.sizeof(pResultData));
+                    realloc(0, pResultData);
+                    pResultData = cacheDataPtr;
+                }
+            } else {
+                if(cacheDataPtr) {
+                    pResultData = cacheDataPtr;
+                } else {
+                    pResultData = realloc(len : owner.bufferSize);
+                }
+            }
+
+            var bufSize = owner.bufferSize;
+            var blockBuf = ..raw.buffer(bufSize);
+            do {
+                var want = bufSize;
+                if(len !== null) {
+                    if(len < want) want = len;
+                    if(want <= 0) break;
+                }
+
+                var reads = ..wsock.recvRaw(owner.hSocket, blockBuf, want, 0);
+                if(reads > 0) {
+                    if(len !== null) len = len - reads;
+                    pResultData = concat(pResultData, blockBuf, reads);
+                } else {
+                    if(waitData && (reads == 0 || (reads == -1 && ..wsock.WSAGetLastError() == 10035))) {
+                        ..win.delay(owner.readDelayInterval);
+                    } else {
+                        break;
+                    }
+                }
+            } while(len || len === null);
+
+            var size = ..raw.sizeof(pResultData);
+            if(!size) {
+                realloc(0, pResultData);
+                return;
+            }
+            return pResultData, size;
+        };
+        read = function(len) {
+            if(len === null) {
+                return owner.readTo('\r\n');
+            }
+
+            if(type(len) == "table" && len[["_struct"]]) {
+                var s = len;
+                var l = ..raw.sizeof(s);
+                var p, size = owner.readAlloc(l);
+                if(p) {
+                    var result;
+                    if(size == l) {
+                        result = ..raw.convert(p, s);
+                    }
+                    ..raw.realloc(0, p);
+                    return result;
+                }
+                return;
+            }
+
+            var p, size = owner.readAlloc(len);
+            if(p) {
+                var s = ..raw.tostring(p, 1, size);
+                ..raw.realloc(0, p);
+                return s;
+            }
+        };
+        readTo = function(ends, asynWait) {
+            if(type(ends) != "string" || (#ends == 0)) error("参数错误", 2);
+            if(owner.hSocket === null) return;
+
+            var lends = #ends;
+            var recvbyte = ..wsock.recvbyte;
+            var push = ..table.push;
+            var hSocket = owner.hSocket;
+            asynWait = (..win && ..win[["delay"]]) ? asynWait : false;
+
+            var bytes = {};
+            if(owner.unReadAllocData) {
+                var size = ..raw.sizeof(owner.unReadAllocData);
+                var str = ..raw.tostring(owner.unReadAllocData, 1, size);
+                var e = ..string.indexOf(str, ends);
+                if(e) {
+                    var s = (e > 1) ? ..string.slice(str, 1, e - 1) : "";
+                    var nextOffset = e + lends - 1;
+                    if(nextOffset >= size) {
+                        owner.unReadAllocData = ..raw.realloc(0, owner.unReadAllocData);
+                    } else {
+                        var remLen = size - nextOffset;
+                        var p = ..raw.realloc(remLen);
+                        p = appendPtr(p, topointer(owner.unReadAllocData, nextOffset), remLen);
+                        ..raw.realloc(0, owner.unReadAllocData);
+                        owner.unReadAllocData = p;
+                    }
+                    return s;
+                } else {
+                    owner.unReadAllocData = ..raw.realloc(0, owner.unReadAllocData);
+                    for(i = 1; #str; 1) {
+                        bytes[i] = str[i];
+                    }
+                }
+            }
+
+            while(true) {
+                var reads, byte = recvbyte(hSocket, 0, 1, 0);
+                if(reads < 0) {
+                    if(asynWait && ..wsock.WSAGetLastError() == 10035) {
+                        ..win.delay(owner.readDelayInterval);
+                        continue;
+                    }
+                    break;
+                }
+                if(reads == 0) {
+                    if(asynWait) {
+                        ..win.delay(owner.readDelayInterval);
+                        continue;
+                    }
+                    break;
+                }
+
+                push(bytes, byte);
+                if(byte == ends[lends]) {
+                    var l = #bytes;
+                    if(l >= lends) {
+                        var matched = true;
+                        for(i = lends - 1; 1; -1) {
+                            if(ends[i] != bytes[l - lends + i]) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if(matched) {
+                            ..table.pop(bytes, lends);
+                            return bytesToString(bytes);
+                        }
+                    }
+                }
+            }
+
+            if(#bytes > 0) return bytesToString(bytes), true;
+        };
+        readAll = function() {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            var p, size = owner.readAlloc();
+            if(p) {
+                var s = ..raw.tostring(p, 1, size);
+                ..raw.realloc(0, p);
+                return s;
+            }
+        };
+        readBuffer = function(buffer, l) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            if(buffer) {
+                var m = #buffer;
+                if(!l) l = m;
+                elseif(l > m) l = m;
+                elseif(l < 0) return;
+            }
+
+            var p, size = owner.readAlloc(l);
+            if(p) {
+                if(!buffer) {
+                    buffer = ..raw.buffer(size, p);
+                    ..raw.realloc(0, p);
+                    return buffer;
+                } else {
+                    ..raw.copy(buffer, p, size);
+                    ..raw.realloc(0, p);
+                    return size;
+                }
+            }
+        };
+        peek = function(l) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            if(!l) l = owner.bufferSize;
+            if(l < 0) return;
+
+            if(owner.unReadAllocData) {
+                var p, size = owner.readAlloc(l);
+                if(p) {
+                    var s = ..raw.tostring(p, 1, size);
+                    owner.unReadAlloc(p);
+                    return s;
+                }
+                return;
+            }
+
+            var p = ..raw.realloc(l);
+            var readSize = ..wsock.recvRaw(owner.hSocket, p, l, 2);
+            var result;
+            if(readSize > 0) {
+                result = ..raw.tostring(p, 1, readSize);
+            }
+            ..raw.realloc(0, p);
+            return result;
+        };
+        readAllocEx = function(l) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+            if(!l || l <= 0) error("必须指定大于 0 的长度参数", 2);
+
+            var pRet;
+            while(l > 0) {
+                var p, size = owner.readAlloc(l);
+                if(p) {
+                    l = l - size;
+                    if(pRet) {
+                        pRet = appendPtr(pRet, p, size);
+                        ..raw.realloc(0, p);
+                    } else {
+                        pRet = p;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if(pRet) return pRet, ..raw.sizeof(pRet);
+        };
+        readEx = function(l) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+            if(!l || l <= 0) error("必须指定大于 0 的长度参数", 2);
+
+            var p, size = owner.readAllocEx(l);
+            if(p) {
+                var s = ..raw.tostring(p, 1, size);
+                ..raw.realloc(0, p);
+                return s;
+            }
+        };
+        readOobByte = function() {
+            if(owner.hSocket === null) return;
+            var reads, b = ..wsock.recvbyte(owner.hSocket, 0, 1, 1);
+            if(reads == 1) return b;
+        };
+        writeBuffer = function(str, len, offset, fdWriteTask) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            var max = #str;
+            if(len === null) len = max;
+            else len = ..math.min(max, len);
+
+            if(!len || len <= 0) return true;
+            if(!offset) offset = 0;
+
+            if(!fdWriteTask) {
+                if(#owner.sendbuffer10035 > 0) {
+                    ..table.push(owner.sendbuffer10035, {
+                        offset = offset;
+                        len = len;
+                        buffer = ..raw.buffer(str);
+                    });
+                    return true, 10035;
+                }
+            }
+
+            var sndbufSt = owner.getopt(0x1001, { int size; });
+            var sndbuf = (sndbufSt && sndbufSt.size > 0) ? sndbufSt.size : 65536;
+            var step = ..math.min(sndbuf, len - offset);
+            if(step <= 0) step = 65536;
+
+            var bufData = (type(str) == "buffer") ? str : ..raw.buffer(str);
+            var safePtr = ..raw.toPointer(bufData);
+
+            var pos = offset;
+            while(pos < len) {
+                var block = (pos + step <= len) ? step : (len - pos);
+                if(block <= 0) return true;
+
+                var sendBlock = ..wsock.send(owner.hSocket, topointer(safePtr, pos), block, 0);
+                if(sendBlock == -1) {
+                    var err = ..wsock.WSAGetLastError();
+                    if(err == 10035) {
+                        if(!fdWriteTask) {
+                            ..table.push(owner.sendbuffer10035, {
+                                offset = pos;
+                                len = len;
+                                buffer = bufData;
+                            });
+                        } else {
+                            fdWriteTask.offset = pos;
+                        }
+                        return true, 10035;
+                    }
+                    return null, ..wsock.err.lasterr(err);
+                }
+                if(sendBlock == 0) {
+                    return null, "连接已关闭";
+                }
+                pos = pos + sendBlock;
+            }
+            return true;
+        };
+        write = function(s, ...) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            if(s !== null) {
+                var st = type(s);
+                if((st != "string") && (st != "buffer")) {
+                    if(st == "number") s = tostring(s);
+                    elseif(st == "table" && s[["_struct"]]) s = ..raw.buffer(s);
+                    else error("参数类型错误", 2);
+                }
+                var r, e = owner.writeBuffer(s);
+                if(... === null || !r) return r, e;
+            } elseif(... === null) {
+                return true;
+            }
+
+            return owner.write(...);
+        };
+        recv = function(size) {
+            if(!size) size = owner.bufferSize;
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            var reads, recvbuf = ..wsock.recv(owner.hSocket, size, size, 0);
+            if(reads > 0) {
+                if(reads < size) recvbuf = ..string.left(recvbuf, reads);
+                return recvbuf;
+            }
+            return null, reads;
+        };
+        recvBuffer = function(buf, len) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+            if(len === null) len = #buf;
+
+            var reads = ..wsock.recvRaw(owner.hSocket, buf, len, 0);
+            if(reads > 0) return reads;
+            return null, ..wsock.err.lasterr();
+        };
+        send = function(s, len, flag) {
+            if(owner.hSocket === null) return null, "TCP 客户端已断开";
+
+            var bytes = ..wsock.send(owner.hSocket, s, len : #s, flag : 0);
+            if(bytes == -1) return null, ..wsock.WSAGetLastError();
+            return bytes;
+        };
+        setTimeouts = function(sendTimeout, receiveTimeout) {
+            if(owner.hSocket === null) return false;
+            var s = sendTimeout : 0;
+            var r = receiveTimeout : 0;
+            return (..wsock.setsockoptByInt(owner.hSocket, 0xFFFF, 0x1005, s, 4) == 0)
+                && (..wsock.setsockoptByInt(owner.hSocket, 0xFFFF, 0x1006, r, 4) == 0);
+        };
+        setopt = function(opt, v, level) {
+            if(owner.hSocket === null) return false;
+            if(level === null) level = 0xFFFF;
+            if(type(v) != "table" || v[["_struct"]] === null) {
+                var iv = (type(v) == "boolean") ? (v ? 1 : 0) : (v : 0);
+                return ..wsock.setsockoptByInt(owner.hSocket, level, opt, iv, 4) == 0;
+            }
+            return ..wsock.setsockopt(owner.hSocket, level, opt, v, ..raw.sizeof(v)) == 0;
+        };
+        getopt = function(opt, v, level) {
+            if(owner.hSocket === null) return null;
+            if(level === null) level = 0xFFFF;
+            if(v === null) {
+                var ok, val = ..wsock.getsockoptByInt(owner.hSocket, level, opt, 0, 4);
+                if(ok == 0) return val;
+                return null;
+            }
+            var ok, outVal = ..wsock.getsockopt(owner.hSocket, level, opt, v, ..raw.sizeof(v));
+            if(ok == 0) return outVal;
+            return null;
+        };
+        reuseAddress = function(r) {
+            return owner.setopt(0x4, r ? 1 : 0);
+        };
+        getLocalIp = function() {
+            if(owner.hSocket === null) return;
+            var addr = ..wsock.sockaddr_in();
+            var ok, outAddr = ..wsock.getsockname(owner.hSocket, addr, ..raw.sizeof(addr));
+            if(ok == 0 && outAddr) {
+                return tostring(outAddr.sin_addr), ..wsock.ntohs(outAddr.sin_port);
+            }
+        };
+        getRemoteIp = function() {
+            if(owner.hSocket === null) return;
+            var addr = ..wsock.sockaddr_in();
+            var ok, outAddr = ..wsock.getpeername(owner.hSocket, addr, ..raw.sizeof(addr));
+            if(ok == 0 && outAddr) {
+                return tostring(outAddr.sin_addr), ..wsock.ntohs(outAddr.sin_port);
+            }
+        };
+        isSendPending = function() {
+            return (owner.hSocket === null) || (owner.readyState == 3) || (#owner.sendbuffer10035 == 0);
+        };
+        flush = function(timeout) {
+            if((owner.hSocket === null) || (owner.readyState == 3)) return false;
+            if(#owner.sendbuffer10035 == 0) return true;
+
+            var tk = timeout ? ..time.tick() : null;
+            while((owner.hSocket !== null) && (owner.readyState != 3) && (#owner.sendbuffer10035 > 0)) {
+                if(tk && (..time.tick() - tk >= timeout)) return null;
+                if(..win && ..win.delay) {
+                    if(..win.delay(10) === false) return false;
+                } else {
+                    ..sleep(10);
+                }
+            }
+
+            return (owner.hSocket !== null) && (owner.readyState != 3);
+        };
+        shutdown = function(how) {
+            if(how === null) how = 2;
+            if(owner.hSocket !== null) {
+                owner.readyState = 2;
+                if(#owner.sendbuffer10035 > 0) {
+                    owner.shuttingDown10035 = how;
+                    return;
+                }
+                ..wsock.shutdown(owner.hSocket, how);
+            }
+        };
+        close = function() {
+            if(owner.hSocket !== null) {
+                if(owner.readyState == 3) return true;
+                owner.readyState = 3;
+
+                if(!owner._fromForeignThread) {
+                    if(owner.onClosed) owner.onClosed();
+                    if(owner._onClosed) owner._onClosed();
+                    ..wsock.closesocket(owner.hSocket);
+                }
+
+                ..wsock.close();
+                owner.hSocket = null;
+
+                if(owner._form) owner._form.close();
+                if(owner.unReadAllocData) owner.unReadAllocData = ..raw.realloc(0, owner.unReadAllocData);
+                owner.sendbuffer10035 = {};
+                return true;
+            }
+        };
+        isClosed = function() {
+            if(owner.readyState == 3) return true;
+            if(owner.hSocket === null) return true;
+            return false;
+        };
+        isConnected = function() {
+            return (owner.readyState == 1) && (owner.hSocket !== null);
+        };
+    };
+
+    test = function(host, port, timeout) {
+        if(timeout === null) timeout = 0.3;
+        var hosts;
+        if(type(host) == "table") {
+            hosts = host;
+        } elseif(host) {
+            hosts = { host };
+        } else {
+            hosts = { "www.microsoft.com"; "www.msftncsi.com" };
+        }
+
+        var r = null;
+        for(i = 1; #hosts; 1) {
+            var c = ..wsock.tcp.client();
+            if(c) {
+                if(c.connectTimeout(hosts[i], port : 80, timeout)) {
+                    r = c.getLocalIp();
+                }
+                c.close();
+                if(r) break;
+            }
+        }
+        return r;
+    };
+
+    getLocalIp = function(host, port, timeout) {
+        return test(host || "www.microsoft.com", port, timeout) || ..wsock.getLocalIp();
+    };
+}

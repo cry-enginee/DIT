@@ -1,0 +1,153 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.token（x86/x64 统一实现）
+
+import process;
+
+namespace process;
+
+class token {
+    ctor(processHandle, access) {
+        if(!processHandle || type(processHandle) != "table" || !processHandle[["token"]]) {
+            var ownedProcess = null;
+            var rawProcHandle = processHandle;
+
+            if(!rawProcHandle) {
+                rawProcHandle = apiGetCurrentProcess();
+            } elseif(type.isString(rawProcHandle)) {
+                ownedProcess = ..process.find(rawProcHandle);
+                if(!ownedProcess) return null;
+                rawProcHandle = ownedProcess.handle;
+            } elseif(type(rawProcHandle) == "number") {
+                ownedProcess = ..process(rawProcHandle, 0x1400/*_PROCESS_QUERY_INFORMATION | _PROCESS_QUERY_LIMITED_INFORMATION*/);
+                if(!ownedProcess) return null;
+                rawProcHandle = ownedProcess.handle;
+            } elseif(type(rawProcHandle) == "table") {
+                if(rawProcHandle[["process"]] && rawProcHandle.process[["handle"]]) {
+                    rawProcHandle = rawProcHandle.process.handle;
+                } elseif(rawProcHandle[["handle"]]) {
+                    rawProcHandle = rawProcHandle.handle;
+                }
+            }
+
+            if(!rawProcHandle) {
+                if(ownedProcess) ownedProcess.free();
+                return null;
+            }
+
+            this.processHandle = processHandle : rawProcHandle;
+
+            var ok, hToken = apiOpenProcessToken(rawProcHandle, access : 8/*_TOKEN_QUERY*/, null);
+            if(ownedProcess) ownedProcess.free();
+            if(ok && hToken) {
+                this.tokenHandle = hToken;
+            } else {
+                return null;
+            }
+
+            ..table.gc(this, "close");
+        } else {
+            this.tokenHandle = processHandle[["token"]];
+            if(processHandle[["gc"]]) ..table.gc(this, "close");
+        }
+    };
+
+    duplicate = function(level = 2/*SecurityImpersonation*/, tokenType, access, tokenAttributes) {
+        if(!this.tokenHandle) return null;
+        if(tokenType !== null || access !== null || tokenAttributes !== null) {
+            var secPtr = null;
+            if(type(tokenAttributes) == "pointer") {
+                secPtr = tokenAttributes;
+            } elseif(type(tokenAttributes) == "table" && tokenAttributes[["_struct"]]) {
+                secPtr = ..raw.buffer(tokenAttributes);
+            }
+            var ok, newToken = apiDuplicateTokenEx(
+                this.tokenHandle,
+                access : 0x2000000/*MAXIMUM_ALLOWED*/,
+                secPtr,
+                level,
+                tokenType : 1/*TokenPrimary*/,
+                null
+            );
+            if(ok && newToken) return newToken;
+            return null;
+        }
+        var ok, newToken = apiDuplicateToken(this.tokenHandle, level, null);
+        if(ok && newToken) return newToken;
+        return null;
+    };
+
+    info = function(infClass, infoStruct) {
+        if(!this.tokenHandle) return null;
+
+        var res, needSize = apiGetTokenInformation(this.tokenHandle, infClass, null, 0, 0);
+        if(!res && (!needSize || needSize <= 0)) {
+            return false;
+        }
+
+        var buf = ..raw.buffer(needSize);
+        var ok = apiGetTokenInformation(this.tokenHandle, infClass, buf, #buf, 0);
+        if(ok) {
+            if(infoStruct) {
+                ..raw.convert(buf, infoStruct);
+                infoStruct["($safe-buffer)"] = buf;
+                return infoStruct, buf;
+            }
+            return buf;
+        }
+        return null;
+    };
+
+    user = function() {
+        var infoData = this.info(1/*_TokenUser*/, { pointer sid; INT attributes; });
+        if(!infoData || !infoData.sid) return null;
+        var size = apiGetLengthSid(infoData.sid);
+        if(size && size > 0) {
+            infoData.sid = ..raw.buffer(size, infoData.sid);
+        }
+        return infoData;
+    };
+
+    sid = function() {
+        var u = this.user();
+        if(u) return u[["sid"]];
+        return null;
+    };
+
+    elevation = function() {
+        if(_WINXP) return true;
+        var e = this.info(20/*TokenElevation*/, { INT TokenIsElevated });
+        if(e && e[["TokenIsElevated"]]) return true;
+        return false;
+    };
+
+    close = function() {
+        if(this.tokenHandle) {
+            ..raw.closeHandle(this.tokenHandle);
+            this.tokenHandle = null;
+        }
+    };
+
+    @{
+        _topointer = function() {
+            return owner.tokenHandle;
+        };
+    };
+}
+
+namespace token {
+    ::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+    apiGetCurrentProcess = ::Kernel32.api("GetCurrentProcess", "pointer()");
+    apiOpenProcessToken = ::Advapi32.api("OpenProcessToken", "bool(pointer ProcessHandle, INT DesiredAccess, pointer& TokenHandle)");
+    apiDuplicateToken = ::Advapi32.api("DuplicateToken", "bool(pointer ExistingTokenHandle, int ImpersonationLevel, pointer& DuplicateTokenHandle)");
+    apiDuplicateTokenEx = ::Advapi32.api("DuplicateTokenEx", "bool(pointer hExistingToken, INT dwDesiredAccess, pointer lpTokenAttributes, int ImpersonationLevel, int TokenType, pointer& phNewToken)");
+    apiGetTokenInformation = ::Advapi32.api("GetTokenInformation", "bool(pointer TokenHandle, int TokenInformationClass, pointer TokenInformation, INT TokenInformationLength, INT& ReturnLength)");
+    apiGetLengthSid = ::Advapi32.api("GetLengthSid", "INT(pointer pSid)");
+
+    sid = function(prcs) {
+        var tk = ..process.token(prcs);
+        if(!tk) return null;
+        var s = tk.sid();
+        tk.close();
+        return s;
+    };
+}

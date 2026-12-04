@@ -1,0 +1,285 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh.channel（RFC 4254 通道多路复用、窗口流控、exec / shell / subsystem / 端口转发）
+import ssh.wire;
+
+namespace ssh;
+
+var _wire  = ..ssh.wire;
+var _slice = ..string.slice;
+
+var MSG_GLOBAL_REQUEST       = 80;
+var MSG_REQUEST_SUCCESS      = 81;
+var MSG_REQUEST_FAILURE      = 82;
+var MSG_CHANNEL_OPEN         = 90;
+var MSG_CHANNEL_OPEN_CONFIRM = 91;
+var MSG_CHANNEL_OPEN_FAILURE = 92;
+var MSG_CHANNEL_WINDOW_ADJ   = 93;
+var MSG_CHANNEL_DATA         = 94;
+var MSG_CHANNEL_EXT_DATA     = 95;
+var MSG_CHANNEL_EOF          = 96;
+var MSG_CHANNEL_CLOSE        = 97;
+var MSG_CHANNEL_REQUEST      = 98;
+var MSG_CHANNEL_SUCCESS      = 99;
+var MSG_CHANNEL_FAILURE      = 100;
+
+var INIT_WINDOW = 2097152; // 2 MB
+var MAX_PACKET  = 32768;
+
+class channel {
+    ctor(tr, localId) {
+        this.tr = tr;
+        this.localId = localId : 0;
+        this.remoteId = null;
+        this.localWindow = INIT_WINDOW;
+        this.remoteWindow = 0;
+        this.remoteMaxPkt = MAX_PACKET;
+        this.eof = false;
+        this.closed = false;
+        this.exitStatus = null;
+        this.exitSignal = null;
+        this.stdoutBuf = {};
+        this.stderrBuf = {};
+    };
+
+    open = function(chanType, extraRaw) {
+        var w = _wire.Writer()
+            .byte(MSG_CHANNEL_OPEN)
+            .str(chanType : "session")
+            .u32(this.localId)
+            .u32(INIT_WINDOW)
+            .u32(MAX_PACKET);
+        if(extraRaw) w.raw(extraRaw);
+        var ok, err = this.tr.sendPacket(w.build());
+        if(!ok) return false, err;
+
+        while(true) {
+            var pkt, rerr = this.tr.recvPacket();
+            if(!pkt) return false, rerr;
+            var mt = pkt[1];
+            if(mt == MSG_GLOBAL_REQUEST) {
+                var gr = _wire.Reader(pkt, 2);
+                gr.readStr();
+                if(gr.readBool()) this.tr.sendPacket(_wire.putByte(MSG_REQUEST_FAILURE));
+                continue;
+            }
+            if(mt == MSG_CHANNEL_OPEN_CONFIRM) {
+                var r = _wire.Reader(pkt, 2);
+                var recip = r.readU32();
+                if(recip != this.localId) continue;
+                this.remoteId = r.readU32();
+                this.remoteWindow = r.readU32();
+                this.remoteMaxPkt = r.readU32();
+                if(this.remoteMaxPkt < 1024) this.remoteMaxPkt = 1024;
+                return true;
+            }
+            if(mt == MSG_CHANNEL_OPEN_FAILURE) {
+                var r = _wire.Reader(pkt, 2);
+                var recip = r.readU32();
+                if(recip != this.localId) continue;
+                var reason = r.readU32();
+                var desc = r.readStr() : "";
+                return false, "channel open failed (" ++ ..tostring(reason) ++ "): " ++ desc;
+            }
+        }
+    };
+
+    sendRequest = function(reqType, wantReply, extraRaw) {
+        var w = _wire.Writer()
+            .byte(MSG_CHANNEL_REQUEST)
+            .u32(this.remoteId)
+            .str(reqType)
+            .bool(!!wantReply);
+        if(extraRaw) w.raw(extraRaw);
+        var ok, err = this.tr.sendPacket(w.build());
+        if(!ok) return false, err;
+        if(!wantReply) return true;
+
+        while(true) {
+            var pkt, rerr = this.tr.recvPacket();
+            if(!pkt) return false, rerr;
+            var mt = pkt[1];
+            if(mt == MSG_CHANNEL_SUCCESS || mt == MSG_CHANNEL_FAILURE) {
+                var r = _wire.Reader(pkt, 2);
+                var recip = r.readU32();
+                if(recip != this.localId) continue;
+                if(mt == MSG_CHANNEL_SUCCESS) return true;
+                return false, "channel request failed: " ++ reqType;
+            }
+            this.handlePacket(pkt);
+        }
+    };
+
+    handlePacket = function(pkt) {
+        if(!pkt || #pkt == 0) return null;
+        var mt = pkt[1];
+        if(mt == MSG_GLOBAL_REQUEST) {
+            var gr = _wire.Reader(pkt, 2);
+            gr.readStr();
+            if(gr.readBool()) this.tr.sendPacket(_wire.putByte(MSG_REQUEST_FAILURE));
+            return null;
+        }
+        if(mt == MSG_CHANNEL_WINDOW_ADJ) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            var add = r.readU32() : 0;
+            this.remoteWindow += add;
+            return null;
+        }
+        if(mt == MSG_CHANNEL_DATA) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            var data = r.readStr() : "";
+            this.consumeWindow(#data);
+            return "stdout", data;
+        }
+        if(mt == MSG_CHANNEL_EXT_DATA) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            var dtype = r.readU32();
+            var data = r.readStr() : "";
+            this.consumeWindow(#data);
+            return (dtype == 1) ? "stderr" : "ext", data;
+        }
+        if(mt == MSG_CHANNEL_REQUEST) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            var rtype = r.readStr();
+            var wantReply = r.readBool();
+            if(rtype == "exit-status") {
+                this.exitStatus = r.readU32();
+            } elseif(rtype == "exit-signal") {
+                this.exitSignal = r.readStr();
+            }
+            if(wantReply) {
+                this.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_SUCCESS).u32(this.remoteId).build());
+            }
+            return null;
+        }
+        if(mt == MSG_CHANNEL_EOF) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            this.eof = true;
+            return "eof", "";
+        }
+        if(mt == MSG_CHANNEL_CLOSE) {
+            var r = _wire.Reader(pkt, 2);
+            if(r.readU32() != this.localId) return null;
+            if(!this.closed) {
+                this.closed = true;
+                this.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_CLOSE).u32(this.remoteId).build());
+            }
+            return "close", "";
+        }
+        return null;
+    };
+
+    consumeWindow = function(n) {
+        this.localWindow -= n;
+        if(this.localWindow < INIT_WINDOW / 2) {
+            var add = INIT_WINDOW - this.localWindow;
+            this.localWindow = INIT_WINDOW;
+            this.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_WINDOW_ADJ).u32(this.remoteId).u32(add).build());
+        }
+    };
+
+    write = function(data) {
+        var s = ..tostring(data : "");
+        var pos = 1;
+        var total = #s;
+        while(pos <= total) {
+            while(this.remoteWindow <= 0 && !this.closed) {
+                var pkt, err = this.tr.recvPacket();
+                if(!pkt) return false, err;
+                var kind, d = this.handlePacket(pkt);
+                if(kind == "stdout" && #d > 0) ..table.push(this.stdoutBuf, d);
+                elseif(kind == "stderr" && #d > 0) ..table.push(this.stderrBuf, d);
+            }
+            if(this.closed) return false, "channel closed";
+            var chunk = total - pos + 1;
+            if(chunk > this.remoteMaxPkt) chunk = this.remoteMaxPkt;
+            if(chunk > this.remoteWindow) chunk = this.remoteWindow;
+            var seg = _slice(s, pos, pos + chunk - 1);
+            var pkt = _wire.Writer().byte(MSG_CHANNEL_DATA).u32(this.remoteId).str(seg).build();
+            var ok, err = this.tr.sendPacket(pkt);
+            if(!ok) return false, err;
+            this.remoteWindow -= chunk;
+            pos += chunk;
+        }
+        return true;
+    };
+
+    readChunk = function(timeoutMs) {
+        if(#this.stdoutBuf > 0) {
+            return "stdout", ..table.remove(this.stdoutBuf, 1);
+        }
+        if(#this.stderrBuf > 0) {
+            return "stderr", ..table.remove(this.stderrBuf, 1);
+        }
+        while(!this.closed) {
+            var pkt, err = this.tr.recvPacket(timeoutMs);
+            if(!pkt) return null, err;
+            var kind, d = this.handlePacket(pkt);
+            if(kind == "stdout" || kind == "stderr" || kind == "eof" || kind == "close") {
+                return kind, d;
+            }
+        }
+        return "close", "";
+    };
+
+    requestPty = function(term, cols, rows) {
+        var extra = _wire.Writer()
+            .str(term : "xterm-256color")
+            .u32(cols : 80)
+            .u32(rows : 24)
+            .u32(0)
+            .u32(0)
+            .str('\0') // TTY_OP_END
+            .build();
+        return this.sendRequest("pty-req", true, extra);
+    };
+
+    resizePty = function(cols, rows) {
+        var extra = _wire.Writer().u32(cols : 80).u32(rows : 24).u32(0).u32(0).build();
+        return this.sendRequest("window-change", false, extra);
+    };
+
+    startShell = function() {
+        return this.sendRequest("shell", true);
+    };
+
+    startSubsystem = function(name) {
+        return this.sendRequest("subsystem", true, _wire.putStr(name));
+    };
+
+    execCommand = function(cmd) {
+        var ok, err = this.sendRequest("exec", true, _wire.putStr(cmd));
+        if(!ok) return null, err;
+        var outParts = {};
+        var errParts = {};
+        while(!this.closed) {
+            var kind, data = this.readChunk();
+            if(kind == "stdout" && #data > 0) ..table.push(outParts, data);
+            elseif(kind == "stderr" && #data > 0) ..table.push(errParts, data);
+            elseif(kind === null) break;
+        }
+        return {
+            stdout     = ..string.join(outParts, "");
+            stderr     = ..string.join(errParts, "");
+            exitStatus = this.exitStatus : 0;
+            exitSignal = this.exitSignal;
+        };
+    };
+
+    sendEof = function() {
+        if(!this.closed) {
+            this.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_EOF).u32(this.remoteId).build());
+        }
+    };
+
+    close = function() {
+        if(!this.closed && this.remoteId !== null) {
+            this.closed = true;
+            this.tr.sendPacket(_wire.Writer().byte(MSG_CHANNEL_CLOSE).u32(this.remoteId).build());
+        }
+        return true;
+    };
+}

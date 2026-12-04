@@ -1,0 +1,880 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.popen（x86/x64 统一实现）
+
+import process;
+
+namespace process;
+
+var apiReadFile         = ::Kernel32.api("ReadFile", "bool(pointer hFile, pointer lpBuffer, INT nNumberOfBytesToRead, INT& lpNumberOfBytesRead, pointer lpOverlapped)");
+var apiWriteFile        = ::Kernel32.api("WriteFile", "bool(pointer hFile, pointer lpBuffer, INT nNumberOfBytesToWrite, INT& lpNumberOfBytesWritten, pointer lpOverlapped)");
+var apiFlushFileBuffers = ::Kernel32.api("FlushFileBuffers", "bool(pointer hFile)");
+var apiGetACP           = ::Kernel32.api("GetACP", "INT()");
+
+var apiWow64Disable;
+var apiWow64Revert;
+if(_PTR_SIZE == 4 && _WIN_64) {
+    apiWow64Disable = ::Kernel32.api("Wow64DisableWow64FsRedirection", "bool(pointer& OldValue)");
+    apiWow64Revert  = ::Kernel32.api("Wow64RevertWow64FsRedirection", "bool(pointer OldValue)");
+}
+
+var disableWow64Redirection = function(proc, ...) {
+    if(apiWow64Disable && apiWow64Revert) {
+        var ok, oldVal = apiWow64Disable(null);
+        var r1, r2, r3 = proc(...);
+        if(ok) apiWow64Revert(oldVal);
+        return r1, r2, r3;
+    }
+    return proc(...);
+};
+
+// Lightweight Win32 pipe stream implementing io.file-compatible read/write/flush/mode/close
+var PipeStream = class {
+    ctor(handle, isWrite) {
+        this.handle    = handle;
+        this.$isWrite  = isWrite ? true : false;
+        this.$textMode = false;
+        this.$eof      = false;
+        this.$buf      = "";
+    };
+
+    bufferedSize = function() {
+        return #this.$buf;
+    };
+
+    mode = function(m) {
+        this.$textMode = (m == 0x4000);
+        return m;
+    };
+
+    readChunk = function(maxBytes) {
+        if(!this.handle || this.$eof) return null;
+        var sz = (maxBytes && maxBytes > 0) ? maxBytes : 4096;
+        var buf = ..raw.buffer(sz);
+        var ok, got = apiReadFile(this.handle, buf, sz, 0, null);
+        if(!ok || !got || got <= 0) {
+            this.$eof = true;
+            return null;
+        }
+        return ..raw.tostring(buf, 1, got);
+    };
+
+    applyTextIn = function(s) {
+        if(!this.$textMode || !s) return s;
+        var nulPos = ..string.indexOf(s, '\0');
+        if(nulPos) s = ..string.slice(s, 1, nulPos - 1);
+        var eofPos = ..string.indexOf(s, '\x1A');
+        if(eofPos) {
+            s = ..string.slice(s, 1, eofPos - 1);
+            this.$eof = true;
+        }
+        return ..string.replace(s, "\r\n", '\n');
+    };
+
+    readOne = function(arg) {
+        if(!this.handle && #this.$buf == 0) return null;
+
+        if(arg === 0) {
+            if(#this.$buf > 0) return "";
+            if(this.$eof || !this.handle) return null;
+            var chunk = this.readChunk(4096);
+            if(chunk && #chunk > 0) {
+                this.$buf = this.$buf ++ chunk;
+                return "";
+            }
+            return null;
+        }
+
+        if(type(arg) == "number") {
+            if(arg < 0) {
+                var parts = {};
+                if(#this.$buf > 0) {
+                    ..table.push(parts, this.$buf);
+                    this.$buf = "";
+                }
+                while(!this.$eof && this.handle) {
+                    var chunk = this.readChunk(4096);
+                    if(!chunk || #chunk == 0) break;
+                    ..table.push(parts, chunk);
+                }
+                if(#parts == 0) return null;
+                return this.applyTextIn(..string.join(parts));
+            }
+
+            if(arg == 0) return "";
+
+            var parts = {};
+            var need = arg;
+            if(#this.$buf > 0) {
+                if(#this.$buf >= need) {
+                    var res = ..string.slice(this.$buf, 1, need);
+                    this.$buf = (#this.$buf > need) ? ..string.slice(this.$buf, need + 1) : "";
+                    return this.applyTextIn(res);
+                }
+                ..table.push(parts, this.$buf);
+                need -= #this.$buf;
+                this.$buf = "";
+            }
+            while(need > 0 && !this.$eof && this.handle) {
+                var chunk = this.readChunk(need > 4096 ? 4096 : need);
+                if(!chunk || #chunk == 0) break;
+                ..table.push(parts, chunk);
+                need -= #chunk;
+            }
+            if(#parts == 0) return null;
+            return this.applyTextIn(..string.join(parts));
+        }
+
+        if(arg == "%d") {
+            while(!this.$eof && this.handle) {
+                var m = ..string.match(this.$buf, "^\s*([+\-]?\d+%.?\d*)");
+                if(m && #this.$buf > #m) break;
+                var chunk = this.readChunk(4096);
+                if(!chunk || #chunk == 0) break;
+                this.$buf = this.$buf ++ chunk;
+            }
+            var i, j, numStr = ..string.find(this.$buf, "^\s*([+\-]?\d+%.?\d*)");
+            if(numStr) {
+                this.$buf = (j < #this.$buf) ? ..string.slice(this.$buf, j + 1) : "";
+                return tonumber(numStr);
+            }
+            return null;
+        }
+
+        // Default / "%s": read next line
+        while(true) {
+            var nl = ..string.indexOf(this.$buf, '\n');
+            if(nl) {
+                var line = ..string.slice(this.$buf, 1, nl - 1);
+                this.$buf = (nl < #this.$buf) ? ..string.slice(this.$buf, nl + 1) : "";
+                if(this.$textMode && #line > 0 && line[#line] == '\r'#) {
+                    line = ..string.slice(line, 1, #line - 1);
+                }
+                return line;
+            }
+            if(this.$eof || !this.handle) {
+                if(#this.$buf > 0) {
+                    var rem = this.$buf;
+                    this.$buf = "";
+                    return this.applyTextIn(rem);
+                }
+                return null;
+            }
+            var chunk = this.readChunk(4096);
+            if(!chunk || #chunk == 0) {
+                if(#this.$buf > 0) {
+                    var rem = this.$buf;
+                    this.$buf = "";
+                    return this.applyTextIn(rem);
+                }
+                return null;
+            }
+            this.$buf = this.$buf ++ chunk;
+        }
+    };
+
+    read = function(...) {
+        var args = { ... };
+        var n = #args;
+        if(n <= 1) {
+            return this.readOne(args[1]);
+        }
+        var out = {};
+        for(i = 1; n; 1) {
+            out[i] = this.readOne(args[i]);
+        }
+        return ..table.unpack(out, 1, n);
+    };
+
+    write = function(...) {
+        if(!this.handle) return null, "管道已关闭", 6;
+        var args = { ... };
+        for(i = 1; #args; 1) {
+            var v = args[i];
+            if(v === null) continue;
+            var data;
+            var tv = type(v);
+            if(tv == "string" || tv == "buffer") {
+                data = v;
+            } elseif(tv == "table" && v._struct) {
+                data = ..raw.buffer(v);
+            } else {
+                data = tostring(v);
+            }
+            if(this.$textMode && type(data) == "string") {
+                data = ..string.replace(data, "\r?\n", '\r\n');
+            }
+            var totalLen = #data;
+            if(totalLen > 0) {
+                var off = 0;
+                while(off < totalLen) {
+                    var sliceData = (off == 0) ? data : (type(data) == "string" ? ..string.slice(data, off + 1) : ..raw.slice(data, off + 1));
+                    var ok, written = apiWriteFile(this.handle, sliceData, totalLen - off, 0, null);
+                    if(!ok) return null, ..lasterr();
+                    if(!written || written <= 0) break;
+                    off += written;
+                }
+            }
+        }
+        return true;
+    };
+
+    flush = function() {
+        if(!this.handle) return false;
+        apiFlushFileBuffers(this.handle);
+        return true;
+    };
+
+    close = function() {
+        if(this.handle) {
+            ..raw.closeHandle(this.handle);
+            this.handle = null;
+        }
+        this.$eof = true;
+        return true;
+    };
+
+    @{
+        _topointer = function() { return owner.handle; };
+    };
+}
+
+class popen {
+    ctor(exefile, cmdArgs, startInfo, ...) {
+        if(startInfo !== null) {
+            if(type(startInfo) != "table") {
+                cmdArgs = { cmdArgs; startInfo; ... };
+                startInfo = null;
+            }
+        }
+
+        var sa = ..table.assign(..process.STARTUPINFO(), startInfo);
+        sa.flags = (sa.flags : 0) | 0x100 | 0x1; // _STARTF_USESTDHANDLES | _STARTF_USESHOWWINDOW
+        sa.createNoWindow = true;
+
+        var saPipe = {
+            INT nLength = 0;
+            pointer lpSecurityDescriptor;
+            bool bInheritHandle = true;
+        };
+        saPipe.nLength = ..raw.sizeof(saPipe);
+
+        var okOut, outPipeRead, outPipeWrite = CreatePipe(null, null, saPipe, 0);
+        var okErr, errPipeRead, errPipeWrite = CreatePipe(null, null, saPipe, 0);
+        var okIn,  inPipeRead,  inPipeWrite  = CreatePipe(null, null, saPipe, 0);
+
+        if(!okOut || !okErr || !okIn) {
+            if(outPipeRead)  ..raw.closeHandle(outPipeRead);
+            if(outPipeWrite) ..raw.closeHandle(outPipeWrite);
+            if(errPipeRead)  ..raw.closeHandle(errPipeRead);
+            if(errPipeWrite) ..raw.closeHandle(errPipeWrite);
+            if(inPipeRead)   ..raw.closeHandle(inPipeRead);
+            if(inPipeWrite)  ..raw.closeHandle(inPipeWrite);
+            return null, ..lasterr();
+        }
+
+        if(!SetHandleInformation(outPipeRead, 1, 0)) error("Stdout SetHandleInformation", 2);
+        if(!SetHandleInformation(errPipeRead, 1, 0)) error("Stderr SetHandleInformation", 2);
+        if(!SetHandleInformation(inPipeWrite, 1, 0)) error("Stdin SetHandleInformation", 2);
+
+        sa.stdInput  = ..process.dup(inPipeRead);
+        sa.stdOutput = ..process.dup(outPipeWrite);
+        sa.stdError  = ..process.dup(errPipeWrite);
+        sa.inheritHandles = true;
+
+        var prcs, err, code = ..process(exefile, cmdArgs, sa);
+
+        ..raw.closeHandle(sa.stdInput);
+        ..raw.closeHandle(sa.stdOutput);
+        ..raw.closeHandle(sa.stdError);
+
+        if(!prcs) {
+            ..raw.closeHandle(outPipeRead);
+            ..raw.closeHandle(errPipeRead);
+            ..raw.closeHandle(inPipeWrite);
+            return null, err, code;
+        }
+
+        this.process     = prcs;
+        this.outPipeRead = outPipeRead;
+        this.errPipeRead = errPipeRead;
+        this.inPipeWrite = inPipeWrite;
+
+        this.stdIn  = PipeStream(inPipeWrite, true);
+        this.stdOut = PipeStream(outPipeRead, false);
+        this.stdErr = PipeStream(errPipeRead, false);
+        this.codepage = (apiGetACP() == 65001) ? 65001 : 0;
+
+        ..table.gc(this, "close");
+    };
+
+    textMode = function(o, i) {
+        if(this.stdOut) this.stdOut.mode(o ? 0x4000 : 0x8000);
+        if(this.stdErr) this.stdErr.mode(o ? 0x4000 : 0x8000);
+        if(this.stdIn)  this.stdIn.mode(i ? 0x4000 : 0x8000);
+    };
+
+    writeUtf8 = function(...) {
+        if(this.stdIn) {
+            var ok, e, en = this.stdIn.write(...);
+            if(ok) return this.stdIn.flush();
+            return ok, e, en;
+        }
+        return null, "管道已关闭", 6;
+    };
+
+    write = function(...) {
+        var ok, e, en;
+        if(this.stdIn) {
+            if(this.codepage == 65001) {
+                ok, e, en = this.stdIn.write(...);
+            } else {
+                var args = { ... };
+                for(i = 1; #args; 1) {
+                    var arg = args[i];
+                    if(arg === null) continue;
+                    if(type(arg) == "string") {
+                        arg = ..string.fromto(arg, 65001, this.codepage);
+                    }
+                    ok, e, en = this.stdIn.write(arg);
+                    if(!ok) break;
+                }
+            }
+            if(ok) return this.stdIn.flush();
+            return ok, e, en;
+        }
+        return null, "管道已关闭", 6;
+    };
+
+    writeClose = function(...) {
+        var ok, e, en = true;
+        if(...) ok, e, en = this.write(...);
+        if(this.stdIn) {
+            this.stdIn.close();
+            this.stdIn = null;
+        }
+        return ok, e, en;
+    };
+
+    print = function(...) {
+        if(this.stdIn) {
+            var args = { ... };
+            for(k = 1; #args; 1) {
+                var v = args[k];
+                args[k] = (this.codepage == 65001) ? tostring(v) : ..string.fromto(tostring(v), 65001, this.codepage);
+            }
+            this.peek(0);
+            if(!this.stdIn) return null;
+            var ok, e, en = this.stdIn.write(..string.join(args, ' '), '\n');
+            if(ok) return this.stdIn.flush();
+            return ok, e, en;
+        }
+        return null, "管道已关闭", 6;
+    };
+
+    printf = function(s, ...) {
+        if(this.stdIn) {
+            if(...) {
+                s = ..string.format(s, ...);
+                if(this.codepage != 65001) s = ..string.fromto(s, 65001, this.codepage);
+            }
+            this.peek(0);
+            if(!this.stdIn) return null;
+            var ok, e, en = this.stdIn.write(s, '\n');
+            if(ok) return this.stdIn.flush();
+            return ok, e, en;
+        }
+        return null, "管道已关闭", 6;
+    };
+
+    readUtf8 = function(...) {
+        if(!this.stdOut) return null;
+        if(... == -1) this.writeClose();
+        return this.stdOut.read(...);
+    };
+
+    read = function(...) {
+        if(!this.stdOut) return null;
+        if(... == -1) this.writeClose();
+        var out = { this.stdOut.read(...) };
+        if(this.codepage !== 65001) {
+            for(i = 1; #out; 1) {
+                var v = out[i];
+                if(type(v) == "string" && #v > 0) {
+                    var srcCp = (#v >= 2 && v[2] === 0) ? 1200 : this.codepage;
+                    out[i] = ..string.fromto(v, srcCp, 65001);
+                }
+            }
+        } else {
+            var str = out[1];
+            if(type(str) == "string" && #str > 0) {
+                if(str[1] == 0xEF) {
+                    out[1] = ..string.removeBom(str);
+                } elseif(#str >= 2 && str[2] === 0) {
+                    out[1] = ..string.fromto(str, 1200, 65001);
+                    this.readUtf8 = this.read;
+                }
+            }
+        }
+        if(#out == 0) return null;
+        return ..table.unpack(out, 1, #out);
+    };
+
+    lines = function(pattern, usePeek) {
+        var readFn = this.read;
+        if(usePeek) {
+            readFn = function() {
+                return this.peekTo('\n');
+            };
+        }
+
+        if(!pattern) {
+            return function() {
+                var l = readFn();
+                if(l !== null) return ..string.trimRight(l);
+            };
+        }
+
+        return function() {
+            while(var l = readFn()) {
+                l = ..string.trimRight(l);
+                if(..string.find(l, pattern)) {
+                    return ..string.match(l, pattern);
+                }
+            }
+        };
+    };
+
+    readErr = function(...) {
+        if(!this.stdErr) return null;
+        var out = { this.stdErr.read(...) };
+        for(i = 1; #out; 1) {
+            var v = out[i];
+            if(type(v) == "string" && #v > 0) {
+                var srcCp = (#v >= 2 && v[2] === 0) ? 1200 : this.codepage;
+                out[i] = ..string.fromto(v, srcCp, 65001);
+            }
+        }
+        if(#out == 0) return null;
+        return ..table.unpack(out, 1, #out);
+    };
+
+    peek = function(delay) {
+        if(!this.process) return null;
+        if(delay === null) delay = 1000;
+        if(this.process.waitOne(delay)) {
+            var o, e = this.read(-1), this.readErr(-1);
+            if((o && #o > 0) || (e && #e > 0)) return o, e;
+            return null;
+        }
+
+        var out, err;
+        if(this.stdOut) {
+            var ret, r, total = PeekNamedPipe(this.outPipeRead, null, 0, 0, 0, 0);
+            var avail = (ret && total ? total : 0) + this.stdOut.bufferedSize();
+            if(avail > 0) out = this.read(avail);
+        }
+        if(this.stdErr) {
+            var ret, r, total = PeekNamedPipe(this.errPipeRead, null, 0, 0, 0, 0);
+            var avail = (ret && total ? total : 0) + this.stdErr.bufferedSize();
+            if(avail > 0) err = this.readErr(avail);
+        }
+        return out, err;
+    };
+
+    peekErr = function(delay) {
+        if(!this.process) return null;
+        if(delay === null) delay = 1000;
+        if(this.process.waitOne(delay)) {
+            var e = this.readErr(-1);
+            return (e && #e > 0) ? e : null;
+        }
+        if(this.stdErr) {
+            var ret, r, total = PeekNamedPipe(this.errPipeRead, null, 0, 0, 0, 0);
+            var avail = (ret && total ? total : 0) + this.stdErr.bufferedSize();
+            if(avail > 0) return this.readErr(avail);
+        }
+        return null;
+    };
+
+    peekTo = function(tag, proc, timeout) {
+        var str = this.$peekToBuffer : "";
+        var err = "";
+        this.$peekToBuffer = null;
+        if(!tag) tag = ">";
+
+        var pos = ..string.indexOf(str, tag);
+        if(pos) {
+            var ret = ..string.slice(str, 1, pos - 1);
+            if(#ret > 0) {
+                var remain = ..string.slice(str, pos + #tag);
+                if(#remain > 0) this.$peekToBuffer = remain;
+                return ret, (#err > 0 ? err : null);
+            }
+        }
+
+        var elapsed = 0;
+        while(this.process) {
+            var closed = this.process.waitOne(1000);
+            var s, e = this.peek(0);
+            if(s || e) {
+                if(s) str = ..string.concat(str, s);
+                if(e) err = ..string.concat(err, e);
+                if(proc) proc(s, e);
+            } elseif(timeout && timeout > 0) {
+                elapsed += 1000;
+                if(elapsed > timeout) {
+                    return str, (#err > 0 ? err : null);
+                }
+            }
+
+            pos = ..string.indexOf(str, tag);
+            if(pos) {
+                var ret = ..string.slice(str, 1, pos - 1);
+                var remain = ..string.slice(str, pos + #tag);
+                if(#remain > 0) this.$peekToBuffer = remain;
+                return ret, (#err > 0 ? err : null);
+            }
+
+            if(closed || (..win && ..win[["closed"]])) {
+                return null, ..string.concat(str, err);
+            }
+        }
+        return null, ..string.concat(str, err);
+    };
+
+    each = function(interval, timeout) {
+        if(interval === null) interval = 1;
+        var tick = 0;
+        return function() {
+            var a, o, e;
+            do {
+                o, e = this.peek(0);
+                if(o || e) return (..string.concat(o, e) : ""), o, e;
+                if(timeout) {
+                    tick += interval;
+                    if(tick > timeout) return null;
+                }
+            } while(this.process && !..thread.waitOne(this.process.handle, interval));
+
+            if(!this.process) return null;
+            if(this.stdOut && this.stdErr) {
+                o, e = this.read(-1), this.readErr(-1);
+                a = ..string.concat(o, e);
+                if(a && #a > 0) return a, o, e;
+            }
+            return null;
+        };
+    };
+
+    stopLogResponse = function() {
+        if(this.echoEditor && this.echoTimerId) {
+            this.echoEditor.clearInterval(this.echoTimerId);
+            this.echoTimerId = null;
+            this.echoEditor  = null;
+        }
+    };
+
+    logResponse = function(echo, interval) {
+        this.stopLogResponse();
+
+        if(echo && echo[["hwnd"]] && echo.setInterval && echo.log) {
+            this.echoEditor = echo;
+            this.echoTimerId = this.echoEditor.setInterval(
+                function() {
+                    var s = ..string.concat(this.peek(0));
+                    if(s) echo.log(..string.crlf(s));
+                    if(!(this.process && this.process.stillActive())) {
+                        this.echoTimerId = null;
+                        if(this.onResponseEnd) this.onResponseEnd();
+                        return 0;
+                    }
+                }, interval : 500
+            );
+            return;
+        }
+
+        if(!echo) {
+            if(this.logger) {
+                if(this.logger.echo) echo = function(all) { this.logger.echo(all); };
+                elseif(this.logger.log) echo = function(all) { this.logger.log(all); };
+                elseif(this.logger.write) echo = function(all) { this.logger.write(all); };
+            } else {
+                if(..console && ..console.getWindow && !..console.getWindow()) ..console.open();
+                echo = function(all, out, err) {
+                    if(out) ..io.stdout.write(out);
+                    if(err) ..io.stderr.write(err);
+                };
+            }
+        }
+
+        for(all, out, err in this.each(interval)) {
+            echo(all, out, err);
+        }
+        if(this.onResponseEnd) this.onResponseEnd();
+    };
+
+    expect = function(p, timeout, max) {
+        var s = "";
+        var matchFn = ..string.match;
+        if(max === null) max = 1024;
+        if(!p) {
+            p = "__AARDIO_PROCESS_POPEN_WAIT_FINISHED__";
+            this.print(p);
+        }
+
+        for(all, out, err in this.each(null, timeout)) {
+            if(out) {
+                s = s ++ out;
+                if(matchFn(s, p)) return matchFn(s, p);
+                if(#s > max) s = ..string.right(s, max / 2, true);
+            } elseif(err) {
+                return null, err;
+            }
+        }
+    };
+
+    expect2 = function(p, timeout, max) {
+        var s = "";
+        var matchFn = ..string.match;
+        if(max === null) max = 1024;
+        if(!p) error("请指定参数 @1", 2);
+
+        for(all in this.each(null, timeout)) {
+            if(all) {
+                s = s ++ all;
+                if(matchFn(s, p)) return matchFn(s, p);
+                if(#s > max) s = ..string.right(s, max / 2, true);
+            }
+        }
+    };
+
+    readAll = function(pattern, close) {
+        this.writeClose();
+
+        var maxBytes;
+        if(type(pattern) == "number") {
+            maxBytes = pattern;
+            pattern = null;
+        }
+
+        var outSize = 0;
+        var ret, retErr = {}, {};
+        for(all, out, err in this.each()) {
+            ..table.push(ret, all);
+            if(err && #err > 0) ..table.push(retErr, err);
+            outSize += #all;
+            if(maxBytes && outSize > maxBytes) break;
+        }
+
+        ret = ..string.join(ret);
+        if(maxBytes && #ret > maxBytes) {
+            var _, bytes = ..string.len(ret, 1, maxBytes, true);
+            ret = bytes ? ..string.slice(ret, 1, bytes, false) : "";
+        }
+
+        ..thread.delay(10);
+
+        var exitCode;
+        if(this.process) exitCode = this.process.getExitCode();
+        if(close || close === null) this.close();
+        if(ret) {
+            if(pattern) return ..string.match(ret, pattern);
+            ret = ..string.trim(ret);
+        }
+
+        if(#retErr > 0) {
+            retErr = ..string.join(retErr);
+        } else {
+            retErr = null;
+        }
+        return ret, retErr, exitCode;
+    };
+
+    json = function() {
+        var ret, errMsg = this.expect("[\{\[]\N*[\]\}][\r]*\n");
+        if(ret) return ..JSON.tryParse(ret);
+        return null, errMsg;
+    };
+
+    jsonAll = function(close) {
+        var ret, retErr = this.readAll(null, close);
+        if(ret && !retErr) return ..JSON.tryParse(ret);
+        return null, retErr;
+    };
+
+    ndjsonAll = function(close) {
+        var ret, retErr = this.readAll(null, close);
+        if(ret && !retErr) {
+            return ..table.filter(..JSON.ndParse(ret), function(v) { return type(v) == "table"; });
+        }
+        return null, retErr;
+    };
+
+    jsonWrite = function(obj) {
+        return this.write(..JSON.stringify(obj), '\n');
+    };
+
+    wait = function(timeout) {
+        if(!(this.process && this.process.handle)) return true;
+        var ret = ..thread.wait(this.process.handle, timeout);
+        ..sleep(10);
+        if(ret) {
+            return true, this.read(-1), this.readErr(-1), (this.process.getExitCode());
+        }
+        return null;
+    };
+
+    waitOne = function(timeout) {
+        if(!(this.process && this.process.handle)) return true;
+        var ret = ..thread.waitOne(this.process.handle, timeout);
+        ..sleep(10);
+        if(ret) {
+            if(this.echoTimerId) {
+                while(this.echoTimerId) {
+                    ..thread.delay(10);
+                }
+                return ret;
+            }
+            return true, this.read(-1), this.readErr(-1), (this.process.getExitCode());
+        }
+        return null;
+    };
+
+    getExitCode = function() {
+        if(this.process) return this.process.getExitCode();
+    };
+
+    stillActive = function() {
+        if(this.process) return this.process.stillActive();
+        return false;
+    };
+
+    assignToJobObject = function(hJob) {
+        if(this.process) return this.process.assignToJobObject(hJob);
+        return false;
+    };
+
+    killOnExit = function() {
+        return this.assignToJobObject(..process.job.limitKill);
+    };
+
+    terminate = function() {
+        if(this.process) this.process.terminate();
+        this.close();
+    };
+
+    ctrlEvent = function(event) {
+        this.stopLogResponse();
+        if(this.process) return this.process.ctrlEvent(event);
+        return false;
+    };
+
+    sendCtrlC = function() {
+        return this.ctrlEvent(0);
+    };
+
+    suspend = function() {
+        if(this.process) return this.process.suspend();
+    };
+
+    resume = function() {
+        if(this.process) return this.process.resume();
+    };
+
+    getMainWindow = function(cls, title) {
+        if(this.process) return this.process.getMainWindow(cls, title);
+    };
+
+    waitMainWindow = function(waitCls, waitHwnd) {
+        if(this.process) return this.process.waitMainWindow(waitCls, waitHwnd);
+    };
+
+    closeMainWindow = function() {
+        if(this.process) return this.process.closeMainWindow();
+    };
+
+    close = function() {
+        this.stopLogResponse();
+        if(this.process) {
+            if(this.beforeClose) this.beforeClose();
+            if(this.stdIn)  this.stdIn.close();
+            if(this.stdOut) this.stdOut.close();
+            if(this.stdErr) this.stdErr.close();
+            this.stdIn  = null;
+            this.stdOut = null;
+            this.stdErr = null;
+            this.process.free();
+            this.process = null;
+        }
+    };
+
+    @_meta;
+}
+
+namespace popen {
+    _meta = {
+        _topointer = function() {
+            return owner.process ? owner.process.handle : null;
+        };
+    };
+
+    is = function(v) {
+        return type(v) == "table" && v@ == _meta;
+    };
+
+    CreatePipe           = ::Kernel32.api("CreatePipe", "bool(pointer& hRead, pointer& hWrite, struct attributes, INT size)");
+    SetHandleInformation = ::Kernel32.api("SetHandleInformation", "bool(pointer object, INT mask, INT flags)");
+    PeekNamedPipe        = ::Kernel32.api("PeekNamedPipe", "bool(pointer pipe, pointer buf, INT size, INT& read, INT& total, INT& leftMsg)");
+
+    win = function(exefile, cmdArgs, startInfo, ...) {
+        if(type(startInfo) == "string" || type(startInfo) == "number" || type(startInfo) == "boolean") {
+            cmdArgs = ..process.cmdArgs(cmdArgs, startInfo, ...);
+            startInfo = null;
+        }
+        return ..process.popen(exefile, cmdArgs, ..table.assign({ showWindow = 1 }, startInfo));
+    };
+
+    cmd = function(cmdline, ...) {
+        cmdline = ..string.trim(cmdline);
+        cmdline = ..string.replace(cmdline, "[\r\n]+", "&");
+        if(..io.exist(cmdline)) {
+            return ..process.popen(cmdline, ...);
+        }
+        if(type(...) == "string") {
+            return ..process.popen("cmd.exe", "/c", cmdline, ...);
+        }
+        return ..process.popen("cmd.exe", " /c " ++ cmdline);
+    };
+
+    cmd64 = function(...) {
+        return disableWow64Redirection(function(...) { return cmd(...); }, ...);
+    };
+
+    wow64 = function(...) {
+        return disableWow64Redirection(function(...) { return ..process.popen(...); }, ...);
+    };
+
+    bind64 = function(fileName, codepage) {
+        return function(cmdline, ...) {
+            var prcs, err = disableWow64Redirection(
+                function(c, ...) { return ..process.popen(fileName, c, ...); },
+                cmdline, ...
+            );
+            if(!prcs) return null, err;
+            prcs.codepage = codepage : 0;
+            return prcs;
+        };
+    };
+
+    ps = bind64("PowerShell");
+    ps1 = function(path, ...) {
+        return ps("-NoLogo", "-ExecutionPolicy", "bypass", "-File", ..io.fullpath(path), ...);
+    };
+
+    wsl = bind64("wsl", 65001);
+
+    detached = function(exefile, ...) {
+        return ..process.popen(exefile, ..process.cmdArgs(...), {
+            creationFlag = 8; // _DETACHED_PROCESS
+        });
+    };
+}

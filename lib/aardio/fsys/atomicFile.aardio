@@ -1,0 +1,440 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.atomicFile（x86/x64 统一实现）
+
+import fsys.path;
+import fsys.file;
+namespace ..fsys;
+
+var _type     = ..type;
+var _tostring = ..tostring;
+var _k32      = ::Kernel32;
+
+var apiMoveFileExW = _k32 ? _k32.api("MoveFileExW", "bool(ustring lpExistingFileName, ustring lpNewFileName, INT dwFlags)") : null;
+
+class atomicFile {
+    ctor(path) {
+        this.targetPath = ..io.fullpath(_tostring(path));
+        this.tmpPath = this.targetPath ++ ".tmp." ++ _tostring(..time.tick());
+        var f, err = ..fsys.file(this.tmpPath, "w+b");
+        if(!f) return null, err;
+        this.fileObj = f;
+        this.committed = false;
+        ..table.gc(this, "close");
+    };
+    write = function(...) { return this.fileObj ? this.fileObj.write(...) : false; };
+    commit = function() {
+        if(!this.fileObj || this.committed) return false;
+        this.fileObj.flush();
+        this.fileObj.close();
+        this.fileObj = null;
+        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+        var ok = apiMoveFileExW ? apiMoveFileExW(this.tmpPath, this.targetPath, 0x9) : false;
+        if(!ok) {
+            var err = ..lasterr();
+            ..io.remove(this.tmpPath);
+            return false, err;
+        }
+        this.committed = true;
+        return true;
+    };
+    close = function() {
+        if(this.fileObj) {
+            this.fileObj.close();
+            this.fileObj = null;
+            if(!this.committed) ..io.remove(this.tmpPath);
+        }
+        return true;
+    };
+}
+
+namespace atomicFile {
+    var apiCreateFileW                = _k32 ? _k32.api("CreateFileW", "pointer(ustring, INT, INT, pointer, INT, INT, pointer)") : null;
+    var apiCloseHandle                = _k32 ? _k32.api("CloseHandle", "bool(pointer)") : null;
+    var apiFlushFileBuffers           = _k32 ? _k32.api("FlushFileBuffers", "bool(pointer)") : null;
+    var apiSetFileInformationByHandle = _k32 ? _k32.api("SetFileInformationByHandle", "bool(pointer hFile, INT fileInfoClass, pointer lpFileInfo, INT dwBufferSize)") : null;
+    var apiWriteFile                  = _k32 ? _k32.api("WriteFile", "bool(pointer hFile, pointer lpBuffer, INT nNumberOfBytesToWrite, INT& lpNumberOfBytesWritten, pointer lpOverlapped)") : null;
+    var apiGetLastError               = _k32 ? _k32.api("GetLastError", "INT()") : null;
+    var apiGetDriveTypeW              = _k32 ? _k32.api("GetDriveTypeW", "INT(ustring root)") : null;
+    var apiGetVolumeInformationW      = _k32 ? _k32.api("GetVolumeInformationW", "bool(ustring root, pointer volName, INT volNameSize, pointer serial, pointer maxCompLen, pointer fsFlags, pointer fsNameBuf, INT fsNameSize)") : null;
+    var apiGetFileAttributesW         = _k32 ? _k32.api("GetFileAttributesW", "INT(ustring path)") : null;
+    var apiMultiByteToWideChar        = _k32 ? _k32.api("MultiByteToWideChar", "int(INT codePage, INT flags, pointer src, int cbSrc, pointer dst, int cchDst)") : null;
+    var apiGetCurrentProcessId        = _k32 ? _k32.api("GetCurrentProcessId", "INT()") : null;
+
+    var _rpcrt4, apiUuidCreate;
+    var _uuidSeq = 0;
+    var generateUuid = function() {
+        if(!_rpcrt4) {
+            try {
+                _rpcrt4 = ..raw.loadDll("Rpcrt4.dll");
+                if(_rpcrt4) apiUuidCreate = _rpcrt4.api("UuidCreate", "int(struct& guid)");
+            } catch(e) {
+                _rpcrt4 = null;
+            }
+        }
+        if(apiUuidCreate) {
+            var guid = { INT d1; WORD d2; WORD d3; BYTE d4[8] };
+            var st;
+            st, guid = apiUuidCreate(guid);
+            if(st == 0 || st == 1824) {
+                var b = guid.d4;
+                return ..string.format("%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                    guid.d1 >>> 0, guid.d2 & 0xFFFF, guid.d3 & 0xFFFF,
+                    b[1] & 0xFF, b[2] & 0xFF, b[3] & 0xFF, b[4] & 0xFF,
+                    b[5] & 0xFF, b[6] & 0xFF, b[7] & 0xFF, b[8] & 0xFF);
+            }
+        }
+        _uuidSeq += 1;
+        var pid = apiGetCurrentProcessId ? apiGetCurrentProcessId() : 0;
+        return ..string.format("%08x-%08x-%04x", pid >>> 0, ..time.tick() >>> 0, _uuidSeq & 0xFFFF);
+    };
+
+    var INVALID_HANDLE = topointer(-1);
+    var pointerSize = .._PTR_SIZE;
+    var nameOffset = (pointerSize == 8) ? 20 : 12;
+
+    var isInvalidAttr = function(attr) {
+        return attr === null || attr == 0xFFFFFFFF || attr == -1;
+    };
+
+    var native = {
+        create = function(p) {
+            // GENERIC_WRITE | DELETE (0x40010000), share=0, CREATE_NEW (1), FILE_ATTRIBUTE_NORMAL (0x80)
+            return apiCreateFileW ? apiCreateFileW(p, 0x40010000, 0, null, 1, 0x80, null) : INVALID_HANDLE;
+        };
+        close = function(handle) {
+            return apiCloseHandle ? (apiCloseHandle(handle) ? true : false) : false;
+        };
+        flush = function(handle) {
+            return apiFlushFileBuffers ? (apiFlushFileBuffers(handle) ? true : false) : false;
+        };
+        markDelete = function(handle) {
+            if(!apiSetFileInformationByHandle) return false;
+            var disp = ..raw.buffer({ byte deleteFile = 1 });
+            return apiSetFileInformationByHandle(handle, 4, disp, 1) ? true : false;
+        };
+        write = function(handle, data, offset, count) {
+            if(!apiWriteFile) return false, 0, 1;
+            var src;
+            if(_type(data) == "buffer") {
+                src = topointer(..raw.toPointer(data), offset);
+            } else {
+                src = (offset == 0 && count == #data) ? data : ..string.slice(data, offset + 1, offset + count);
+            }
+            var ok, written = apiWriteFile(handle, src, count, 0, null);
+            var code = apiGetLastError ? apiGetLastError() : 0;
+            return ok ? true : false, written : 0, code;
+        };
+        rename = function(handle, targetPath, replaceExisting) {
+            if(!apiSetFileInformationByHandle) return false;
+            var wide = ..string.toUtf16(targetPath);
+            var flag = replaceExisting ? 1 : 0;
+            var header = { INT replace = flag; pointer root; INT length = #wide };
+            var hdrSize = ..raw.sizeof(header);
+            var needed = nameOffset + #wide + 2;
+            var info = ..raw.buffer(hdrSize > needed ? hdrSize : needed);
+            ..raw.convert(header, info);
+            if(#wide > 0) ..raw.copy2(info, nameOffset, wide, 0, #wide);
+            return apiSetFileInformationByHandle(handle, 3, info, #info) ? true : false;
+        };
+    };
+
+    var failure = function(code, message, systemCode) {
+        return { code = code; message = message; systemCode = systemCode };
+    };
+
+    var systemFailure = function(code, message) {
+        var n = apiGetLastError ? apiGetLastError() : 0;
+        return failure(code, message, n);
+    };
+
+    var checkTarget = function(p) {
+        var dir = ..io.splitpath(p).dir;
+        var root = ..string.left(p, 3);
+        if(!apiGetDriveTypeW || apiGetDriveTypeW(root) != 3) {
+            return failure("E_FILESYSTEM", "Requires a local fixed NTFS drive");
+        }
+        var fsName = ..raw.buffer(64);
+        if(!apiGetVolumeInformationW || !apiGetVolumeInformationW(root, null, 0, null, null, null, fsName, 32)) {
+            return systemFailure("E_FILESYSTEM", "Cannot query file system");
+        }
+        var fsStr = ..raw.convert(fsName, { WORD value[32] }).value;
+        if(fsStr !== "NTFS") {
+            return failure("E_FILESYSTEM", "Only NTFS is supported");
+        }
+
+        var current = root;
+        var tail = ..string.slice(dir, 4);
+        var parts = ..string.splitLiteral(tail, "\");
+        var dirs = { root };
+        for(i = 1; #parts; 1) {
+            var part = parts[i];
+            if(#part > 0) {
+                current = ..io.joinpath(current, part);
+                ..table.push(dirs, current);
+            }
+        }
+        for(i = 1; #dirs; 1) {
+            var attr = apiGetFileAttributesW(dirs[i]);
+            if(isInvalidAttr(attr)) {
+                return systemFailure("E_PARENT", "Parent directory must already exist and be accessible");
+            }
+            if((attr & 0x400) != 0 || (attr & 0x10) == 0) {
+                return failure("E_PATH", "Parent must be a non-reparse directory");
+            }
+        }
+
+        var attr = apiGetFileAttributesW(p);
+        if(isInvalidAttr(attr)) {
+            var code = apiGetLastError ? apiGetLastError() : 0;
+            if(code == 2) return null; // ERROR_FILE_NOT_FOUND
+            return failure("E_TARGET", "Cannot inspect target", code);
+        }
+        if((attr & 0x410) != 0) return failure("E_TARGET", "Target must be a regular, non-reparse file");
+        if((attr & 1) != 0) return failure("E_TARGET", "Read-only targets are not replaced");
+        return null;
+    };
+
+    var normalize = function(p) {
+        if(_type(p) != "string" || #p == 0) {
+            return null, failure("E_PATH", "A nonempty UTF-8 file path is required");
+        }
+        if(apiMultiByteToWideChar && apiMultiByteToWideChar(65001, 8, p, #p, null, 0) == 0) {
+            return null, failure("E_PATH", "Invalid UTF-8 path");
+        }
+        for(i = 1; #p; 1) {
+            if(p[i] < 32) return null, failure("E_PATH", "Control characters are not allowed in paths");
+        }
+        p = ..string.replaceLiteral(p, "/", "\");
+        if(..string.left(p, 2) === "\\" || ..string.find(p, '[<>"|?*]')) {
+            return null, failure("E_PATH", "UNC, device paths and wildcard names are not supported");
+        }
+        if(..string.match(p, "^[a-zA-Z]\:") && p[3] != '\\'#) {
+            return null, failure("E_PATH", "Drive-relative paths are not supported");
+        }
+        if(..string.right(p, 1) === "\") {
+            return null, failure("E_PATH", "Target must name a file, not a directory");
+        }
+
+        var parts = ..string.splitLiteral(p, "\");
+        for(i = 1; #parts; 1) {
+            var part = parts[i];
+            if(#part == 0 || part === "." || part === ".." || part === "~" || ..string.match(part, "^[a-zA-Z]\:$")) {
+                continue;
+            }
+            if(..string.find(part, "[. ]$") || ..string.indexOf(part, ":")) {
+                return null, failure("E_PATH", "Ambiguous names and alternate data streams are not supported");
+            }
+            var base = ..string.upper(..string.splitLiteral(part, ".")[1]);
+            if(base === "CON" || base === "PRN" || base === "AUX" || base === "NUL"
+                || base === "CLOCK$" || base === "CONIN$" || base === "CONOUT$"
+                || ..string.match(base, "^COM[1-9]$") || ..string.match(base, "^LPT[1-9]$")) {
+                return null, failure("E_PATH", "DOS device names are not supported");
+            }
+        }
+
+        p = ..fsys.path.canonicalize(p, false);
+        if(!p || !..string.match(p, "^[a-zA-Z]\:\\") || #p <= 3) {
+            return null, failure("E_PATH", "Path must resolve to a local drive file");
+        }
+        var dir = ..io.splitpath(p).dir;
+        if((#..string.toUtf16(p) / 2) >= 260 || ((#..string.toUtf16(dir) / 2) + 56) >= 260) {
+            return null, failure("E_PATH", "Path is too long for the bounded MAX_PATH implementation");
+        }
+        var err = checkTarget(p);
+        if(err) return null, err;
+        return p;
+    };
+
+    var report = function(s, ok, err, cleanup) {
+        var r = {
+            ok           = ok ? true : false;
+            committed    = s.committed;
+            state        = s.state;
+            targetPath   = s.targetPath;
+            tempPath     = s.tempPath;
+            tempState    = s.tempState;
+            handleOpen   = s.handle ? true : false;
+            flushed      = s.flushed;
+            bytesWritten = s.bytesWritten;
+        };
+        if(err) {
+            r.code = err.code;
+            r.error = err.message;
+            r.systemCode = err.systemCode;
+        }
+        if(cleanup) r.cleanupError = cleanup;
+        return r;
+    };
+
+    var observeDeleted = function(s) {
+        if(s.state === "aborted" && s.tempState === "delete-pending" && apiGetFileAttributesW) {
+            var attr = apiGetFileAttributesW(s.tempPath);
+            var code = apiGetLastError ? apiGetLastError() : 0;
+            if(isInvalidAttr(attr) && (code == 2 || code == 3)) s.tempState = "absent";
+        }
+    };
+
+    var closeState = function(s) {
+        if(!s.handle) {
+            observeDeleted(s);
+            return report(s, true);
+        }
+        if(!s.committed && s.tempState !== "delete-pending") {
+            s.state = "aborting";
+            if(!native.markDelete(s.handle)) {
+                var err = systemFailure("E_DELETE", "Cannot mark owned temporary file for deletion");
+                return report(s, false, err, err);
+            }
+            s.tempState = "delete-pending";
+        }
+        if(!native.close(s.handle)) {
+            var err = systemFailure("E_CLOSE", "Cannot close owned file handle");
+            return report(s, false, err, err);
+        }
+        s.handle = null;
+        if(!s.committed) {
+            s.state = "aborted";
+            observeDeleted(s);
+        }
+        return report(s, true);
+    };
+
+    var makePrepared = function(s) {
+        var tx = {};
+        tx.status = function() {
+            return report(s, s.state === "prepared" || (s.state === "committed" && !s.handle));
+        };
+        tx.close = function() {
+            return closeState(s);
+        };
+        tx.commit = function() {
+            if(s.committed) return closeState(s);
+            if(s.state !== "prepared") {
+                return report(s, false, failure("E_STATE", "Only a prepared file can be committed"));
+            }
+            var err = checkTarget(s.targetPath);
+            if(err) return report(s, false, err);
+            if(!native.rename(s.handle, s.targetPath, s.replaceExisting)) {
+                return report(s, false, systemFailure("E_COMMIT", "Atomic rename was rejected; target was not replaced by this operation"));
+            }
+            s.committed = true;
+            s.state = "committed";
+            s.tempState = "absent";
+            return closeState(s);
+        };
+        ..table.gc(tx, function() {
+            closeState(s);
+            if(s.handle) {
+                native.close(s.handle);
+                s.handle = null;
+            }
+        });
+        return tx;
+    };
+
+    prepare = function(path, data, options) {
+        var s = {
+            state           = "new";
+            committed       = false;
+            tempState       = "absent";
+            flushed         = false;
+            bytesWritten    = 0;
+            replaceExisting = true;
+        };
+        var useFlush = true;
+        var err = null;
+
+        if(options !== null) {
+            if(_type(options) != "table") {
+                err = failure("E_OPTIONS", "options must be a table");
+            } else {
+                for(key, value in options) {
+                    if((key !== "flush" && key !== "replaceExisting") || _type(value) != "boolean") {
+                        err = failure("E_OPTIONS", "Only boolean flush and replaceExisting options are supported");
+                        break;
+                    }
+                }
+                if(!err) {
+                    if(options.flush !== null) useFlush = options.flush;
+                    if(options.replaceExisting !== null) s.replaceExisting = options.replaceExisting;
+                }
+            }
+        }
+        if(!err && _type(data) != "string" && _type(data) != "buffer") {
+            err = failure("E_DATA", "Data must be a string or buffer; no implicit encoding or serialization");
+        }
+        if(!err) {
+            s.targetPath, err = normalize(path);
+        }
+        if(err) return null, err.message, report(s, false, err);
+
+        var dir = ..io.splitpath(s.targetPath).dir;
+        for(i = 1; 8; 1) {
+            var temp = ..io.joinpath(dir, ".aardio-atomic-" ++ generateUuid() ++ ".tmp");
+            if(..string.cmp(temp, s.targetPath) == 0) continue;
+            var handle = native.create(temp);
+            if(handle && handle != INVALID_HANDLE) {
+                s.handle = handle;
+                s.tempPath = temp;
+                s.tempState = "owned";
+                break;
+            }
+            var code = apiGetLastError ? apiGetLastError() : 0;
+            if(code != 80 && code != 183) {
+                err = failure("E_CREATE", "Cannot create exclusive sibling temporary file", code);
+                break;
+            }
+        }
+        if(!s.handle) {
+            if(!err) err = failure("E_CREATE", "Temporary name collisions exhausted");
+            return null, err.message, report(s, false, err);
+        }
+
+        var tx = makePrepared(s);
+        while(s.bytesWritten < #data) {
+            var rem = #data - s.bytesWritten;
+            var count = rem < 1048576 ? rem : 1048576;
+            var ok, written, code = native.write(s.handle, data, s.bytesWritten, count);
+            if(!ok) {
+                err = failure("E_WRITE", "Temporary file write failed", code);
+                break;
+            }
+            if(written <= 0 || written > count) {
+                err = failure("E_WRITE", "Invalid or zero write progress");
+                break;
+            }
+            s.bytesWritten += written;
+        }
+        if(!err && useFlush) {
+            if(!native.flush(s.handle)) {
+                err = systemFailure("E_FLUSH", "Temporary file flush failed");
+            } else {
+                s.flushed = true;
+            }
+        }
+        if(err) {
+            var c = closeState(s);
+            var r = report(s, false, err, c.cleanupError);
+            if(s.handle) r.pending = tx;
+            return null, err.message, r;
+        }
+        s.state = "prepared";
+        return tx;
+    };
+
+    write = function(path, data, options) {
+        var tx, err, r = prepare(path, data, options);
+        if(!tx) return r;
+        r = tx.commit();
+        if(r.committed) {
+            if(r.handleOpen) r.pending = tx;
+            return r;
+        }
+        var c = tx.close();
+        r.state = c.state;
+        r.tempState = c.tempState;
+        r.handleOpen = c.handleOpen;
+        r.cleanupError = c.cleanupError;
+        if(c.handleOpen) r.pending = tx;
+        return r;
+    };
+}

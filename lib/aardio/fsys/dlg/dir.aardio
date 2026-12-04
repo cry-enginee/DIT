@@ -1,0 +1,220 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.dlg.dir（x86/x64 统一实现）
+
+import fsys.dlg;
+namespace fsys.dlg;
+
+var _type = ..type;
+var _vtableFn = ..raw.vtableFn;
+
+var _ole32 = ::Ole32;
+if(!_ole32) {
+    _ole32 = ..raw.loadDll("Ole32.dll");
+    ::Ole32 = _ole32;
+}
+var _sh32 = ::Shell32;
+if(!_sh32) {
+    _sh32 = ..raw.loadDll("Shell32.dll");
+    ::Shell32 = _sh32;
+}
+
+var apiCoInitializeEx  = _ole32.api("CoInitializeEx", "int(pointer reserved, INT coInit)");
+var apiCoUninitialize  = _ole32.api("CoUninitialize", "void()");
+var apiCoCreateInstance = _ole32.api("CoCreateInstance", "int(pointer rclsid, pointer pUnkOuter, INT dwClsContext, pointer riid, pointer& ppv)");
+var apiCLSIDFromString = _ole32.api("CLSIDFromString", "int(ustring lpsz, pointer pclsid)");
+var apiCoTaskMemFree   = _ole32.api("CoTaskMemFree", "void(pointer pv)");
+var apiSHCreateItemFromParsingName = _sh32.api("SHCreateItemFromParsingName", "int(ustring pszPath, pointer pbc, pointer riid, pointer& ppv)");
+var apiGetActiveWindow = ::User32 ? ::User32.api("GetActiveWindow", "addr()") : null;
+
+var parseGuidBuffer = function(g) {
+    if(g === null) return null;
+    var tg = _type(g);
+    if(tg == "buffer") {
+        return (#g == 16) ? g : null;
+    }
+    if(tg == "table") {
+        if(..raw.sizeof(g) == 16) {
+            return ..raw.buffer(g);
+        }
+        return null;
+    }
+    if(tg == "string") {
+        var s = ..string.trim(g);
+        if(#s == 0) return null;
+        if(s[1] != '{'#) {
+            s = "{" ++ s ++ "}";
+        }
+        var buf = ..raw.buffer(16);
+        var hr = apiCLSIDFromString(s, buf);
+        if(hr >= 0) return buf;
+        return null;
+    }
+    return null;
+};
+
+var CLSID_FileOpenDialog = parseGuidBuffer("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
+var IID_IFileOpenDialog  = parseGuidBuffer("{d57c7288-d4ad-4768-be02-9d969532d960}");
+var IID_IShellItem       = parseGuidBuffer("{43826d1e-e718-42ee-bc55-a1e261c37bfe}");
+
+var releaseComPtr = function(p) {
+    if(!p) return;
+    _vtableFn(p, 2, "INT()")();
+};
+
+var getShellItemFilePath = function(pItem) {
+    if(!pItem) return null;
+    // IShellItem::GetDisplayName (vtable slot 5), SIGDN_FILESYSPATH = 0x80058000
+    var fnGetDisplayName = _vtableFn(pItem, 5, "int(INT sigdnName, pointer& ppszName)");
+    var hr, pStr = fnGetDisplayName(0x80058000, null);
+    if(hr >= 0 && pStr) {
+        var path = ..string.fromUtf16(pStr, 65001, -1);
+        apiCoTaskMemFree(pStr);
+        return path;
+    }
+    return null;
+};
+
+var createFileOpenDialog = function(path, title, okLabel, clientGuid, multiSel) {
+    var hrInit = apiCoInitializeEx(null, 2/*_COINIT_APARTMENTTHREADED*/);
+    var needUninit = (hrInit == 0 || hrInit == 1);
+
+    var hr, pDlg = apiCoCreateInstance(CLSID_FileOpenDialog, null, 1/*_CLSCTX_INPROC_SERVER*/, IID_IFileOpenDialog, null);
+    if(hr < 0 || !pDlg) {
+        if(needUninit) apiCoUninitialize();
+        return null, hr;
+    }
+
+    // IFileDialog::SetOptions (slot 9) / GetOptions (slot 10)
+    var fnGetOptions = _vtableFn(pDlg, 10, "int(INT& pfos)");
+    var fnSetOptions = _vtableFn(pDlg, 9, "int(INT fos)");
+    var hrOpt, curOpt = fnGetOptions(0);
+    var opt = (hrOpt >= 0 ? curOpt : 0) | 0x20/*_FOS_PICKFOLDERS*/;
+    if(multiSel) {
+        opt = opt | 0x200/*_FOS_ALLOWMULTISELECT*/;
+    }
+    fnSetOptions(opt);
+
+    if(title) {
+        // IFileDialog::SetTitle (slot 17)
+        _vtableFn(pDlg, 17, "int(ustring)")(..tostring(title));
+    }
+    if(okLabel) {
+        // IFileDialog::SetOkButtonLabel (slot 18)
+        _vtableFn(pDlg, 18, "int(ustring)")(..tostring(okLabel));
+    }
+    if(clientGuid !== null) {
+        var gbuf = parseGuidBuffer(clientGuid);
+        if(!gbuf) {
+            releaseComPtr(pDlg);
+            if(needUninit) apiCoUninitialize();
+            error("错误的GUID参数", 3);
+        }
+        // IFileDialog::SetClientGuid (slot 24)
+        _vtableFn(pDlg, 24, "int(pointer)")(gbuf);
+    }
+    if(path) {
+        var full = ..io.exists(path) : ..io.fullpath(path);
+        if(full) {
+            var hrItem, pItem = apiSHCreateItemFromParsingName(full, null, IID_IShellItem, null);
+            if(hrItem >= 0 && pItem) {
+                // IFileDialog::SetFolder (slot 12)
+                _vtableFn(pDlg, 12, "int(pointer)")(pItem);
+                releaseComPtr(pItem);
+            }
+        }
+    }
+
+    var released = false;
+    return {
+        _ptr = pDlg;
+        getOptions = function() {
+            var h, v = _vtableFn(pDlg, 10, "int(INT&)")(0);
+            return (h >= 0) ? v : null;
+        };
+        getFolderPath = function() {
+            // IFileDialog::GetFolder (slot 13)
+            var h, pFolder = _vtableFn(pDlg, 13, "int(pointer&)")(null);
+            if(h >= 0 && pFolder) {
+                var p = getShellItemFilePath(pFolder);
+                releaseComPtr(pFolder);
+                return p;
+            }
+            return null;
+        };
+        show = function(hwnd) {
+            // IModalWindow::Show (slot 3)
+            var h = _vtableFn(pDlg, 3, "int(addr)")(hwnd : 0);
+            if(h < 0) return null;
+            if(multiSel) {
+                // IFileOpenDialog::GetResults (slot 27)
+                var hrRes, pArr = _vtableFn(pDlg, 27, "int(pointer&)")(null);
+                if(hrRes < 0 || !pArr) return null;
+                var results = {};
+                // IShellItemArray::GetCount (slot 7), GetItemAt (slot 8)
+                var hrCnt, count = _vtableFn(pArr, 7, "int(INT&)")(0);
+                if(hrCnt >= 0 && count > 0) {
+                    var fnGetItemAt = _vtableFn(pArr, 8, "int(INT,pointer&)");
+                    for(i = 0; count - 1; 1) {
+                        var hrAt, pIt = fnGetItemAt(i, null);
+                        if(hrAt >= 0 && pIt) {
+                            var sp = getShellItemFilePath(pIt);
+                            releaseComPtr(pIt);
+                            if(sp) ..table.push(results, sp);
+                        }
+                    }
+                }
+                releaseComPtr(pArr);
+                return results;
+            }
+            // IFileDialog::GetResult (slot 20)
+            var hrOne, pOne = _vtableFn(pDlg, 20, "int(pointer&)")(null);
+            if(hrOne >= 0 && pOne) {
+                var sp = getShellItemFilePath(pOne);
+                releaseComPtr(pOne);
+                return sp;
+            }
+            return null;
+        };
+        release = function() {
+            if(released) return;
+            released = true;
+            releaseComPtr(pDlg);
+            if(needUninit) apiCoUninitialize();
+        };
+    };
+};
+
+class dir {
+    ctor(path, hwndOwner, title, okLabel, clientGuid, multiSel) {
+        var hwnd = hwndOwner;
+        if(_type(hwnd) == "table") {
+            hwnd = hwnd[["hwnd"]];
+        }
+        if(!hwnd && apiGetActiveWindow) {
+            hwnd = apiGetActiveWindow();
+        }
+
+        if(.._WINXP) {
+            return ..fsys.dlg.openDir(path, hwnd, title);
+        }
+
+        var dlgObj = createFileOpenDialog(path, title, okLabel, clientGuid, multiSel);
+        if(!dlgObj) {
+            return ..fsys.dlg.openDir(path, hwnd, title);
+        }
+
+        var ret = dlgObj.show(hwnd : 0);
+        dlgObj.release();
+        return ret;
+    };
+}
+
+namespace dir {
+    parseGuid = parseGuidBuffer;
+    createDialog = createFileOpenDialog;
+}
+
+class dirs {
+    ctor(path, hwndOwner, title, okLabel, clientGuid) {
+        return ..fsys.dlg.dir(path, hwndOwner, title, okLabel, clientGuid, true);
+    };
+}

@@ -1,0 +1,952 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh.sftp（完整 SFTP v3 协议客户端：流式断点续传 / 句柄读写 / 目录递归同步 / 属性与符号链接）
+import ssh.wire;
+import ssh.channel;
+
+namespace ssh;
+
+var _wire  = ..ssh.wire;
+var _slice = ..string.slice;
+var _join  = ..string.join;
+var _push  = ..table.push;
+var _type  = ..type;
+
+// SFTP v3 Packet Types (draft-ietf-secsh-filexfer-02)
+var kFxpInit          = 1;
+var kFxpVersion       = 2;
+var kFxpOpen          = 3;
+var kFxpClose         = 4;
+var kFxpRead          = 5;
+var kFxpWrite         = 6;
+var kFxpLstat         = 7;
+var kFxpFstat         = 8;
+var kFxpSetstat       = 9;
+var kFxpFsetstat      = 10;
+var kFxpOpendir       = 11;
+var kFxpReaddir       = 12;
+var kFxpRemove        = 13;
+var kFxpMkdir         = 14;
+var kFxpRmdir         = 15;
+var kFxpRealpath      = 16;
+var kFxpStat          = 17;
+var kFxpRename        = 18;
+var kFxpReadlink      = 19;
+var kFxpSymlink       = 20;
+var kFxpStatus        = 101;
+var kFxpHandle        = 102;
+var kFxpData          = 103;
+var kFxpName          = 104;
+var kFxpAttrs         = 105;
+var kFxpExtended      = 200;
+var kFxpExtendedReply = 201;
+
+// Open Flags
+var kFxfRead   = 0x01;
+var kFxfWrite  = 0x02;
+var kFxfAppend = 0x04;
+var kFxfCreat  = 0x08;
+var kFxfTrunc  = 0x10;
+var kFxfExcl   = 0x20;
+FXF_READ   = kFxfRead;
+FXF_WRITE  = kFxfWrite;
+FXF_APPEND = kFxfAppend;
+FXF_CREAT  = kFxfCreat;
+FXF_TRUNC  = kFxfTrunc;
+FXF_EXCL   = kFxfExcl;
+
+// Attribute Flags
+var kAttrSize        = 0x01;
+var kAttrUidGid      = 0x02;
+var kAttrPermissions = 0x04;
+var kAttrAcModTime   = 0x08;
+
+// Status Codes
+var kFxOk         = 0;
+var kFxEof        = 1;
+var kFxNoSuchFile = 2;
+var kFxPermDenied = 3;
+FX_OK                = kFxOk;
+FX_EOF               = kFxEof;
+FX_NO_SUCH_FILE      = kFxNoSuchFile;
+FX_PERMISSION_DENIED = kFxPermDenied;
+
+var statusName = function(code) {
+    if(code == 0) return "OK";
+    if(code == 1) return "EOF";
+    if(code == 2) return "No such file";
+    if(code == 3) return "Permission denied";
+    if(code == 4) return "Failure";
+    if(code == 5) return "Bad message";
+    if(code == 6) return "No connection";
+    if(code == 7) return "Connection lost";
+    if(code == 8) return "Operation unsupported";
+    return "SFTP error " ++ ..tostring(code);
+};
+
+var parseAttrs = function(r) {
+    var flags = r.readU32() : 0;
+    var a = { flags = flags; isDir = false; isFile = false; isSymlink = false };
+    if((flags & kAttrSize) != 0) a.size = r.readU64();
+    if((flags & kAttrUidGid) != 0) { a.uid = r.readU32(); a.gid = r.readU32(); }
+    if((flags & kAttrPermissions) != 0) {
+        var perm = r.readU32() : 0;
+        a.permissions = perm;
+        a.mode = perm & 0x0FFF;
+        var ftype = (perm >>> 12) & 0x0F;
+        a.isDir     = (ftype == 0x04);
+        a.isFile    = (ftype == 0x08);
+        a.isSymlink = (ftype == 0x0A);
+    }
+    if((flags & kAttrAcModTime) != 0) { a.atime = r.readU32(); a.mtime = r.readU32(); }
+    if((flags & 0x80000000) != 0) {
+        var ec = r.readU32() : 0;
+        if(ec > 256) ec = 256;
+        a.extended = {};
+        for(i = 1; ec; 1) {
+            var ek = r.readStr();
+            var ev = r.readStr();
+            if(ek === null) break;
+            a.extended[ek] = ev;
+        }
+    }
+    return a;
+};
+
+var encodeAttrs = function(attrs) {
+    if(!attrs) return _wire.u32(0);
+    var flags = 0;
+    var w = _wire.Writer();
+    if(attrs.size !== null)        flags = flags | kAttrSize;
+    if(attrs.uid !== null || attrs.gid !== null) flags = flags | kAttrUidGid;
+    if(attrs.permissions !== null || attrs.mode !== null) flags = flags | kAttrPermissions;
+    if(attrs.atime !== null || attrs.mtime !== null) flags = flags | kAttrAcModTime;
+    w.u32(flags);
+    if((flags & kAttrSize) != 0)        w.u64(attrs.size);
+    if((flags & kAttrUidGid) != 0)      { w.u32(attrs.uid : 0); w.u32(attrs.gid : 0); }
+    if((flags & kAttrPermissions) != 0) w.u32(attrs.permissions !== null ? attrs.permissions : attrs.mode);
+    if((flags & kAttrAcModTime) != 0)   { w.u32(attrs.atime : attrs.mtime : 0); w.u32(attrs.mtime : attrs.atime : 0); }
+    return w.build();
+};
+
+var modeToFlags = function(mode) {
+    if(_type(mode) == "number") return mode;
+    var m = ..string.lower(..tostring(mode : "r"));
+    var hasPlus = ..string.indexOf(m, "+") !== null;
+    if(..string.indexOf(m, "w") !== null) {
+        return (hasPlus ? (kFxfRead | kFxfWrite) : kFxfWrite) | kFxfCreat | kFxfTrunc;
+    }
+    if(..string.indexOf(m, "a") !== null) {
+        return (hasPlus ? (kFxfRead | kFxfWrite) : kFxfWrite) | kFxfCreat | kFxfAppend;
+    }
+    if(..string.indexOf(m, "x") !== null) {
+        return (hasPlus ? (kFxfRead | kFxfWrite) : kFxfWrite) | kFxfCreat | kFxfExcl;
+    }
+    return hasPlus ? (kFxfRead | kFxfWrite) : kFxfRead;
+};
+
+var joinRemotePath = function(base, rel) {
+    var b = ..string.trimright(..tostring(base : "/"), "/");
+    var r = ..string.trimleft(..tostring(rel : ""), "/");
+    if(#b == 0) b = "";
+    if(#r == 0) return #b > 0 ? b : "/";
+    return b ++ "/" ++ r;
+};
+
+var normalizePosixPath = function(p) {
+    var s = ..string.replace(..tostring(p : "/"), "\\", "/");
+    var isAbs = (#s > 0 && s[1] == 0x2F);
+    var parts = ..string.split(s, "/");
+    var stack = {};
+    for(i = 1; #parts; 1) {
+        var seg = parts[i];
+        if(#seg == 0 || seg == ".") continue;
+        if(seg == "..") {
+            if(#stack > 0) ..table.pop(stack);
+        } else {
+            _push(stack, seg);
+        }
+    }
+    var joined = _join(stack, "/");
+    return isAbs ? ("/" ++ joined) : (#joined > 0 ? joined : ".");
+};
+
+var localFileSize = function(path) {
+    var f = ..io.open(path, "rb");
+    if(!f) return null;
+    f.seek("end", 0);
+    var sz = f.seek("cur", 0);
+    f.close();
+    return sz : 0;
+};
+
+var ensureLocalDir = function(dirPath) {
+    if(!dirPath || #dirPath == 0) return true;
+    var isWin = (..win32 && ..win32.available && ..win32.available());
+    var sep = isWin ? "\\" : "/";
+    var norm = isWin ? ..string.replace(dirPath, "/", "\\") : ..string.replace(dirPath, "\\", "/");
+    if(..io.exist(norm)) return true;
+    var isAbsPosix = (!isWin && #norm > 0 && norm[1] == 0x2F);
+    var parts = ..string.split(norm, sep);
+    var cur = isAbsPosix ? "" : "";
+    for(i = 1; #parts; 1) {
+        var seg = parts[i];
+        if(#seg == 0) continue;
+        if(#cur == 0) cur = isAbsPosix ? ("/" ++ seg) : seg;
+        else cur = cur ++ sep ++ seg;
+        if(isWin && #seg == 2 && seg[2] == 0x3A) continue; // Windows drive "C:"
+        if(!..io.exist(cur)) {
+            if(..io.createDir) ..io.createDir(cur);
+        }
+    }
+    return true;
+};
+
+class sftp {
+    ctor(ch) {
+        this.ch = ch;
+        this.rxBuf = "";
+        this.nextReqId = 1;
+        this.version = 3;
+        this.extensions = {};
+        this.cwd = "/";
+        this.chunkSize = 32768;
+        this.lastErr = "";
+        this.lastStatus = 0;
+    };
+
+    lasterr = function() { return this.lastErr, this.lastStatus; };
+
+    nextId = function() {
+        var id = this.nextReqId;
+        this.nextReqId += 1;
+        return id;
+    };
+
+    resolvePath = function(path) {
+        var p = ..tostring(path : ".");
+        if(p == ".") return this.cwd : "/";
+        if(#p > 0 && p[1] == 0x2F) return normalizePosixPath(p);
+        return normalizePosixPath(joinRemotePath(this.cwd : "/", p));
+    };
+
+    sendFrame = function(body) {
+        return this.ch.write(_wire.u32(#body) ++ body);
+    };
+
+    recvFrame = function() {
+        while(#this.rxBuf < 4) {
+            var kind, data = this.ch.readChunk();
+            if(kind == "stdout" && #data > 0) this.rxBuf = this.rxBuf ++ data;
+            elseif(kind == "eof" || kind == "close" || kind === null) {
+                this.lastErr = "SFTP channel closed";
+                return null, this.lastErr;
+            }
+        }
+        var need = _wire.r32(this.rxBuf, 1);
+        if(!need || need < 1 || need > 4 * 1024 * 1024) {
+            this.lastErr = "SFTP invalid frame length: " ++ ..tostring(need);
+            return null, this.lastErr;
+        }
+        while(#this.rxBuf < 4 + need) {
+            var kind, data = this.ch.readChunk();
+            if(kind == "stdout" && #data > 0) this.rxBuf = this.rxBuf ++ data;
+            elseif(kind == "eof" || kind == "close" || kind === null) {
+                this.lastErr = "SFTP truncated frame";
+                return null, this.lastErr;
+            }
+        }
+        var body = _slice(this.rxBuf, 5, 4 + need);
+        this.rxBuf = (#this.rxBuf > 4 + need) ? _slice(this.rxBuf, 5 + need) : "";
+        return body;
+    };
+
+    checkStatus = function(rep) {
+        var r = _wire.Reader(rep, 2);
+        r.readU32(); // reqId
+        var code = r.readU32() : 0;
+        var msg = r.readStr();
+        if(!msg || #msg == 0) msg = statusName(code);
+        this.lastStatus = code;
+        if(code != kFxOk) this.lastErr = msg;
+        return code == kFxOk, code, msg;
+    };
+
+    init = function() {
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpInit).u32(3).build());
+        if(!ok) { this.lastErr = err : "SFTP init send failed"; return false, this.lastErr; }
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpVersion) {
+            this.lastErr = rerr : "expected SSH_FXP_VERSION";
+            return false, this.lastErr;
+        }
+        var r = _wire.Reader(rep, 2);
+        this.version = r.readU32() : 3;
+        this.extensions = {};
+        while(r.remaining() >= 8) {
+            var ename = r.readStr();
+            var edata = r.readStr();
+            if(ename) this.extensions[ename] = edata : "";
+        }
+        // Query initial remote working directory
+        var rp = this.realpath(".");
+        if(rp && #rp > 0) this.cwd = rp;
+        return true;
+    };
+
+    pwd = function() {
+        return this.cwd : "/";
+    };
+
+    chdir = function(dir) {
+        var target = this.resolvePath(dir);
+        var rp, err = this.realpath(target);
+        if(!rp) return false, err;
+        var st = this.stat(rp);
+        if(st && st.permissions !== null && !st.isDir) {
+            this.lastErr = "not a directory: " ++ rp;
+            return false, this.lastErr;
+        }
+        this.cwd = rp;
+        return true, rp;
+    };
+
+    realpath = function(path) {
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpRealpath).u32(id).str(path : ".").build());
+        if(!ok) return null, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep) return null, rerr;
+        if(rep[1] == kFxpName) {
+            var r = _wire.Reader(rep, 2);
+            r.readU32();
+            var cnt = r.readU32() : 0;
+            if(cnt > 0) return r.readStr();
+        }
+        if(rep[1] == kFxpStatus) { var _, code, msg = this.checkStatus(rep); return null, msg; }
+        return null, "unexpected SFTP reply";
+    };
+
+    stat = function(path, followLinks) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var op = (followLinks === false) ? kFxpLstat : kFxpStat;
+        var ok, err = this.sendFrame(_wire.Writer().byte(op).u32(id).str(target).build());
+        if(!ok) return null, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep) return null, rerr;
+        if(rep[1] == kFxpAttrs) {
+            var r = _wire.Reader(rep, 2);
+            r.readU32();
+            return parseAttrs(r);
+        }
+        if(rep[1] == kFxpStatus) { var _, code, msg = this.checkStatus(rep); return null, msg; }
+        return null, "unexpected SFTP reply";
+    };
+
+    lstat = function(path) {
+        return this.stat(path, false);
+    };
+
+    exists = function(path) {
+        return this.stat(path) !== null;
+    };
+
+    isDir = function(path) {
+        var a = this.stat(path);
+        return !!(a && a.isDir);
+    };
+
+    isFile = function(path) {
+        var a = this.stat(path);
+        return !!(a && a.isFile);
+    };
+
+    size = function(path) {
+        var a = this.stat(path);
+        return (a && a.size !== null) ? a.size : null;
+    };
+
+    setstat = function(path, attrs) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpSetstat).u32(id).str(target).raw(encodeAttrs(attrs)).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    chmod = function(path, mode) {
+        return this.setstat(path, { permissions = mode });
+    };
+
+    chown = function(path, uid, gid) {
+        return this.setstat(path, { uid = uid; gid = gid });
+    };
+
+    utime = function(path, atime, mtime) {
+        return this.setstat(path, { atime = atime; mtime = mtime : atime });
+    };
+
+    truncate = function(path, newSize) {
+        return this.setstat(path, { size = newSize : 0 });
+    };
+
+    readlink = function(path) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpReadlink).u32(id).str(target).build());
+        if(!ok) return null, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep) return null, rerr;
+        if(rep[1] == kFxpName) {
+            var r = _wire.Reader(rep, 2);
+            r.readU32();
+            var cnt = r.readU32() : 0;
+            if(cnt > 0) return r.readStr();
+        }
+        if(rep[1] == kFxpStatus) { var _, code, msg = this.checkStatus(rep); return null, msg; }
+        return null, "unexpected SFTP reply";
+    };
+
+    symlink = function(targetPath, linkPath) {
+        var lp = this.resolvePath(linkPath);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpSymlink).u32(id).str(lp).str(targetPath).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    mkdir = function(path, mode) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var attrs = (mode !== null) ? encodeAttrs({ permissions = mode }) : _wire.u32(0);
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpMkdir).u32(id).str(target).raw(attrs).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    // Recursive mkdir -p
+    mkdirs = function(path, mode) {
+        var target = this.resolvePath(path);
+        if(target == "/" || this.exists(target)) return true;
+        var parts = ..string.split(target, "/");
+        var cur = "";
+        for(i = 1; #parts; 1) {
+            var seg = parts[i];
+            if(#seg == 0) continue;
+            cur = cur ++ "/" ++ seg;
+            if(!this.exists(cur)) {
+                var ok, err = this.mkdir(cur, mode);
+                if(!ok && !this.exists(cur)) return false, err;
+            }
+        }
+        return true;
+    };
+
+    rmdir = function(path) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpRmdir).u32(id).str(target).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    remove = function(path) {
+        var target = this.resolvePath(path);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpRemove).u32(id).str(target).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    rename = function(oldPath, newPath, overwrite) {
+        var src = this.resolvePath(oldPath);
+        var dst = this.resolvePath(newPath);
+        if(overwrite && this.extensions["posix-rename@openssh.com"] !== null) {
+            var id = this.nextId();
+            var ok, err = this.sendFrame(_wire.Writer().byte(kFxpExtended).u32(id).str("posix-rename@openssh.com").str(src).str(dst).build());
+            if(!ok) return false, err;
+            var rep, rerr = this.recvFrame();
+            if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+            var stOk, code, msg = this.checkStatus(rep);
+            return stOk, msg;
+        }
+        if(overwrite && this.exists(dst)) {
+            this.remove(dst);
+        }
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpRename).u32(id).str(src).str(dst).build());
+        if(!ok) return false, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpStatus) return false, rerr : "unexpected reply";
+        var stOk, code, msg = this.checkStatus(rep);
+        return stOk, msg;
+    };
+
+    closeHandle = function(handle) {
+        if(!handle) return true;
+        var id = this.nextId();
+        this.sendFrame(_wire.Writer().byte(kFxpClose).u32(id).str(handle).build());
+        this.recvFrame();
+        return true;
+    };
+
+    listdir = function(path) {
+        var target = this.resolvePath(path : ".");
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpOpendir).u32(id).str(target).build());
+        if(!ok) return null, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpHandle) {
+            if(rep && rep[1] == kFxpStatus) { var _, c, m = this.checkStatus(rep); return null, m; }
+            return null, rerr : "opendir failed";
+        }
+        var hr = _wire.Reader(rep, 2);
+        hr.readU32();
+        var handle = hr.readStr();
+        var items = {};
+
+        while(true) {
+            var rid = this.nextId();
+            this.sendFrame(_wire.Writer().byte(kFxpReaddir).u32(rid).str(handle).build());
+            var dr, derr = this.recvFrame();
+            if(!dr) break;
+            if(dr[1] == kFxpStatus) break; // EOF
+            if(dr[1] == kFxpName) {
+                var r = _wire.Reader(dr, 2);
+                r.readU32();
+                var cnt = r.readU32() : 0;
+                if(cnt > 65536) cnt = 65536;
+                for(i = 1; cnt; 1) {
+                    var fname = r.readStr();
+                    var longname = r.readStr();
+                    if(fname === null) break;
+                    var attrs = parseAttrs(r);
+                    if(fname != "." && fname != "..") {
+                        _push(items, {
+                            name        = fname;
+                            path        = joinRemotePath(target, fname);
+                            longname    = longname;
+                            size        = attrs.size : 0;
+                            mtime       = attrs.mtime : 0;
+                            permissions = attrs.permissions : 0;
+                            isDir       = attrs.isDir;
+                            isFile      = attrs.isFile;
+                            isSymlink   = attrs.isSymlink;
+                            attrs       = attrs;
+                        });
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        this.closeHandle(handle);
+        return items;
+    };
+
+    list = function(path) { return this.listdir(path); };
+
+    // Recursive remote tree walk: callback(entry, depth) -> return false to stop
+    walk = function(remoteDir, fn, depth) {
+        var d = depth : 0;
+        var items, err = this.listdir(remoteDir);
+        if(!items) return false, err;
+        for(i = 1; #items; 1) {
+            var it = items[i];
+            if(_type(fn) == "function") {
+                if(fn(it, d) === false) return true;
+            }
+            if(it.isDir) {
+                this.walk(it.path, fn, d + 1);
+            }
+        }
+        return true;
+    };
+
+    // Recursive delete remote directory or file (rm -rf)
+    rmtree = function(remotePath) {
+        var target = this.resolvePath(remotePath);
+        var st = this.lstat(target);
+        if(!st) return true;
+        if(!st.isDir) return this.remove(target);
+        var items = this.listdir(target) : {};
+        for(i = 1; #items; 1) {
+            var it = items[i];
+            if(it.isDir) {
+                var ok, err = this.rmtree(it.path);
+                if(!ok) return false, err;
+            } else {
+                var ok, err = this.remove(it.path);
+                if(!ok) return false, err;
+            }
+        }
+        return this.rmdir(target);
+    };
+
+    // Open a remote file handle stream object (`r`, `w`, `a`, `r+`, `w+`, `x`, or FXF_* bitmask)
+    open = function(remotePath, mode, permissions) {
+        var target = this.resolvePath(remotePath);
+        var flags = modeToFlags(mode : "r");
+        var attrs = (permissions !== null) ? encodeAttrs({ permissions = permissions }) : _wire.u32(0);
+        var id = this.nextId();
+        var ok, err = this.sendFrame(_wire.Writer().byte(kFxpOpen).u32(id).str(target).u32(flags).raw(attrs).build());
+        if(!ok) return null, err;
+        var rep, rerr = this.recvFrame();
+        if(!rep || rep[1] != kFxpHandle) {
+            if(rep && rep[1] == kFxpStatus) { var _, c, m = this.checkStatus(rep); return null, m; }
+            return null, rerr : "SFTP open failed";
+        }
+        var hr = _wire.Reader(rep, 2);
+        hr.readU32();
+        var handle = hr.readStr();
+        var sf = this;
+        var initOffset = 0;
+        if((flags & kFxfAppend) != 0) {
+            var st = this.stat(target);
+            if(st && st.size) initOffset = st.size;
+        }
+
+        return {
+            sftp   = sf;
+            handle = handle;
+            path   = target;
+            offset = initOffset;
+            closed = false;
+
+            tell = function() { return owner.offset; };
+
+            stat = function() {
+                if(owner.closed) return null, "handle closed";
+                var rid = owner.sftp.nextId();
+                var sok, serr = owner.sftp.sendFrame(_wire.Writer().byte(kFxpFstat).u32(rid).str(owner.handle).build());
+                if(!sok) return null, serr;
+                var r2, e2 = owner.sftp.recvFrame();
+                if(!r2) return null, e2;
+                if(r2[1] == kFxpAttrs) {
+                    var rd = _wire.Reader(r2, 2);
+                    rd.readU32();
+                    return parseAttrs(rd);
+                }
+                if(r2[1] == kFxpStatus) { var _, c, m = owner.sftp.checkStatus(r2); return null, m; }
+                return null, "unexpected fstat reply";
+            };
+
+            setstat = function(newAttrs) {
+                if(owner.closed) return false, "handle closed";
+                var rid = owner.sftp.nextId();
+                var sok, serr = owner.sftp.sendFrame(_wire.Writer().byte(kFxpFsetstat).u32(rid).str(owner.handle).raw(encodeAttrs(newAttrs)).build());
+                if(!sok) return false, serr;
+                var r2, e2 = owner.sftp.recvFrame();
+                if(!r2 || r2[1] != kFxpStatus) return false, e2 : "unexpected fsetstat reply";
+                var stOk, code, msg = owner.sftp.checkStatus(r2);
+                return stOk, msg;
+            };
+
+            seek = function(off, whence) {
+                var w = whence : "set";
+                if(w == "set") owner.offset = off : 0;
+                elseif(w == "cur") owner.offset = owner.offset + (off : 0);
+                elseif(w == "end") {
+                    var a = owner.stat();
+                    owner.offset = ((a && a.size) ? a.size : 0) + (off : 0);
+                }
+                if(owner.offset < 0) owner.offset = 0;
+                return owner.offset;
+            };
+
+            read = function(maxBytes) {
+                if(owner.closed) return null, "handle closed";
+                var want = (maxBytes === null || maxBytes < 0) ? -1 : maxBytes;
+                if(want == 0) return "";
+                var chunks = {};
+                var gotTotal = 0;
+                while(true) {
+                    var reqLen = owner.sftp.chunkSize;
+                    if(want > 0 && (want - gotTotal) < reqLen) reqLen = want - gotTotal;
+                    var rid = owner.sftp.nextId();
+                    var sok, serr = owner.sftp.sendFrame(_wire.Writer().byte(kFxpRead).u32(rid).str(owner.handle).u64(owner.offset).u32(reqLen).build());
+                    if(!sok) return null, serr;
+                    var dr, derr = owner.sftp.recvFrame();
+                    if(!dr) return null, derr;
+                    if(dr[1] == kFxpStatus) {
+                        var _, code, msg = owner.sftp.checkStatus(dr);
+                        if(code == kFxEof) break;
+                        return null, msg;
+                    }
+                    if(dr[1] == kFxpData) {
+                        var rd = _wire.Reader(dr, 2);
+                        rd.readU32();
+                        var d = rd.readStr() : "";
+                        if(#d == 0) break;
+                        _push(chunks, d);
+                        owner.offset += #d;
+                        gotTotal += #d;
+                        if(want > 0 && gotTotal >= want) break;
+                    } else {
+                        break;
+                    }
+                }
+                if(gotTotal == 0 && want > 0) return null; // EOF
+                return _join(chunks, "");
+            };
+
+            readAll = function() {
+                return owner.read(-1);
+            };
+
+            write = function(content) {
+                if(owner.closed) return false, "handle closed";
+                var data = ..tostring(content : "");
+                var pos = 1;
+                var total = #data;
+                var csz = owner.sftp.chunkSize;
+                while(pos <= total) {
+                    var chunk = total - pos + 1;
+                    if(chunk > csz) chunk = csz;
+                    var seg = _slice(data, pos, pos + chunk - 1);
+                    var rid = owner.sftp.nextId();
+                    var sok, serr = owner.sftp.sendFrame(_wire.Writer().byte(kFxpWrite).u32(rid).str(owner.handle).u64(owner.offset).str(seg).build());
+                    if(!sok) return false, serr;
+                    var wr, werr = owner.sftp.recvFrame();
+                    if(!wr || wr[1] != kFxpStatus) return false, werr : "write failed";
+                    var stOk, code, msg = owner.sftp.checkStatus(wr);
+                    if(!stOk) return false, msg;
+                    owner.offset += chunk;
+                    pos += chunk;
+                }
+                return true, total;
+            };
+
+            close = function() {
+                if(!owner.closed) {
+                    owner.closed = true;
+                    owner.sftp.closeHandle(owner.handle);
+                    owner.handle = null;
+                }
+                return true;
+            };
+        };
+    };
+
+    readFile = function(remotePath) {
+        var f, err = this.open(remotePath, "rb");
+        if(!f) return null, err;
+        var data, rerr = f.readAll();
+        f.close();
+        if(data === null) return null, rerr;
+        return data;
+    };
+
+    writeFile = function(remotePath, content, permissions) {
+        var f, err = this.open(remotePath, "wb", permissions);
+        if(!f) return false, err;
+        var ok, werr = f.write(content : "");
+        f.close();
+        return ok, werr;
+    };
+
+    // Streaming file download with optional resume + progress callback `onProgress(done, total, pct)`
+    download = function(remotePath, localPath, opt) {
+        var o = opt : {};
+        var resume = !!o.resume;
+        var onProgress = o.onProgress;
+        var csz = o.chunkSize : this.chunkSize;
+
+        var rstat = this.stat(remotePath);
+        var totalSize = (rstat && rstat.size !== null) ? rstat.size : 0;
+
+        var startOff = 0;
+        var lmode = "wb";
+        if(resume) {
+            var existing = localFileSize(localPath);
+            if(existing && existing > 0) {
+                if(totalSize > 0 && existing >= totalSize) {
+                    if(_type(onProgress) == "function") onProgress(totalSize, totalSize, 100);
+                    return true, totalSize;
+                }
+                startOff = existing;
+                lmode = "ab";
+            }
+        }
+
+        var rf, rerr = this.open(remotePath, "rb");
+        if(!rf) return false, rerr;
+        if(startOff > 0) rf.seek(startOff, "set");
+
+        var lf = ..io.open(localPath, lmode);
+        if(!lf) {
+            rf.close();
+            return false, "cannot open local file: " ++ ..tostring(localPath);
+        }
+
+        var done = startOff;
+        var cancelled = false;
+        while(true) {
+            var chunk, cerr = rf.read(csz);
+            if(chunk === null) {
+                if(cerr) { lf.close(); rf.close(); return false, cerr; }
+                break; // EOF
+            }
+            if(#chunk == 0) break;
+            lf.write(chunk);
+            done += #chunk;
+            if(_type(onProgress) == "function") {
+                var pct = (totalSize > 0) ? (done * 100.0 / totalSize) : 0;
+                if(onProgress(done, totalSize, pct) === false) { cancelled = true; break; }
+            }
+        }
+        lf.close();
+        rf.close();
+        if(cancelled) return false, "download cancelled";
+        return true, done;
+    };
+
+    // Streaming file upload with optional resume + progress callback `onProgress(done, total, pct)`
+    upload = function(localPath, remotePath, opt) {
+        var o = opt : {};
+        var resume = !!o.resume;
+        var onProgress = o.onProgress;
+        var csz = o.chunkSize : this.chunkSize;
+
+        var totalSize = localFileSize(localPath);
+        if(totalSize === null) return false, "cannot open local file: " ++ ..tostring(localPath);
+
+        var lf = ..io.open(localPath, "rb");
+        if(!lf) return false, "cannot open local file: " ++ ..tostring(localPath);
+
+        var startOff = 0;
+        var rmode = "wb";
+        if(resume) {
+            var rstat = this.stat(remotePath);
+            if(rstat && rstat.size && rstat.size > 0) {
+                if(rstat.size >= totalSize) {
+                    lf.close();
+                    if(_type(onProgress) == "function") onProgress(totalSize, totalSize, 100);
+                    return true, totalSize;
+                }
+                startOff = rstat.size;
+                rmode = "ab";
+                lf.seek("set", startOff);
+            }
+        }
+
+        var rf, rerr = this.open(remotePath, rmode, o.permissions);
+        if(!rf) { lf.close(); return false, rerr; }
+        if(startOff > 0) rf.seek(startOff, "set");
+
+        var done = startOff;
+        var cancelled = false;
+        while(true) {
+            var chunk = lf.read(csz);
+            if(!chunk || #chunk == 0) break;
+            var wok, werr = rf.write(chunk);
+            if(!wok) { lf.close(); rf.close(); return false, werr; }
+            done += #chunk;
+            if(_type(onProgress) == "function") {
+                var pct = (totalSize > 0) ? (done * 100.0 / totalSize) : 100;
+                if(onProgress(done, totalSize, pct) === false) { cancelled = true; break; }
+            }
+        }
+        lf.close();
+        rf.close();
+        if(cancelled) return false, "upload cancelled";
+        return true, done;
+    };
+
+    // Recursive directory download (with Zip-Slip containment, symlink skip, and depth cap)
+    downloadDir = function(remoteDir, localDir, opt, _depth, _rootCanon) {
+        var depth = _depth : 0;
+        if(depth > 64) return false, "SFTP downloadDir recursion depth exceeded";
+        var rRoot = this.resolvePath(remoteDir);
+        ensureLocalDir(localDir);
+        var rootCanon = _rootCanon;
+        if(!rootCanon) {
+            rootCanon = ..string.lower(..string.replace(..io.fullpath(localDir) : localDir, "\\", "/"));
+            rootCanon = ..string.trimright(rootCanon, "/");
+        }
+        var items, err = this.listdir(rRoot);
+        if(!items) return false, err;
+        var count = 0;
+        for(i = 1; #items; 1) {
+            var it = items[i];
+            var nm = it.name;
+            if(!nm || #nm == 0 || nm == "." || nm == ".." ||
+               ..string.indexOf(nm, "/") || ..string.indexOf(nm, "\\") ||
+               ..string.indexOf(nm, ":") || ..string.indexOf(nm, '\0')) {
+                return false, "unsafe SFTP filename rejected: " ++ ..tostring(nm);
+            }
+            if(it.isSymlink && !(opt && opt.followSymlinks)) {
+                continue;
+            }
+            var lpath = ..string.trimright(localDir, "/\\") ++ "/" ++ nm;
+            var lcanon = ..string.lower(..string.replace(..io.fullpath(lpath) : lpath, "\\", "/"));
+            if(lcanon != rootCanon && !..string.startWith(lcanon, rootCanon ++ "/")) {
+                return false, "SFTP path traversal rejected: " ++ ..tostring(nm);
+            }
+            if(it.isDir) {
+                var ok, n = this.downloadDir(it.path, lpath, opt, depth + 1, rootCanon);
+                if(!ok) return false, n;
+                count += n;
+            } else {
+                var ok, sz = this.download(it.path, lpath, opt);
+                if(!ok) return false, sz;
+                count += 1;
+            }
+        }
+        return true, count;
+    };
+
+    // Recursive directory upload (uses io.list / PAL directory listing)
+    uploadDir = function(localDir, remoteDir, opt) {
+        var rRoot = this.resolvePath(remoteDir);
+        var ok, err = this.mkdirs(rRoot);
+        if(!ok) return false, err;
+        if(!..io.list) return false, "io.list unavailable";
+        var entries = ..io.list(localDir);
+        if(!entries) return false, "cannot list local dir: " ++ ..tostring(localDir);
+        var count = 0;
+        for(i = 1; #entries; 1) {
+            var e = entries[i];
+            var name = (_type(e) == "table") ? e.name : ..tostring(e);
+            if(!name || name == "." || name == "..") continue;
+            var lpath = ..string.trimright(localDir, "/\\") ++ "/" ++ name;
+            var rpath = joinRemotePath(rRoot, name);
+            var isD = false;
+            if(_type(e) == "table" && e.isDir !== null) isD = !!e.isDir;
+            elseif(..io.isDir) isD = !!..io.isDir(lpath);
+            else isD = !..io.isFile(lpath);
+            if(isD) {
+                var uok, n = this.uploadDir(lpath, rpath, opt);
+                if(!uok) return false, n;
+                count += n;
+            } else {
+                var uok, sz = this.upload(lpath, rpath, opt);
+                if(!uok) return false, sz;
+                count += 1;
+            }
+        }
+        return true, count;
+    };
+
+    close = function() {
+        if(this.ch) {
+            this.ch.close();
+            this.ch = null;
+        }
+        return true;
+    };
+}

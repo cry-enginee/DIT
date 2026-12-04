@@ -1,0 +1,146 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.font（x86/x64 统一实现）
+
+import win;
+import gdi;
+
+namespace win.font;
+
+::Gdi32 := ..raw.loadDll("Gdi32.dll");
+
+RemoveFontResource      = ::Gdi32.api("RemoveFontResourceW", "bool(ustring filename)");
+AddFontMemResourceEx    = ::Gdi32.api("AddFontMemResourceEx", "pointer(pointer pbFont, INT cbFont, pointer pdv, INT& pcFonts)");
+RemoveFontMemResourceEx = ::Gdi32.api("RemoveFontMemResourceEx", "bool(pointer fh)");
+EnumFontFamiliesEx      = ::Gdi32.api("EnumFontFamiliesExW", "int(pointer hdc, struct font, pointer lpEnumFontFamExProc, ADDR lParam, INT flags)");
+
+var apiAddFontResourceExW    = ::Gdi32.api("AddFontResourceExW", "int(ustring name, INT fl, pointer res)");
+var apiRemoveFontResourceExW = ::Gdi32.api("RemoveFontResourceExW", "bool(ustring name, INT fl, pointer res)");
+var apiGetFontResourceInfoW  = null;
+try {
+    apiGetFontResourceInfoW = ::Gdi32.api("GetFontResourceInfoW", "bool(ustring filename, INT& cbBuffer, pointer lpBuffer, INT dwQueryType)");
+}
+
+class ENUMLOGFONTEX {
+    struct elfLogFont = ::LOGFONT();
+    WORD elfFullName[0x40/*_LF_FULLFACESIZE*/];
+    WORD elfStyle[0x20/*_LF_FACESIZE*/];
+    WORD elfScript[0x20/*_LF_FACESIZE*/];
+}
+
+enum = function(proc, logfont, hdc) {
+    if(..type(proc) != "function") ..error("参数@1必须指定回调函数", 2);
+
+    var elf = ENUMLOGFONTEX();
+    var cstr = ..string.str;
+    var convert = ..raw.convert;
+    var procCallback = ..raw.tostdcall(function(lpelf, lpntme, ftype, lParam) {
+        convert(lpelf, elf);
+        var ret = proc(elf.elfLogFont, cstr(elf.elfFullName), ftype, cstr(elf.elfStyle), cstr(elf.elfScript), lpntme);
+        if(ret === null) return true;
+        return ret ? true : false;
+    }, "bool(pointer font, pointer lpntme, INT ftype, ADDR lParam)");
+
+    if(!logfont || !logfont[["_struct"]]) {
+        var font = ::LOGFONT();
+        font.charset = 1/*_DEFAULT_CHARSET*/;
+        font.name = "";
+        if(..type(logfont) == "table") ..table.assign(font, logfont);
+        logfont = font;
+    }
+
+    var hdcFree;
+    if(!hdc) {
+        hdc = ::GetDC(0);
+        hdcFree = hdc;
+    }
+
+    EnumFontFamiliesEx(hdc, logfont, procCallback, 0, 0);
+
+    if(hdcFree) ::ReleaseDC(0, hdcFree);
+    if(..raw._release) ..raw._release(procCallback);
+};
+
+add = function(f, notify) {
+    if(!f) ..error("字体参数不能为空值", 2);
+    if(notify === null) notify = true;
+
+    var data = f;
+    if(..type(f) == "string" && #f <= 0x410/*_MAX_PATH_U8*/) {
+        var path = ..io.exist(f);
+        if(path) {
+            var num = apiAddFontResourceExW(path, 0x10/*_FR_PRIVATE*/, null);
+            if(num > 0) {
+                if(notify) ::PostMessage(0xFFFF/*_HWND_BROADCAST*/, 0x1D/*_WM_FONTCHANGE*/, 0, 0);
+                return path, num;
+            }
+        }
+        data = ..string.load(f) : f;
+    }
+
+    if(data) {
+        var hnd, num = AddFontMemResourceEx(data, #data, null, 0);
+        if(hnd && num) {
+            if(notify) ::PostMessage(0xFFFF/*_HWND_BROADCAST*/, 0x1D/*_WM_FONTCHANGE*/, 0, 0);
+            return hnd, num;
+        }
+    }
+};
+
+remove = function(f, notify) {
+    if(!f) ..error("字体参数不能为空值", 2);
+    if(notify === null) notify = true;
+
+    var ret;
+    if(..type(f) == "string") {
+        ret = apiRemoveFontResourceExW(..io.fullpath(f), 0x10/*_FR_PRIVATE*/, null);
+    } else {
+        ret = RemoveFontMemResourceEx(f);
+    }
+
+    if(ret) {
+        if(notify) ::PostMessage(0xFFFF/*_HWND_BROADCAST*/, 0x1D/*_WM_FONTCHANGE*/, 0, 0);
+        return true;
+    }
+};
+
+sendChange = function() {
+    ::PostMessage(0xFFFF/*_HWND_BROADCAST*/, 0x1D/*_WM_FONTCHANGE*/, 0, 0);
+};
+
+getResourceInfo = function(filename) {
+    if(!apiGetFontResourceInfoW || !filename) return;
+
+    var info = {};
+    var addFilename;
+    var ok, cb = apiGetFontResourceInfoW(filename, 0, null, 1);
+    if(!ok) {
+        addFilename = add(filename, false);
+        if(!addFilename) return;
+        ok, cb = apiGetFontResourceInfoW(filename, 0, null, 1);
+    }
+
+    if(ok && cb > 0) {
+        var buffer = ..raw.buffer(cb);
+        var okRead = apiGetFontResourceInfoW(filename, cb, buffer, 1);
+        if(okRead) {
+            info.description = ..string.trimright(..string.fromUtf16(buffer), '\0');
+        }
+    }
+
+    var ok2, cb2 = apiGetFontResourceInfoW(filename, 0, null, 2);
+    if(ok2 && cb2 >= 92) {
+        var buffer = ..raw.buffer(cb2);
+        var okRead2 = apiGetFontResourceInfoW(filename, cb2, buffer, 2);
+        if(okRead2) {
+            info.logfonts = {};
+            var count = ..math.floor(cb2 / 92);
+            for(i = 0; count - 1; 1) {
+                var lf = ::LOGFONT();
+                ..raw.convert(buffer, lf, i * 92);
+                ..table.push(info.logfonts, lf);
+            }
+        }
+    }
+
+    if(addFilename) remove(addFilename, false);
+    return info;
+};

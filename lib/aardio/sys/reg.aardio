@@ -1,0 +1,133 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.reg（x86/x64 统一实现）
+
+namespace sys.reg;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+var apiRegCreateKeyExW = ::Advapi32.api(
+    "RegCreateKeyExW",
+    "int(addr hKey, ustring lpSubKey, INT Reserved, ustring lpClass, INT dwOptions, INT samDesired, pointer lpSecurityAttributes, addr& phkResult, INT& lpdwDisposition)"
+);
+var apiRegOpenKeyExW = ::Advapi32.api(
+    "RegOpenKeyExW",
+    "int(addr hKey, ustring lpSubKey, INT ulOptions, INT samDesired, addr& phkResult)"
+);
+var apiRegCloseKey = ::Advapi32.api("RegCloseKey", "int(addr hKey)");
+var apiRegDeleteValueW = ::Advapi32.api("RegDeleteValueW", "int(addr hKey, ustring lpValueName)");
+var apiRegSetValueExPtr = ::Advapi32.api("RegSetValueExW", "int(addr hKey, ustring lpValueName, INT Reserved, INT dwType, pointer lpData, INT cbData)");
+var apiRegQueryValueExPtr = ::Advapi32.api("RegQueryValueExW", "int(addr hKey, ustring lpValueName, pointer lpReserved, INT& lpType, pointer lpData, INT& lpcbData)");
+
+setValueEx = function(name, value, size, valueType, path, root) {
+    var err, hKey = apiRegCreateKeyExW(
+        root : 0x80000001/*_HKEY_CURRENT_USER*/,
+        path,
+        0,
+        null,
+        0/*_REG_OPTION_NON_VOLATILE*/,
+        0xF003F/*_KEY_ALL_ACCESS*/,
+        null,
+        0,
+        0
+    );
+    if(err != 0 || !hKey) return false;
+
+    var res;
+    if(value === null) {
+        res = apiRegDeleteValueW(hKey, name);
+    } else {
+        var dataPtr = value;
+        if(type(value) == "table" && value[["_struct"]]) {
+            dataPtr = ..raw.buffer(value);
+        } elseif(type(value) == "string") {
+            dataPtr = ..raw.buffer(value);
+        }
+        res = apiRegSetValueExPtr(hKey, name, 0, valueType, dataPtr, size);
+    }
+
+    apiRegCloseKey(hKey);
+    return res == 0;
+};
+
+setValue = function(name, value, path, root) {
+    var t = type(value);
+    if(t === "number") {
+        return setValueEx(name, { INT dw = value }, 4, 4/*_REG_DWORD*/, path, root);
+    } elseif(t === "string") {
+        var u16 = ..string.toUtf16(value ++ '\0');
+        return setValueEx(name, u16, #u16, 1/*_REG_SZ*/, path, root);
+    } elseif(t === "buffer") {
+        return setValueEx(name, value, #value, 3/*_REG_BINARY*/, path, root);
+    } elseif(value === null) {
+        return setValueEx(name, null, 0, 0, path, root);
+    } else {
+        error("@value 参数类型错误", 2);
+    }
+};
+
+getValue = function(name, path, root, samDesired) {
+    var err, hKey = apiRegOpenKeyExW(
+        root : 0x80000001/*_HKEY_CURRENT_USER*/,
+        path,
+        0,
+        samDesired || 0x20019/*_KEY_READ*/,
+        0
+    );
+    if(err != 0/*_ERROR_SUCCESS*/ || !hKey) return null;
+
+    var qErr, rType, length = apiRegQueryValueExPtr(hKey, name, null, 0, null, 0);
+    var ret = null;
+
+    if(qErr == 0/*_ERROR_SUCCESS*/) {
+        if(rType <= 3/*_REG_BINARY*/ || rType == 7/*_REG_MULTI_SZ*/) {
+            var bufLen = (length && length > 0) ? length : 0;
+            if(bufLen > 0) {
+                var buf = ..raw.buffer(bufLen);
+                var qErr2, rType2, length2 = apiRegQueryValueExPtr(hKey, name, null, 0, buf, bufLen);
+                if(qErr2 == 0) {
+                    var actual = (length2 && length2 > 0 && length2 <= bufLen) ? length2 : bufLen;
+                    if(rType2 == 3/*_REG_BINARY*/) {
+                        ret = ..raw.buffer(actual, buf);
+                    } else {
+                        var chars = ..math.floor(actual / 2);
+                        var str = ..string.fromUtf16(buf, 65001, chars);
+                        str = ..string.trimRight(str, '\0');
+                        if(rType2 == 7/*_REG_MULTI_SZ*/) {
+                            ret = (#str > 0) ? ..string.split(str, '\0') : {};
+                        } else {
+                            ret = str;
+                        }
+                    }
+                }
+            } elseif(rType == 3/*_REG_BINARY*/) {
+                ret = ..raw.buffer(0);
+            } elseif(rType == 7/*_REG_MULTI_SZ*/) {
+                ret = {};
+            } else {
+                ret = "";
+            }
+        } elseif(rType <= 5) {
+            var buf = ..raw.buffer(4);
+            var qErr2 = apiRegQueryValueExPtr(hKey, name, null, 0, buf, 4);
+            if(qErr2 == 0) {
+                ret = ..raw.convert(buf, { INT v }).v;
+                if(rType == 5/*_REG_DWORD_BIG_ENDIAN*/) {
+                    ret = ..raw.swap(ret, "INT");
+                }
+            }
+        } elseif(rType == 0xB/*_REG_QWORD*/) {
+            var buf = ..raw.buffer(8);
+            var qErr2 = apiRegQueryValueExPtr(hKey, name, null, 0, buf, 8);
+            if(qErr2 == 0) {
+                var q = ..raw.convert(buf, { INT lo; INT hi });
+                ret = ..math.size64(q.lo, q.hi);
+            }
+        }
+    }
+
+    apiRegCloseKey(hKey);
+    return ret;
+};
+
+getValueWow64 = function(name, path, root, samDesired) {
+    return getValue(name, path, root, (samDesired || 0) | 0x0100/*_KEY_WOW64_64KEY*/ | 0x20019/*_KEY_READ*/);
+};

@@ -1,0 +1,247 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.mmap（x86/x64 统一实现）
+import fsys.file;
+import util.metaProperty;
+import sys.info;
+
+namespace fsys;
+
+var apiOpenFileMappingW = null;
+var apiCreateFileMappingW = null;
+var apiMapViewOfFile = null;
+var apiUnmapViewOfFile = null;
+var apiCopyMemory = null;
+var apiCopyMemoryByStruct = null;
+if(::Kernel32) {
+	apiOpenFileMappingW = ::Kernel32.api("OpenFileMappingW", "pointer(INT dwDesiredAccess, bool bInheritHandle, ustring lpName)");
+	apiCreateFileMappingW = ::Kernel32.api("CreateFileMappingW", "pointer(pointer hFile, pointer lpAttributes, INT flProtect, INT dwMaximumSizeHigh, INT dwMaximumSizeLow, ustring lpName)");
+	apiMapViewOfFile = ::Kernel32.api("MapViewOfFile", "pointer(pointer hFileMappingObject, INT dwDesiredAccess, INT dwFileOffsetHigh, INT dwFileOffsetLow, ADDR dwNumberOfBytesToMap)");
+	apiUnmapViewOfFile = ::Kernel32.api("UnmapViewOfFile", "bool(pointer lpBaseAddress)");
+	apiCopyMemory = ::Kernel32.api("RtlMoveMemory", "void(pointer dst, pointer src, ADDR size)");
+	apiCopyMemoryByStruct = ::Kernel32.api("RtlMoveMemory", "void(pointer dst, struct src, ADDR size)");
+}
+
+var invalidHandle = ..topointer(-1);
+
+class mmap {
+	ctor(path, name, lowSize, hiSize, access, protect, secAttrib) {
+		var targ1 = ..type(path);
+		if(targ1 == "pointer") {
+			this.hFileMapping = path;
+			if(name === true) ..table.gc(this, "close");
+		} else {
+			if(!apiCreateFileMappingW) return null, "Kernel32.CreateFileMappingW 不可用";
+			if(access === null) access = 0x2/*_FILE_MAP_ALL_ACCESS*/;
+			if(protect === null) protect = 0x4/*_PAGE_READWRITE*/;
+
+			this.name = name;
+			if(name && apiOpenFileMappingW) {
+				this.hFileMapping = apiOpenFileMappingW(access, false, name);
+			}
+
+			if(!this.hFileMapping) {
+				if(hiSize === null) {
+					if(lowSize !== null) lowSize, hiSize = ..math.size64(lowSize).split32();
+				}
+
+				var secPtr = null;
+				if(..type(secAttrib) == "pointer") secPtr = secAttrib;
+				elseif(..type(secAttrib) == "table" && secAttrib._struct) secPtr = ..raw.buffer(secAttrib);
+
+				if(path) {
+					var file = path;
+					var err = null;
+					var ownedFile = false;
+					if(!..fsys.file.is(path)) {
+						file, err = ..fsys.file(path,
+							..io.exists(path) ? "r+b" : "w+b",
+							3/*_FILE_SHARE_READ | _FILE_SHARE_WRITE*/, , , secAttrib);
+						ownedFile = true;
+					}
+					if(!file) return null, err;
+
+					if((lowSize === null) && (hiSize === null)) {
+						var fsz = file.size64();
+						if(!fsz || fsz == ..math.size64(0)) {
+							lowSize = 0x4000000;
+						}
+					}
+
+					this.hFileMapping = apiCreateFileMappingW(file.handle, secPtr, protect, hiSize : 0, lowSize : 0, name);
+					if(ownedFile) file.close();
+				} else {
+					if((lowSize === null) && (hiSize === null)) {
+						lowSize = 0x4000000;
+					}
+					this.hFileMapping = apiCreateFileMappingW(invalidHandle, secPtr, protect, hiSize : 0, lowSize : 0, name);
+				}
+
+				if(!this.hFileMapping) {
+					if(name && apiOpenFileMappingW) {
+						this.hFileMapping = apiOpenFileMappingW(access, false, name);
+					}
+					if(!this.hFileMapping) return null, ..lasterr();
+					this.conflict = "该映射文件已存在";
+				}
+			} else {
+				this.conflict = "该映射文件已存在";
+			}
+			..table.gc(this, "close");
+		}
+
+		this.offset = ..math.size64(0);
+		this.ptr2map = {};
+	};
+	@_metaProperty;
+}
+
+namespace mmap {
+	var sysInfo = ..sys.info();
+	var allocGranularity = (sysInfo && sysInfo.dwAllocationGranularity > 0) ? sysInfo.dwAllocationGranularity : 65536;
+	self.__allocationGranularity = allocGranularity;
+
+	self._metaProperty = ..util.metaProperty(
+		close = function() {
+			if(owner.ptr2map) {
+				for(k, hMap in owner.ptr2map) {
+					if(hMap && apiUnmapViewOfFile) apiUnmapViewOfFile(hMap);
+					owner.ptr2map[k] = null;
+				}
+			}
+			if(owner.hFileMapping) {
+				..raw.closeHandle(owner.hFileMapping);
+				owner.hFileMapping = null;
+			}
+		};
+		seek = function(mode, off, hiOff) {
+			if(mode === null) {
+				mode = "cur";
+			}
+			if(mode == "set") {
+				owner.offset.reset(0);
+				if(off && off < 0) ..error("错误的指针地址", 2);
+			}
+			if(hiOff === null) {
+				if(!off && mode == "cur") return owner.offset;
+				if(off) owner.offset.add(off);
+			} else {
+				owner.offset.add(..math.size64(off, hiOff));
+			}
+			return owner.offset;
+		};
+		mapView = function(len) {
+			if(!owner.hFileMapping || !apiMapViewOfFile) return null;
+			var offsetReal = ..tonumber(owner.offset % allocGranularity);
+			var offsetMap = owner.offset - offsetReal;
+
+			var lowOffsetMap, hiOffsetMap = offsetMap.split32();
+			var hMap = apiMapViewOfFile(owner.hFileMapping, 0x2/*_FILE_MAP_ALL_ACCESS*/, hiOffsetMap, lowOffsetMap, len + offsetReal);
+			if(hMap) {
+				owner.offset.add(len);
+				var ptr = ..topointer(hMap, offsetReal);
+				var key = ..tonumber(ptr);
+				if(owner.ptr2map[key]) {
+					owner.unmapView(ptr);
+				}
+				owner.ptr2map[key] = hMap;
+				return ptr;
+			}
+			return null;
+		};
+		unmapView = function(ptr) {
+			var key = ..tonumber(ptr);
+			var hMap = owner.ptr2map[key];
+			if(!hMap) ..error("错误的内存地址参数", 2);
+			var ret = apiUnmapViewOfFile(hMap);
+			owner.ptr2map[key] = null;
+			return ret;
+		};
+		read = function(len) {
+			var tArg = ..type(len);
+			if(tArg != ..type.number) {
+				if(tArg == ..type.table && len[["_struct"]]) {
+					var s = len;
+					var l = ..raw.sizeof(s);
+					var p = owner.mapView(l);
+					if(p) {
+						..raw.convert(p, s);
+						owner.unmapView(p);
+						return s;
+					}
+					return null;
+				}
+				..error("参数不正确", 2);
+			}
+			if(len < 0) {
+				..error("参数不正确", 2);
+			}
+			if(len == 0) return "";
+			var p = owner.mapView(len);
+			if(p) {
+				var r = ..raw.tostring(p, 1, len);
+				owner.unmapView(p);
+				return r;
+			}
+			return null, ..lasterr();
+		};
+		write = function(s, l) {
+			var st = ..type(s);
+
+			if(st == "table") {
+				if(s._struct) {
+					var sz = ..raw.sizeof(s);
+					var p = owner.mapView(sz);
+					if(p) {
+						apiCopyMemoryByStruct(p, s, sz);
+						owner.unmapView(p);
+						return true, sz;
+					}
+					return false;
+				}
+				return false;
+			} elseif(st == "number") {
+				s = ..tostring(s);
+			}
+
+			if(l === null) l = #s;
+			if(l == 0) return true, 0;
+			var p = owner.mapView(l);
+			if(p) {
+				apiCopyMemory(p, s, l);
+				owner.unmapView(p);
+				return true, l;
+			}
+
+			return false, ..lasterr();
+		};
+		writeTable = function(tab) {
+			var s = ..table.tostring(tab, true);
+			owner.write({ INT len = #s });
+			return owner.write(s);
+		};
+		readTable = function() {
+			var st = owner.read({ INT len });
+			if(st && st.len) {
+				var s = owner.read(st.len);
+				if(s) {
+					var r, t = ..call(..eval, , s);
+					if(r) return t;
+					return null, s;
+				}
+			}
+		};
+		getOffset = function() {
+			return ..math.size64(owner.offset);
+		};
+		getOffset32 = function() {
+			return owner.offset.split32();
+		};
+		_topointer = function() {
+			return owner.hFileMapping;
+		};
+		_serialize = function(kernelCall) {
+			if(kernelCall && ..raw.serializeDupHandle) {
+				return ..raw.serializeDupHandle("fsys.mmap", owner.hFileMapping);
+			}
+		};
+	);
+}

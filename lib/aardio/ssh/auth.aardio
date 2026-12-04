@@ -1,0 +1,167 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh.auth（RFC 4252 / 4256 用户认证）
+import ssh.wire;
+import ssh.key;
+import ssh.transport;
+
+namespace ssh.auth;
+
+var _wire = ..ssh.wire;
+var _key  = ..ssh.key;
+
+MSG_USERAUTH_REQUEST      = 50;
+MSG_USERAUTH_FAILURE      = 51;
+MSG_USERAUTH_SUCCESS      = 52;
+MSG_USERAUTH_BANNER       = 53;
+MSG_USERAUTH_PK_OK        = 60;
+MSG_USERAUTH_INFO_REQUEST = 60;
+MSG_USERAUTH_INFO_RESP    = 61;
+
+requestService = function(tr) {
+    var pkt = _wire.Writer().byte(..ssh.MSG_SERVICE_REQUEST).str("ssh-userauth").build();
+    var ok, err = tr.sendPacket(pkt);
+    if(!ok) return false, err;
+    var rep, rerr = tr.recvPacket();
+    if(!rep || rep[1] != ..ssh.MSG_SERVICE_ACCEPT) {
+        return false, rerr : "ssh-userauth service rejected";
+    }
+    return true;
+};
+
+var recvAuthReply = function(tr, onBanner) {
+    while(true) {
+        var pkt, err = tr.recvPacket();
+        if(!pkt) return null, err;
+        if(pkt[1] == MSG_USERAUTH_BANNER) {
+            if(..type(onBanner) == "function") {
+                var r = _wire.Reader(pkt, 2);
+                onBanner(r.readStr() : "");
+            }
+            continue;
+        }
+        return pkt;
+    }
+};
+
+password = function(tr, user, pwd, onBanner) {
+    var pkt = _wire.Writer()
+        .byte(MSG_USERAUTH_REQUEST)
+        .str(user)
+        .str("ssh-connection")
+        .str("password")
+        .bool(false)
+        .str(pwd : "")
+        .build();
+    var ok, err = tr.sendPacket(pkt);
+    if(!ok) return false, err;
+    var rep, rerr = recvAuthReply(tr, onBanner);
+    if(!rep) return false, rerr;
+    if(rep[1] == MSG_USERAUTH_SUCCESS) return true;
+    if(rep[1] == MSG_USERAUTH_FAILURE) {
+        var r = _wire.Reader(rep, 2);
+        var methods = r.readNameList();
+        return false, "password auth failed (allowed: " ++ ..string.join(methods : {}, ",") ++ ")", methods;
+    }
+    return false, "unexpected auth reply: " ++ ..tostring(rep[1]);
+};
+
+var pickPubKeySigAlg = function(tr, keyObj) {
+    if(keyObj.type == "ssh-ed25519") return "ssh-ed25519";
+    if(keyObj.type == "ssh-rsa") {
+        if(tr.serverSigAlgs) {
+            var smap = {};
+            for(i = 1; #tr.serverSigAlgs; 1) smap[tr.serverSigAlgs[i]] = true;
+            if(smap["rsa-sha2-512"]) return "rsa-sha2-512";
+            if(smap["rsa-sha2-256"]) return "rsa-sha2-256";
+        }
+        return "rsa-sha2-256";
+    }
+    return keyObj.type;
+};
+
+publickey = function(tr, user, keyObj, onBanner) {
+    var sigAlg = pickPubKeySigAlg(tr, keyObj);
+    var toSign = _wire.Writer()
+        .str(tr.sessionId)
+        .byte(MSG_USERAUTH_REQUEST)
+        .str(user)
+        .str("ssh-connection")
+        .str("publickey")
+        .bool(true)
+        .str(sigAlg)
+        .str(keyObj.pubBlob)
+        .build();
+    var sigBlob, serr = _key.sign(keyObj, toSign, sigAlg);
+    if(!sigBlob) return false, serr;
+
+    var pkt = _wire.Writer()
+        .byte(MSG_USERAUTH_REQUEST)
+        .str(user)
+        .str("ssh-connection")
+        .str("publickey")
+        .bool(true)
+        .str(sigAlg)
+        .str(keyObj.pubBlob)
+        .str(sigBlob)
+        .build();
+    var ok, err = tr.sendPacket(pkt);
+    if(!ok) return false, err;
+
+    var rep, rerr = recvAuthReply(tr, onBanner);
+    if(!rep) return false, rerr;
+    if(rep[1] == MSG_USERAUTH_SUCCESS) return true;
+    if(rep[1] == MSG_USERAUTH_FAILURE) {
+        var r = _wire.Reader(rep, 2);
+        var methods = r.readNameList();
+        return false, "publickey auth failed (allowed: " ++ ..string.join(methods : {}, ",") ++ ")", methods;
+    }
+    return false, "unexpected auth reply: " ++ ..tostring(rep[1]);
+};
+
+keyboardInteractive = function(tr, user, responder, onBanner) {
+    var pkt = _wire.Writer()
+        .byte(MSG_USERAUTH_REQUEST)
+        .str(user)
+        .str("ssh-connection")
+        .str("keyboard-interactive")
+        .str("")
+        .str("")
+        .build();
+    var ok, err = tr.sendPacket(pkt);
+    if(!ok) return false, err;
+
+    while(true) {
+        var rep, rerr = recvAuthReply(tr, onBanner);
+        if(!rep) return false, rerr;
+        if(rep[1] == MSG_USERAUTH_SUCCESS) return true;
+        if(rep[1] == MSG_USERAUTH_FAILURE) {
+            var r = _wire.Reader(rep, 2);
+            var methods = r.readNameList();
+            return false, "keyboard-interactive failed", methods;
+        }
+        if(rep[1] == MSG_USERAUTH_INFO_REQUEST) {
+            var r = _wire.Reader(rep, 2);
+            var name = r.readStr() : "";
+            var instr = r.readStr() : "";
+            r.readStr(); // lang
+            var n = r.readU32() : 0;
+            if(n > 64) return false, "too many keyboard-interactive prompts";
+            var prompts = {};
+            for(i = 1; n; 1) {
+                var ptext = r.readStr();
+                if(ptext === null) return false, "truncated keyboard-interactive prompt";
+                var echo = r.readBool();
+                ..table.push(prompts, { prompt = ptext; echo = echo });
+            }
+            var answers = {};
+            if(..type(responder) == "function") {
+                answers = responder(name, instr, prompts) : {};
+            } elseif(..type(responder) == "string") {
+                for(i = 1; n; 1) ..table.push(answers, responder);
+            }
+            var w = _wire.Writer().byte(MSG_USERAUTH_INFO_RESP).u32(n);
+            for(i = 1; n; 1) w.str(answers[i] : "");
+            ok, err = tr.sendPacket(w.build());
+            if(!ok) return false, err;
+        }
+    }
+};

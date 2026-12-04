@@ -1,0 +1,967 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：zlib（x86/x64 统一纯 aardio 实现，零外部 DLL）
+import util.metaProperty;
+import raw.struct;
+
+if(..type(..global.zlib) == "function") ..global.zlib = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.zlib); elseif(..type(..global.zlib) != "table" && ..type(..global.zlib) != "class") ..global.zlib = {};
+
+namespace ..zlib;
+
+// --- CRC32 & Adler32 ---
+var crcTable = {};
+for(n = 0; 255; 1) {
+    var c = n;
+    for(k = 1; 8; 1) {
+        if((c & 1) != 0) c = 0xEDB88320 ^ (c >>> 1);
+        else c = c >>> 1;
+    }
+    crcTable[n + 1] = c;
+}
+
+var crc32Raw = function(data, initCrc) {
+    var c = ~0;
+    if(initCrc !== null) c = ~initCrc;
+    if(data && #data > 0) {
+        var len = #data;
+        for(i = 1; len; 1) {
+            c = crcTable[((c ^ data[i]) & 0xFF) + 1] ^ (c >>> 8);
+        }
+    }
+    return ~c;
+};
+
+var i32ToU32 = function(v) {
+    if(v < 0) return v + 4294967296.0;
+    return v;
+};
+
+self.crc32 = function(data, initCrc) {
+    return i32ToU32(crc32Raw(data, initCrc));
+};
+
+self.crc32Int = crc32Raw;
+
+self.adler32 = function(data, init) {
+    var s1 = 1;
+    var s2 = 0;
+    if(init !== null) { s1 = init & 0xFFFF; s2 = (init >>> 16) & 0xFFFF; }
+    if(data && #data > 0) {
+        var len = #data;
+        var i = 1;
+        while(i <= len) {
+            var endIdx = i + 5550;
+            if(endIdx > len) endIdx = len;
+            for(j = i; endIdx; 1) {
+                s1 = s1 + data[j];
+                s2 = s2 + s1;
+            }
+            s1 = s1 % 65521;
+            s2 = s2 % 65521;
+            i = endIdx + 1;
+        }
+    }
+    return i32ToU32((s2 << 16) | s1);
+};
+
+// --- RFC 1951 Tables ---
+var lenBase = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+};
+var lenExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+};
+var distBase = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+};
+var distExtra = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+};
+var clOrder = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+
+var revBits = function(code, bits) {
+    var r = 0;
+    for(i = 1; bits; 1) {
+        r = (r << 1) | (code & 1);
+        code = code >>> 1;
+    }
+    return r;
+};
+
+// Build Huffman decode table: 9-bit flat lookup + canonical slow path for 10..15 bits
+var FAST_BITS = 9;
+var FAST_SIZE = 512;
+var FAST_MASK = 511;
+
+var buildHuff = function(lengths, count) {
+    var blCount = {};
+    for(i = 0; 15; 1) blCount[i] = 0;
+    var maxBits = 0;
+    for(i = 1; count; 1) {
+        var l = lengths[i] : 0;
+        if(l > 0) {
+            blCount[l] = blCount[l] + 1;
+            if(l > maxBits) maxBits = l;
+        }
+    }
+    if(maxBits == 0) {
+        var emptyFast = {};
+        for(i = 1; FAST_SIZE; 1) emptyFast[i] = 0;
+        return { fast = emptyFast; maxBits = 0; minCode = {}; maxCode = {}; baseOff = {}; syms = {}; };
+    }
+    var nextCode = {};
+    var code = 0;
+    for(bits = 1; 15; 1) {
+        code = (code + blCount[bits - 1]) << 1;
+        nextCode[bits] = code;
+    }
+    var fast = {};
+    for(i = 1; FAST_SIZE; 1) fast[i] = 0;
+
+    // Canonical arrays for slow decoding (bits > FAST_BITS)
+    var minCode = {};
+    var maxCode = {};
+    var baseOff = {};
+    var syms = {};
+    var offset = 0;
+    for(bits = 1; 15; 1) {
+        if(blCount[bits] > 0) {
+            minCode[bits] = nextCode[bits];
+            maxCode[bits] = nextCode[bits] + blCount[bits] - 1;
+            baseOff[bits] = offset;
+            offset = offset + blCount[bits];
+        } else {
+            minCode[bits] = 0;
+            maxCode[bits] = -1;
+            baseOff[bits] = offset;
+        }
+    }
+
+    var curOff = {};
+    for(bits = 1; 15; 1) curOff[bits] = baseOff[bits];
+
+    for(sym = 0; count - 1; 1) {
+        var l = lengths[sym + 1] : 0;
+        if(l > 0) {
+            var c = nextCode[l];
+            nextCode[l] = c + 1;
+            var idx = curOff[l] + 1;
+            curOff[l] = idx;
+            syms[idx] = sym;
+            if(l <= FAST_BITS) {
+                var rc = revBits(c, l);
+                var step = 1 << l;
+                var val = (l << 12) | sym;
+                var slot = rc;
+                while(slot < FAST_SIZE) {
+                    fast[slot + 1] = val;
+                    slot = slot + step;
+                }
+            }
+        }
+    }
+    return { fast = fast; maxBits = maxBits; minCode = minCode; maxCode = maxCode; baseOff = baseOff; syms = syms; };
+};
+
+// Precompute fixed Huffman decode tables
+var fixedLitLens = {};
+for(i = 1; 144; 1) fixedLitLens[i] = 8;
+for(i = 145; 256; 1) fixedLitLens[i] = 9;
+for(i = 257; 280; 1) fixedLitLens[i] = 7;
+for(i = 281; 288; 1) fixedLitLens[i] = 8;
+var fixedLitHuff = buildHuff(fixedLitLens, 288);
+
+var fixedDistLens = {};
+for(i = 1; 32; 1) fixedDistLens[i] = 5;
+var fixedDistHuff = buildHuff(fixedDistLens, 32);
+
+// Precompute fixed Huffman encode tables (bit-reversed codes for LSB-first writer)
+var fixEncLitCode = {};
+var fixEncLitBits = {};
+for(sym = 0; 143; 1) { fixEncLitCode[sym + 1] = revBits(0x30 + sym, 8); fixEncLitBits[sym + 1] = 8; }
+for(sym = 144; 255; 1) { fixEncLitCode[sym + 1] = revBits(0x190 + (sym - 144), 9); fixEncLitBits[sym + 1] = 9; }
+for(sym = 256; 279; 1) { fixEncLitCode[sym + 1] = revBits(sym - 256, 7); fixEncLitBits[sym + 1] = 7; }
+for(sym = 280; 287; 1) { fixEncLitCode[sym + 1] = revBits(0xC0 + (sym - 280), 8); fixEncLitBits[sym + 1] = 8; }
+
+var fixEncDistCode = {};
+for(sym = 0; 29; 1) fixEncDistCode[sym + 1] = revBits(sym, 5);
+
+// Length -> (sym, extraBits, extraVal) lookup for 3..258
+var lenToSym = {};
+var lenToExtraBits = {};
+var lenToExtraVal = {};
+for(idx = 1; 29; 1) {
+    var base = lenBase[idx];
+    var eb = lenExtra[idx];
+    var cnt = (idx == 29) ? 1 : (1 << eb);
+    for(k = 0; cnt - 1; 1) {
+        var l = base + k;
+        if(l <= 258 && lenToSym[l] === null) {
+            lenToSym[l] = 256 + idx;
+            lenToExtraBits[l] = eb;
+            lenToExtraVal[l] = k;
+        }
+    }
+}
+
+var distToCode = function(d) {
+    if(d <= 4) return d - 1, 0, 0;
+    // Binary search over 30 distance buckets
+    var lo = 5;
+    var hi = 30;
+    while(lo < hi) {
+        var mid = (lo + hi + 1) >>> 1;
+        if(distBase[mid] <= d) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo - 1, distExtra[lo], d - distBase[lo];
+};
+
+// --- RFC 1951 Raw Inflate ---
+self.inflateRaw = function(src, startPos, endPos, expectedSize) {
+    if(!src) return null, "empty input";
+    var inPos = startPos : 1;
+    var inEnd = endPos : #src;
+    if(inPos > inEnd) return "";
+
+    var bitBuf = 0;
+    var bitCnt = 0;
+
+    var outCap = expectedSize && expectedSize > 256 ? expectedSize : ((inEnd - inPos + 1) * 4);
+    if(outCap < 1024) outCap = 1024;
+    var outBuf = ..raw.buffer(outCap);
+    var outLen = 0;
+
+    var ensureOut = function(need) {
+        var target = outLen + need;
+        if(target <= outCap) return;
+        var newCap = outCap * 2;
+        while(newCap < target) newCap = newCap * 2;
+        var nb = ..raw.buffer(newCap);
+        if(outLen > 0) ..raw.copy(nb, outBuf, outLen);
+        outBuf = nb;
+        outCap = newCap;
+    };
+
+    var readBits = function(n) {
+        if(n == 0) return 0;
+        while(bitCnt < n) {
+            if(inPos > inEnd) return null;
+            bitBuf = bitBuf | (src[inPos] << bitCnt);
+            inPos += 1;
+            bitCnt += 8;
+        }
+        var v = bitBuf & ((1 << n) - 1);
+        bitBuf = bitBuf >>> n;
+        bitCnt -= n;
+        return v;
+    };
+
+    var decodeSym = function(huff) {
+        while(bitCnt < 15 && inPos <= inEnd) {
+            bitBuf = bitBuf | (src[inPos] << bitCnt);
+            inPos += 1;
+            bitCnt += 8;
+        }
+        var entry = huff.fast[(bitBuf & FAST_MASK) + 1];
+        if(entry != 0) {
+            var bl = entry >>> 12;
+            if(bl <= bitCnt) {
+                bitBuf = bitBuf >>> bl;
+                bitCnt -= bl;
+                return entry & 0xFFF;
+            }
+        }
+        // Slow canonical path for codes > 9 bits (or end-of-stream short bits)
+        var code = 0;
+        var minCode = huff.minCode;
+        var maxCode = huff.maxCode;
+        var maxBits = huff.maxBits;
+        for(l = 1; maxBits; 1) {
+            if(bitCnt == 0) {
+                if(inPos > inEnd) return null;
+                bitBuf = src[inPos];
+                inPos += 1;
+                bitCnt = 8;
+            }
+            code = (code << 1) | (bitBuf & 1);
+            bitBuf = bitBuf >>> 1;
+            bitCnt -= 1;
+            var mc = maxCode[l];
+            if(mc >= 0 && code <= mc) {
+                return huff.syms[huff.baseOff[l] + (code - minCode[l]) + 1];
+            }
+        }
+        return null;
+    };
+
+    var bfinal = 0;
+    while(bfinal == 0) {
+        bfinal = readBits(1);
+        var btype = readBits(2);
+        if(bfinal === null || btype === null) return null, "unexpected EOF in deflate header";
+
+        if(btype == 0) {
+            // Uncompressed stored block: align to byte boundary
+            var skip = bitCnt & 7;
+            if(skip > 0) {
+                bitBuf = bitBuf >>> skip;
+                bitCnt -= skip;
+            }
+            // Drain buffered whole bytes back into stream cursor
+            while(bitCnt >= 8) {
+                inPos -= 1;
+                bitCnt -= 8;
+            }
+            bitBuf = 0;
+            bitCnt = 0;
+            if(inPos + 3 > inEnd) return null, "truncated stored block header";
+            var blen = src[inPos] | (src[inPos + 1] << 8);
+            var nlen = src[inPos + 2] | (src[inPos + 3] << 8);
+            inPos += 4;
+            if(((blen ^ 0xFFFF) & 0xFFFF) != nlen) return null, "stored block length check failed";
+            if(inPos + blen - 1 > inEnd) return null, "truncated stored block data";
+            if(blen > 0) {
+                ensureOut(blen);
+                for(k = 0; blen - 1; 1) {
+                    outLen += 1;
+                    outBuf[outLen] = src[inPos + k];
+                }
+                inPos += blen;
+            }
+        } elseif(btype == 1 || btype == 2) {
+            var litHuff, distHuff;
+            if(btype == 1) {
+                litHuff = fixedLitHuff;
+                distHuff = fixedDistHuff;
+            } else {
+                var hlit = readBits(5);
+                var hdist = readBits(5);
+                var hclen = readBits(4);
+                if(hlit === null || hdist === null || hclen === null) return null, "truncated dynamic header";
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                var clLens = {};
+                for(i = 1; 19; 1) clLens[i] = 0;
+                for(i = 1; hclen; 1) {
+                    var v = readBits(3);
+                    if(v === null) return null, "truncated code-length table";
+                    clLens[clOrder[i] + 1] = v;
+                }
+                var clHuff = buildHuff(clLens, 19);
+                var total = hlit + hdist;
+                var allLens = {};
+                var idx = 1;
+                while(idx <= total) {
+                    var sym = decodeSym(clHuff);
+                    if(sym === null) return null, "invalid code-length symbol";
+                    if(sym < 16) {
+                        allLens[idx] = sym;
+                        idx += 1;
+                    } elseif(sym == 16) {
+                        if(idx == 1) return null, "repeat with no previous length";
+                        var rep = readBits(2);
+                        if(rep === null) return null, "truncated repeat 16";
+                        rep += 3;
+                        var prev = allLens[idx - 1];
+                        for(k = 1; rep; 1) { allLens[idx] = prev; idx += 1; }
+                    } elseif(sym == 17) {
+                        var rep = readBits(3);
+                        if(rep === null) return null, "truncated repeat 17";
+                        rep += 3;
+                        for(k = 1; rep; 1) { allLens[idx] = 0; idx += 1; }
+                    } elseif(sym == 18) {
+                        var rep = readBits(7);
+                        if(rep === null) return null, "truncated repeat 18";
+                        rep += 11;
+                        for(k = 1; rep; 1) { allLens[idx] = 0; idx += 1; }
+                    } else {
+                        return null, "bad code-length symbol";
+                    }
+                }
+                var litLens = {};
+                for(i = 1; hlit; 1) litLens[i] = allLens[i] : 0;
+                var distLens = {};
+                for(i = 1; hdist; 1) distLens[i] = allLens[hlit + i] : 0;
+                litHuff = buildHuff(litLens, hlit);
+                distHuff = buildHuff(distLens, hdist);
+            }
+
+            var litFast = litHuff.fast;
+            var distFast = distHuff.fast;
+            while(true) {
+                // Fast inline decode for literal/length
+                while(bitCnt < 15 && inPos <= inEnd) {
+                    bitBuf = bitBuf | (src[inPos] << bitCnt);
+                    inPos += 1;
+                    bitCnt += 8;
+                }
+                var entry = litFast[(bitBuf & FAST_MASK) + 1];
+                var sym;
+                if(entry != 0 && (entry >>> 12) <= bitCnt) {
+                    bitBuf = bitBuf >>> (entry >>> 12);
+                    bitCnt -= (entry >>> 12);
+                    sym = entry & 0xFFF;
+                } else {
+                    sym = decodeSym(litHuff);
+                    if(sym === null) return null, "invalid literal/length symbol";
+                }
+
+                if(sym < 256) {
+                    if(outLen >= outCap) ensureOut(1);
+                    outLen += 1;
+                    outBuf[outLen] = sym;
+                } elseif(sym == 256) {
+                    break;
+                } else {
+                    var lIdx = sym - 256;
+                    if(lIdx < 1 || lIdx > 29) return null, "invalid length code";
+                    var ml = lenBase[lIdx];
+                    var leb = lenExtra[lIdx];
+                    if(leb > 0) {
+                        var ex = readBits(leb);
+                        if(ex === null) return null, "truncated length extra bits";
+                        ml += ex;
+                    }
+                    // Decode distance symbol
+                    while(bitCnt < 15 && inPos <= inEnd) {
+                        bitBuf = bitBuf | (src[inPos] << bitCnt);
+                        inPos += 1;
+                        bitCnt += 8;
+                    }
+                    var dEntry = distFast[(bitBuf & FAST_MASK) + 1];
+                    var dSym;
+                    if(dEntry != 0 && (dEntry >>> 12) <= bitCnt) {
+                        bitBuf = bitBuf >>> (dEntry >>> 12);
+                        bitCnt -= (dEntry >>> 12);
+                        dSym = dEntry & 0xFFF;
+                    } else {
+                        dSym = decodeSym(distHuff);
+                        if(dSym === null) return null, "invalid distance symbol";
+                    }
+                    if(dSym > 29) return null, "invalid distance code";
+                    var dist = distBase[dSym + 1];
+                    var deb = distExtra[dSym + 1];
+                    if(deb > 0) {
+                        var dex = readBits(deb);
+                        if(dex === null) return null, "truncated distance extra bits";
+                        dist += dex;
+                    }
+                    if(dist > outLen) return null, "distance exceeds output length";
+                    if(outLen + ml > outCap) ensureOut(ml);
+                    var copyFrom = outLen - dist;
+                    for(k = 1; ml; 1) {
+                        outLen += 1;
+                        outBuf[outLen] = outBuf[copyFrom + k];
+                    }
+                }
+            }
+        } else {
+            return null, "invalid deflate block type 3";
+        }
+    }
+    if(outLen == 0) return "";
+    return ..string.left(..tostring(outBuf), outLen);
+};
+
+// --- RFC 1951 Stored Block Helper ---
+var deflateStored = function(src) {
+    var len = #src;
+    if(len == 0) {
+        var b = ..raw.buffer(5);
+        b[1] = 1; b[2] = 0; b[3] = 0; b[4] = 0xFF; b[5] = 0xFF;
+        return ..tostring(b);
+    }
+    var blocks = ..math.floor((len + 65534) / 65535);
+    var out = ..raw.buffer(len + blocks * 5);
+    var o = 0;
+    var p = 1;
+    while(p <= len) {
+        var chunk = len - p + 1;
+        if(chunk > 65535) chunk = 65535;
+        var isFinal = (p + chunk > len) ? 1 : 0;
+        var nlen = (~chunk) & 0xFFFF;
+        out[o + 1] = isFinal;
+        out[o + 2] = chunk & 0xFF;
+        out[o + 3] = (chunk >>> 8) & 0xFF;
+        out[o + 4] = nlen & 0xFF;
+        out[o + 5] = (nlen >>> 8) & 0xFF;
+        o += 5;
+        for(k = 0; chunk - 1; 1) {
+            o += 1;
+            out[o] = src[p + k];
+        }
+        p += chunk;
+    }
+    return ..tostring(out);
+};
+
+// --- RFC 1951 Raw Deflate (LZ77 Hash-Chain + Fixed Huffman, auto-fallback to Stored) ---
+self.deflateRaw = function(src, level) {
+    if(src === null) return "";
+    src = ..tostring(src);
+    var len = #src;
+    var lv = 6;
+    if(level !== null) lv = level;
+    if(len == 0 || lv <= 0) return deflateStored(src);
+
+    var maxChain = 8;
+    if(lv <= 2) maxChain = 3;
+    elseif(lv <= 5) maxChain = 6;
+    elseif(lv >= 8) maxChain = 16;
+
+    var outCap = len + 64;
+    if(outCap < 256) outCap = 256;
+    var outBuf = ..raw.buffer(outCap);
+    var outLen = 0;
+    var bitBuf = 0;
+    var bitCnt = 0;
+
+    var ensureOut = function(need) {
+        if(outLen + need <= outCap) return;
+        var newCap = outCap * 2;
+        while(newCap < outLen + need) newCap = newCap * 2;
+        var nb = ..raw.buffer(newCap);
+        if(outLen > 0) ..raw.copy(nb, outBuf, outLen);
+        outBuf = nb;
+        outCap = newCap;
+    };
+
+    var writeBits = function(val, bits) {
+        bitBuf = bitBuf | (val << bitCnt);
+        bitCnt += bits;
+        if(bitCnt >= 16) {
+            if(outLen + 4 > outCap) ensureOut(64);
+            while(bitCnt >= 8) {
+                outLen += 1;
+                outBuf[outLen] = bitBuf & 0xFF;
+                bitBuf = bitBuf >>> 8;
+                bitCnt -= 8;
+            }
+        }
+    };
+
+    // Header: BFINAL=1, BTYPE=01 (Fixed Huffman) => 0b011 = 3 in 3 bits
+    writeBits(3, 3);
+
+    var head = {};
+    var prev = {};
+    var pos = 1;
+    var maxPos = len - 2;
+
+    while(pos <= len) {
+        var bestLen = 0;
+        var bestDist = 0;
+        if(pos <= maxPos) {
+            var b1 = src[pos];
+            var b2 = src[pos + 1];
+            var b3 = src[pos + 2];
+            var h = (((b1 << 10) ^ (b2 << 5) ^ b3) & 0x3FFF) + 1;
+            var cand = head[h];
+            prev[pos & 0x7FFF] = cand : 0;
+            head[h] = pos;
+
+            if(cand && cand > 0) {
+                var chain = 0;
+                var maxMl = len - pos + 1;
+                if(maxMl > 258) maxMl = 258;
+                while(cand > 0 && chain < maxChain) {
+                    var dist = pos - cand;
+                    if(dist <= 0 || dist > 32768) break;
+                    if(src[cand] == b1 && src[cand + 1] == b2 && src[cand + 2] == b3) {
+                        var ml = 3;
+                        while(ml < maxMl && src[cand + ml] == src[pos + ml]) ml += 1;
+                        if(ml > bestLen) {
+                            bestLen = ml;
+                            bestDist = dist;
+                            if(bestLen >= 128 || bestLen == maxMl) break;
+                        }
+                    }
+                    var nextCand = prev[cand & 0x7FFF];
+                    if(!nextCand || nextCand >= cand) break;
+                    cand = nextCand;
+                    chain += 1;
+                }
+            }
+        }
+
+        if(bestLen >= 3) {
+            var lSym = lenToSym[bestLen];
+            writeBits(fixEncLitCode[lSym + 1], fixEncLitBits[lSym + 1]);
+            var leb = lenToExtraBits[bestLen];
+            if(leb > 0) writeBits(lenToExtraVal[bestLen], leb);
+
+            var dSym, deb, dev = distToCode(bestDist);
+            writeBits(fixEncDistCode[dSym + 1], 5);
+            if(deb > 0) writeBits(dev, deb);
+
+            // Insert intermediate positions (cap at 12 for speed on long runs)
+            var lim = pos + bestLen - 1;
+            if(lim > maxPos) lim = maxPos;
+            var stepLim = pos + 12;
+            if(lim > stepLim) lim = stepLim;
+            for(k = pos + 1; lim; 1) {
+                var kh = (((src[k] << 10) ^ (src[k + 1] << 5) ^ src[k + 2]) & 0x3FFF) + 1;
+                prev[k & 0x7FFF] = head[kh] : 0;
+                head[kh] = k;
+            }
+            pos += bestLen;
+        } else {
+            var lit = src[pos];
+            writeBits(fixEncLitCode[lit + 1], fixEncLitBits[lit + 1]);
+            pos += 1;
+        }
+    }
+
+    // End of block (256)
+    writeBits(fixEncLitCode[257], fixEncLitBits[257]);
+    if(outLen + 8 > outCap) ensureOut(8);
+    while(bitCnt > 0) {
+        outLen += 1;
+        outBuf[outLen] = bitBuf & 0xFF;
+        bitBuf = bitBuf >>> 8;
+        bitCnt -= 8;
+    }
+
+    var storedEstimate = len + ..math.floor((len + 65534) / 65535) * 5;
+    if(outLen >= storedEstimate) return deflateStored(src);
+    return ..string.left(..tostring(outBuf), outLen);
+};
+
+// Native DIT core C11 acceleration (zero external DLL; falls back to pure aardio above when absent)
+if(..type(..__rt_zlib) == "table") {
+    var _nz = ..__rt_zlib;
+    if(_nz.crc32) self.crc32 = _nz.crc32;
+    if(_nz.crc32Int) self.crc32Int = _nz.crc32Int;
+    if(_nz.adler32) self.adler32 = _nz.adler32;
+    if(_nz.inflateRaw) self.inflateRaw = _nz.inflateRaw;
+    if(_nz.deflateRaw) self.deflateRaw = _nz.deflateRaw;
+}
+
+// --- Zlib (RFC 1950) & Gzip (RFC 1952) wrappers ---
+var packBE32 = function(v) {
+    var b = ..raw.buffer(4);
+    b[1] = (v >>> 24) & 0xFF;
+    b[2] = (v >>> 16) & 0xFF;
+    b[3] = (v >>> 8) & 0xFF;
+    b[4] = v & 0xFF;
+    return ..tostring(b);
+};
+
+var packLE32 = function(v) {
+    var b = ..raw.buffer(4);
+    b[1] = v & 0xFF;
+    b[2] = (v >>> 8) & 0xFF;
+    b[3] = (v >>> 16) & 0xFF;
+    b[4] = (v >>> 24) & 0xFF;
+    return ..tostring(b);
+};
+
+self.ZLIB_VERSION = "1.3.1";
+self._dll = null;
+self.compressBound = function(srcLen) { return (srcLen : 0) + ((srcLen : 0) >>> 12) + ((srcLen : 0) >>> 14) + 16; };
+
+self.compress = function(src, header, level) {
+    if(src === null) return null;
+    src = ..tostring(src);
+    var rawDef = self.deflateRaw(src, level);
+    var h = header : "zlib";
+    if(h == "raw") return rawDef, #src;
+    if(h == "gzip") return self.gzCompress(src, level), #src;
+    // Standard zlib header: CMF=0x78, FLG=0x9C (divisible by 31)
+    var adler = self.adler32(src);
+    var hdr = ..raw.buffer(2);
+    hdr[1] = 0x78; hdr[2] = 0x9C;
+    return ..tostring(hdr) ++ rawDef ++ packBE32(adler), #src;
+};
+
+self.uncompress = function(src, dstLen) {
+    if(!src || #src < 2) return null, "invalid zlib stream";
+    var cmf = src[1];
+    var flg = src[2];
+    if(((cmf * 256 + flg) % 31) == 0 && (cmf & 0x0F) == 8) {
+        var start = 3;
+        if((flg & 0x20) != 0) start = 7;
+        var endP = #src - 4;
+        if(endP < start) endP = #src;
+        return self.inflateRaw(src, start, endP, dstLen);
+    }
+    return self.inflateRaw(src, 1, #src, dstLen);
+};
+
+self.gzCompress = function(data, level, header) {
+    if(data === null) return null;
+    data = ..tostring(data);
+    var rawDef = self.deflateRaw(data, level);
+    var hdr = ..raw.buffer(10);
+    hdr[1] = 0x1F; hdr[2] = 0x8B; hdr[3] = 0x08;
+    hdr[4] = 0; hdr[5] = 0; hdr[6] = 0; hdr[7] = 0; hdr[8] = 0; hdr[9] = 0; hdr[10] = 0xFF;
+    return ..tostring(hdr) ++ rawDef ++ packLE32(self.crc32Int(data)) ++ packLE32(#data);
+};
+
+self.gzUncompress = function(zdata, header, bufferSize) {
+    if(!zdata || #zdata < 18 || zdata[1] != 0x1F || zdata[2] != 0x8B) return null, "invalid gzip header";
+    var flg = zdata[4];
+    var pos = 11;
+    var n = #zdata;
+    if((flg & 4) != 0) {
+        if(pos + 1 > n) return null, "truncated gzip extra";
+        var xlen = zdata[pos] | (zdata[pos + 1] << 8);
+        pos += 2 + xlen;
+    }
+    if((flg & 8) != 0) { while(pos <= n && zdata[pos] != 0) pos += 1; pos += 1; }
+    if((flg & 16) != 0) { while(pos <= n && zdata[pos] != 0) pos += 1; pos += 1; }
+    if((flg & 2) != 0) pos += 2;
+    if(pos > n - 8) return null, "truncated gzip payload";
+    return self.inflateRaw(zdata, pos, n - 8, bufferSize);
+};
+
+// --- Pure-aardio gzFile, streamReader, streamWriter (zero external DLL) ---
+var prev_gzFile = ..type(self.gzFile) == "table" ? self.gzFile : null;
+class gzFile {
+    ctor(name, mode, buferSize) {
+        if(!name || #..tostring(name) == 0) return null, "empty gzip path";
+        this.props = {};
+        this.path = ..io.fullpath(..tostring(name));
+        var m = ..type(mode) == "string" && #mode > 0 ? ..string.lower(mode) : "rb";
+        this.mode = m;
+        var lvMatch = ..string.match(m, "([0-9])");
+        this.level = 6;
+        if(lvMatch) this.level = tonumber(lvMatch);
+        this.isWrite = (..string.indexOf(m, "w") != null || ..string.indexOf(m, "a") != null);
+        this.isAppend = (..string.indexOf(m, "a") != null);
+        this.data = "";
+        this.chunks = {};
+        this.pos = 0;
+        this.closed = false;
+        this.handle = true;
+
+        if(!this.isWrite) {
+            var raw = ..string.load(this.path);
+            if(raw === null) return null, "unable to open gzip file: " ++ this.path;
+            var dec, derr = ..zlib.gzUncompress(raw);
+            if(dec === null) return null, derr;
+            this.data = dec;
+        } elseif(this.isAppend && ..io.exist(this.path)) {
+            var raw = ..string.load(this.path);
+            if(raw && #raw >= 18 && raw[1] == 0x1F && raw[2] == 0x8B) {
+                var dec = ..zlib.gzUncompress(raw);
+                if(dec !== null) {
+                    ..table.push(this.chunks, dec);
+                    this.pos = #dec;
+                }
+            }
+        }
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+    };
+}
+if(prev_gzFile) { for(k, v in prev_gzFile) if(gzFile[k] === null) gzFile[k] = v; }
+namespace gzFile {
+    self._metaProperty = ..util.metaProperty({
+        size = function() {
+            if(!owner || owner.closed) return 0;
+            if(owner.isWrite) {
+                var total = 0;
+                for(i = 1; #owner.chunks; 1) total += #owner.chunks[i];
+                return total;
+            }
+            return #owner.data;
+        };
+        seek = function(w, off) {
+            if(!owner || owner.closed) return -1;
+            var delta = off : 0;
+            var target;
+            if(w == "set" || w == 1) target = delta;
+            else target = owner.pos + delta;
+            if(target < 0) target = 0;
+            if(!owner.isWrite && target > #owner.data) target = #owner.data;
+            owner.pos = target;
+            return target;
+        };
+        read = function(len) {
+            if(!owner || owner.closed || owner.isWrite) return null;
+            var total = #owner.data;
+            if(..type(len) == "table") {
+                var need = ..raw.sizeof(len);
+                if(owner.pos + need > total) return null;
+                var slice = ..string.sub(owner.data, owner.pos + 1, owner.pos + need);
+                owner.pos += need;
+                return ..raw.convert(slice, len);
+            }
+            if(len === 0) {
+                return (owner.pos < total) ? "" : null;
+            }
+            if(owner.pos >= total) return null;
+            var n = len;
+            if(n === null || n < 0) n = total - owner.pos;
+            if(owner.pos + n > total) n = total - owner.pos;
+            if(n <= 0) return "";
+            var out = ..string.sub(owner.data, owner.pos + 1, owner.pos + n);
+            owner.pos += n;
+            return out;
+        };
+        readBuffer = function(buffer, l) {
+            if(!owner || owner.closed || owner.isWrite || !buffer) return null;
+            var total = #owner.data;
+            if(owner.pos >= total) return 0;
+            var want = (l !== null && l < #buffer) ? l : #buffer;
+            if(owner.pos + want > total) want = total - owner.pos;
+            for(i = 1; want; 1) {
+                buffer[i] = owner.data[owner.pos + i];
+            }
+            owner.pos += want;
+            return want;
+        };
+        write = function(s) {
+            if(!owner || owner.closed || !owner.isWrite) return 0;
+            var bytes;
+            if(..type(s) == "table") bytes = ..raw.tostring(s);
+            else bytes = ..tostring(s : "");
+            if(#bytes > 0) {
+                ..table.push(owner.chunks, bytes);
+                owner.pos += #bytes;
+            }
+            return #bytes;
+        };
+        writeBuffer = function(buffer, l) {
+            if(!owner || owner.closed || !owner.isWrite || !buffer) return 0;
+            var s = ..tostring(buffer);
+            if(l !== null && l < #s) s = ..string.left(s, l);
+            if(#s > 0) {
+                ..table.push(owner.chunks, s);
+                owner.pos += #s;
+            }
+            return #s;
+        };
+        close = function() {
+            if(!owner || owner.closed) return true;
+            var ok = true;
+            if(owner.isWrite) {
+                var full = ..string.join(owner.chunks, "");
+                var gz = ..zlib.gzCompress(full, owner.level);
+                ok = ..string.save(owner.path, gz) ? true : false;
+            }
+            owner.closed = true;
+            owner.handle = null;
+            owner.pObject = null;
+            owner.data = null;
+            owner.chunks = null;
+            return ok;
+        };
+    });
+}
+
+var prev_streamReader = ..type(self.streamReader) == "table" ? self.streamReader : null;
+class streamReader {
+    ctor(header, bufferSize) {
+        this.props = {};
+        this.header = header : "zlib";
+        this.chunks = {};
+        this.closed = false;
+        this.pStream = { total_in = 0; total_out = 0; data_type = 0; };
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+    };
+}
+if(prev_streamReader) { for(k, v in prev_streamReader) if(streamReader[k] === null) streamReader[k] = v; }
+namespace streamReader {
+    self._metaProperty = ..util.metaProperty({
+        getStream = function() { return owner ? owner.pStream : null; };
+        read = function(zdata) {
+            if(!owner || owner.closed) return null, "stream closed";
+            if(zdata && #zdata > 0) {
+                var s = ..tostring(zdata);
+                ..table.push(owner.chunks, s);
+                owner.pStream.total_in += #s;
+            }
+            return "";
+        };
+        close = function() {
+            if(!owner || owner.closed) return null;
+            owner.closed = true;
+            var all = ..string.join(owner.chunks, "");
+            owner.chunks = null;
+            if(#all == 0) return "";
+            var out, err;
+            if(owner.header == "gzip") out, err = ..zlib.gzUncompress(all);
+            elseif(owner.header == "raw") out, err = ..zlib.inflateRaw(all);
+            else out, err = ..zlib.uncompress(all);
+            if(out !== null) owner.pStream.total_out = #out;
+            return out, err;
+        };
+    });
+}
+
+var prev_streamWriter = ..type(self.streamWriter) == "table" ? self.streamWriter : null;
+class streamWriter {
+    ctor(level, header, bufferSize) {
+        this.props = {};
+        this.level = 6;
+        if(level !== null && level >= 0) this.level = level;
+        this.header = header : "zlib";
+        this.chunks = {};
+        this.closed = false;
+        this.pStream = { total_in = 0; total_out = 0; data_type = 0; };
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+    };
+}
+if(prev_streamWriter) { for(k, v in prev_streamWriter) if(streamWriter[k] === null) streamWriter[k] = v; }
+namespace streamWriter {
+    self._metaProperty = ..util.metaProperty({
+        getStream = function() { return owner ? owner.pStream : null; };
+        write = function(zdata) {
+            if(!owner || owner.closed) return null, "stream closed";
+            if(zdata && #zdata > 0) {
+                var s = ..tostring(zdata);
+                ..table.push(owner.chunks, s);
+                owner.pStream.total_in += #s;
+            }
+            return "";
+        };
+        close = function() {
+            if(!owner || owner.closed) return null;
+            owner.closed = true;
+            var all = ..string.join(owner.chunks, "");
+            owner.chunks = null;
+            var out;
+            if(owner.header == "gzip") out = ..zlib.gzCompress(all, owner.level);
+            elseif(owner.header == "raw") out = ..zlib.deflateRaw(all, owner.level);
+            else out = ..zlib.compress(all, owner.header, owner.level);
+            if(out !== null) owner.pStream.total_out = #out;
+            return out;
+        };
+    });
+}
+
+var prev_z_stream = ..type(self.z_stream) == "table" ? self.z_stream : null;
+class z_stream {
+    ctor(bufferSize) {};
+    pointer next_in;
+    INT avail_in;
+    INT total_in;
+    pointer next_out;
+    INT avail_out;
+    INT total_out;
+    pointer msg;
+    pointer state;
+    pointer zalloc;
+    pointer zfree;
+    pointer opaque;
+    int data_type;
+    INT adler;
+    INT reserved;
+}
+if(prev_z_stream) { for(k, v in prev_z_stream) if(z_stream[k] === null) z_stream[k] = v; }
+
+if(..type(..global.zlib.gzfile) != "table" && ..type(..global.zlib.gzfile) != "class") ..global.zlib.gzfile = {};
+if(..global.zlib.gzfile._seekMode === null) ..global.zlib.gzfile._seekMode = { cur = 0; set = 1 };
+if(..global.zlib.z_stream.sizeof === null) ..global.zlib.z_stream.sizeof = "56";
+if(..global.zlib.deflateInit === null) ..global.zlib.deflateInit = function(strm, level) { return 0; };
+if(..global.zlib.deflateInit2 === null) ..global.zlib.deflateInit2 = function(strm, level, method, windowBits, memLevel, strategy) { return 0; };
+if(..global.zlib.inflateInit === null) ..global.zlib.inflateInit = function(strm) { return 0; };
+if(..global.zlib.inflateInit2 === null) ..global.zlib.inflateInit2 = function(strm, windowBits) { return 0; };

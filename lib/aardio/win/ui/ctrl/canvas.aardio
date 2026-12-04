@@ -1,0 +1,647 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.canvas（x86/x64 统一实现）
+
+import win;
+import gdi;
+import gdip;
+import gdip.graphics;
+import gdip.bitmap;
+import gdip.font;
+import gdip.family;
+import gdip.solidBrush;
+import gdip.lineBrush;
+import gdip.textureBrush;
+import gdip.stringformat;
+import gdip.path;
+import gdip.pen;
+import win.ui;
+import win.ui.ctrl.metaProperty;
+
+namespace win.ui.ctrl;
+
+var _type = ..type;
+var _u32 = ::User32;
+var _g32 = ::Gdi32;
+var _k32 = ::Kernel32;
+
+var apiQueryPerfFreq       = _k32.api("QueryPerformanceFrequency", "bool(long& lpFreq)");
+var apiQueryPerfCounter    = _k32.api("QueryPerformanceCounter", "bool(long& lpCount)");
+var apiCreateDIBSection    = _g32.api("CreateDIBSection", "pointer(ptr hdc, struct pbmi, INT usage, pointer& ppvBits, ptr hSection, INT offset)");
+var apiGetDeviceCaps       = _g32.api("GetDeviceCaps", "int(ptr hdc, int index)");
+var apiGetSysColor         = _u32.api("GetSysColor", "INT(int nIndex)");
+var apiSetCursor           = _u32.api("SetCursor", "pointer(pointer hCur)");
+var apiRedrawWindowNull    = _u32.api("RedrawWindow", "bool(addr hwnd, pointer lprcUpdate, ptr hrgnUpdate, INT flags)");
+var apiRegisterWindowMsgW  = _u32.api("RegisterWindowMessageW", "INT(ustring lpString)");
+var apiTrackMouseEvent     = _u32.api("TrackMouseEvent", "bool(struct& lpEventTrack)");
+
+var perfFreq = 0;
+var okFreq, freqVal = apiQueryPerfFreq(0);
+if(okFreq && freqVal && freqVal > 0) {
+    perfFreq = freqVal;
+}
+
+var perfTick = function() {
+    if(perfFreq > 0) {
+        var ok, cnt = apiQueryPerfCounter(0);
+        if(ok) return (cnt * 1000.0) / perfFreq;
+    }
+    return ..time.tick();
+};
+
+var tickerSeq = 0;
+var cachedRefreshPeriod = null;
+
+var canvasClassName = ..win.registerClassEx("AACanvas", {
+    style = 0x400B/*_CS_GLOBALCLASS | _CS_DBLCLKS | _CS_HREDRAW | _CS_VREDRAW*/;
+}, "static");
+
+var vsyncMessage = apiRegisterWindowMsgW("dit.win.ui.ctrl.canvas.vsync");
+
+var toArgb = function(c) {
+    if(c & 0xFF000000) return c >>> 0;
+    return (..gdi.rgbReverse(c) | 0xFF000000) >>> 0;
+};
+
+var getParentColor = function(ctrl) {
+    var c = ctrl.parent ? ctrl.parent["bgcolor"] : null;
+    if(_type(c) != "number" || c < 0) {
+        c = apiGetSysColor(15/*_COLOR_BTNFACE*/);
+    }
+    return ..gdi.rgbReverse(c) | 0xFF000000;
+};
+
+var getRefreshPeriod = function() {
+    if(!cachedRefreshPeriod) {
+        var hdc = ::GetDC(0);
+        var hz = hdc ? apiGetDeviceCaps(hdc, 116/*_VREFRESH*/) : 60;
+        if(hdc) ::ReleaseDC(0, hdc);
+        if(!(hz > 1)) hz = 60;
+        cachedRefreshPeriod = 1000.0 / hz;
+    }
+    return cachedRefreshPeriod;
+};
+
+var newBuffer = function(w, h) {
+    var hdcScreen = ::GetDC(0);
+    var hdc = ::CreateCompatibleDC(hdcScreen);
+    ::ReleaseDC(0, hdcScreen);
+    if(!hdc) return null;
+
+    var bmi = {
+        INT cbSize = 40;
+        int cx = w;
+        int cy = -h;
+        WORD planes = 1;
+        WORD bitCount = 32;
+        INT compression = 0;
+        INT size = 0;
+        int xpm = 0;
+        int ypm = 0;
+        INT clrUsed = 0;
+        INT clrImportant = 0;
+    };
+
+    var hBitmap, bitsPtr = apiCreateDIBSection(hdc, bmi, 0, null, null, 0);
+    if(!hBitmap || !bitsPtr) {
+        ::DeleteDC(hdc);
+        return null;
+    }
+
+    var hOld = ::SelectObject(hdc, hBitmap);
+    var bmp = ..gdip.bitmap(w, h, 0xE200B/*_GdipPixelFormat32bppPARGB*/, bitsPtr, w * 4);
+    if(!bmp) {
+        ::SelectObject(hdc, hOld);
+        ::DeleteObject(hBitmap);
+        ::DeleteDC(hdc);
+        return null;
+    }
+
+    return {
+        hdc     = hdc;
+        hBitmap = hBitmap;
+        hOld    = hOld;
+        width   = w;
+        height  = h;
+        bitmap  = bmp;
+    };
+};
+
+var freeBuffer = function(buf) {
+    if(!buf) return;
+    if(buf.bitmap && _type(buf.bitmap.delete) == "function") {
+        buf.bitmap.delete();
+        buf.bitmap = null;
+    }
+    if(buf.hdc) {
+        if(buf.hOld) ::SelectObject(buf.hdc, buf.hOld);
+        if(buf.hBitmap) ::DeleteObject(buf.hBitmap);
+        ::DeleteDC(buf.hdc);
+        buf.hdc = null;
+        buf.hBitmap = null;
+        buf.hOld = null;
+    }
+};
+
+var paintFrame = function(g, w, h, layered) {
+    var ctrl = owner;
+    g.smoothingMode = ctrl.smoothingMode;
+    g.textRenderingHint = ctrl.textRenderingHint;
+    if(ctrl.interpolationMode !== null) {
+        g.interpolationMode = ctrl.interpolationMode;
+    }
+
+    var color = ctrl.backgroundColor;
+    if(layered) {
+        if(color === null) color = 0;
+    } else {
+        if(color === null) color = getParentColor(ctrl);
+        else color = color | 0xFF000000;
+    }
+    g.clear(color);
+
+    if(_type(ctrl.onDrawBackground) == "function") {
+        ctrl.onDrawBackground(g, ::RECT(0, 0, w, h), ctrl.backgroundColor, ctrl.argbColor);
+    }
+    if(_type(ctrl.onDrawForeground) == "function") {
+        ctrl.onDrawForeground(g, ::RECT(0, 0, w, h), ::RECT(0, 0, w, h), ctrl.foregroundColor, ctrl.argbColor, ctrl[["(font)"]]);
+    }
+    if(_type(ctrl.onDrawComplete) == "function") {
+        var buf = ctrl[["(buffer)"]];
+        ctrl.onDrawComplete(g, ::RECT(0, 0, w, h), buf ? buf.hBitmap : null);
+    }
+};
+
+var stepAnimate = function(a, now) {
+    var ctrl = owner;
+    var timestamp = now - a.start;
+    var deltaMs = now - a.prev;
+    a.prev = now;
+
+    if(_type(ctrl.onAnimation) == "function") {
+        var state = ctrl.onAnimation(ctrl.animationState, a.beginning, a.change, timestamp, a.duration, deltaMs);
+        if(ctrl[["(animation)"]] !== a) return;
+        ctrl.animationState = state;
+        if(state === null) {
+            return ctrl.stopAnimation();
+        }
+    }
+    ctrl.redraw();
+};
+
+var vsyncTickerThread = function(hwnd, msg, id, period) {
+    var u32 = ::User32;
+    var k32 = ::Kernel32;
+    var apiIsWindow    = u32.api("IsWindow", "bool(addr hwnd)");
+    var apiIsVisible   = u32.api("IsWindowVisible", "bool(addr hwnd)");
+    var apiIsIconic    = u32.api("IsIconic", "bool(addr hwnd)");
+    var apiGetAncestor = u32.api("GetAncestor", "addr(addr hwnd, INT gaFlags)");
+    var apiSendMsg     = u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+    var apiFreq        = k32.api("QueryPerformanceFrequency", "bool(long& f)");
+    var apiCount       = k32.api("QueryPerformanceCounter", "bool(long& c)");
+
+    var _, freq = apiFreq(0);
+    var tickMs = function() {
+        if(freq && freq > 0) {
+            var _, c = apiCount(0);
+            return (c * 1000.0) / freq;
+        }
+        return ..time.tick();
+    };
+
+    var dwmFlush = null;
+    try {
+        var dwm = ..raw.loadDll("dwmapi.dll");
+        if(dwm) dwmFlush = dwm.api("DwmFlush", "int()");
+    } catch(e) {}
+
+    var last = tickMs();
+    while(apiIsWindow(hwnd)) {
+        var root = apiGetAncestor(hwnd, 2/*_GA_ROOT*/);
+        if(!apiIsVisible(hwnd) || (root && apiIsIconic(root))) {
+            ..sleep(50);
+            last = tickMs();
+            continue;
+        }
+
+        if(dwmFlush) dwmFlush();
+
+        var now = tickMs();
+        if(now - last < period / 2) {
+            var waitMs = ..math.round(period - (now - last));
+            if(waitMs > 0) ..sleep(waitMs);
+            now = tickMs();
+        }
+        last = now;
+
+        if(apiSendMsg(hwnd, msg, id, 0) == 0) {
+            break;
+        }
+    }
+};
+
+class canvas {
+    ctor(parent, tParam) {
+        this.cls = "canvas";
+        if(tParam) {
+            tParam.cls = canvasClassName;
+            tParam.style = (tParam.style : 0) & (~0x800000/*_WS_BORDER*/);
+            tParam.exstyle = tParam.exstyle : 0;
+
+            if(tParam.notify === null) tParam.notify = true;
+            this.notify = tParam.notify;
+            if(tParam.edge) {
+                tParam.exstyle = tParam.exstyle | 0x20000/*_WS_EX_STATICEDGE*/;
+            }
+
+            if(tParam.bgcolor !== null) {
+                this.backgroundColor = toArgb(tParam.bgcolor);
+                tParam.bgcolor = null;
+            }
+            if(tParam.forecolor !== null) {
+                this.foregroundColor = toArgb(tParam.forecolor);
+                tParam.forecolor = null;
+            }
+            this.argbColor = (tParam.color !== null) ? toArgb(tParam.color) : 0xFF000000;
+        } else {
+            this.notify = true;
+            this.argbColor = 0xFF000000;
+        }
+
+        this.smoothingMode = 4/*_GdipSmoothingModeAntiAlias*/;
+        this.textRenderingHint = 4/*_GdipTextRenderingHintAntiAlias*/;
+        this.state = { hover = false; active = false; dragging = false; focus = false; };
+    };
+
+    onCreated = function() {
+        var selfCtrl = this;
+        var trackingLeave = false;
+
+        this.wndproc = {
+            [0xF/*_WM_PAINT*/] = function(hwnd, message, wParam, lParam) {
+                var ps = ::PAINTSTRUCT();
+                var hdc;
+                hdc, ps = ::BeginPaint(hwnd, ps);
+                var buf, err = selfCtrl._render();
+                if(buf && hdc) {
+                    ::BitBlt(hdc, 0, 0, buf.width, buf.height, buf.hdc, 0, 0, 0xCC0020/*_SRCCOPY*/);
+                }
+                ::EndPaint(hwnd, ps);
+                if(err) {
+                    selfCtrl[["(animation)"]] = null;
+                    selfCtrl.animationId = null;
+                    selfCtrl._raise(err);
+                }
+                return 0;
+            };
+            [0x14/*_WM_ERASEBKGND*/] = function(hwnd, message, wParam, lParam) {
+                return 1;
+            };
+            [0x5/*_WM_SIZE*/] = function(hwnd, message, wParam, lParam) {
+                if(selfCtrl._layered()) {
+                    selfCtrl.updateLayered();
+                }
+            };
+            [0x84/*_WM_NCHITTEST*/] = function(hwnd, message, wParam, lParam) {
+                if(!selfCtrl.notify) return -1/*_HTTRANSPARENT*/;
+            };
+            [0x87/*_WM_GETDLGCODE*/] = function(hwnd, message, wParam, lParam) {
+                if(selfCtrl.dlgCode !== null) return selfCtrl.dlgCode;
+                return 0x81/*_DLGC_WANTARROWS | _DLGC_WANTCHARS*/;
+            };
+            [0x20/*_WM_SETCURSOR*/] = function(hwnd, message, wParam, lParam) {
+                var cur = selfCtrl[["(cursor)"]];
+                if(cur && ((lParam & 0xFFFF) == 1/*_HTCLIENT*/)) {
+                    apiSetCursor(cur);
+                    return 1;
+                }
+            };
+            [vsyncMessage] = function(hwnd, message, wParam, lParam) {
+                return selfCtrl._vsync(wParam);
+            };
+            [0x200/*_WM_MOUSEMOVE*/] = function(hwnd, message, wParam, lParam) {
+                if(!trackingLeave) {
+                    trackingLeave = true;
+                    apiTrackMouseEvent({
+                        INT cbSize = ..raw.sizeof({ INT a = 0; INT b = 0; addr c = 0; INT d = 0 });
+                        INT dwFlags = 2/*_TME_LEAVE*/;
+                        addr hwndTrack = hwnd;
+                        INT dwHoverTime = 0;
+                    });
+                    if(!selfCtrl.state.hover) {
+                        selfCtrl.state.hover = true;
+                        if(_type(selfCtrl.onMouseEnter) == "function") selfCtrl.onMouseEnter(wParam, lParam);
+                    }
+                }
+                if(selfCtrl.state.active) {
+                    selfCtrl.state.dragging = true;
+                    if(_type(selfCtrl.onMouseDrag) == "function") selfCtrl.onMouseDrag(wParam, lParam);
+                }
+                if(_type(selfCtrl.onMouseMove) == "function") selfCtrl.onMouseMove(wParam, lParam);
+            };
+            [0x2A3/*_WM_MOUSELEAVE*/] = function(hwnd, message, wParam, lParam) {
+                trackingLeave = false;
+                selfCtrl.state.hover = false;
+                if(_type(selfCtrl.onMouseLeave) == "function") selfCtrl.onMouseLeave(wParam, lParam);
+            };
+            [0x201/*_WM_LBUTTONDOWN*/] = function(hwnd, message, wParam, lParam) {
+                selfCtrl.state.active = true;
+                selfCtrl.state.dragging = false;
+                ..win.setCapture(hwnd);
+                if(_type(selfCtrl.onMouseDown) == "function") selfCtrl.onMouseDown(wParam, lParam);
+            };
+            [0x202/*_WM_LBUTTONUP*/] = function(hwnd, message, wParam, lParam) {
+                var wasActive = selfCtrl.state.active;
+                selfCtrl.state.active = false;
+                selfCtrl.state.dragging = false;
+                ..win.releaseCapture();
+                if(_type(selfCtrl.onMouseUp) == "function") selfCtrl.onMouseUp(wParam, lParam);
+                if(wasActive && _type(selfCtrl.onMouseClick) == "function") selfCtrl.onMouseClick(wParam, lParam);
+            };
+            [0x203/*_WM_LBUTTONDBLCLK*/] = function(hwnd, message, wParam, lParam) {
+                if(_type(selfCtrl.onMouseDoubleClick) == "function") selfCtrl.onMouseDoubleClick(wParam, lParam);
+            };
+            [0x20A/*_WM_MOUSEWHEEL*/] = function(hwnd, message, wParam, lParam) {
+                var delta = (wParam >> 16) & 0xFFFF;
+                if(delta >= 0x8000) delta = delta - 0x10000;
+                if(_type(selfCtrl.onMouseWheel) == "function") selfCtrl.onMouseWheel(wParam & 0xFFFF, delta, lParam);
+            };
+            [0x100/*_WM_KEYDOWN*/] = function(hwnd, message, wParam, lParam) {
+                if(_type(selfCtrl.onKeyDown) == "function") return selfCtrl.onKeyDown(wParam, lParam, (lParam & 0x40000000) != 0);
+            };
+            [0x101/*_WM_KEYUP*/] = function(hwnd, message, wParam, lParam) {
+                if(_type(selfCtrl.onKeyUp) == "function") return selfCtrl.onKeyUp(wParam, lParam);
+            };
+            [0x7/*_WM_SETFOCUS*/] = function(hwnd, message, wParam, lParam) {
+                selfCtrl.state.focus = true;
+                if(_type(selfCtrl.onFocusGot) == "function") selfCtrl.onFocusGot(wParam);
+            };
+            [0x8/*_WM_KILLFOCUS*/] = function(hwnd, message, wParam, lParam) {
+                selfCtrl.state.focus = false;
+                if(_type(selfCtrl.onFocusLost) == "function") selfCtrl.onFocusLost(wParam);
+            };
+        };
+    };
+
+    _onDestroy = function() {
+        this[["(animation)"]] = null;
+        this[["(tickerId)"]] = null;
+        this.animationId = null;
+
+        var buf = this[["(buffer)"]];
+        this[["(buffer)"]] = null;
+        if(buf) freeBuffer(buf);
+
+        if(this[["(font)"]]) {
+            if(_type(this[["(font)"]].delete) == "function") this[["(font)"]].delete();
+            this[["(font)"]] = null;
+        }
+    };
+
+    _layered = function() {
+        return this.hwnd && (..win.getStyleEx(this.hwnd, 0x80000/*_WS_EX_LAYERED*/) != 0);
+    };
+
+    _render = function() {
+        var hwnd = this[["hwnd"]];
+        if(this[["_closed"]] || !hwnd) return null;
+
+        var rc = ..win.getClientRect(hwnd);
+        var w = rc.right - rc.left;
+        var h = rc.bottom - rc.top;
+        if(w < 1 || h < 1) return null;
+
+        var buf = this[["(buffer)"]];
+        if(!buf || buf.width != w || buf.height != h) {
+            if(buf) freeBuffer(buf);
+            buf = newBuffer(w, h);
+            this[["(buffer)"]] = buf;
+            if(!buf) return null;
+        }
+
+        if(this[["(drawing)"]]) return buf;
+        this[["(drawing)"]] = true;
+
+        var g = buf.bitmap.getGraphics();
+        var ok, err = ..call(paintFrame, this, g, w, h, this._layered());
+        if(g) g.delete();
+        this[["(drawing)"]] = null;
+        if(!ok) return buf, err;
+        return buf;
+    };
+
+    _raise = function(err) {
+        if(_type(this.setTimeout) == "function") {
+            this.setTimeout(function() { error(err, 0); }, 0);
+        }
+    };
+
+    _vsync = function(id) {
+        if(id != this[["(tickerId)"]]) return 0;
+
+        var now = perfTick();
+        var a = this[["(animation)"]];
+        if(!a) {
+            if(this[["(lingerUntil)"]] && now < this[["(lingerUntil)"]]) return 1;
+            this[["(tickerId)"]] = null;
+            return 0;
+        }
+
+        if(a.interval >= 25 && (now - a.prev) < (a.interval - getRefreshPeriod() / 2)) {
+            return 1;
+        }
+
+        var ok, err = ..call(stepAnimate, this, a, now);
+        if(!ok) {
+            this[["(animation)"]] = null;
+            this.animationId = null;
+            this[["(tickerId)"]] = null;
+            this._raise(err);
+            return 0;
+        }
+        return 1;
+    };
+
+    redraw = function() {
+        if(this[["_closed"]] || !this[["hwnd"]]) return;
+        if(this._layered()) return this.updateLayered();
+        apiRedrawWindowNull(this.hwnd, null, null, 0x105/*_RDW_INVALIDATE | _RDW_UPDATENOW*/);
+    };
+
+    redrawTransparent = function() {
+        return this.redraw();
+    };
+
+    updateLayered = function() {
+        var buf, err = this._render();
+        if(buf) {
+            ..gdi.updateLayeredWindow(this.hwnd, buf.hdc, ::SIZE(buf.width, buf.height), ..gdi.blendFunction(255, 1));
+        }
+        if(err) error(err, 2);
+        return !!buf;
+    };
+
+    snap = function() {
+        var buf, err = this._render();
+        if(err) error(err, 2);
+        if(buf && buf.bitmap) {
+            return buf.bitmap.deepClone();
+        }
+        return null;
+    };
+
+    startAnimation = function(interval, beginning, change, duration) {
+        var now = perfTick();
+        var a = {
+            start     = now;
+            prev      = now;
+            interval  = interval : 0;
+            beginning = beginning;
+            change    = change;
+            duration  = duration;
+        };
+        this[["(animation)"]] = a;
+        this.animationId = true;
+        this.animationState = beginning !== null ? beginning : 0;
+
+        if(_type(this.onAnimation) == "function") {
+            var state = this.onAnimation(this.animationState, beginning, change, 0, duration, 0);
+            if(this[["(animation)"]] !== a) return;
+            this.animationState = state;
+            if(state === null) {
+                this[["(animation)"]] = null;
+                this.animationId = null;
+                this.redraw();
+                return;
+            }
+        }
+
+        this.redraw();
+
+        if(!this[["(tickerId)"]] && this[["hwnd"]]) {
+            tickerSeq = tickerSeq + 1;
+            this[["(tickerId)"]] = tickerSeq;
+            ..thread.invoke(vsyncTickerThread, this.hwnd, vsyncMessage, tickerSeq, getRefreshPeriod());
+        }
+        return true;
+    };
+
+    stopAnimation = function() {
+        this[["(animation)"]] = null;
+        this.animationId = null;
+        this.animationState = null;
+        this[["(lingerUntil)"]] = perfTick() + 1000;
+        this.redraw();
+    };
+
+    @_metaProperty;
+}
+
+namespace canvas {
+    self.__className = canvasClassName;
+
+    _metaProperty = ..win.ui.ctrl.metaProperty({
+        bgcolor = {
+            _get = function() {
+                var c = owner.backgroundColor;
+                if(c !== null) return ..gdi.rgbReverse(c) & 0xFFFFFF;
+                return null;
+            };
+            _set = function(v) {
+                owner.backgroundColor = (v !== null) ? toArgb(v) : null;
+                owner.redraw();
+            };
+        };
+        forecolor = {
+            _get = function() {
+                var c = owner.foregroundColor;
+                if(c !== null) return ..gdi.rgbReverse(c) & 0xFFFFFF;
+                return null;
+            };
+            _set = function(v) {
+                owner.foregroundColor = (v !== null) ? toArgb(v) : null;
+                owner.redraw();
+            };
+        };
+        cursor = {
+            _get = function() { return owner[["(cursor)"]]; };
+            _set = function(v) { owner[["(cursor)"]] = ..gdi.loadCursor(v); };
+        };
+        bitmap = {
+            _get = function() {
+                var buf = owner[["(buffer)"]];
+                return buf ? buf.bitmap : null;
+            };
+        };
+        getFont = function(noScale) {
+            if(owner[["(font)"]]) {
+                var graphics = ..gdip.graphics(owner);
+                var f = graphics ? owner[["(font)"]].getLogFont(graphics) : null;
+                if(graphics) graphics.delete();
+                if(f) {
+                    if(!noScale) {
+                        var yScale = owner[["dpiScaleY"]];
+                        if(yScale && yScale > 1) f[["h"]] = f[["h"]] / yScale;
+                    } else {
+                        f.noScale = true;
+                    }
+                }
+                return f;
+            }
+            return null;
+        };
+        setFont = function(f, own) {
+            if(own === null) own = true;
+            var ft = _type(f);
+            if(ft == "pointer") {
+                var lf = ::LOGFONT();
+                if(!::GetObject(f, ..raw.sizeof(lf), lf)) return false;
+                if(own) ::DeleteObject(f);
+                f = lf;
+            } else {
+                if(ft == "string") {
+                    f = { name = f };
+                } elseif(ft != "table") {
+                    error("参数错误@1", 2);
+                }
+                f = ::LOGFONT(f);
+
+                var yScale = owner[["dpiScaleY"]];
+                if(f[["point"]]) {
+                    if(!yScale || yScale == 1) {
+                        var _, rd = ..gdi.getDpiScale(null, owner.hwnd);
+                        if(rd && rd != yScale && _type(f.stripPoint) == "function") {
+                            f.stripPoint(null, owner.hwnd);
+                            f.h = f.h / rd;
+                        }
+                    }
+                } elseif(f[["h"]] && !f[["noScale"]]) {
+                    if(yScale && yScale > 1) {
+                        f[["h"]] = f[["h"]] * yScale;
+                    }
+                }
+            }
+
+            if(f.handle && own && _type(f.deleteIndirect) == "function") {
+                f.deleteIndirect();
+            }
+
+            if(f.color) {
+                owner.color = f.color;
+                owner.argbColor = ..gdi.rgbReverse(f.color) | 0xFF000000;
+            }
+
+            var hdc = ::GetDC(owner.hwnd);
+            if(!hdc) error("canvas 控件已销毁但仍在使用", 2);
+            owner[["(font)"]] = ..gdip.font(hdc, f);
+            ::ReleaseDC(owner.hwnd, hdc);
+            return true;
+        };
+        setFontEx = function(font) {
+            if(_type(font) == "table" && font.getLogFont) {
+                owner[["(font)"]] = font;
+            }
+        };
+        getFontEx = function() {
+            return owner[["(font)"]];
+        };
+    });
+}

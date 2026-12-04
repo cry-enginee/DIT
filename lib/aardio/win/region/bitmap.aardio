@@ -1,0 +1,312 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.region.bitmap（x86/x64 统一实现）
+
+import win;
+import com.picture;
+import win.region;
+
+namespace win.region;
+
+var g32 = ::Gdi32;
+var u32 = ::User32;
+if(!g32 || !u32) ..error("win.region.bitmap library requires Windows User32 and Gdi32", 2);
+
+var apiCreateCompatibleDC = g32.api("CreateCompatibleDC", "pointer(pointer hdc)");
+var apiDeleteDC           = g32.api("DeleteDC", "bool(pointer hdc)");
+var apiSelectObject       = g32.api("SelectObject", "pointer(pointer hdc, pointer hgdiobj)");
+var apiDeleteObject       = g32.api("DeleteObject", "bool(pointer hObj)");
+var apiGetObjectW         = g32.api("GetObjectW", "int(pointer hObj, int cbBuffer, struct& lpvObject)");
+var apiCreateDIBSection   = g32.api("CreateDIBSection", "pointer(pointer hdc, struct pbmi, INT iUsage, pointer& ppvBits, pointer hSection, INT dwOffset)");
+var apiBitBlt             = g32.api("BitBlt", "bool(pointer hdcDest, int xDest, int yDest, int w, int h, pointer hdcSrc, int xSrc, int ySrc, INT rop)");
+var apiExtCreateRegion    = g32.api("ExtCreateRegion", "pointer(pointer lpXform, INT nCount, pointer lpRgnData)");
+var apiCombineRgn         = g32.api("CombineRgn", "int(pointer hrgnDst, pointer hrgnSrc1, pointer hrgnSrc2, int mode)");
+var apiCreateRectRgn      = g32.api("CreateRectRgn", "pointer(int left, int top, int right, int bottom)");
+
+var bitmapInfoClass = class {
+    int bmType;
+    int bmWidth;
+    int bmHeight;
+    int bmWidthBytes;
+    WORD bmPlanes;
+    WORD bmBitsPixel;
+    pointer bmBits;
+};
+
+var bitmapInfoHeader32Class = class {
+    INT biSize = 40;
+    int biWidth;
+    int biHeight;
+    WORD biPlanes = 1;
+    WORD biBitCount = 32;
+    INT biCompression = 0;
+    INT biSizeImage = 0;
+    int biXPelsPerMeter = 0;
+    int biYPelsPerMeter = 0;
+    INT biClrUsed = 0;
+    INT biClrImportant = 0;
+};
+
+var writeInt32 = function(buf, off, v) {
+    buf[off + 1] = v & 0xFF;
+    buf[off + 2] = (v >> 8) & 0xFF;
+    buf[off + 3] = (v >> 16) & 0xFF;
+    buf[off + 4] = (v >> 24) & 0xFF;
+};
+
+var flushRegionBatch = function(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom) {
+    if(count <= 0) return hRgn;
+    var nBytes = 32 + count * 16;
+    writeInt32(rgnBuf, 0, 32);
+    writeInt32(rgnBuf, 4, 1/*_RDH_RECTANGLES*/);
+    writeInt32(rgnBuf, 8, count);
+    writeInt32(rgnBuf, 12, count * 16);
+    writeInt32(rgnBuf, 16, bLeft);
+    writeInt32(rgnBuf, 20, bTop);
+    writeInt32(rgnBuf, 24, bRight);
+    writeInt32(rgnBuf, 28, bBottom);
+
+    var h = apiExtCreateRegion(null, nBytes, rgnBuf);
+    if(h) {
+        if(hRgn) {
+            apiCombineRgn(hRgn, hRgn, h, 2/*_RGN_OR*/);
+            apiDeleteObject(h);
+        } else {
+            hRgn = h;
+        }
+    }
+    return hRgn;
+};
+
+class bitmap {
+    ctor(hBmp, transparentColor1, transparentColor2 = 0, stepTolerance = 0x050505) {
+        this.updateWindow = function(hwnd, bRedraw = true, copy) {
+            if(!this.hRegion) return;
+
+            hwnd = hwnd || this.hwnd;
+            if(!hwnd) ..error("请指定句柄参数", 2);
+
+            if(::SetWindowRgn(hwnd, this.hRegion, bRedraw)) {
+                this.hRegion = copy ? ..win.region.getWindowRgn(hwnd) : null;
+            }
+        };
+
+        var tArg1 = ..type(hBmp);
+        if(tArg1 == "string") {
+            this.hRegion = createFromFile(hBmp, transparentColor1, transparentColor2, stepTolerance);
+            if(..type(this.hRegion) != "pointer") {
+                ..error("参数@1指定了无效位图", 2);
+            }
+        } elseif(tArg1 == "pointer") {
+            this.hRegion = BitmapToRegion(
+                hBmp,
+                transparentColor1 === null,
+                transparentColor1 : 0,
+                transparentColor2,
+                stepTolerance
+            );
+            if(..type(this.hRegion) != "pointer") {
+                ..error("参数@1指定了无效位图", 2);
+            }
+        } elseif(tArg1 == "table" && hBmp[["hwnd"]]) {
+            var form = hBmp;
+            if(..win.getStyle(form.hwnd, 0x800000/*_WS_BORDER*/)) {
+                ..error("请设置窗体属性为无边框样式", 2);
+            }
+
+            if(form.enableDpiScaling) form.enableDpiScaling("init");
+            var cacheBmp = form.background ? form.background.getCacheBitmap() : null;
+            if(!cacheBmp) ..error("窗体未设置背景图或已修改默认背景绘图功能", 2);
+
+            var pic = ..com.picture.fromBitmap(cacheBmp, false);
+            var hCopy = pic.CopyHandle();
+            this = ..win.region.bitmap(hCopy, transparentColor1, transparentColor2, stepTolerance);
+            apiDeleteObject(hCopy);
+            if(..com && ..com.Release) ..com.Release(pic);
+
+            if(this.hRegion) {
+                this.hwnd = form.hwnd;
+                this.updateWindow();
+            }
+            return this;
+        }
+
+        ..table.gc(this, "delete");
+    };
+
+    restore = function() {
+        if(!this.hwnd) return;
+        var hwnd = this.hwnd;
+        if(!this.hRegion) {
+            this.hRegion = ..win.region.getWindowRgn(hwnd);
+            ::SetWindowRgn(hwnd, null, true);
+            ::RedrawWindow(hwnd, {}, null, 0x105/*_RDW_INVALIDATE | _RDW_UPDATENOW | _RDW_ERASE*/);
+        } else {
+            this.updateWindow();
+        }
+    };
+
+    delete = function() {
+        if(this.hRegion) {
+            apiDeleteObject(this.hRegion);
+            this.hRegion = null;
+        }
+    };
+}
+
+namespace bitmap {
+    BitmapToRegion = function(hBmp, autoTransparent, cTransparentColor = 0, cTransparentColor2 = 0, cStepTolerance = 0x050505) {
+        if(!hBmp) return null;
+
+        var bm = bitmapInfoClass();
+        if(!apiGetObjectW(hBmp, ..raw.sizeof(bm), bm)) return null;
+        var w = bm.bmWidth;
+        var h = bm.bmHeight;
+        if(w <= 0 || h <= 0) return null;
+
+        var hMemDC = apiCreateCompatibleDC(null);
+        if(!hMemDC) return null;
+
+        var bmi = bitmapInfoHeader32Class();
+        bmi.biWidth = w;
+        bmi.biHeight = -h; // top-down DIB
+        var hbm32, pBits = apiCreateDIBSection(hMemDC, bmi, 0/*_DIB_RGB_COLORS*/, null, null, 0);
+        if(!hbm32 || !pBits) {
+            apiDeleteDC(hMemDC);
+            return null;
+        }
+
+        var hOldMem = apiSelectObject(hMemDC, hbm32);
+        var hSrcDC = apiCreateCompatibleDC(hMemDC);
+        if(!hSrcDC) {
+            apiSelectObject(hMemDC, hOldMem);
+            apiDeleteObject(hbm32);
+            apiDeleteDC(hMemDC);
+            return null;
+        }
+
+        var hOldSrc = apiSelectObject(hSrcDC, hBmp);
+        apiBitBlt(hMemDC, 0, 0, w, h, hSrcDC, 0, 0, 0xCC0020/*_SRCCOPY*/);
+        apiSelectObject(hSrcDC, hOldSrc);
+        apiDeleteDC(hSrcDC);
+
+        var stride = w * 4;
+        var pixels = ..raw.buffer(stride * h, pBits);
+
+        apiSelectObject(hMemDC, hOldMem);
+        apiDeleteObject(hbm32);
+        apiDeleteDC(hMemDC);
+
+        var lrHead = cTransparentColor & 0xFF;
+        var lgHead = (cTransparentColor >> 8) & 0xFF;
+        var lbHead = (cTransparentColor >> 16) & 0xFF;
+        var hrHead = cTransparentColor2 & 0xFF;
+        var hgHead = (cTransparentColor2 >> 8) & 0xFF;
+        var hbHead = (cTransparentColor2 >> 16) & 0xFF;
+        var hrStep = cStepTolerance & 0xFF;
+        var hgStep = (cStepTolerance >> 8) & 0xFF;
+        var hbStep = (cStepTolerance >> 16) & 0xFF;
+
+        if(autoTransparent) {
+            var botOff = (h - 1) * stride;
+            lbHead = pixels[1];
+            lgHead = pixels[2];
+            lrHead = pixels[3];
+            hbHead = pixels[botOff + 1];
+            hgHead = pixels[botOff + 2];
+            hrHead = pixels[botOff + 3];
+        }
+
+        if(lbHead > hbHead) { var t = lbHead; lbHead = hbHead; hbHead = t; }
+        if(lgHead > hgHead) { var t = lgHead; lgHead = hgHead; hgHead = t; }
+        if(lrHead > hrHead) { var t = lrHead; lrHead = hrHead; hrHead = t; }
+
+        var lrPrev = lrHead;
+        var lgPrev = lgHead;
+        var lbPrev = lbHead;
+
+        var maxBatch = 2000;
+        var rgnBuf = ..raw.buffer(32 + maxBatch * 16);
+        var count = 0;
+        var bLeft = 0x7FFFFFFF;
+        var bTop = 0x7FFFFFFF;
+        var bRight = 0;
+        var bBottom = 0;
+        var hRgn = null;
+        var ncr = cStepTolerance ? 2 : 0;
+        var absFn = ..math.abs;
+
+        for(y = 0; h - 1; 1) {
+            var rowBase = y * stride;
+            var x = 0;
+            while(x < w) {
+                var x0 = x;
+                while(x < w) {
+                    var pOff = rowBase + x * 4;
+                    var b = pixels[pOff + 1];
+                    var g = pixels[pOff + 2];
+                    var r = pixels[pOff + 3];
+
+                    if(cStepTolerance) {
+                        if(absFn(b - lbPrev) <= hbStep && absFn(g - lgPrev) <= hgStep && absFn(r - lrPrev) <= hrStep) {
+                            lrPrev = r;
+                            lgPrev = g;
+                            lbPrev = b;
+                            break;
+                        }
+                    }
+
+                    if(b <= hbHead + hbStep && b + hbStep >= lbHead
+                        && g <= hgHead + hgStep && g + hgStep >= lgHead
+                        && r <= hrHead + hrStep && r + hrStep >= lrHead) {
+                        lrPrev = r;
+                        lgPrev = g;
+                        lbPrev = b;
+                        break;
+                    }
+
+                    x++;
+                }
+
+                if(x > x0 + ncr) {
+                    var off = 32 + count * 16;
+                    writeInt32(rgnBuf, off, x0);
+                    writeInt32(rgnBuf, off + 4, y);
+                    writeInt32(rgnBuf, off + 8, x);
+                    writeInt32(rgnBuf, off + 12, y + 1);
+                    if(x0 < bLeft) bLeft = x0;
+                    if(y < bTop) bTop = y;
+                    if(x > bRight) bRight = x;
+                    if(y + 1 > bBottom) bBottom = y + 1;
+                    count++;
+
+                    if(count >= maxBatch) {
+                        hRgn = flushRegionBatch(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom);
+                        count = 0;
+                        bLeft = 0x7FFFFFFF;
+                        bTop = 0x7FFFFFFF;
+                        bRight = 0;
+                        bBottom = 0;
+                    }
+                }
+                x++;
+            }
+        }
+
+        hRgn = flushRegionBatch(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom);
+        if(!hRgn) hRgn = apiCreateRectRgn(0, 0, 0, 0);
+        return hRgn;
+    };
+
+    createFromFile = function(path, transparentColor1, transparentColor2, stepTolerance) {
+        var pic = ..com.picture.load(path);
+        if(!pic) return null, "无效的位图";
+        var hRgn = BitmapToRegion(
+            pic.Handle,
+            transparentColor1 === null,
+            transparentColor1 : 0,
+            transparentColor2,
+            stepTolerance
+        );
+        if(..com && ..com.Release) ..com.Release(pic);
+        return hRgn;
+    };
+}

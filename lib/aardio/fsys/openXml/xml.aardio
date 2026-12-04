@@ -1,0 +1,625 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.openXml.xml（x86/x64 统一纯 aardio 命名空间 XML 引擎，瘦身 DOM + 流式扫描）
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
+if(..type(..global.fsys.openXml.xml) == "function") ..global.fsys.openXml.xml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.xml); elseif(..type(..global.fsys.openXml.xml) != "table" && ..type(..global.fsys.openXml.xml) != "class") ..global.fsys.openXml.xml = {};
+
+namespace ..fsys.openXml.xml;
+
+var sIndexOf = ..string.indexOf;
+var sSub = ..string.sub;
+var sJoin = ..string.join;
+var tPush = ..table.push;
+
+var escapeXml = function(text) {
+    if(text === null) return "";
+    var s = ..tostring(text);
+    var n = #s;
+    if(n == 0) return "";
+    // Fast scan: return original string unchanged if no special XML byte exists
+    var first = null;
+    for(i = 1; n; 1) {
+        var b = s[i];
+        if(b == 0x26 || b == 0x3C || b == 0x3E || b == 0x22 || b == 0x27) {
+            first = i;
+            break;
+        }
+    }
+    if(!first) return s;
+    var parts = {};
+    var segStart = 1;
+    for(i = first; n; 1) {
+        var b = s[i];
+        var rep = null;
+        if(b == 0x26) rep = "&amp;";
+        elseif(b == 0x3C) rep = "&lt;";
+        elseif(b == 0x3E) rep = "&gt;";
+        elseif(b == 0x22) rep = "&quot;";
+        elseif(b == 0x27) rep = "&apos;";
+        if(rep) {
+            if(i > segStart) tPush(parts, sSub(s, segStart, i - 1));
+            tPush(parts, rep);
+            segStart = i + 1;
+        }
+    }
+    if(segStart <= n) tPush(parts, sSub(s, segStart, n));
+    return sJoin(parts, "");
+};
+
+var unescapeXml = function(s) {
+    if(!s || #s == 0) return "";
+    if(!sIndexOf(s, "&")) return s;
+    var parts = {};
+    var pos = 1;
+    var n = #s;
+    while(pos <= n) {
+        var amp = sIndexOf(s, "&", pos);
+        if(!amp) {
+            tPush(parts, sSub(s, pos));
+            break;
+        }
+        if(amp > pos) tPush(parts, sSub(s, pos, amp - 1));
+        var semi = sIndexOf(s, ";", amp + 1);
+        if(!semi || semi - amp > 12) {
+            tPush(parts, "&");
+            pos = amp + 1;
+            continue;
+        }
+        var ent = sSub(s, amp + 1, semi - 1);
+        if(ent == "amp") tPush(parts, "&");
+        elseif(ent == "lt") tPush(parts, "<");
+        elseif(ent == "gt") tPush(parts, ">");
+        elseif(ent == "quot") tPush(parts, '"');
+        elseif(ent == "apos") tPush(parts, "'");
+        elseif(#ent > 1 && ent[1] == 0x23) {
+            var code;
+            if(ent[2] == 0x78 || ent[2] == 0x58) code = tonumber(sSub(ent, 3), 16);
+            else code = tonumber(sSub(ent, 2), 10);
+            if(code !== null && code >= 0) tPush(parts, ..string.fromCharCode(code));
+            else tPush(parts, sSub(s, amp, semi));
+        } else {
+            tPush(parts, sSub(s, amp, semi));
+        }
+        pos = semi + 1;
+    }
+    return sJoin(parts, "");
+};
+
+self.escape = escapeXml;
+self.unescape = unescapeXml;
+
+var splitQName = function(qname) {
+    var col = sIndexOf(qname, ":");
+    if(!col) return "", qname;
+    return sSub(qname, 1, col - 1), sSub(qname, col + 1);
+};
+
+var cloneNs = function(ns) {
+    var c = {};
+    for(k, v in ns) c[k] = v;
+    return c;
+};
+
+var XML_NS_URI = "http://www.w3.org/XML/1998/namespace";
+
+// Find closing '>' of tag starting at lt (O(tagLen), never scans past closing '>' for absent quotes)
+var findTagEnd = function(src, lt, n) {
+    var gt = sIndexOf(src, ">", lt + 1);
+    if(!gt) return null;
+    // Fast check: scan only inside [lt + 1, gt - 1] for quotes; if an attribute value contains '>', jump to its matching quote
+    var p = lt + 1;
+    while(p < gt) {
+        var c = src[p];
+        if(c == 0x22 || c == 0x27) {
+            var endQ = sIndexOf(src, (c == 0x22) ? '"' : "'", p + 1);
+            if(!endQ) return null;
+            if(endQ > gt) {
+                // Found a '>' inside a quoted attribute value; advance gt past endQ
+                gt = sIndexOf(src, ">", endQ + 1);
+                if(!gt) return null;
+            }
+            p = endQ + 1;
+        } else {
+            p += 1;
+        }
+    }
+    return gt;
+};
+
+// Single-pass attribute + xmlns parser (avoids intermediate rawAttrs table and redundant attrMap)
+var parseAttrsAndNs = function(src, startPos, endPos, parentNs) {
+    var attrs = null;
+    var curNs = parentNs;
+    var copiedNs = false;
+    var hasNsDecl = false;
+    var i = startPos;
+
+    while(i <= endPos) {
+        while(i <= endPos) {
+            var ch = src[i];
+            if(ch != 0x20 && ch != 0x09 && ch != 0x0A && ch != 0x0D) break;
+            i += 1;
+        }
+        if(i > endPos) break;
+        var ks = i;
+        while(i <= endPos) {
+            var ch = src[i];
+            if(ch == 0x3D || ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x2F) break;
+            i += 1;
+        }
+        var key = sSub(src, ks, i - 1);
+        while(i <= endPos && (src[i] == 0x20 || src[i] == 0x09 || src[i] == 0x0A || src[i] == 0x0D)) i += 1;
+        var val = "";
+        if(i <= endPos && src[i] == 0x3D) {
+            i += 1;
+            while(i <= endPos && (src[i] == 0x20 || src[i] == 0x09 || src[i] == 0x0A || src[i] == 0x0D)) i += 1;
+            if(i <= endPos && (src[i] == 0x22 || src[i] == 0x27)) {
+                var q = src[i];
+                i += 1;
+                var vs = i;
+                var qEnd = sIndexOf(src, (q == 0x22) ? '"' : "'", i);
+                if(qEnd && qEnd <= endPos) {
+                    if(qEnd > vs) val = unescapeXml(sSub(src, vs, qEnd - 1));
+                    i = qEnd + 1;
+                } else {
+                    while(i <= endPos && src[i] != q) i += 1;
+                    if(i > vs) val = unescapeXml(sSub(src, vs, i - 1));
+                    if(i <= endPos) i += 1;
+                }
+            } else {
+                var vs = i;
+                while(i <= endPos && src[i] != 0x20 && src[i] != 0x09 && src[i] != 0x0A && src[i] != 0x0D) i += 1;
+                if(i > vs) val = unescapeXml(sSub(src, vs, i - 1));
+            }
+        }
+        if(#key > 0) {
+            if(!attrs) attrs = {};
+            var apfx, aloc = splitQName(key);
+            if(key == "xmlns") {
+                if(!copiedNs) { curNs = cloneNs(parentNs); copiedNs = true; }
+                curNs[""] = val;
+                hasNsDecl = true;
+            } elseif(apfx == "xmlns") {
+                if(!copiedNs) { curNs = cloneNs(parentNs); copiedNs = true; }
+                curNs[aloc] = val;
+                hasNsDecl = true;
+            }
+            var auri = (#apfx > 0) ? (curNs[apfx] : "") : "";
+            tPush(attrs, { name = key; prefix = apfx; localName = aloc; uri = auri; value = val; });
+        }
+    }
+
+    // If a prefixed attribute appeared before its xmlns declaration on the same tag, resolve it now
+    if(hasNsDecl && attrs) {
+        for(ai = 1; #attrs; 1) {
+            var a = attrs[ai];
+            if(#a.prefix > 0 && a.prefix != "xmlns" && #a.uri == 0) {
+                a.uri = curNs[a.prefix] : "";
+            }
+        }
+    }
+    return attrs, curNs;
+};
+
+self.parse = function(data, options) {
+    if(data === null) return null, "empty xml input";
+    var src = ..tostring(data);
+    // Strip UTF-8 BOM if present
+    if(#src >= 3 && src[1] == 0xEF && src[2] == 0xBB && src[3] == 0xBF) {
+        src = sSub(src, 4);
+    }
+    var n = #src;
+    if(n == 0) return null, "empty xml document";
+
+    var rootNode = null;
+    var stack = {};
+    var nsStack = { { [""] = ""; xml = XML_NS_URI; } };
+    var stackLen = 0;
+    var i = 1;
+
+    while(i <= n) {
+        var lt = sIndexOf(src, "<", i);
+        if(!lt) {
+            if(stackLen > 0) {
+                var txt = unescapeXml(sSub(src, i, n));
+                if(#txt > 0) {
+                    var parent = stack[stackLen];
+                    if(!parent.children) parent.children = {};
+                    tPush(parent.children, { kind = "text"; text = txt; });
+                }
+            }
+            break;
+        }
+        if(lt > i && stackLen > 0) {
+            var txt = unescapeXml(sSub(src, i, lt - 1));
+            if(#txt > 0) {
+                var parent = stack[stackLen];
+                if(!parent.children) parent.children = {};
+                tPush(parent.children, { kind = "text"; text = txt; });
+            }
+        }
+        if(lt + 1 > n) return null, "malformed xml tag";
+        var b2 = src[lt + 1];
+
+        // Closing tag </...> (fast path: no quotes inside closing tags)
+        if(b2 == 0x2F) {
+            var gt = sIndexOf(src, ">", lt + 2);
+            if(!gt) return null, "unterminated xml tag";
+            if(stackLen == 0) return null, "unexpected closing tag";
+            stack[stackLen] = null;
+            nsStack[stackLen + 1] = null;
+            stackLen -= 1;
+            i = gt + 1;
+            continue;
+        }
+
+        // Comment <!-- ... --> or CDATA <![CDATA[ ... ]]> or DOCTYPE <!...>
+        if(b2 == 0x21) {
+            if(lt + 3 <= n && src[lt + 2] == 0x2D && src[lt + 3] == 0x2D) {
+                var ce = sIndexOf(src, "-->", lt + 4);
+                if(!ce) return null, "unterminated xml comment";
+                i = ce + 3;
+                continue;
+            }
+            if(lt + 8 <= n && sSub(src, lt, lt + 8) == "<![CDATA[") {
+                var ce = sIndexOf(src, "]]>", lt + 9);
+                if(!ce) return null, "unterminated CDATA section";
+                if(stackLen > 0) {
+                    var parent = stack[stackLen];
+                    if(!parent.children) parent.children = {};
+                    tPush(parent.children, { kind = "text"; text = sSub(src, lt + 9, ce - 1); });
+                }
+                i = ce + 3;
+                continue;
+            }
+            var gt = sIndexOf(src, ">", lt + 2);
+            if(!gt) return null, "unterminated xml declaration";
+            i = gt + 1;
+            continue;
+        }
+        // Processing instruction <? ... ?>
+        if(b2 == 0x3F) {
+            var pe = sIndexOf(src, "?>", lt + 2);
+            if(!pe) return null, "unterminated processing instruction";
+            i = pe + 2;
+            continue;
+        }
+
+        var gt = findTagEnd(src, lt, n);
+        if(!gt) return null, "unterminated xml tag";
+
+        // Opening or self-closing tag
+        var contentEnd = gt - 1;
+        var selfClose = false;
+        while(contentEnd > lt && (src[contentEnd] == 0x20 || src[contentEnd] == 0x09 || src[contentEnd] == 0x0A || src[contentEnd] == 0x0D)) contentEnd -= 1;
+        if(contentEnd > lt && src[contentEnd] == 0x2F) {
+            selfClose = true;
+            contentEnd -= 1;
+        }
+
+        var tagStart = lt + 1;
+        var tagEnd = tagStart;
+        while(tagEnd <= contentEnd) {
+            var ch = src[tagEnd];
+            if(ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D) break;
+            tagEnd += 1;
+        }
+        var qname = sSub(src, tagStart, tagEnd - 1);
+        var parentNs = nsStack[stackLen + 1];
+        var attrs = null;
+        var curNs = parentNs;
+        if(tagEnd <= contentEnd) {
+            attrs, curNs = parseAttrsAndNs(src, tagEnd, contentEnd, parentNs);
+        }
+
+        var pfx, baseName = splitQName(qname);
+        var nodeChildren = null;
+        if(!selfClose) nodeChildren = {};
+        var node = {
+            kind = "element";
+            tagName = qname;
+            prefix = pfx;
+            baseName = baseName;
+            namespaceURI = curNs[pfx] : "";
+            attrs = attrs;
+            children = nodeChildren;
+        };
+
+        if(stackLen == 0) {
+            if(rootNode) return null, "multiple root elements in xml";
+            rootNode = node;
+        } else {
+            var parent = stack[stackLen];
+            if(!parent.children) parent.children = {};
+            tPush(parent.children, node);
+        }
+        if(!selfClose) {
+            stackLen += 1;
+            stack[stackLen] = node;
+            nsStack[stackLen + 1] = curNs;
+        }
+        i = gt + 1;
+    }
+
+    if(!rootNode) return null, "no root element in xml";
+    if(stackLen != 0) return null, "unclosed xml element: " ++ stack[stackLen].tagName;
+    return rootNode;
+};
+
+// Zero-DOM streaming event scanner (O(depth) memory for large sheets/documents)
+// handlers = { onStart = fn(baseName, rawAttrsStr, selfClose, depth), onText = fn(text, depth), onEnd = fn(baseName, depth) }
+self.stream = function(data, handlers) {
+    if(data === null || ..type(handlers) != "table") return null, "invalid stream args";
+    var src = ..tostring(data);
+    if(#src >= 3 && src[1] == 0xEF && src[2] == 0xBB && src[3] == 0xBF) src = sSub(src, 4);
+    var n = #src;
+    var onStart = handlers.onStart;
+    var onText = handlers.onText;
+    var onEnd = handlers.onEnd;
+    var depth = 0;
+    var i = 1;
+
+    while(i <= n) {
+        var lt = sIndexOf(src, "<", i);
+        if(!lt) {
+            if(onText && depth > 0 && i <= n) {
+                var txt = unescapeXml(sSub(src, i, n));
+                if(#txt > 0 && onText(txt, depth) === false) break;
+            }
+            break;
+        }
+        if(lt > i && onText && depth > 0) {
+            var txt = unescapeXml(sSub(src, i, lt - 1));
+            if(#txt > 0 && onText(txt, depth) === false) break;
+        }
+        if(lt + 1 > n) return null, "malformed xml tag";
+        var b2 = src[lt + 1];
+
+        if(b2 == 0x2F) {
+            var gt = sIndexOf(src, ">", lt + 2);
+            if(!gt) return null, "unterminated xml tag";
+            if(onEnd) {
+                var qname = ..string.trim(sSub(src, lt + 2, gt - 1));
+                var _, bn = splitQName(qname);
+                if(onEnd(bn, depth) === false) break;
+            }
+            if(depth > 0) depth -= 1;
+            i = gt + 1;
+            continue;
+        }
+        if(b2 == 0x21) {
+            if(lt + 3 <= n && src[lt + 2] == 0x2D && src[lt + 3] == 0x2D) {
+                var ce = sIndexOf(src, "-->", lt + 4);
+                if(!ce) return null, "unterminated xml comment";
+                i = ce + 3;
+                continue;
+            }
+            if(lt + 8 <= n && sSub(src, lt, lt + 8) == "<![CDATA[") {
+                var ce = sIndexOf(src, "]]>", lt + 9);
+                if(!ce) return null, "unterminated CDATA section";
+                if(onText && depth > 0 && onText(sSub(src, lt + 9, ce - 1), depth) === false) break;
+                i = ce + 3;
+                continue;
+            }
+            var gt = sIndexOf(src, ">", lt + 2);
+            if(!gt) return null, "unterminated xml declaration";
+            i = gt + 1;
+            continue;
+        }
+        if(b2 == 0x3F) {
+            var pe = sIndexOf(src, "?>", lt + 2);
+            if(!pe) return null, "unterminated processing instruction";
+            i = pe + 2;
+            continue;
+        }
+
+        var gt = findTagEnd(src, lt, n);
+        if(!gt) return null, "unterminated xml tag";
+        var contentEnd = gt - 1;
+        var selfClose = false;
+        while(contentEnd > lt && (src[contentEnd] == 0x20 || src[contentEnd] == 0x09 || src[contentEnd] == 0x0A || src[contentEnd] == 0x0D)) contentEnd -= 1;
+        if(contentEnd > lt && src[contentEnd] == 0x2F) {
+            selfClose = true;
+            contentEnd -= 1;
+        }
+        var tagStart = lt + 1;
+        var tagEnd = tagStart;
+        while(tagEnd <= contentEnd) {
+            var ch = src[tagEnd];
+            if(ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D) break;
+            tagEnd += 1;
+        }
+        var qname = sSub(src, tagStart, tagEnd - 1);
+        var _, bn = splitQName(qname);
+        var attrStr = (tagEnd <= contentEnd) ? sSub(src, tagEnd, contentEnd) : "";
+        depth += 1;
+        if(onStart && onStart(bn, attrStr, selfClose, depth) === false) break;
+        if(selfClose) {
+            if(onEnd && onEnd(bn, depth) === false) break;
+            depth -= 1;
+        }
+        i = gt + 1;
+    }
+    return true;
+};
+
+// Lightweight attribute extractor for streaming handlers (parses attr value on demand)
+self.streamAttr = function(attrStr, attrName) {
+    if(!attrStr || #attrStr == 0 || !attrName) return null;
+    var p = sIndexOf(attrStr, attrName ++ "=");
+    if(!p) return null;
+    if(p > 1) {
+        var prev = attrStr[p - 1];
+        if(prev != 0x20 && prev != 0x09 && prev != 0x0A && prev != 0x0D && prev != 0x3A) return null;
+    }
+    var vs = p + #attrName + 1;
+    if(vs > #attrStr) return null;
+    var q = attrStr[vs];
+    if(q != 0x22 && q != 0x27) return null;
+    var ve = sIndexOf(attrStr, (q == 0x22) ? '"' : "'", vs + 1);
+    if(!ve) return null;
+    return unescapeXml(sSub(attrStr, vs + 1, ve - 1));
+};
+
+var matchUri = function(actual, expected) {
+    if(expected === null) return true;
+    if(..type(expected) == "table") return expected[actual] ? true : false;
+    return actual == expected;
+};
+
+self.isElement = function(node, uri, name) {
+    if(!node || node.kind != "element") return false;
+    if(name !== null && node.baseName != name) return false;
+    if(uri !== null && !matchUri(node.namespaceURI, uri)) return false;
+    return true;
+};
+
+self.attribute = function(node, name, uri) {
+    if(!node || !node.attrs || !name) return null;
+    var attrs = node.attrs;
+    if(uri === null) {
+        for(i = 1; #attrs; 1) {
+            var a = attrs[i];
+            if(a.name == name || (a.prefix == "" && a.localName == name)) return a.value;
+        }
+        return null;
+    }
+    for(i = 1; #attrs; 1) {
+        var a = attrs[i];
+        if(a.localName == name && matchUri(a.uri, uri)) return a.value;
+    }
+    return null;
+};
+
+self.setAttribute = function(node, name, value) {
+    if(!node || !name) return;
+    if(!node.attrs) node.attrs = {};
+    var strVal = ..tostring(value);
+    for(i = 1; #node.attrs; 1) {
+        if(node.attrs[i].name == name) {
+            node.attrs[i].value = strVal;
+            return;
+        }
+    }
+    var pfx, loc = splitQName(name);
+    tPush(node.attrs, { name = name; prefix = pfx; localName = loc; uri = ""; value = strVal; });
+};
+
+self.removeAttribute = function(node, name) {
+    if(!node || !node.attrs || !name) return;
+    for(i = #node.attrs; 1; -1) {
+        if(node.attrs[i].name == name) ..table.remove(node.attrs, i);
+    }
+};
+
+self.child = function(node, uri, name) {
+    if(!node || !node.children) return null;
+    var chs = node.children;
+    for(i = 1; #chs; 1) {
+        var ch = chs[i];
+        if(self.isElement(ch, uri, name)) return ch;
+    }
+    return null;
+};
+
+self.children = function(node, uri, name) {
+    var res = {};
+    if(!node || !node.children) return res;
+    var chs = node.children;
+    for(i = 1; #chs; 1) {
+        var ch = chs[i];
+        if(self.isElement(ch, uri, name)) tPush(res, ch);
+    }
+    return res;
+};
+
+self.text = function(node) {
+    if(!node) return "";
+    if(node.kind == "text") return node.text : "";
+    var chs = node.children;
+    if(!chs || #chs == 0) return "";
+    if(#chs == 1 && chs[1].kind == "text") return chs[1].text : "";
+    var parts = {};
+    var walk;
+    walk = function(el) {
+        var c = el.children;
+        if(!c) return;
+        for(i = 1; #c; 1) {
+            var ch = c[i];
+            if(ch.kind == "text") tPush(parts, ch.text : "");
+            elseif(ch.kind == "element") walk(ch);
+        }
+    };
+    walk(node);
+    return sJoin(parts, "");
+};
+
+self.makeElement = function(tagName, attrPairs, children, nsUri) {
+    var pfx, loc = splitQName(tagName);
+    var attrs = null;
+    if(attrPairs) {
+        if(#attrPairs > 0) {
+            attrs = {};
+            for(i = 1; #attrPairs; 1) {
+                var p = attrPairs[i];
+                var k = p[1] || p.name;
+                var v = ..tostring(p[2] !== null ? p[2] : (p.value : ""));
+                var ap, al = splitQName(k);
+                tPush(attrs, { name = k; prefix = ap; localName = al; uri = ""; value = v; });
+            }
+        } else {
+            for(k, v in attrPairs) {
+                if(!attrs) attrs = {};
+                var sv = ..tostring(v);
+                var ap, al = splitQName(k);
+                tPush(attrs, { name = k; prefix = ap; localName = al; uri = ""; value = sv; });
+            }
+        }
+    }
+    return {
+        kind = "element";
+        tagName = tagName;
+        prefix = pfx;
+        baseName = loc;
+        namespaceURI = nsUri : "";
+        attrs = attrs;
+        children = children : {};
+    };
+};
+
+self.makeText = function(s) {
+    return { kind = "text"; text = ..tostring(s : ""); };
+};
+
+var serializeInto;
+serializeInto = function(node, out) {
+    if(!node) return;
+    if(node.kind == "text") {
+        tPush(out, escapeXml(node.text : ""));
+        return;
+    }
+    if(node.kind != "element") return;
+    tPush(out, "<", node.tagName);
+    var attrs = node.attrs;
+    if(attrs) {
+        for(i = 1; #attrs; 1) {
+            var a = attrs[i];
+            tPush(out, " ", a.name, '="', escapeXml(a.value), '"');
+        }
+    }
+    var chs = node.children;
+    if(!chs || #chs == 0) {
+        tPush(out, "/>");
+        return;
+    }
+    tPush(out, ">");
+    for(i = 1; #chs; 1) serializeInto(chs[i], out);
+    tPush(out, "</", node.tagName, ">");
+};
+
+self.serialize = function(node, withDecl) {
+    if(!node) return "";
+    var out = {};
+    if(withDecl !== false) tPush(out, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
+    serializeInto(node, out);
+    return sJoin(out, "");
+};

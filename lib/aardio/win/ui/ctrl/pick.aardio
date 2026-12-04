@@ -1,0 +1,902 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.pick（x86/x64 统一实现）
+
+import win;
+import gdi;
+import gdip;
+import gdip.bitmap;
+import gdip.graphics;
+import gdip.lineBrush;
+import gdip.solidBrush;
+import gdip.pen;
+import win.ui;
+import win.ui.ctrl.metaProperty;
+import win.ui.ctrl.plus;
+import win.ui.ctrl.static;
+import win.ui.ctrl.edit;
+import win.ui.ctrl.custom;
+import color;
+import win.clip;
+import fsys.config;
+
+namespace win.ui.ctrl;
+
+var _type = ..type;
+var _u32 = ::User32;
+var _g32 = ::Gdi32;
+
+var apiGetKeyState   = _u32.api("GetKeyState", "word(int nVirtKey)");
+var apiLoadCursorId  = _u32.api("LoadCursorW", "pointer(ptr hInst, addr id)");
+var apiSetCursor     = _u32.api("SetCursor", "pointer(pointer hCur)");
+var apiGetPixel      = _g32.api("GetPixel", "INT(ptr hdc, int x, int y)");
+
+// Built-in representative reference color table (Chinese name, English name, 0xBBGGRR RGB)
+var builtinColorTable = {
+    { "纯黑";   "Black";        0x000000 };
+    { "纯白";   "White";        0xFFFFFF };
+    { "正红";   "Red";          0x0000FF };
+    { "深红";   "Crimson";      0x3C14DC };
+    { "珊瑚红"; "Coral";        0x507FFF };
+    { "橙色";   "Orange";       0x00A5FF };
+    { "金黄";   "Gold";         0x00D7FF };
+    { "明黄";   "Yellow";       0x00FFFF };
+    { "草绿";   "LimeGreen";    0x32CD32 };
+    { "翠绿";   "Emerald";      0x78C850 };
+    { "森林绿"; "ForestGreen";  0x228B22 };
+    { "青色";   "Cyan";         0xFFFF00 };
+    { "天蓝";   "SkyBlue";      0xEBCE87 };
+    { "道奇蓝"; "DodgerBlue";   0xFF901E };
+    { "宝蓝";   "RoyalBlue";    0xE16941 };
+    { "海军蓝"; "Navy";         0x800000 };
+    { "靛蓝";   "Indigo";       0x82004B };
+    { "紫色";   "Purple";       0x800080 };
+    { "品红";   "Magenta";      0xFF00FF };
+    { "热粉";   "HotPink";      0xB469FF };
+    { "棕色";   "Brown";        0x2A2AA5 };
+    { "浅灰";   "LightGray";    0xD3D3D3 };
+    { "中灰";   "Gray";         0x808080 };
+    { "深灰";   "DarkSlateGray";0x4F4F2F };
+};
+
+var findNearestSwatch = function(argbVal, tbl) {
+    var src = tbl || builtinColorTable;
+    var r, g, b = ..color.getRgba(argbVal);
+    var best = null;
+    var bestDist = 1e18;
+    for(i = 1; #src; 1) {
+        var entry = src[i];
+        if(_type(entry) == "table" && _type(entry[3]) == "number") {
+            var er, eg, eb = ..color.getRgb(entry[3]);
+            var dr = r - er;
+            var dg = g - eg;
+            var db = b - eb;
+            var d = dr * dr + dg * dg + db * db;
+            if(d < bestDist) {
+                bestDist = d;
+                best = entry;
+            }
+        }
+    }
+    if(!best) return null;
+    var er, eg, eb = ..color.getRgb(best[3]);
+    var luma = 0.299 * er + 0.587 * eg + 0.114 * eb;
+    return {
+        fullname      = tostring(best[1] : "") ++ " " ++ tostring(best[2] : "");
+        argb          = ..color.argb(er, eg, eb, 0xFF);
+        contrastColor = luma > 140 ? 0xFF000000 : 0xFFFFFFFF;
+    };
+};
+
+var openSwatchViewer = function(ownerForm, clrTable) {
+    var list = clrTable || builtinColorTable;
+    var dlg = ..win.form({
+        text    = "参考色卡";
+        right   = 360;
+        bottom  = 320;
+        bgcolor = 0xFFFFFF;
+        parent  = ownerForm;
+    });
+    var defs = {};
+    var cols = 4;
+    var cellW = 82;
+    var cellH = 38;
+    var maxItems = #list;
+    if(maxItems > 48) maxItems = 48;
+    for(i = 1; maxItems; 1) {
+        var row = ..math.floor((i - 1) / cols);
+        var col = (i - 1) % cols;
+        var entry = list[i];
+        var er, eg, eb = ..color.getRgb(entry[3] : 0);
+        var bgArgb = ..color.argb(er, eg, eb, 0xFF);
+        var luma = 0.299 * er + 0.587 * eg + 0.114 * eb;
+        defs["swatch" ++ i] = {
+            cls     = "plus";
+            text    = tostring(entry[1] : entry[2] : "");
+            left    = 8 + col * (cellW + 6);
+            top     = 8 + row * (cellH + 6);
+            right   = 8 + col * (cellW + 6) + cellW;
+            bottom  = 8 + row * (cellH + 6) + cellH;
+            bgcolor = bgArgb;
+            color   = luma > 140 ? 0xFF000000 : 0xFFFFFFFF;
+            notify  = 1;
+            border  = { radius = 4; width = 1; color = 0x40000000 };
+        };
+    }
+    dlg.add(defs);
+    for(i = 1; maxItems; 1) {
+        var entry = list[i];
+        var er, eg, eb = ..color.getRgb(entry[3] : 0);
+        var pickedArgb = ..color.argb(er, eg, eb, 0xFF);
+        var sw = dlg["swatch" ++ i];
+        if(sw) {
+            sw.onMouseClick = function() {
+                if(_type(dlg.onColorChange) == "function") {
+                    dlg.onColorChange(pickedArgb);
+                }
+            };
+        }
+    }
+    dlg.setItemColor = function(c) {};
+    dlg.setColorTable = function(t) {};
+    return dlg;
+};
+
+var hCurColorPick = apiLoadCursorId(null, 32515/*_IDC_CROSS*/);
+
+class pick {
+    ctor(parent, tParam) {
+        var isChildCtrl = (tParam !== null && parent !== null);
+        var formCfg = {
+            text    = "调色器";
+            right   = 501;
+            bottom  = 389;
+            bgcolor = 0xFFFFFF;
+            exmode  = "none";
+            max     = false;
+            min     = false;
+            mode    = isChildCtrl ? "child" : "popup";
+            border  = isChildCtrl ? "none" : "dialog frame";
+            title   = !isChildCtrl;
+            parent  = parent;
+            tParam  = tParam;
+        };
+        if(tParam) {
+            if(tParam.left !== null) formCfg.left = tParam.left;
+            if(tParam.top !== null) formCfg.top = tParam.top;
+            if(tParam.right !== null) formCfg.right = tParam.right;
+            if(tParam.bottom !== null) formCfg.bottom = tParam.bottom;
+        }
+        this = ..win.form(formCfg);
+        this.cls = "pick";
+
+        this.add({
+            btnColorPick      = { cls = "plus";   left = 384; top = 12;  right = 479; bottom = 107; foreRepeat = "stretch"; paddingBottom = 1; paddingLeft = 1; paddingRight = 1; paddingTop = 1; repeat = "center"; notify = 1; z = 3 };
+            customClipboard   = { cls = "custom"; left = 62;  top = 430; right = 411; bottom = 657; hide = 1; z = 54 };
+            editGdiColor      = { cls = "edit";   left = 72;  top = 297; right = 197; bottom = 322; edge = 1; hideSel = 1; tabstop = 1; z = 19 };
+            editGdipColor     = { cls = "edit";   left = 249; top = 297; right = 340; bottom = 322; edge = 1; hideSel = 1; tabstop = 1; z = 1 };
+            editHtmlColor     = { cls = "edit";   left = 383; top = 297; right = 480; bottom = 322; edge = 1; hideSel = 1; tabstop = 1; z = 21 };
+            lbArgbColr        = { cls = "static"; left = 43;  top = 334; right = 490; bottom = 350; bgcolor = 0xFFFFFF; notify = 1; z = 24 };
+            lbCtrlTip         = { cls = "static"; text = "按住 Ctrl/Shift 锁定"; left = 375; top = 111; right = 490; bottom = 126; bgcolor = 0xFFFFFF; color = 0x606060; hide = 1; z = 25 };
+            lbGdiColor        = { cls = "static"; text = "RGB:";  left = 29;  top = 301; right = 67;  bottom = 327; align = "right"; transparent = 1; z = 20 };
+            lbGdipColor       = { cls = "static"; text = "ARGB:"; left = 201; top = 301; right = 243; bottom = 327; align = "right"; transparent = 1; z = 18 };
+            lbHtmlColor       = { cls = "static"; text = "#";     left = 342; top = 301; right = 378; bottom = 327; align = "right"; transparent = 1; z = 22 };
+            lbPoint           = { cls = "static"; left = 362; top = 358; right = 480; bottom = 377; align = "right"; bgcolor = 0xFFFFFF; color = 0x606060; notify = 1; z = 26 };
+            palette1          = { cls = "plus"; left = 385; top = 220; right = 400; bottom = 232; edge = 1; notify = 1; z = 34 };
+            palette2          = { cls = "plus"; left = 403; top = 220; right = 418; bottom = 232; edge = 1; notify = 1; z = 35 };
+            palette3          = { cls = "plus"; left = 421; top = 220; right = 436; bottom = 232; edge = 1; notify = 1; z = 36 };
+            palette4          = { cls = "plus"; left = 438; top = 220; right = 453; bottom = 232; edge = 1; notify = 1; z = 37 };
+            palette5          = { cls = "plus"; left = 456; top = 220; right = 471; bottom = 232; edge = 1; notify = 1; z = 38 };
+            palette6          = { cls = "plus"; left = 385; top = 234; right = 400; bottom = 246; edge = 1; notify = 1; z = 39 };
+            palette7          = { cls = "plus"; left = 403; top = 234; right = 418; bottom = 246; edge = 1; notify = 1; z = 40 };
+            palette8          = { cls = "plus"; left = 421; top = 234; right = 436; bottom = 246; edge = 1; notify = 1; z = 41 };
+            palette9          = { cls = "plus"; left = 438; top = 234; right = 453; bottom = 246; edge = 1; notify = 1; z = 42 };
+            palette10         = { cls = "plus"; left = 456; top = 234; right = 471; bottom = 246; edge = 1; notify = 1; z = 43 };
+            palette11         = { cls = "plus"; left = 385; top = 249; right = 400; bottom = 261; edge = 1; notify = 1; z = 44 };
+            palette12         = { cls = "plus"; left = 403; top = 249; right = 418; bottom = 261; edge = 1; notify = 1; z = 45 };
+            palette13         = { cls = "plus"; left = 421; top = 249; right = 436; bottom = 261; edge = 1; notify = 1; z = 46 };
+            palette14         = { cls = "plus"; left = 438; top = 249; right = 453; bottom = 261; edge = 1; notify = 1; z = 47 };
+            palette15         = { cls = "plus"; left = 456; top = 249; right = 471; bottom = 261; edge = 1; notify = 1; z = 48 };
+            palette16         = { cls = "plus"; left = 385; top = 263; right = 400; bottom = 275; edge = 1; notify = 1; z = 49 };
+            palette17         = { cls = "plus"; left = 403; top = 263; right = 418; bottom = 275; edge = 1; notify = 1; z = 50 };
+            palette18         = { cls = "plus"; left = 421; top = 263; right = 436; bottom = 275; edge = 1; notify = 1; z = 51 };
+            palette19         = { cls = "plus"; left = 438; top = 263; right = 453; bottom = 275; edge = 1; notify = 1; z = 52 };
+            palette20         = { cls = "plus"; left = 456; top = 263; right = 471; bottom = 275; edge = 1; notify = 1; z = 53 };
+            plusColor         = { cls = "plus"; text = " "; left = 23; top = 126; right = 118; bottom = 202; notify = 1; z = 2 };
+            plusColorTable    = { cls = "plus"; left = 43; top = 358; right = 328; bottom = 377; border = { radius = 10 }; notify = 1; z = 27 };
+            plusLockClipBoard = { cls = "plus"; text = "锁定剪贴板"; left = 11; top = 296; right = 34; bottom = 380; border = { color = 0xC0C0C0; radius = 4; width = 1 }; color = 0x606060; notify = 1; z = 55 };
+            plusMagnifying    = { cls = "plus"; left = 523; top = 428; right = 749; bottom = 654; bgcolor = 0x008000; foreRepeat = "expand"; hide = 1; paddingBottom = 1; paddingLeft = 1; paddingRight = 1; paddingTop = 1; repeat = "center"; valign = "bottom"; z = 23 };
+            previewHsbB       = { cls = "plus"; left = 188; top = 185; right = 480; bottom = 199; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 17 };
+            previewHsbH       = { cls = "plus"; left = 187; top = 131; right = 479; bottom = 145; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 15 };
+            previewHsbS       = { cls = "plus"; left = 187; top = 158; right = 479; bottom = 172; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 16 };
+            previewLabA       = { cls = "plus"; left = 72;  top = 243; right = 364; bottom = 257; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 32 };
+            previewLabB       = { cls = "plus"; left = 72;  top = 270; right = 364; bottom = 284; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 33 };
+            previewLabL       = { cls = "plus"; left = 72;  top = 216; right = 364; bottom = 230; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 31 };
+            previewRgbaA      = { cls = "plus"; left = 72;  top = 93;  right = 364; bottom = 107; color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 14 };
+            previewRgbaB      = { cls = "plus"; left = 72;  top = 66;  right = 364; bottom = 80;  color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 12 };
+            previewRgbaG      = { cls = "plus"; left = 72;  top = 40;  right = 364; bottom = 54;  color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 13 };
+            previewRgbaR      = { cls = "plus"; left = 72;  top = 13;  right = 364; bottom = 27;  color = 0xC0C0C0; foreRight = 6; notify = 1; paddingBottom = 3; paddingTop = 3; z = 11 };
+            staticHsbH        = { cls = "plus"; text = "色相(H):";   left = 134; top = 128; right = 185; bottom = 148; align = "right"; z = 8 };
+            staticHsbS        = { cls = "plus"; text = "饱和度(S):"; left = 121; top = 155; right = 187; bottom = 175; align = "right"; z = 9 };
+            staticHsbV        = { cls = "plus"; text = "明度(B):";   left = 136; top = 182; right = 187; bottom = 202; align = "right"; z = 10 };
+            staticLabA        = { cls = "plus"; text = "绿到红(a):"; left = 2;   top = 240; right = 67;  bottom = 260; align = "right"; z = 29 };
+            staticLabB        = { cls = "plus"; text = "蓝到黄(b):"; left = 2;   top = 267; right = 67;  bottom = 287; align = "right"; z = 30 };
+            staticLabL        = { cls = "plus"; text = "亮度(L):";   left = 2;   top = 213; right = 67;  bottom = 233; align = "right"; z = 28 };
+            staticRgbA        = { cls = "plus"; text = "透明(A):";   left = 16;  top = 90;  right = 67;  bottom = 110; align = "right"; z = 7 };
+            staticRgbB        = { cls = "plus"; text = "蓝色(B):";   left = 17;  top = 63;  right = 68;  bottom = 83;  align = "right"; z = 6 };
+            staticRgbG        = { cls = "plus"; text = "绿色(G):";   left = 16;  top = 37;  right = 67;  bottom = 57;  align = "right"; z = 5 };
+            staticRgbR        = { cls = "plus"; text = "红色(R):";   left = 16;  top = 10;  right = 67;  bottom = 30;  align = "right"; z = 4 };
+        });
+
+        var selfForm = this;
+        var trackbarStyle = {
+            color = {
+                default = 0xFF8A8A8A;
+                hover   = 0xFFFF2A00;
+            };
+        };
+
+        this.previewHsbB.setTrackbarRange(0, 100);
+        this.previewHsbB.skin(trackbarStyle);
+        this.previewHsbS.setTrackbarRange(0, 100);
+        this.previewHsbS.skin(trackbarStyle);
+        this.previewHsbH.setTrackbarRange(0, 359);
+        this.previewHsbH.skin(trackbarStyle);
+
+        this.previewRgbaA.setTrackbarRange(0, 255);
+        this.previewRgbaA.skin(trackbarStyle);
+        this.previewRgbaB.setTrackbarRange(0, 255);
+        this.previewRgbaB.skin(trackbarStyle);
+        this.previewRgbaG.setTrackbarRange(0, 255);
+        this.previewRgbaG.skin(trackbarStyle);
+        this.previewRgbaR.setTrackbarRange(0, 255);
+        this.previewRgbaR.skin(trackbarStyle);
+
+        this.previewLabL.setTrackbarRange(0, 100);
+        this.previewLabL.skin(trackbarStyle);
+        this.previewLabA.setTrackbarRange(-128, 127);
+        this.previewLabA.skin(trackbarStyle);
+        this.previewLabB.setTrackbarRange(-128, 127);
+        this.previewLabB.skin(trackbarStyle);
+
+        var drawPreviewBackgroundBar = function(graphics, rc, backgroundColor, clr) {
+            var items = owner.items;
+            if(!items || #items < 2) return;
+            graphics.smoothingMode = 3/*_SmoothingModeNone*/;
+            var rBar = rc.copy();
+            var pad = selfForm.dpiScale ? selfForm.dpiScale(-4) : -4;
+            rBar.inflate(0, pad);
+            var h = rBar.height();
+            var w = rBar.width() / #items;
+            if(w <= 0 || h <= 0) return true;
+            var x = rBar.left;
+            var y = rBar.top;
+
+            var brush = ..gdip.lineBrush(::RECTF(0, 0, w > 1 ? w : 1, h), items[1], items[2]);
+            if(brush) {
+                for(i = 2; #items; 1) {
+                    brush.setLineColors(items[i - 1], items[i]);
+                    graphics.fillRect(brush, x + ((i - 2) * w), y, w * 2, h);
+                }
+                brush.delete();
+            }
+            graphics.smoothingMode = 2/*_SmoothingModeHighQuality*/;
+            return true;
+        };
+
+        var previewBars = {
+            this.previewRgbaR; this.previewRgbaG; this.previewRgbaB; this.previewRgbaA;
+            this.previewHsbH;  this.previewHsbS;  this.previewHsbB;
+            this.previewLabL;  this.previewLabA;  this.previewLabB;
+        };
+        for(i = 1; #previewBars; 1) {
+            var bar = previewBars[i];
+            if(bar) {
+                bar.onDrawBackground = drawPreviewBackgroundBar;
+                bar.background = null;
+                bar.foreground = null;
+            }
+        }
+
+        var argbFn = ..color.argb;
+        var rBar = {};
+        var gBar = {};
+        var bBar = {};
+        var aBar = {};
+        this.previewRgbaR.items = rBar;
+        this.previewRgbaG.items = gBar;
+        this.previewRgbaB.items = bBar;
+        this.previewRgbaA.items = aBar;
+        this.updateRgbPreviewBar = function(r, g, b, a) {
+            for(i = 0; 255; 1) {
+                rBar[i + 1] = argbFn(i, g, b, a);
+                gBar[i + 1] = argbFn(r, i, b, a);
+                bBar[i + 1] = argbFn(r, g, i, a);
+                aBar[i + 1] = argbFn(r, g, b, i);
+            }
+        };
+
+        var hsb2rgbFn = ..color.hsb2rgb;
+        var hBar = {};
+        var sBar = {};
+        var vBar = {};
+        this.previewHsbH.items = hBar;
+        this.previewHsbS.items = sBar;
+        this.previewHsbB.items = vBar;
+        this.updateHsbPreviewBar = function(h, s, v) {
+            for(i = 0; 359; 1) {
+                var rr, gg, bb = hsb2rgbFn(i, s, v);
+                hBar[i + 1] = argbFn(rr, gg, bb, 0xFF);
+            }
+            for(i = 0; 100; 1) {
+                var rr1, gg1, bb1 = hsb2rgbFn(h, i / 100, v);
+                sBar[i + 1] = argbFn(rr1, gg1, bb1, 0xFF);
+                var rr2, gg2, bb2 = hsb2rgbFn(h, s, i / 100);
+                vBar[i + 1] = argbFn(rr2, gg2, bb2, 0xFF);
+            }
+        };
+
+        var lab2rgbFn = ..color.lab2rgb;
+        var llBar = {};
+        var laBar = {};
+        var lbBar = {};
+        this.previewLabL.items = llBar;
+        this.previewLabA.items = laBar;
+        this.previewLabB.items = lbBar;
+        this.updateLabPreviewBar = function(ll, la, lb) {
+            for(i = 0; 100; 1) {
+                var rr, gg, bb = lab2rgbFn(i, la, lb);
+                llBar[i + 1] = argbFn(rr, gg, bb, 0xFF);
+            }
+            for(i = -127; 128; 1) {
+                var rr1, gg1, bb1 = lab2rgbFn(ll, i, lb);
+                laBar[i + 128] = argbFn(rr1, gg1, bb1, 0xFF);
+                var rr2, gg2, bb2 = lab2rgbFn(ll, la, i);
+                lbBar[i + 128] = argbFn(rr2, gg2, bb2, 0xFF);
+            }
+        };
+
+        var bmpMagnifying = ..gdip.bitmap(16, 16);
+        var penMagnifying = ..gdip.pen(0xFF808000, 1);
+        var drawMagnifyingCross = function(graphics, rc) {
+            penMagnifying.width = selfForm.dpiScale ? selfForm.dpiScale(1) : 1;
+            var w = rc.right - rc.left;
+            var h = rc.bottom - rc.top;
+            graphics.drawLine(penMagnifying, 0, h / 2, w, h / 2);
+            graphics.drawLine(penMagnifying, w / 2, 0, w / 2, h);
+        };
+
+        if(_type(this.plusMagnifying.orphanWindow) == "function") {
+            this.plusMagnifying.orphanWindow(false);
+        }
+        this.plusMagnifying.smoothingMode = 3/*_SmoothingModeNone*/;
+        this.plusMagnifying.interpolationMode = 5/*_InterpolationModeNearestNeighbor*/;
+
+        this.getRgba = function() {
+            return selfForm.previewRgbaR.progressPos : 0,
+                   selfForm.previewRgbaG.progressPos : 0,
+                   selfForm.previewRgbaB.progressPos : 0,
+                   selfForm.previewRgbaA.progressPos : 255;
+        };
+
+        this.getHsb = function() {
+            return selfForm.previewHsbH.progressPos : 0,
+                   (selfForm.previewHsbS.progressPos : 0) / 100,
+                   (selfForm.previewHsbB.progressPos : 0) / 100;
+        };
+
+        this.getLab = function() {
+            return selfForm.previewLabL.progressPos : 0,
+                   selfForm.previewLabA.progressPos : 0,
+                   selfForm.previewLabB.progressPos : 0;
+        };
+
+        this.previewRgbaR.buddy = this.staticRgbR;
+        this.previewRgbaG.buddy = this.staticRgbG;
+        this.previewRgbaB.buddy = this.staticRgbB;
+        this.previewRgbaA.buddy = this.staticRgbA;
+        this.previewHsbH.buddy  = this.staticHsbH;
+        this.previewHsbS.buddy  = this.staticHsbS;
+        this.previewHsbB.buddy  = this.staticHsbV;
+        this.previewLabL.buddy  = this.staticLabL;
+        this.previewLabA.buddy  = this.staticLabA;
+        this.previewLabB.buddy  = this.staticLabB;
+
+        this.previewRgbaR.onMouseLeave = function() { owner.buddy.text = "红色(R):"; };
+        this.previewRgbaG.onMouseLeave = function() { owner.buddy.text = "绿色(G):"; };
+        this.previewRgbaB.onMouseLeave = function() { owner.buddy.text = "蓝色(B):"; };
+        this.previewRgbaA.onMouseLeave = function() { owner.buddy.text = "透明(A):"; };
+        this.previewHsbH.onMouseLeave = function() {
+            owner.buddy.text = "色相(H):";
+            selfForm.btnColorPick.hueCount = 3;
+            selfForm.btnColorPick.redrawTransparent();
+        };
+        this.previewHsbS.onMouseLeave = function() { owner.buddy.text = "饱和度(S):"; };
+        this.previewHsbB.onMouseLeave = function() { owner.buddy.text = "明度(B):"; };
+        this.previewLabL.onMouseLeave = function() { owner.buddy.text = "亮度(L):"; };
+        this.previewLabA.onMouseLeave = function() { owner.buddy.text = "绿到红(a):"; };
+        this.previewLabB.onMouseLeave = function() { owner.buddy.text = "蓝到黄(b):"; };
+
+        this.lbArgbColr.redrawColorDetail = function(clr) {
+            if(clr === null) clr = selfForm.argbColor;
+            if(clr !== null) {
+                var r, g, b, a = ..color.getRgba(clr);
+                var h, s, v = ..color.rgb2hsb(r, g, b);
+                var ll, la, lb = selfForm.getLab();
+                var lightness = v + (v / 2 * (-s));
+                selfForm.lbArgbColr.text = ..string.format(
+                    "RGB(%d,%d,%d) HSB(%d°,%d%%,%d%%) Lab(%g,%g,%g) 亮度(%d%%)",
+                    r, g, b, ..math.round(h), ..math.round(s * 100), ..math.round(v * 100),
+                    ..math.round(ll, 1), ..math.round(la, 1), ..math.round(lb, 1), ..math.round(lightness * 100)
+                );
+            }
+        };
+
+        this.updateColorTable = function(argb) {
+            var info = findNearestSwatch(argb, selfForm._customColorTable);
+            if(info) {
+                selfForm.plusColorTable.argbColor = info.contrastColor;
+                selfForm.plusColorTable.background = info.argb;
+                selfForm.plusColorTable.text = "参考色卡:" ++ info.fullname;
+            } else {
+                selfForm.plusColorTable.text = "";
+            }
+        };
+
+        this.updateColorOnChanged = function(clr) {
+            if(selfForm.argbColor == clr) return;
+            selfForm.argbColor = clr;
+
+            var r, g, b, a = ..color.getRgba(clr);
+            if(selfForm.setColorSource != selfForm.editGdipColor) {
+                selfForm.editGdipColor.text = ..string.format("0x%08X", clr >>> 0);
+            }
+            if(selfForm.setColorSource != selfForm.editGdiColor) {
+                selfForm.editGdiColor.text = ..string.format("0x%06X", ..color.rgb(r, g, b));
+            }
+            if(selfForm.setColorSource != selfForm.editHtmlColor) {
+                selfForm.editHtmlColor.text = ..string.format("%02X%02X%02X", r, g, b);
+            }
+
+            selfForm.plusColor.background = clr;
+            selfForm.lbArgbColr.redrawColorDetail(clr);
+            selfForm.updateColorTable(clr);
+
+            if(_type(selfForm.trackerGroup) == "function") {
+                var pal = selfForm.trackerGroup("palette");
+                if(pal) pal.foreground = clr;
+            }
+
+            if(_type(selfForm.onColorChange) == "function") {
+                selfForm.setColorDisabled = true;
+                selfForm.onColorChange(clr);
+                selfForm.setColorDisabled = false;
+            }
+
+            selfForm.lastSelectedColor = clr;
+        };
+
+        this.updateRgbColor = function(argb) {
+            if(selfForm.setColorSource == "rgb") return argb;
+            var r, g, b, a = ..color.getRgba(argb);
+            selfForm.previewRgbaA.progressPos = a;
+            selfForm.previewRgbaR.progressPos = r;
+            selfForm.previewRgbaG.progressPos = g;
+            selfForm.previewRgbaB.progressPos = b;
+            if(selfForm.argbColor != argb) {
+                selfForm.updateColorOnChanged(argb);
+            }
+            return argb;
+        };
+
+        this.updateHsbColor = function(clr) {
+            if(selfForm.setColorSource == "hsb") return clr;
+            var r, g, b, a = ..color.getRgba(clr);
+            var h, s, v = ..color.rgb2hsb(r, g, b);
+            selfForm.previewHsbH.progressPos = ..math.round(h);
+            selfForm.previewHsbS.progressPos = ..math.round(s * 100);
+            selfForm.previewHsbB.progressPos = ..math.round(v * 100);
+            if(selfForm.argbColor != clr) {
+                selfForm.updateColorOnChanged(clr);
+            }
+            return clr;
+        };
+
+        this.updateLabColor = function(clr) {
+            if(selfForm.setColorSource == "lab") return clr;
+            var r, g, b, a = ..color.getRgba(clr);
+            var ll, la, lb = ..color.rgb2lab(r, g, b);
+            selfForm.previewLabL.progressPos = ..math.round(ll);
+            selfForm.previewLabA.progressPos = ..math.round(la);
+            selfForm.previewLabB.progressPos = ..math.round(lb);
+            if(selfForm.argbColor != clr) {
+                selfForm.updateColorOnChanged(clr);
+            }
+            return clr;
+        };
+
+        var onRgbPosChanged = function(pos, thumbTrack) {
+            if(thumbTrack) {
+                selfForm.setColorSource = "rgb";
+                var r, g, b, a = selfForm.getRgba();
+                selfForm.updateRgbPreviewBar(r, g, b, a);
+                var c = argbFn(r, g, b, a);
+                selfForm.updateHsbColor(c);
+                selfForm.updateLabColor(c);
+                owner.buddy.text = tostring(pos);
+                selfForm.setColorSource = null;
+            }
+        };
+        this.previewRgbaR.onPosChanged = onRgbPosChanged;
+        this.previewRgbaG.onPosChanged = onRgbPosChanged;
+        this.previewRgbaB.onPosChanged = onRgbPosChanged;
+        this.previewRgbaA.onPosChanged = onRgbPosChanged;
+
+        var onHsbPosChanged = function(pos, thumbTrack) {
+            if(thumbTrack) {
+                selfForm.setColorSource = "hsb";
+                var h, s, v = selfForm.getHsb();
+                var r, g, b = hsb2rgbFn(h, s, v);
+                selfForm.updateHsbPreviewBar(h, s, v);
+                var c = argbFn(r, g, b, 0xFF);
+                selfForm.updateRgbColor(c);
+                selfForm.updateLabColor(c);
+                owner.buddy.text = tostring(pos);
+                selfForm.setColorSource = null;
+            }
+        };
+        this.previewHsbS.onPosChanged = onHsbPosChanged;
+        this.previewHsbB.onPosChanged = onHsbPosChanged;
+        this.previewHsbH.onPosChanged = function(pos, thumbTrack) {
+            if(thumbTrack) {
+                selfForm.setColorSource = "hsb";
+                var h, s, v = selfForm.getHsb();
+                var r, g, b = hsb2rgbFn(h, s, v);
+                selfForm.updateHsbPreviewBar(h, s, v);
+                var c = argbFn(r, g, b, 0xFF);
+                selfForm.updateRgbColor(c);
+                selfForm.updateLabColor(c);
+                selfForm.setColorSource = null;
+                selfForm.btnColorPick.hueCount = 360;
+                owner.buddy.text = tostring(pos);
+                selfForm.btnColorPick.redrawTransparent();
+            }
+        };
+
+        var onLabPosChanged = function(pos, thumbTrack) {
+            if(thumbTrack) {
+                selfForm.setColorSource = "lab";
+                var ll, la, lb = selfForm.getLab();
+                selfForm.updateLabPreviewBar(ll, la, lb);
+                var r, g, b = lab2rgbFn(ll, la, lb);
+                var c = argbFn(r, g, b, 0xFF);
+                selfForm.updateHsbColor(c);
+                selfForm.updateRgbColor(c);
+                owner.buddy.text = tostring(pos);
+                selfForm.setColorSource = null;
+                selfForm.lbArgbColr.redrawColorDetail();
+            }
+        };
+        this.previewLabL.onPosChanged = onLabPosChanged;
+        this.previewLabA.onPosChanged = onLabPosChanged;
+        this.previewLabB.onPosChanged = onLabPosChanged;
+
+        this.setColor = function(argb, isGdi) {
+            if(argb === null) return;
+            if(isGdi) argb = ..color.argbReverse(argb);
+            if(argb == selfForm.argbColor) return;
+            if(selfForm.setColorDisabled) return;
+
+            selfForm.setColorDisabled = true;
+            selfForm.updateRgbColor(argb);
+            selfForm.updateHsbColor(argb);
+            selfForm.updateLabColor(argb);
+            selfForm.plusColor.background = argb;
+            selfForm.plusColor.redrawTransparent();
+            selfForm.argbColor = argb;
+
+            var r, g, b, a = ..color.getRgba(argb);
+            selfForm.updateRgbPreviewBar(r, g, b, a);
+            var h, s, v = ..color.rgb2hsb(r, g, b);
+            selfForm.updateHsbPreviewBar(h, s, v);
+            var ll, la, lb = ..color.rgb2lab(r, g, b);
+            selfForm.updateLabPreviewBar(ll, la, lb);
+
+            selfForm.setColorDisabled = false;
+        };
+
+        this.getColor = function(isGdi) {
+            if(isGdi) return ..color.rgbReverse(selfForm.argbColor : 0) & 0xFFFFFF;
+            return selfForm.argbColor;
+        };
+
+        this.openColorTable = function(clrTable) {
+            if(!clrTable) return false;
+            selfForm._customColorTable = clrTable;
+            if(selfForm.dlgColorTable && selfForm.dlgColorTable.valid) {
+                selfForm.dlgColorTable.close();
+            }
+            selfForm.dlgColorTable = openSwatchViewer(selfForm, clrTable);
+            selfForm.dlgColorTable.onColorChange = function(clr) {
+                selfForm.setColorSource = selfForm.dlgColorTable;
+                selfForm.setColor(clr);
+                selfForm.setColorSource = null;
+            };
+            selfForm.dlgColorTable.show();
+            return true;
+        };
+
+        this.plusColorTable.onMouseClick = function() {
+            if(selfForm.dlgColorTable && selfForm.dlgColorTable.valid) {
+                selfForm.dlgColorTable.show(9/*_SW_RESTORE*/);
+                return;
+            }
+            selfForm.dlgColorTable = openSwatchViewer(selfForm, selfForm._customColorTable);
+            selfForm.dlgColorTable.onColorChange = function(clr) {
+                selfForm.setColorSource = selfForm.dlgColorTable;
+                selfForm.setColor(clr);
+                selfForm.setColorSource = null;
+            };
+            selfForm.dlgColorTable.show();
+        };
+
+        this.btnColorPick.hueCount = 3;
+        this.btnColorPick.onDrawBackground = function(graphics, rc, backgroundColor, clr) {
+            if(!owner.hueCount) return;
+            var rWheel = rc.copy();
+            rWheel.inflate(-10, -10);
+            var w = rWheel.width();
+            var h = rWheel.height();
+            if(w <= 4 || h <= 4) return true;
+
+            graphics.rotateRect(rWheel, -90);
+            var pen = ..gdip.pen(0, 16);
+            if(pen) {
+                var sweep = 360 / owner.hueCount;
+                var s = 1;
+                var v = 1;
+                if(owner.hueCount > 12) {
+                    s = (selfForm.previewHsbS.progressPos : 100) / 100;
+                    v = (selfForm.previewHsbB.progressPos : 100) / 100;
+                }
+                for(angle = 0; 359; sweep) {
+                    var rr, gg, bb = hsb2rgbFn(angle, s, v);
+                    pen.color = argbFn(rr, gg, bb, 0xFF);
+                    graphics.drawArc(pen, rWheel.left, rWheel.top, w, h, angle - (sweep / 2), sweep + 2);
+                }
+                pen.delete();
+            }
+
+            // Center eyedropper reticle indicator
+            var cx = rc.left + rc.width() / 2;
+            var cy = rc.top + rc.height() / 2;
+            var pCross = ..gdip.pen(0xFF404040, 2);
+            if(pCross) {
+                graphics.drawLine(pCross, cx - 8, cy, cx + 8, cy);
+                graphics.drawLine(pCross, cx, cy - 8, cx, cy + 8);
+                pCross.delete();
+            }
+            return true;
+        };
+
+        this.btnColorPick.onMouseDown = function() {
+            if(hCurColorPick) apiSetCursor(hCurColorPick);
+            selfForm.plusMagnifying.onDrawBorder = drawMagnifyingCross;
+            selfForm.plusMagnifying.show(4/*_SW_SHOWNOACTIVATE*/);
+            ..win.setTopmost(selfForm.plusMagnifying.hwnd);
+            selfForm.picking = true;
+            selfForm.btnColorPick.hueCount = 6;
+            selfForm.btnColorPick.redraw();
+            selfForm.lbCtrlTip.hide = false;
+            selfForm.btnColorPick.setFocus();
+        };
+
+        this.btnColorPick.onMouseUp = function() {
+            selfForm.btnColorPick.hueCount = 3;
+            selfForm.plusMagnifying.onDrawBorder = null;
+            selfForm.plusMagnifying.show(false);
+            selfForm.picking = false;
+            selfForm.lbCtrlTip.hide = true;
+            selfForm.btnColorPick.redraw();
+        };
+
+        this.btnColorPick.onMouseDrag = function() {
+            var x, y = ..win.getMessagePos();
+            var hdc = ::GetDC(0);
+            if(!hdc) return;
+            var pixelClr = apiGetPixel(hdc, x, y);
+            var r, g, b = ..color.getRgb(pixelClr);
+            var c = argbFn(r, g, b, 0xFF);
+
+            selfForm.updateRgbColor(c);
+            selfForm.updateHsbColor(c);
+            selfForm.updateLabColor(c);
+            selfForm.plusColor.background = c;
+            selfForm.plusColor.redrawTransparent();
+            selfForm.lbPoint.text = ..string.format("X:%d Y:%d", x, y);
+
+            if(bmpMagnifying) {
+                var gMag = bmpMagnifying.getGraphics();
+                if(gMag && _type(gMag.getDc) == "function") {
+                    var hMemDc = gMag.getDc();
+                    if(hMemDc) {
+                        ::BitBlt(hMemDc, 0, 0, 16, 16, hdc, x - 8, y - 8, 0xCC0020/*_SRCCOPY*/ | 0x40000000/*_CAPTUREBLT*/);
+                        gMag.releaseDc(hMemDc);
+                    }
+                    gMag.delete();
+                }
+            }
+            ::ReleaseDC(0, hdc);
+
+            var ctrlDown  = (apiGetKeyState(0x11/*_VK_CONTROL*/) & 0x8000) != 0;
+            var shiftDown = (apiGetKeyState(0x10/*_VK_SHIFT*/) & 0x8000) != 0;
+            if(!ctrlDown) {
+                if(!shiftDown) {
+                    var mx, my, mcx, mcy = selfForm.plusMagnifying.getPos();
+                    var scrX, scrY, scrCx, scrCy = ..win.getScreenPos();
+                    var nx = (x + mcx + 16 > (scrX + scrCx)) ? (x - mcx - 8) : (x + 16);
+                    var ny = (y + mcy + 16 > (scrY + scrCy)) ? (y - mcy - 8) : (y + 16);
+                    selfForm.plusMagnifying.setPos(nx, ny);
+                }
+                selfForm.plusMagnifying.foreground = bmpMagnifying;
+                selfForm.plusMagnifying.redraw();
+            } else {
+                selfForm.lbCtrlTip.hide = true;
+            }
+        };
+
+        this.editHtmlColor.limit = 9;
+        this.editHtmlColor.oncommand = function(id, event) {
+            if(event == 0x300/*_EN_CHANGE*/ && !selfForm.setColorSource) {
+                selfForm.setColorSource = selfForm.editHtmlColor;
+                var s = selfForm.editHtmlColor.text : "";
+                s = ..string.match(s, "^#?\x{8}$") || ..string.match(s, "^#?\x{6}$") || ..string.match(s, "^#?\x{3}$");
+                if(s) {
+                    var parsed = ..color.parse(s);
+                    if(parsed !== null) selfForm.setColor(parsed, #s != 8);
+                }
+                selfForm.setColorSource = null;
+            }
+        };
+
+        this.editGdiColor.limit = 20;
+        this.editGdiColor.oncommand = function(id, event) {
+            if(event == 0x300/*_EN_CHANGE*/ && !selfForm.setColorSource) {
+                selfForm.setColorSource = selfForm.editGdiColor;
+                var txt = selfForm.editGdiColor.text : "";
+                var hexStr = ..string.match(txt, "^<0x>?\x{6}$");
+                if(hexStr) {
+                    selfForm.setColor(..tonumber(hexStr, 16), true);
+                }
+                selfForm.setColorSource = null;
+            }
+        };
+
+        this.editGdipColor.limit = 10;
+        this.editGdipColor.oncommand = function(id, event) {
+            if(event == 0x300/*_EN_CHANGE*/ && !selfForm.setColorSource) {
+                selfForm.setColorSource = selfForm.editGdipColor;
+                var s = ..string.match(selfForm.editGdipColor.text : "", "^<0x>?\x{8}$");
+                if(s) selfForm.setColor(..tonumber(s, 16), false);
+                selfForm.setColorSource = null;
+            }
+        };
+
+        this.plusColor.onMouseClick = function() {
+            var altDown   = (apiGetKeyState(0x12/*_VK_MENU*/) & 0x8000) != 0;
+            var shiftDown = (apiGetKeyState(0x10/*_VK_SHIFT*/) & 0x8000) != 0;
+            var ctrlDown  = (apiGetKeyState(0x11/*_VK_CONTROL*/) & 0x8000) != 0;
+            if(altDown) {
+                var r, g, b, a = ..color.getRgba(selfForm.getColor());
+                selfForm.setColor(argbFn(255 - r, 255 - g, 255 - b, a));
+            } elseif(shiftDown) {
+                var r, g, b, a = ..color.getRgba(selfForm.getColor());
+                var h, s, v = ..color.rgb2hsb(r, g, b);
+                r, g, b = hsb2rgbFn((h + 180) % 360, s, v);
+                selfForm.setColor(argbFn(r, g, b, a));
+            } elseif(ctrlDown) {
+                var r, g, b, a = ..color.getRgba(selfForm.getColor());
+                var h, s, v = ..color.rgb2hsb(r, g, b);
+                r, g, b = hsb2rgbFn(((h + 180) % 360 + 30) % 360, s, v);
+                selfForm.setColor(argbFn(r, g, b, a));
+            }
+        };
+
+        this.plusColor.onMouseDoubleClick = function(wParam, lParam) {
+            if(_type(selfForm.onColorDoubleClick) == "function") {
+                selfForm.onColorDoubleClick(wParam, lParam);
+            }
+        };
+
+        for(i = 1; 20; 1) {
+            var pal = this["palette" ++ i];
+            if(pal) {
+                pal.skin({
+                    color = { default = 0xFFE0E3D1 };
+                    border = {
+                        active = { color = 0xFF9D9E96; width = 2 };
+                        hover  = { color = 0xFF00AEFF; width = 2 };
+                    };
+                    checked = {
+                        border = {
+                            default = { color = 0xF0FF0000; width = 1 };
+                            hover   = { color = 0xFF00AEFF; width = 2 };
+                        };
+                    };
+                    group = "palette";
+                });
+                pal.oncommand = function() {
+                    var clr = owner.foregroundColor;
+                    if(clr && clr != 0xFFFFFFFF) {
+                        var altDown = (apiGetKeyState(0x12/*_VK_MENU*/) & 0x8000) != 0;
+                        if(!altDown) {
+                            selfForm.setColor(clr);
+                        } else {
+                            owner.foregroundColor = 0xFFFFFFFF;
+                            owner.redraw();
+                        }
+                    }
+                };
+            }
+        }
+
+        this.plusLockClipBoard.stringFormatFlags = 2/*_StringFormatFlagsDirectionVertical*/;
+        this.plusLockClipBoard.skin({
+            background = { hover = 0xFFB3B3B3 };
+            checked = {
+                text = "取消锁定";
+                background = { hover = 0xFFB3B3B3 };
+            };
+        });
+
+        this.plusLockClipBoard.oncommand = function() {
+            var root = ..win.getRoot(selfForm.hwnd);
+            if(selfForm.plusLockClipBoard.checked) {
+                var hBmp = ..win.clip.readBitmap();
+                if(!hBmp) {
+                    owner.checked = false;
+                    return;
+                }
+                if(_type(selfForm.customClipboard.setBitmap) == "function") {
+                    selfForm.customClipboard.setBitmap(hBmp);
+                }
+                if(_type(selfForm.customClipboard.fullscreen) == "function") {
+                    selfForm.customClipboard.fullscreen(true);
+                }
+                selfForm.$oldOwner = ..win.getOwner(root);
+                ..win.setOwner(root, selfForm.customClipboard.hwnd);
+            } else {
+                ..win.setOwner(root, selfForm.$oldOwner);
+                if(_type(selfForm.customClipboard.fullscreen) == "function") {
+                    selfForm.customClipboard.fullscreen(false);
+                }
+                if(_type(selfForm.customClipboard.setBitmap) == "function") {
+                    selfForm.customClipboard.setBitmap(null);
+                }
+            }
+        };
+
+        this.setColor(this.plusColor.backgroundColor : 0xFF58C734);
+        this.lastSelectedColor = null;
+
+        this.onCancel = function() {
+            if(selfForm.continueModal && _type(selfForm.endModal) == "function") {
+                selfForm.endModal();
+            }
+        };
+
+        this._onDestroy = function() {
+            if(penMagnifying) {
+                penMagnifying.delete();
+                penMagnifying = null;
+            }
+            if(bmpMagnifying) {
+                bmpMagnifying.delete();
+                bmpMagnifying = null;
+            }
+        };
+    };
+}
+
+namespace pick {
+    _metaProperty = ..win.ui.ctrl.metaProperty();
+    self.hCurColorPick = hCurColorPick;
+}

@@ -1,0 +1,525 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.reg（x86/x64 统一实现）
+
+namespace win;
+
+class reg {
+    ctor(rpath, openExisting, root, samDesired, createOption, securityAttributes, retrySamDesired) {
+        if(type(rpath) == "number") {
+            this.handle = rpath;
+            if(NtQueryKey) {
+                var len = { INT value = 0 };
+                var ret = NtQueryKey(this.handle, 3, null, 0, len);
+                if(ret == -1073741789/*_STATUS_BUFFER_TOO_SMALL*/ && len.value > 4) {
+                    var buffer = ..raw.buffer(len.value);
+                    ret = NtQueryKey(this.handle, 3, buffer, len.value, len);
+                    if(ret == 0/*_STATUS_SUCCESS*/) {
+                        var nameBytes = ..raw.convert(buffer, { INT value }).value;
+                        if(nameBytes > 0 && nameBytes + 4 <= len.value) {
+                            var nameBuf = ..raw.slice(buffer, 5, 4 + nameBytes);
+                            var path = ..string.fromUtf16(nameBuf, 65001, ..math.floor(nameBytes / 2));
+                            if(path) {
+                                path = ..string.replace(path, "^\\REGISTRY\\MACHINE\\", "HKEY_LOCAL_MACHINE\");
+                                this.path = ..string.replace(path, "^\\REGISTRY\\USER\\", "HKEY_USERS\");
+                            }
+                        }
+                    }
+                }
+            }
+        } elseif(type(rpath) != "string") {
+            error("注册表路径必须是字符串对象", 2);
+        } else {
+            if(!root) {
+                this.path = rpath;
+                var sep = ..string.indexAny(rpath, "\");
+                if(sep) {
+                    var lpath = ..string.left(rpath, sep - 1);
+                    rpath = ..string.slice(rpath, sep + 1);
+                    root = assert(__predefinedKeys[lpath], '错误的注册表路径\n注册表路径必须使用斜杠"\\"分隔路径');
+                } else {
+                    this.handle = __predefinedKeys[rpath];
+                    assert(this.handle, "错误的注册表路径");
+                }
+            }
+
+            if(!this.handle) {
+                if(samDesired === null) {
+                    samDesired = 0xF003F/*_KEY_ALL_ACCESS*/;
+                    retrySamDesired = true;
+                } elseif((samDesired & ~(0x200/*_KEY_WOW64_32KEY*/ | 0x0100/*_KEY_WOW64_64KEY*/)) == 0) {
+                    samDesired = samDesired | 0xF003F/*_KEY_ALL_ACCESS*/;
+                    retrySamDesired = true;
+                }
+
+                var re, tempkey = RegOpenKeyEx(root, rpath, 0, samDesired, 0);
+                if(re == 0x5/*_ERROR_ACCESS_DENIED*/ && retrySamDesired) {
+                    var wowFlags = samDesired & (0x200/*_KEY_WOW64_32KEY*/ | 0x0100/*_KEY_WOW64_64KEY*/);
+                    samDesired = wowFlags;
+                    re, tempkey = RegOpenKeyEx(root, rpath, 0, 0x20019/*_KEY_READ*/ | 0x20006/*_KEY_WRITE*/ | wowFlags, 0);
+                    if(re == 0x5/*_ERROR_ACCESS_DENIED*/) {
+                        re, tempkey = RegOpenKeyEx(root, rpath, 0, 0x20019/*_KEY_READ*/ | wowFlags, 0);
+                        if(re == 0x5/*_ERROR_ACCESS_DENIED*/) {
+                            re, tempkey = RegOpenKeyEx(root, rpath, 0, 0x20000/*_STANDARD_RIGHTS_READ*/ | 0x1/*_KEY_QUERY_VALUE*/ | wowFlags, 0);
+                        }
+                    }
+                }
+
+                if(!tempkey) {
+                    if(openExisting) {
+                        return null, "打开注册表出错!", re;
+                    }
+
+                    var secPtr = null;
+                    if(type(securityAttributes) == "buffer" || type(securityAttributes) == "pointer") {
+                        secPtr = securityAttributes;
+                    } elseif(type(securityAttributes) == "table" && securityAttributes._struct) {
+                        secPtr = ..raw.buffer(securityAttributes);
+                    }
+                    if(createOption === null) createOption = 0/*_REG_OPTION_NON_VOLATILE*/;
+
+                    var disposition = 0;
+                    re, tempkey, disposition = RegCreateKeyExPtr(root, rpath, 0, null, createOption, samDesired, secPtr, 0, 0);
+                    if(re == 0x5/*_ERROR_ACCESS_DENIED*/) {
+                        var wowFlags = samDesired & (0x200/*_KEY_WOW64_32KEY*/ | 0x0100/*_KEY_WOW64_64KEY*/);
+                        re, tempkey, disposition = RegCreateKeyExPtr(root, rpath, 0, null, createOption,
+                            wowFlags | 0x20019/*_KEY_READ*/ | 0x20006/*_KEY_WRITE*/, secPtr, 0, 0);
+                    }
+                }
+
+                if(re != 0/*_ERROR_SUCCESS*/) {
+                    return null, "打开注册表出错!", re;
+                }
+
+                this.handle = tempkey;
+            }
+        }
+
+        this.getValue = this.queryValue;
+        this.get = this.queryValue;
+        this.set = this.setValue;
+    };
+
+    eachKey = function(len = 256) {
+        var index = 0;
+        var cap = (type(len) == "number" && len > 0) ? ..math.floor(len) : 256;
+        var nameBuf = ..raw.buffer((cap + 1) * 2);
+        return function() {
+            var ft = ::FILETIME();
+            var re, nameLen, outFt = RegEnumKeyExRaw(this.handle, index, nameBuf, cap, null, null, null, ft);
+            if(re == 0xEA/*_ERROR_MORE_DATA*/) {
+                cap = cap * 2;
+                nameBuf = ..raw.buffer((cap + 1) * 2);
+                re, nameLen, outFt = RegEnumKeyExRaw(this.handle, index, nameBuf, cap, null, null, null, ft);
+            }
+            if(re != 0/*_ERROR_SUCCESS*/) return null, re;
+            index += 1;
+            var name = ..string.fromUtf16(nameBuf, 65001, nameLen);
+            return name, outFt : ft;
+        };
+    };
+
+    keys = function(len) {
+        var r = {};
+        for(name in this.eachKey(len)) {
+            ..table.push(r, name);
+        }
+        return r;
+    };
+
+    enumKey = function(proc, len = 256) {
+        var list = this.keys(len);
+        for(i = 1; #list; 1) {
+            var name = list[i];
+            var sub = this.open(name);
+            if(sub) {
+                sub.enumKey(proc, len);
+                sub.close();
+            }
+            proc(this, name);
+        }
+    };
+
+    eachValue = function(cbBuffer = 256) {
+        var index = 0;
+        var dataCap = (type(cbBuffer) == "number" && cbBuffer > 0) ? ..math.floor(cbBuffer) : 256;
+        var dataBuf = ..raw.buffer(dataCap);
+        var nameCap = 260;
+        var nameBuf = ..raw.buffer((nameCap + 1) * 2);
+        return function() {
+            var re, nameLen, vType, cbData = RegEnumValueRaw(this.handle, index, nameBuf, nameCap, null, 0, dataBuf, dataCap);
+            if(re == 0xEA/*_ERROR_MORE_DATA*/) {
+                if(cbData > dataCap) {
+                    dataCap = cbData;
+                    dataBuf = ..raw.buffer(dataCap);
+                }
+                if(nameLen >= nameCap) {
+                    nameCap = nameCap * 2;
+                    nameBuf = ..raw.buffer((nameCap + 1) * 2);
+                }
+                re, nameLen, vType, cbData = RegEnumValueRaw(this.handle, index, nameBuf, nameCap, null, 0, dataBuf, dataCap);
+            }
+
+            if(re == 0x103/*_ERROR_NO_MORE_ITEMS*/ || re != 0) return null;
+
+            var name = ..string.fromUtf16(nameBuf, 65001, nameLen);
+            var value = decodeRegValue(dataBuf, cbData, vType);
+            index += 1;
+            return name, value, vType;
+        };
+    };
+
+    setDwValue = function(name, value) {
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x4/*_REG_DWORD*/, ..raw.buffer({ INT dw = value : 0 }), 4);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setDwValueBigEndian = function(name, value) {
+        var swapped = ..raw.swap(value : 0, "INT");
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x5/*_REG_DWORD_BIG_ENDIAN*/, ..raw.buffer({ INT dw = swapped }), 4);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setQwValue = function(name, value, value2) {
+        var s64 = ..math.isSize64(value) ? value : ..math.size64(value : 0, value2);
+        var lo, hi = s64.split32();
+        var buf = ..raw.buffer({ INT lo = lo; INT hi = hi });
+        var res = RegSetValueExPtr(this.handle, name, 0, 0xB/*_REG_QWORD*/, buf, 8);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setSzValue = function(name, value) {
+        var u = ..string.toUtf16(tostring(value : ""));
+        var buf = ..raw.buffer(#u + 2);
+        if(#u > 0) ..raw.copy2(buf, 0, u, 0, #u);
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x1/*_REG_SZ*/, buf, #buf);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setExpandValue = function(name, value) {
+        var u = ..string.toUtf16(tostring(value : ""));
+        var buf = ..raw.buffer(#u + 2);
+        if(#u > 0) ..raw.copy2(buf, 0, u, 0, #u);
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x2/*_REG_EXPAND_SZ*/, buf, #buf);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setMultiSzValue = function(name, ...) {
+        var v = (type(...) == "table") ? ... : { ... };
+        var joined = ..string.join(v, '\0');
+        if(!..string.endsWith(joined, '\0\0')) {
+            joined = joined ++ '\0\0';
+        }
+        var u = ..string.toUtf16(joined);
+        var buf = ..raw.buffer(#u, u);
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x7/*_REG_MULTI_SZ*/, buf, #buf);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setBinValue = function(name, value) {
+        var buf;
+        if(type(value) == "buffer") {
+            buf = value;
+        } else {
+            var s = tostring(value : "");
+            buf = ..raw.buffer(#s, s);
+        }
+        var res = RegSetValueExPtr(this.handle, name, 0, 0x3/*_REG_BINARY*/, buf, #buf);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    setValue = function(n, v) {
+        if(v === null) return this.delValue(n);
+        var t = type(v);
+        if(t == "number") return this.setDwValue(n, v);
+        elseif(t == "string") return this.setSzValue(n, v);
+        elseif(t == "buffer") return this.setBinValue(n, v);
+        elseif(t == "table") return this.setMultiSzValue(n, v);
+        elseif(..math.isSize64(v)) return this.setQwValue(n, v);
+        else return this.setSzValue(n, tostring(v));
+    };
+
+    queryValueTable = function(r, ...) {
+        r = r : {};
+        if(type(r) != "table") r = { r; ... };
+
+        if(#r > 0) {
+            var t = {};
+            for(i = 1; #r; 1) {
+                var k = r[i];
+                if(type(k) == "string") {
+                    t[k] = owner.queryValue(k);
+                }
+            }
+            return (t[r[1]] !== null) ? t : null;
+        }
+
+        for(name, value in owner.eachValue()) {
+            r[name] = value;
+        }
+        return r;
+    };
+
+    queryValue = function(name) {
+        var r, t, len = RegQueryValueExPtr(this.handle, name, 0, 0, null, 0);
+        if(r != 0 || !len) return null;
+
+        var buf = ..raw.buffer(len);
+        var r2, t2, len2 = RegQueryValueExPtr(this.handle, name, 0, 0, buf, len);
+        if(r2 != 0) return null;
+
+        var val = decodeRegValue(buf, len2, t2);
+        if(val === null) return null;
+        return val, t2;
+    };
+
+    delValue = function(name) {
+        var res = RegDeleteValue(this.handle, name);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    delKey = function(name) {
+        var res = RegDeleteKey(this.handle, name);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    delKeyTree = function(name) {
+        var k = this.open(name, true);
+        if(!k) return false;
+
+        k.enumKey(function(cur, kn) {
+            RegDeleteKey(cur.handle, kn);
+        });
+        k.close();
+
+        var res = RegDeleteKey(this.handle, name);
+        if(res != 0/*_ERROR_SUCCESS*/) return null, res;
+        return true;
+    };
+
+    renameKey = function(newName) {
+        if(!NtRenameKey) return -1;
+        var u = ..string.toUtf16(tostring(newName : ""));
+        var ubuf = ..raw.buffer(#u + 2);
+        if(#u > 0) ..raw.copy2(ubuf, 0, u, 0, #u);
+        return NtRenameKey(this.handle, {
+            WORD len = #u;
+            WORD max = #u + 2;
+            pointer buf = ubuf;
+        });
+    };
+
+    queryTable = function(names, ...) {
+        if(type(names) != "table") names = { names; ... };
+        var a = {};
+        for(k in this.eachKey()) {
+            var r = this.open(k, true);
+            if(r) {
+                a[k] = r.queryValueTable(names);
+                r.close();
+            }
+        }
+        return a;
+    };
+
+    open = function(subpath, openExisting) {
+        var sub = ..win.reg(subpath, openExisting, this.handle, samDesired, createOption, securityAttributes);
+        if(sub) {
+            sub.path = ..string.concat(this.path, "\", subpath);
+            return sub;
+        }
+        return null;
+    };
+
+    openReg = function(...) {
+        return this.open(...);
+    };
+
+    close = function() {
+        if(this.handle) {
+            RegCloseKey(this.handle);
+            this.handle = null;
+        }
+    };
+
+    save = function(filepath) {
+        setprivilege("SeBackupPrivilege", true);
+        var ret = RegSaveKey(this.handle, ..io.fullpath(filepath), null);
+        return ret == 0;
+    };
+
+    load = function(filepath) {
+        setprivilege("SeRestorePrivilege", true);
+        var ret = RegRestoreKey(this.handle, ..io.fullpath(filepath), 0x00000008/*_REG_FORCE_RESTORE*/);
+        return ret == 0;
+    };
+}
+
+namespace reg {
+    if(!::Advapi32) {
+        ::Advapi32 = ..raw.loadDll("Advapi32.dll");
+    }
+
+    RegCreateKeyEx        = ::Advapi32.api("RegCreateKeyExW", "int(addr hKey, ustring subKey, INT Reserved, ustring lpClass, INT opt, INT samDesired, struct lpSecurityAttributes, addr& phk, INT& lpdwDisposition)");
+    RegCreateKeyExPtr     = ::Advapi32.api("RegCreateKeyExW", "int(addr hKey, ustring subKey, INT Reserved, ustring lpClass, INT opt, INT samDesired, pointer lpSecurityAttributes, addr& phk, INT& lpdwDisposition)");
+    RegOpenKeyEx          = ::Advapi32.api("RegOpenKeyExW", "int(addr hKey, ustring subKey, INT ulOpt, INT samDesired, addr& phk)");
+    RegCloseKey           = ::Advapi32.api("RegCloseKey", "int(addr hKey)");
+    RegDeleteValue        = ::Advapi32.api("RegDeleteValueW", "int(addr hKey, ustring name)");
+    RegDeleteKey          = ::Advapi32.api("RegDeleteKeyW", "int(addr hKey, ustring lpSubKey)");
+
+    RegSetValueExBinary   = ::Advapi32.api("RegSetValueExW", "int(addr hKey, ustring name, INT Reserved, INT dwType, string lpData, INT cbData)");
+    RegQueryValueExBinary = ::Advapi32.api("RegQueryValueExW", "int(addr hKey, ustring name, INT Reserved, INT& dwType, string& lpData, INT& lpcbData)");
+    RegSetValueEx         = ::Advapi32.api("RegSetValueExW", "int(addr hKey, ustring name, INT Reserved, INT dwType, struct lpData, INT cbData)");
+    RegQueryValueEx       = ::Advapi32.api("RegQueryValueExW", "int(addr hKey, ustring name, INT Reserved, INT& dwType, struct& lpData, INT& lpcbData)");
+    RegQueryValueExLen    = ::Advapi32.api("RegQueryValueExW", "int(addr hKey, ustring name, INT Reserved, INT& dwType, pointer lpData, INT& lpcbData)");
+    RegSetValueExPtr      = ::Advapi32.api("RegSetValueExW", "int(addr hKey, ustring name, INT Reserved, INT dwType, pointer lpData, INT cbData)");
+    RegQueryValueExPtr    = ::Advapi32.api("RegQueryValueExW", "int(addr hKey, ustring name, INT Reserved, INT& dwType, pointer lpData, INT& lpcbData)");
+
+    RegSaveKey            = ::Advapi32.api("RegSaveKeyW", "int(addr hKey, ustring lpFile, pointer lpSecurityAttributes)");
+    RegRestoreKey         = ::Advapi32.api("RegRestoreKeyW", "int(addr hKey, ustring lpFile, int dwFlags)");
+
+    RegEnumValue          = ::Advapi32.api("RegEnumValueW", "int(addr hKey, int index, ustring& name, int& cbValueName, pointer reserved, int& lpType, pointer lpData, int& cbData)");
+    RegEnumValueRaw       = ::Advapi32.api("RegEnumValueW", "int(addr hKey, INT index, pointer name, INT& cbValueName, pointer reserved, INT& lpType, pointer lpData, INT& cbData)");
+    RegEnumKeyEx          = ::Advapi32.api("RegEnumKeyExW", "int(addr hKey, int dwIndex, ustring& lpName, int& lpcchName, pointer lpReserved, ustring& lpClass, int& lpcchClass, struct& lpftLastWriteTime)");
+    RegEnumKeyExRaw       = ::Advapi32.api("RegEnumKeyExW", "int(addr hKey, INT dwIndex, pointer lpName, INT& lpcchName, pointer lpReserved, pointer lpClass, pointer lpcchClass, struct& lpftLastWriteTime)");
+    RegOverridePredefKey  = ::Advapi32.api("RegOverridePredefKey", "int(addr hKey, addr lpSubKey)");
+
+    if(::Ntdll) {
+        NtQueryKey  = ::Ntdll.api("NtQueryKey", "int(addr hKey, int infoClass, pointer info, INT length, struct& resultLength)");
+        NtRenameKey = ::Ntdll.api("NtRenameKey", "int(addr hKey, struct newName)");
+    }
+
+    decodeRegValue = function(buf, cbData, vType) {
+        if(vType == 0x4/*_REG_DWORD*/) {
+            if(cbData < 4) return 0;
+            return ..raw.convert(buf, { INT v }).v;
+        }
+        if(vType == 0x1/*_REG_SZ*/ || vType == 0x2/*_REG_EXPAND_SZ*/) {
+            if(cbData < 2) return "";
+            var s = ..string.fromUtf16(buf, 65001, ..math.floor(cbData / 2));
+            return ..string.trimRight(s, '\0');
+        }
+        if(vType == 0x7/*_REG_MULTI_SZ*/) {
+            if(cbData < 2) return {};
+            var s = ..string.fromUtf16(buf, 65001, ..math.floor(cbData / 2));
+            s = ..string.trimRight(s, '\0');
+            if(#s == 0) return {};
+            return ..string.split(s, '\0');
+        }
+        if(vType == 0x3/*_REG_BINARY*/) {
+            return ..raw.buffer(cbData, buf);
+        }
+        if(vType == 0x5/*_REG_DWORD_BIG_ENDIAN*/) {
+            if(cbData < 4) return 0;
+            var rawVal = ..raw.convert(buf, { INT v }).v;
+            return ..raw.swap(rawVal, "INT");
+        }
+        if(vType == 0xB/*_REG_QWORD*/) {
+            if(cbData < 8) return ..math.size64(0);
+            var q = ..raw.convert(buf, { INT lo; INT hi });
+            return ..math.size64(q.lo, q.hi);
+        }
+        return null;
+    };
+
+    namespace __predefinedKeys {
+        HKEY_CLASSES_ROOT                = 0x80000000;
+        HKCR                             = 0x80000000;
+        HKEY_CURRENT_USER                = 0x80000001;
+        HKCU                             = 0x80000001;
+        HKEY_LOCAL_MACHINE               = 0x80000002;
+        HKLM                             = 0x80000002;
+        HKEY_USERS                       = 0x80000003;
+        HKU                              = 0x80000003;
+        HKEY_PERFORMANCE_DATA            = 0x80000004;
+        HKEY_PERFORMANCE_TEXT            = 0x80000050;
+        HKEY_PERFORMANCE_NLSTEXT         = 0x80000060;
+        HKEY_CURRENT_CONFIG              = 0x80000005;
+        HKEY_DYN_DATA                    = 0x80000006;
+        HKEY_CURRENT_USER_LOCAL_SETTINGS = 0x80000007;
+    }
+
+    overrideClasses = function(runas, proc) {
+        if(runas) {
+            proc();
+            return true;
+        }
+        return overridePredefinedKey("HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER\Software\Classes", proc);
+    };
+
+    overridePredefinedKey = function(pred, rpath, proc) {
+        var predKey = pred ? __predefinedKeys[pred] : null;
+        if(!predKey) error("错误参数@1:注册表预定义键名字错误", 2);
+
+        if(type(rpath) != "string") error("错误参数@2:注册表重定向路径必须是字符串对象", 2);
+        if(__predefinedKeys[rpath]) error("错误参数@2:注册表重定向路径不能是根键名字", 2);
+
+        var r, err = ..win.reg(rpath);
+        if(!r) return null, err;
+
+        if(!proc) {
+            r.close();
+            error("错误参数@3:请指定回调函数", 2);
+        }
+
+        var rc = RegOverridePredefKey(predKey, r.handle);
+        r.close();
+
+        if(rc == 0/*_ERROR_SUCCESS*/) {
+            var ok, callErr = call(proc);
+            RegOverridePredefKey(predKey, 0);
+            if(!ok) error(callErr, 2);
+            return true;
+        }
+        return null, rc;
+    };
+
+    query = function(path, valueName) {
+        var r = ..win.regReader(path);
+        if(r) {
+            var v, t = r.queryValue(valueName : "");
+            r.close();
+            return v, t;
+        }
+        return null;
+    };
+
+    queryWow64 = function(path, valueName) {
+        var r = ..win.regReaderWow64(path);
+        if(r) {
+            var v, t = r.queryValue(valueName : "");
+            r.close();
+            return v, t;
+        }
+        return null;
+    };
+}
+
+regWow64 = function(rpath, openExisting, root, samDesired, createOption, securityAttributes) {
+    if(samDesired === null) samDesired = 0xF003F/*_KEY_ALL_ACCESS*/;
+    return reg(rpath, openExisting, root,
+        (samDesired & ~0x200/*_KEY_WOW64_32KEY*/) | 0x0100/*_KEY_WOW64_64KEY*/,
+        createOption, securityAttributes, true);
+};
+
+regWow32 = function(rpath, openExisting, root, samDesired, createOption, securityAttributes) {
+    if(samDesired === null) samDesired = 0xF003F/*_KEY_ALL_ACCESS*/;
+    return reg(rpath, openExisting, root,
+        (samDesired & ~0x0100/*_KEY_WOW64_64KEY*/) | 0x200/*_KEY_WOW64_32KEY*/,
+        createOption, securityAttributes, true);
+};
+
+regReader = function(rpath, createOption, securityAttributes) {
+    return reg(rpath, true, null, 0x20019/*_KEY_READ*/, createOption, securityAttributes);
+};
+
+regReaderWow64 = function(rpath, createOption, securityAttributes) {
+    return reg(rpath, true, null, 0x20019/*_KEY_READ*/ | 0x0100/*_KEY_WOW64_64KEY*/, createOption, securityAttributes);
+};

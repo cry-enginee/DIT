@@ -1,0 +1,169 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.acme.httpClient（x86/x64 统一实现）
+import JSON;
+import base64;
+import crypt;
+import crypt.rsa;
+import web.rest.jsonClient;
+import web.acme;
+
+namespace web.acme;
+
+var encodeUrlBase64 = function(data) {
+    if(!data || #data == 0) return "";
+    var s = ..base64.encodeUrl(data);
+    return ..string.trimRight(s, "=");
+};
+
+var reverseBytes = function(str) {
+    var n = #str;
+    if(n <= 1) return str;
+    var out = ..raw.buffer(n);
+    for(i = 1; n; 1) {
+        out[i] = str[n - i + 1];
+    }
+    return tostring(out);
+};
+
+var uintToBigEndianTrim = function(val) {
+    var bytes = {};
+    var v = val;
+    while(v > 0) {
+        ..table.insert(bytes, v & 0xFF, 1);
+        v = v >> 8;
+    }
+    if(#bytes == 0) ..table.push(bytes, 0);
+    return ..string.pack(..table.unpack(bytes));
+};
+
+var rsaToJwk = function(rsaKey) {
+    if(!rsaKey) return null;
+    var blob = rsaKey.exportPublicKey();
+    if(!blob || #blob < 20) return null;
+    var hdr = ..raw.convert(blob, {
+        BYTE bType;
+        BYTE bVersion;
+        WORD reserved;
+        INT aiKeyAlg;
+        INT magic;
+        INT bitlen;
+        INT pubexp;
+    });
+    if(!hdr || hdr.bitlen <= 0) return null;
+    var modLen = hdr.bitlen / 8;
+    if(#blob < 20 + modLen) return null;
+    var modLe = ..string.slice(blob, 21, 20 + modLen);
+    var modBe = reverseBytes(modLe);
+    var expBe = uintToBigEndianTrim(hdr.pubexp);
+    return {
+        e = encodeUrlBase64(expBe);
+        kty = "RSA";
+        n = encodeUrlBase64(modBe);
+    };
+};
+
+var signJws = function(payload, rsaKey, url, nonce, kid) {
+    if(..crypt[["jws"]]) {
+        if(!kid && ..crypt.jws.signWithJwk) {
+            return ..crypt.jws.signWithJwk(payload || "", rsaKey, url, nonce);
+        } elseif(kid && ..crypt.jws.signWithKid) {
+            return ..crypt.jws.signWithKid(payload || "", rsaKey, url, nonce, kid);
+        }
+    }
+
+    if(!rsaKey) return null;
+    var header = {
+        alg = "RS256";
+        nonce = nonce;
+        url = url;
+    };
+    if(kid) {
+        header.kid = kid;
+    } else {
+        var jwk = rsaToJwk(rsaKey);
+        if(!jwk) return null;
+        header.jwk = jwk;
+    }
+
+    var protectedB64 = encodeUrlBase64(..JSON.stringify(header));
+    var payloadStr = "";
+    if(payload !== null && payload !== "") {
+        payloadStr = (type(payload) == "string") ? payload : ..JSON.stringify(payload);
+    }
+    var payloadB64 = (#payloadStr > 0) ? encodeUrlBase64(payloadStr) : "";
+    var signingInput = protectedB64 ++ "." ++ payloadB64;
+
+    var hashObj = rsaKey.createHashBySha256(signingInput);
+    if(!hashObj) return null;
+    var sigLe = rsaKey.sign(2/*_AT_SIGNATURE*/);
+    hashObj.destroy();
+    if(!sigLe) return null;
+
+    var sigBe = reverseBytes(sigLe);
+    return {
+        protected = protectedB64;
+        payload = payloadB64;
+        signature = encodeUrlBase64(sigBe);
+    };
+};
+
+class httpClient {
+    ctor(...) {
+        this = ..web.rest.jsonClient(...);
+        this.strictParsing = true;
+
+        this.afterSend = function(statusCode, contentLength) {
+            this.nonce = this.readHeader("Replay-Nonce:");
+            this.responseLocation = this.readHeader("Location:");
+        };
+
+        this.parseResponseError = function(respError) {
+            var parsed = owner.parseResponseResult(respError);
+            if(type(parsed) == "table" && parsed[["detail"]]) return parsed[["detail"]];
+            return respError;
+        };
+
+        this.nonce = null;
+        this.accountKey = null;
+        this.accountUrl = null;
+        this.lastStatusCode = null;
+        this.lastResponseData = null;
+
+        this.afterStringifyRequestParameters = function(payload, codepage) {
+            if(this.lastRequestMethod != "POST") return payload;
+
+            this.contentType = "application/jose+json";
+
+            if(!this.accountKey) {
+                ..error("未设置账户密钥", 5);
+            }
+            if(!this.nonce) {
+                ..error("未获取 nonce", 5);
+            }
+
+            var jws = signJws(
+                payload || "",
+                this.accountKey,
+                this.lastRequestUrl,
+                this.nonce,
+                this.accountUrl
+            );
+            if(!jws) {
+                ..error("JWS 签名失败", 5);
+            }
+
+            return ..JSON.stringify(jws, false, true);
+        };
+    };
+
+    fetchNonce = function(nonceUrl) {
+        this.head(nonceUrl);
+        if(!this.nonce) {
+            return null, "无法获取 nonce";
+        }
+        return true;
+    };
+
+    setAuthToken = function(rsaKey) {
+        this.accountKey = rsaKey;
+    };
+}

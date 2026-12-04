@@ -1,0 +1,270 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.waveOut（x86/x64 统一实现）
+
+namespace sys;
+
+var winmmDll = null;
+var api = null;
+
+try {
+    winmmDll = ..raw.loadDll("winmm.dll");
+    if(winmmDll) {
+        api = {
+            open      = winmmDll.api("waveOutOpen", "int(pointer& handle, INT deviceId, struct format, pointer callback, pointer instance, INT flags)");
+            prepare   = winmmDll.api("waveOutPrepareHeader", "int(pointer handle, pointer header, INT size)");
+            write     = winmmDll.api("waveOutWrite", "int(pointer handle, pointer header, INT size)");
+            unprepare = winmmDll.api("waveOutUnprepareHeader", "int(pointer handle, pointer header, INT size)");
+            reset     = winmmDll.api("waveOutReset", "int(pointer handle)");
+            close     = winmmDll.api("waveOutClose", "int(pointer handle)");
+            position  = winmmDll.api("waveOutGetPosition", "int(pointer handle, struct& position, INT size)");
+            errorText = winmmDll.api("waveOutGetErrorTextW", "int(INT code, pointer text, INT chars)");
+            getNumDevs = winmmDll.api("waveOutGetNumDevs", "INT()");
+            getDevCaps = winmmDll.api("waveOutGetDevCapsW", "int(ADDR deviceId, pointer caps, INT size)");
+        };
+    }
+}
+
+var waveHdrProto = {
+    pointer data;
+    INT length = 0;
+    INT recorded = 0;
+    ADDR user = 0;
+    INT flags = 0;
+    INT loops = 0;
+    pointer next;
+    ADDR reserved = 0;
+};
+var headerSize = ..raw.sizeof(waveHdrProto);
+
+var waveCapsProto = {
+    WORD wMid;
+    WORD wPid;
+    INT vDriverVersion;
+    WORD szPname[32];
+    INT dwFormats;
+    WORD wChannels;
+    WORD wReserved1;
+    INT dwSupport;
+};
+var waveCapsSize = ..raw.sizeof(waveCapsProto);
+
+var errorText = function(code, action) {
+    if(api && api.errorText) {
+        var buf = ..raw.buffer(512);
+        api.errorText(code, buf, 256);
+        var txt = ..string.trimRight(..string.fromUtf16(buf, 65001, -1), '\0');
+        return action ++ "失败（MMRESULT " ++ tostring(code) ++ "）：" ++ txt;
+    }
+    return action ++ "失败（MMRESULT " ++ tostring(code) ++ "）";
+};
+
+class waveOut {
+    ctor(options) {
+        if(!api) return null, "winmm.dll 不可用";
+        if(type(options) !== "table") return null, "参数必须是包含 sampleRate、channels 的表";
+
+        var rate = options.sampleRate;
+        var channels = options.channels;
+        var volume = options.volume;
+        if(volume === null) volume = 1;
+
+        if(type(rate) !== "number" || !(rate >= 1000 && rate <= 384000 && rate == ..math.floor(rate))) {
+            return null, "sampleRate 必须是 1000 到 384000 之间的整数（Hz）";
+        }
+        if(channels !== 1 && channels !== 2) return null, "channels 必须是 1 或 2";
+        if(options.bitsPerSample !== null && options.bitsPerSample !== 16) return null, "仅支持 16 位 PCM";
+        if(type(volume) !== "number" || !(volume >= 0 && volume <= 1)) return null, "volume 必须是 0 到 1";
+
+        this.format = { codec = "pcm"; sampleRate = rate; channels = channels; bitsPerSample = 16 };
+        this.volume = volume;
+        this.totalBytes = 0;
+        this.completedBytes = 0;
+        this.playedSeconds = 0;
+        this.$frameBytes = channels * 2;
+        this.$bytesPerSecond = rate * channels * 2;
+        this.$blocks = {};
+        this.$head = 1;
+
+        var deviceId = (options.deviceId !== null) ? options.deviceId : 0xFFFFFFFF/*WAVE_MAPPER*/;
+        var fmt = {
+            WORD tag = 1;
+            WORD channels = channels;
+            INT rate = rate;
+            INT bytesPerSec = this.$bytesPerSecond;
+            WORD block = this.$frameBytes;
+            WORD bits = 16;
+            WORD extra = 0;
+            _struct_aligned = 1;
+        };
+
+        var ret, handle = api.open(null, deviceId, fmt, null, null, 0/*CALLBACK_NULL*/);
+        if(ret != 0 || !handle) return null, errorText(ret, "waveOutOpen");
+        this.handle = handle;
+        ..table.gc(this, "close");
+    };
+
+    write = function(pcm) {
+        if(!this.handle) return null, "声卡输出已关闭";
+        if(!type.isString(pcm)) return null, "PCM 数据必须是字符串或 buffer";
+        if(#pcm == 0) return true;
+        if((#pcm % this.$frameBytes) != 0) return null, "PCM 字节长度未按采样帧对齐";
+
+        var vol = this.volume;
+        if(type(vol) !== "number" || !(vol >= 0 && vol <= 1)) return null, "volume 必须是 0 到 1";
+
+        var data;
+        if(vol == 1) {
+            data = ..raw.buffer(pcm);
+        } elseif(vol == 0) {
+            data = ..raw.buffer(#pcm);
+        } else {
+            var sampleCount = ..math.floor(#pcm / 2);
+            var scaled = ..raw.buffer(#pcm);
+            var srcBuf = ..raw.buffer(pcm);
+            for(i = 0; sampleCount - 1; 1) {
+                var s = ..raw.convert(srcBuf, { word v }, i * 2).v;
+                var sv = ..math.floor(s * vol);
+                if(sv > 32767) sv = 32767;
+                if(sv < -32768) sv = -32768;
+                ..raw.convert({ word v = sv }, scaled, i * 2);
+            }
+            data = scaled;
+        }
+
+        var hdrStruct = {
+            pointer data = ..raw.toPointer(data);
+            INT length = #data;
+            INT recorded = 0;
+            ADDR user = 0;
+            INT flags = 0;
+            INT loops = 0;
+            pointer next;
+            ADDR reserved = 0;
+        };
+        var hdrBuf = ..raw.buffer(hdrStruct);
+
+        var rPrep = api.prepare(this.handle, hdrBuf, headerSize);
+        if(rPrep != 0) return null, errorText(rPrep, "waveOutPrepareHeader");
+
+        ..table.push(this.$blocks, { data = data; headerBuf = hdrBuf });
+        var rWrite = api.write(this.handle, hdrBuf, headerSize);
+        if(rWrite != 0) {
+            api.unprepare(this.handle, hdrBuf, headerSize);
+            ..table.pop(this.$blocks);
+            return null, errorText(rWrite, "waveOutWrite");
+        }
+        this.totalBytes += #data;
+        return true;
+    };
+
+    poll = function() {
+        if(!this.handle) return true;
+        while(this.$head <= #this.$blocks) {
+            var item = this.$blocks[this.$head];
+            var hdr = ..raw.convert(item.headerBuf, {
+                pointer data; INT length; INT recorded; ADDR user; INT flags; INT loops; pointer next; ADDR reserved;
+            });
+            if((hdr.flags & 1/*WHDR_DONE*/) == 0) break;
+            this.completedBytes += #item.data;
+            this.$head += 1;
+        }
+
+        var posStruct = { INT typ = 4/*TIME_BYTES*/; INT value = 0; INT reserved = 0 };
+        var ret, pos = api.position(this.handle, posStruct, 12);
+        if(ret != 0) return null, errorText(ret, "waveOutGetPosition");
+        if(pos) posStruct = pos;
+
+        var seconds = null;
+        if(posStruct.typ == 4) seconds = posStruct.value / this.$bytesPerSecond;
+        elseif(posStruct.typ == 2) seconds = posStruct.value / this.format.sampleRate;
+        elseif(posStruct.typ == 1) seconds = posStruct.value / 1000;
+
+        var total = this.totalBytes / this.$bytesPerSecond;
+        if(seconds !== null) {
+            this.playedSeconds = ..math.max(this.playedSeconds, ..math.min(seconds, total));
+        }
+        if(this.completedBytes == this.totalBytes) {
+            this.playedSeconds = total;
+        }
+        return true;
+    };
+
+    wait = function(timeoutMs) {
+        var started = ..time.tick();
+        while(this.handle) {
+            var ok, err = this.poll();
+            if(!ok) return null, err;
+            if(this.completedBytes == this.totalBytes) return true;
+            if(timeoutMs !== null && (..time.tick() - started) >= timeoutMs) {
+                return null, "等待播放超时（未停止播放）";
+            }
+            ..thread.delay(10);
+        }
+        return null, "声卡输出已关闭";
+    };
+
+    close = function() {
+        if(!this.handle) return true;
+        var rReset = api.reset(this.handle);
+        if(rReset != 0) return null, errorText(rReset, "waveOutReset");
+
+        for(i = 1; #this.$blocks; 1) {
+            var hdrBuf = this.$blocks[i].headerBuf;
+            var hdr = ..raw.convert(hdrBuf, {
+                pointer data; INT length; INT recorded; ADDR user; INT flags; INT loops; pointer next; ADDR reserved;
+            });
+            if((hdr.flags & 2/*WHDR_PREPARED*/) != 0) {
+                var rUnp = api.unprepare(this.handle, hdrBuf, headerSize);
+                if(rUnp != 0) return null, errorText(rUnp, "waveOutUnprepareHeader");
+            }
+        }
+
+        var rClose = api.close(this.handle);
+        if(rClose != 0) return null, errorText(rClose, "waveOutClose");
+
+        this.handle = null;
+        this.$blocks = {};
+        this.$head = 1;
+        return true;
+    };
+}
+
+namespace waveOut {
+    getNumDevs = function() {
+        if(!api || !api.getNumDevs) return 0;
+        return api.getNumDevs();
+    };
+
+    getDevCaps = function(deviceId = 0) {
+        if(!api || !api.getDevCaps) return null;
+        var buf = ..raw.buffer(waveCapsSize);
+        var ret = api.getDevCaps(deviceId, buf, waveCapsSize);
+        if(ret != 0) return null, errorText(ret, "waveOutGetDevCapsW");
+        var caps = ..raw.convert(buf, {
+            WORD wMid;
+            WORD wPid;
+            INT vDriverVersion;
+            WORD szPname[32];
+            INT dwFormats;
+            WORD wChannels;
+            WORD wReserved1;
+            INT dwSupport;
+        });
+        if(type(caps.szPname) == "string") {
+            caps.szPname = ..string.trimRight(caps.szPname, '\0');
+        }
+        caps.name = caps.szPname;
+        caps.channels = caps.wChannels;
+        caps.deviceId = deviceId;
+        return caps;
+    };
+
+    getDevices = function() {
+        var count = getNumDevs();
+        var list = {};
+        for(i = 0; count - 1; 1) {
+            var caps = getDevCaps(i);
+            if(caps) ..table.push(list, caps);
+        }
+        return list;
+    };
+}

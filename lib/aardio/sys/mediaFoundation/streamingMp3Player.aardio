@@ -1,0 +1,717 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.mediaFoundation.streamingMp3Player（x86/x64 统一实现）
+
+import win.ui;
+import win.guid;
+
+namespace sys.mediaFoundation;
+
+::Ole32 := ..raw.loadDll("Ole32.dll");
+
+var apiCoInitializeEx = ::Ole32.api("CoInitializeEx", "int(pointer pvReserved, INT dwCoInit)");
+var apiCoCreateInstance = ::Ole32.api("CoCreateInstance", "int(struct rclsid, pointer pUnkOuter, INT dwClsContext, struct riid, pointer& ppv)");
+
+var winmmDll = null;
+var waveApi = null;
+var mfplatDll = null;
+var mfApi = null;
+
+try {
+    winmmDll = ..raw.loadDll("winmm.dll");
+    if(winmmDll) {
+        waveApi = {
+            open      = winmmDll.api("waveOutOpen", "int(pointer& handle, INT deviceId, struct format, pointer callback, pointer instance, INT flags)");
+            prepare   = winmmDll.api("waveOutPrepareHeader", "int(pointer handle, pointer header, INT size)");
+            write     = winmmDll.api("waveOutWrite", "int(pointer handle, pointer header, INT size)");
+            unprepare = winmmDll.api("waveOutUnprepareHeader", "int(pointer handle, pointer header, INT size)");
+            reset     = winmmDll.api("waveOutReset", "int(pointer handle)");
+            close     = winmmDll.api("waveOutClose", "int(pointer handle)");
+            position  = winmmDll.api("waveOutGetPosition", "int(pointer handle, struct& position, INT size)");
+            errorText = winmmDll.api("waveOutGetErrorTextW", "int(INT code, pointer text, INT chars)");
+        };
+    }
+}
+
+try {
+    mfplatDll = ..raw.loadDll("Mfplat.dll");
+    if(mfplatDll) {
+        mfApi = {
+            MFStartup            = mfplatDll.api("MFStartup", "int(INT version, INT flags)");
+            MFShutdown           = mfplatDll.api("MFShutdown", "int()");
+            MFCreateMediaType    = mfplatDll.api("MFCreateMediaType", "int(pointer& mediaType)");
+            MFCreateSample       = mfplatDll.api("MFCreateSample", "int(pointer& sample)");
+            MFCreateMemoryBuffer = mfplatDll.api("MFCreateMemoryBuffer", "int(INT maxLength, pointer& buffer)");
+        };
+    }
+}
+
+var waveHdrProto = {
+    pointer data;
+    INT length = 0;
+    INT recorded = 0;
+    ADDR user = 0;
+    INT flags = 0;
+    INT loops = 0;
+    pointer next;
+    ADDR reserved = 0;
+};
+var waveHdrSize = ..raw.sizeof(waveHdrProto);
+
+var waveErrorText = function(code, action) {
+    if(waveApi && waveApi.errorText) {
+        var buf = ..raw.buffer(512);
+        waveApi.errorText(code, buf, 256);
+        var txt = ..string.trimRight(..string.fromUtf16(buf, 65001, -1), '\0');
+        return action ++ "失败（MMRESULT " ++ tostring(code) ++ "）：" ++ txt;
+    }
+    return action ++ "失败（MMRESULT " ++ tostring(code) ++ "）";
+};
+
+var hresultText = function(hr, action) {
+    var code = hr < 0 ? (hr + 0x100000000) : hr;
+    var msg = ..lasterr(hr);
+    return ..string.format("%s失败（HRESULT 0x%08X）%s", action : "", code, msg ? ("：" ++ msg) : "");
+};
+
+var comRelease = function(pObj) {
+    if(!pObj) return;
+    ..raw.vtableFn(pObj, 2, "INT()")();
+};
+
+var guidClsidMp3Dec = ..win.guid.fromString("{bbeea841-0a63-4f52-a7ab-a9b3a84ed38a}");
+var guidIidTransform = ..win.guid.fromString("{bf94c121-5b05-4e6f-8000-ba598961414d}");
+var guidMtMajorType = ..win.guid.fromString("{48EBA18E-F8C9-4687-BF11-0A74C9F96A8F}");
+var guidMtSubtype = ..win.guid.fromString("{F7E34C9A-42E8-4714-B74B-CB29D72C35E5}");
+var guidMtAudioChannels = ..win.guid.fromString("{37E48BF5-645E-4C5B-89DE-ADA9E29B696A}");
+var guidMtAudioSampleRate = ..win.guid.fromString("{5FAEEAE7-0290-4C31-9E8A-C534F68D9DBA}");
+var guidMtAudioBitsPerSample = ..win.guid.fromString("{F2DEB57F-40FA-4764-AA33-ED4F2D1FF669}");
+var guidMtAudioAvgBytesPerSec = ..win.guid.fromString("{1AAB75C8-CFEF-451C-AB95-AC034B8E1731}");
+var guidMtAudioBlockAlign = ..win.guid.fromString("{322DE230-9EEB-43BD-AB7A-FF412251541D}");
+var guidMediaTypeAudio = ..win.guid.fromString("{73647561-0000-0010-8000-00AA00389B71}");
+var guidAudioFormatMp3 = ..win.guid.fromString("{00000055-0000-0010-8000-00AA00389B71}");
+var guidAudioFormatPcm = ..win.guid.fromString("{00000001-0000-0010-8000-00AA00389B71}");
+
+var validMp3Rates = {
+    [8000] = true; [11025] = true; [12000] = true; [16000] = true;
+    [22050] = true; [24000] = true; [32000] = true; [44100] = true; [48000] = true;
+};
+
+var makeMfSample = function(data, capacity) {
+    var hr, pSample = mfApi.MFCreateSample(null);
+    if(hr < 0 || !pSample) return null, hresultText(hr, "MFCreateSample");
+
+    var hr2, pBuf = mfApi.MFCreateMemoryBuffer(capacity, null);
+    if(hr2 < 0 || !pBuf) {
+        comRelease(pSample);
+        return null, hresultText(hr2, "MFCreateMemoryBuffer");
+    }
+
+    var hrOp = 0;
+    if(data) {
+        var fnLock = ..raw.vtableFn(pBuf, 3, "int(pointer& pData, INT& maxLen, INT& curLen)");
+        var fnUnlock = ..raw.vtableFn(pBuf, 4, "int()");
+        var fnSetLen = ..raw.vtableFn(pBuf, 6, "int(INT len)");
+        var hrL, ptrData = fnLock(null, 0, 0);
+        hrOp = hrL;
+        if(hrOp >= 0 && ptrData) {
+            ..raw.copy(ptrData, data, #data);
+            hrOp = fnUnlock();
+            if(hrOp >= 0) hrOp = fnSetLen(#data);
+        }
+    }
+
+    if(hrOp >= 0) {
+        var fnAddBuffer = ..raw.vtableFn(pSample, 42, "int(pointer buffer)");
+        hrOp = fnAddBuffer(pBuf);
+    }
+
+    if(hrOp < 0) {
+        comRelease(pBuf);
+        comRelease(pSample);
+        return null, hresultText(hrOp, "创建音频样本");
+    }
+    return pSample, pBuf;
+};
+
+var createWaveOutput = function(rate, channels, volume) {
+    if(!waveApi) return null, "winmm.dll 不可用";
+    if(type(rate) != "number" || !(rate >= 1000 && rate <= 384000 && rate == ..math.floor(rate))) {
+        return null, "sampleRate 必须是 1000 到 384000 之间的整数（Hz）";
+    }
+    if(channels != 1 && channels != 2) return null, "channels 必须是 1 或 2";
+    if(type(volume) != "number" || !(volume >= 0 && volume <= 1)) return null, "volume 必须是 0 到 1";
+
+    var frameBytes = channels * 2;
+    var bytesPerSec = rate * frameBytes;
+    var fmt = {
+        WORD tag = 1;
+        WORD channels = channels;
+        INT rate = rate;
+        INT bytesPerSec = bytesPerSec;
+        WORD block = frameBytes;
+        WORD bits = 16;
+        WORD extra = 0;
+        _struct_aligned = 1;
+    };
+
+    var ret, handle = waveApi.open(null, 0xFFFFFFFF/*WAVE_MAPPER*/, fmt, null, null, 0);
+    if(ret != 0 || !handle) return null, waveErrorText(ret, "waveOutOpen");
+
+    var out = {
+        handle         = handle;
+        format         = { codec = "pcm"; sampleRate = rate; channels = channels; bitsPerSample = 16 };
+        volume         = volume;
+        totalBytes     = 0;
+        completedBytes = 0;
+        playedSeconds  = 0;
+        frameBytes     = frameBytes;
+        bytesPerSec    = bytesPerSec;
+        blocks         = {};
+        head           = 1;
+    };
+
+    out.write = function(pcm) {
+        if(!owner.handle) return null, "声卡输出已关闭";
+        if(!type.isString(pcm)) return null, "PCM 数据必须是字符串或 buffer";
+        if(#pcm == 0) return true;
+        if((#pcm % owner.frameBytes) != 0) return null, "PCM 字节长度未按采样帧对齐";
+
+        var vol = owner.volume;
+        var data;
+        if(vol == 1) {
+            data = ..raw.buffer(pcm);
+        } elseif(vol == 0) {
+            data = ..raw.buffer(#pcm);
+        } else {
+            var sampleCount = ..math.floor(#pcm / 2);
+            var scaled = ..raw.buffer(#pcm);
+            var srcBuf = ..raw.buffer(pcm);
+            for(i = 0; sampleCount - 1; 1) {
+                var s = ..raw.convert(srcBuf, { word v }, i * 2).v;
+                var sv = ..math.floor(s * vol);
+                if(sv > 32767) sv = 32767;
+                if(sv < -32768) sv = -32768;
+                ..raw.convert({ word v = sv }, scaled, i * 2);
+            }
+            data = scaled;
+        }
+
+        var hdrStruct = {
+            pointer data = ..raw.toPointer(data);
+            INT length = #data;
+            INT recorded = 0;
+            ADDR user = 0;
+            INT flags = 0;
+            INT loops = 0;
+            pointer next;
+            ADDR reserved = 0;
+        };
+        var hdrBuf = ..raw.buffer(hdrStruct);
+
+        var rPrep = waveApi.prepare(owner.handle, hdrBuf, waveHdrSize);
+        if(rPrep != 0) return null, waveErrorText(rPrep, "waveOutPrepareHeader");
+
+        ..table.push(owner.blocks, { data = data; headerBuf = hdrBuf });
+        var rWrite = waveApi.write(owner.handle, hdrBuf, waveHdrSize);
+        if(rWrite != 0) {
+            waveApi.unprepare(owner.handle, hdrBuf, waveHdrSize);
+            ..table.pop(owner.blocks);
+            return null, waveErrorText(rWrite, "waveOutWrite");
+        }
+        owner.totalBytes = owner.totalBytes + #data;
+        return true;
+    };
+
+    out.poll = function() {
+        if(!owner.handle) return true;
+        while(owner.head <= #owner.blocks) {
+            var item = owner.blocks[owner.head];
+            var hdr = ..raw.convert(item.headerBuf, {
+                pointer data; INT length; INT recorded; ADDR user; INT flags; INT loops; pointer next; ADDR reserved;
+            });
+            if((hdr.flags & 1/*WHDR_DONE*/) == 0) break;
+            owner.completedBytes = owner.completedBytes + #item.data;
+            owner.head = owner.head + 1;
+        }
+
+        var posStruct = { INT typ = 4/*TIME_BYTES*/; INT value = 0; INT reserved = 0 };
+        var rPos = waveApi.position(owner.handle, posStruct, 12);
+        if(rPos != 0) return null, waveErrorText(rPos, "waveOutGetPosition");
+
+        var seconds = null;
+        if(posStruct.typ == 4) seconds = posStruct.value / owner.bytesPerSec;
+        elseif(posStruct.typ == 2) seconds = posStruct.value / owner.format.sampleRate;
+        elseif(posStruct.typ == 1) seconds = posStruct.value / 1000;
+
+        var total = owner.totalBytes / owner.bytesPerSec;
+        if(seconds !== null) {
+            owner.playedSeconds = ..math.max(owner.playedSeconds, ..math.min(seconds, total));
+        }
+        if(owner.completedBytes == owner.totalBytes) {
+            owner.playedSeconds = total;
+        }
+        return true;
+    };
+
+    out.close = function() {
+        if(!owner.handle) return true;
+        var rReset = waveApi.reset(owner.handle);
+        if(rReset != 0) return null, waveErrorText(rReset, "waveOutReset");
+        for(i = 1; #owner.blocks; 1) {
+            var hdrBuf = owner.blocks[i].headerBuf;
+            var hdr = ..raw.convert(hdrBuf, {
+                pointer data; INT length; INT recorded; ADDR user; INT flags; INT loops; pointer next; ADDR reserved;
+            });
+            if((hdr.flags & 2/*WHDR_PREPARED*/) != 0) {
+                var rUnp = waveApi.unprepare(owner.handle, hdrBuf, waveHdrSize);
+                if(rUnp != 0) return null, waveErrorText(rUnp, "waveOutUnprepareHeader");
+            }
+        }
+        var rClose = waveApi.close(owner.handle);
+        if(rClose != 0) return null, waveErrorText(rClose, "waveOutClose");
+        owner.handle = null;
+        owner.blocks = {};
+        owner.head = 1;
+        return true;
+    };
+
+    return out;
+};
+
+var createMp3Decoder = function(rate, channels) {
+    if(!mfApi) return null, "当前系统不支持 Media Foundation";
+    if(type(rate) != "number" || !validMp3Rates[rate]) {
+        return null, "sampleRate 必须是 MP3 采样率（8000、11025、12000、16000、22050、24000、32000、44100、48000）";
+    }
+    if(channels != 1 && channels != 2) return null, "channels 必须是 1 或 2";
+
+    apiCoInitializeEx(null, 2/*COINIT_APARTMENTTHREADED*/);
+    var hrStart = mfApi.MFStartup(0x20070/*MF_VERSION*/, 0);
+    if(hrStart < 0) return null, hresultText(hrStart, "MFStartup");
+
+    var hrCreate, pTransform = apiCoCreateInstance(guidClsidMp3Dec, null, 1/*CLSCTX_INPROC_SERVER*/, guidIidTransform, null);
+    if(hrCreate < 0 || !pTransform) {
+        mfApi.MFShutdown();
+        return null, "无法创建 Windows MP3 解码器";
+    }
+
+    var fnGetOutInfo = ..raw.vtableFn(pTransform, 7, "int(INT id, struct& info)");
+    var fnSetInType = ..raw.vtableFn(pTransform, 15, "int(INT id, pointer mediaType, INT flags)");
+    var fnSetOutType = ..raw.vtableFn(pTransform, 16, "int(INT id, pointer mediaType, INT flags)");
+    var fnProcMsg = ..raw.vtableFn(pTransform, 23, "int(INT message, ADDR parameter)");
+    var fnProcInput = ..raw.vtableFn(pTransform, 24, "int(INT id, pointer sample, INT flags)");
+    var fnProcOutput = ..raw.vtableFn(pTransform, 25, "int(INT flags, INT count, struct& buffers, INT& status)");
+
+    var releaseDec = function(d) {
+        if(d.pTransform) {
+            d.fnProcMsg(0/*FLUSH*/, 0);
+            d.fnProcMsg(0x10000001/*END_STREAMING*/, 0);
+            comRelease(d.pTransform);
+            d.pTransform = null;
+        }
+        if(d.pSample) { comRelease(d.pSample); d.pSample = null; }
+        if(d.pBuffer) { comRelease(d.pBuffer); d.pBuffer = null; }
+        if(d.startedMf) { mfApi.MFShutdown(); d.startedMf = false; }
+    };
+
+    var dec = {
+        format     = { codec = "pcm"; sampleRate = rate; channels = channels; bitsPerSample = 16 };
+        pTransform = pTransform;
+        fnProcMsg  = fnProcMsg;
+        startedMf  = true;
+        firstInput = true;
+        ended      = false;
+        inputBytes = 0;
+        pcmBytes   = 0;
+    };
+
+    // Configure input media type (MP3)
+    var hrInT, pInType = mfApi.MFCreateMediaType(null);
+    if(hrInT < 0 || !pInType) {
+        releaseDec(dec);
+        return null, hresultText(hrInT, "MFCreateMediaType");
+    }
+    var fnInSetGuid = ..raw.vtableFn(pInType, 24, "int(struct key, struct val)");
+    var fnInSetU32 = ..raw.vtableFn(pInType, 21, "int(struct key, INT val)");
+    fnInSetGuid(guidMtMajorType, guidMediaTypeAudio);
+    fnInSetGuid(guidMtSubtype, guidAudioFormatMp3);
+    fnInSetU32(guidMtAudioSampleRate, rate);
+    fnInSetU32(guidMtAudioChannels, channels);
+    fnInSetU32(guidMtAudioBlockAlign, 1);
+    var hrSetIn = fnSetInType(0, pInType, 0);
+    comRelease(pInType);
+    if(hrSetIn < 0) {
+        releaseDec(dec);
+        return null, hresultText(hrSetIn, "设置 MP3 输入格式");
+    }
+
+    // Configure output media type (PCM16)
+    var hrOutT, pOutType = mfApi.MFCreateMediaType(null);
+    if(hrOutT < 0 || !pOutType) {
+        releaseDec(dec);
+        return null, hresultText(hrOutT, "MFCreateMediaType");
+    }
+    var fnOutSetGuid = ..raw.vtableFn(pOutType, 24, "int(struct key, struct val)");
+    var fnOutSetU32 = ..raw.vtableFn(pOutType, 21, "int(struct key, INT val)");
+    fnOutSetGuid(guidMtMajorType, guidMediaTypeAudio);
+    fnOutSetGuid(guidMtSubtype, guidAudioFormatPcm);
+    fnOutSetU32(guidMtAudioSampleRate, rate);
+    fnOutSetU32(guidMtAudioChannels, channels);
+    fnOutSetU32(guidMtAudioBitsPerSample, 16);
+    fnOutSetU32(guidMtAudioAvgBytesPerSec, rate * channels * 2);
+    fnOutSetU32(guidMtAudioBlockAlign, channels * 2);
+    var hrSetOut = fnSetOutType(0, pOutType, 0);
+    comRelease(pOutType);
+    if(hrSetOut < 0) {
+        releaseDec(dec);
+        return null, hresultText(hrSetOut, "设置 PCM 输出格式");
+    }
+
+    var outInfo = { INT flags; INT size; INT alignment };
+    var hrInfo = fnGetOutInfo(0, outInfo);
+    if(hrInfo < 0 || !outInfo.size) {
+        releaseDec(dec);
+        return null, hresultText(hrInfo, "获取解码缓冲大小");
+    }
+
+    var pOutSample, pOutBuf = makeMfSample(null, outInfo.size);
+    if(!pOutSample) {
+        releaseDec(dec);
+        return null, pOutBuf;
+    }
+    dec.pSample = pOutSample;
+    dec.pBuffer = pOutBuf;
+
+    var fnOutBufSetLen = ..raw.vtableFn(pOutBuf, 6, "int(INT len)");
+    var fnOutBufLock = ..raw.vtableFn(pOutBuf, 3, "int(pointer& pData, INT& maxLen, INT& curLen)");
+    var fnOutBufUnlock = ..raw.vtableFn(pOutBuf, 4, "int()");
+
+    var hrBeg = fnProcMsg(0x10000000/*BEGIN_STREAMING*/, 0);
+    if(hrBeg >= 0) hrBeg = fnProcMsg(0x10000003/*START_OF_STREAM*/, 0);
+    if(hrBeg < 0) {
+        releaseDec(dec);
+        return null, hresultText(hrBeg, "启动 MP3 解码");
+    }
+
+    var pullOutputs = function(d, chunks) {
+        for(guard = 1; 4096; 1) {
+            var hrClr = fnOutBufSetLen(0);
+            if(hrClr < 0) return null, hresultText(hrClr, "清理解码输出");
+
+            var packet = { INT id = 0; pointer sample = d.pSample; INT flags = 0; pointer events };
+            var hrOut, outPacket, status = fnProcOutput(0, 1, packet, 0);
+            if(packet.events) comRelease(packet.events);
+
+            var uHr = hrOut < 0 ? (hrOut + 0x100000000) : hrOut;
+            if(uHr == 0xC00D6D72/*MF_E_TRANSFORM_NEED_MORE_INPUT*/) return chunks;
+            if(uHr == 0xC00D6D61/*MF_E_TRANSFORM_STREAM_CHANGE*/) {
+                return null, "MP3 实际格式与 sampleRate/channels 参数不一致，或中途改变了格式";
+            }
+            if(hrOut < 0) return null, hresultText(hrOut, "MP3 ProcessOutput");
+
+            var hrL, pData, maxLen, curLen = fnOutBufLock(null, 0, 0);
+            if(hrL < 0) return null, hresultText(hrL, "读取 PCM");
+            var pcmChunk = null;
+            if(curLen && curLen > 0 && pData) pcmChunk = ..raw.buffer(curLen, pData);
+            var hrU = fnOutBufUnlock();
+            if(hrU < 0) return null, hresultText(hrU, "释放 PCM 读取锁");
+            if(!pcmChunk) return null, "MP3 解码器未产生有效 PCM";
+
+            ..table.push(chunks, pcmChunk);
+            d.pcmBytes = d.pcmBytes + #pcmChunk;
+        }
+        return null, "MP3 解码输出循环超限";
+    };
+
+    dec.decode = function(data) {
+        if(owner.error) return null, owner.error;
+        if(!owner.pTransform) return null, "解码器已关闭";
+        if(owner.ended) return null, "已结束输入，不能继续解码";
+        if(!type.isString(data)) return null, "MP3 数据必须是字符串或 buffer";
+
+        var chunks = {};
+        for(first = 1; #data; 16384) {
+            var last = ..math.min(first + 16383, #data);
+            var part = (first > 1 || last < #data) ? ..raw.slice(data, first, last) : data;
+            var pSample, pBuf = makeMfSample(part, #part);
+            if(!pSample) {
+                owner.error = pBuf;
+                return null, pBuf;
+            }
+            comRelease(pBuf);
+
+            var hrIn = 0;
+            if(owner.firstInput) {
+                var fnSetTime = ..raw.vtableFn(pSample, 36, "int(long64 t)");
+                hrIn = fnSetTime(0);
+            }
+            if(hrIn >= 0) hrIn = fnProcInput(0, pSample, 0);
+            comRelease(pSample);
+            if(hrIn < 0) {
+                owner.error = hresultText(hrIn, "MP3 ProcessInput");
+                return null, owner.error;
+            }
+
+            owner.firstInput = false;
+            owner.inputBytes = owner.inputBytes + #part;
+            var ok, err = pullOutputs(owner, chunks);
+            if(!ok) {
+                owner.error = err;
+                return null, err;
+            }
+        }
+        return chunks;
+    };
+
+    dec.finish = function() {
+        if(owner.error) return null, owner.error;
+        if(owner.ended) return {};
+        if(!owner.pTransform) return null, "解码器已关闭";
+        owner.ended = true;
+
+        var hrEnd = fnProcMsg(0x10000002/*END_OF_STREAM*/, 0);
+        if(hrEnd >= 0) hrEnd = fnProcMsg(1/*DRAIN*/, 0);
+        if(hrEnd < 0) {
+            owner.error = hresultText(hrEnd, "结束 MP3 解码");
+            return null, owner.error;
+        }
+        var chunks, err = pullOutputs(owner, {});
+        if(!chunks) {
+            owner.error = err;
+            return null, err;
+        }
+        return chunks;
+    };
+
+    dec.close = function() {
+        releaseDec(owner);
+        return true;
+    };
+
+    return dec;
+};
+
+class streamingMp3Player {
+    ctor(options) {
+        if(options === null) options = {};
+        if(type(options) != "table") return null, "options 必须是表";
+
+        var rate = options.sampleRate;
+        if(rate === null) rate = 24000;
+        var channels = options.channels;
+        if(channels === null) channels = 1;
+        var volume = options.volume;
+        if(volume === null) volume = 1;
+        var maxBytes = options.maxPcmBytes;
+        if(maxBytes === null) maxBytes = 67108864;
+        if(type(maxBytes) != "number" || !(maxBytes >= 4096 && maxBytes <= 536870912 && maxBytes == ..math.floor(maxBytes))) {
+            return null, "maxPcmBytes 必须是 4096 到 536870912 之间的整数字节数";
+        }
+
+        var cbNames = { "onStart"; "onEnd"; "onError" };
+        for(i = 1; #cbNames; 1) {
+            var name = cbNames[i];
+            if(options[name] !== null && type(options[name]) != "function") {
+                return null, name ++ " 必须是函数";
+            }
+            this[name] = options[name];
+        }
+
+        var decoder, decErr = createMp3Decoder(rate, channels);
+        if(!decoder) return null, decErr;
+
+        var output, outErr = createWaveOutput(rate, channels, volume);
+        if(!output) {
+            decoder.close();
+            return null, outErr;
+        }
+
+        this.$decoder = decoder;
+        this.$output = output;
+        this.format = decoder.format;
+        this.maxPcmBytes = maxBytes;
+        this.receivedBytes = 0;
+        this.pcmBytes = 0;
+        this.playedSeconds = 0;
+        this.inputEnded = false;
+        this.done = false;
+        this.state = "buffering";
+        this.$started = false;
+        this.$busy = false;
+
+        this.$form = ..win.form().messageOnly();
+        var selfObj = this;
+        this.$form.setInterval(function() {
+            selfObj.$update();
+        }, 20);
+        ..table.gc(this, "close");
+    };
+
+    $release = function() {
+        if(this.$form) {
+            this.$form.close();
+            this.$form = null;
+        }
+        if(this.$decoder) {
+            this.$decoder.close();
+            this.$decoder = null;
+        }
+        if(this.$output) {
+            var ok, err = this.$output.close();
+            if(!ok) {
+                this.cleanupError = err;
+                return null, err;
+            }
+            this.$output = null;
+        }
+        return true;
+    };
+
+    $notify = function(name, arg) {
+        var fn = this[name];
+        if(fn) {
+            var ok, err = call(fn, this, arg);
+            if(!ok) this.callbackError = err;
+        }
+    };
+
+    $fail = function(err) {
+        if(this.done) return null, this.error : err;
+        this.done = true;
+        this.state = "failed";
+        this.error = err;
+        this.$release();
+        this.$notify("onError", err);
+        return null, err;
+    };
+
+    $queue = function(chunks) {
+        var bytes = 0;
+        for(i = 1; #chunks; 1) bytes = bytes + #chunks[i];
+        if(this.pcmBytes + bytes > this.maxPcmBytes) return null, "PCM 保留内存超限";
+        for(i = 1; #chunks; 1) {
+            var ok, err = this.$output.write(chunks[i]);
+            if(!ok) return null, err;
+            this.pcmBytes = this.pcmBytes + #chunks[i];
+        }
+        return true;
+    };
+
+    $update = function() {
+        if(this.done || this.$busy || !this.$output) return;
+        var ok, err = this.$output.poll();
+        if(!ok) {
+            this.$fail(err);
+            return;
+        }
+        this.playedSeconds = this.$output.playedSeconds;
+        if(this.inputEnded && this.$output.completedBytes == this.pcmBytes) {
+            this.done = true;
+            this.state = "ended";
+            var rok, rerr = this.$release();
+            if(!rok) {
+                this.state = "failed";
+                this.error = rerr;
+                this.$notify("onError", rerr);
+                return;
+            }
+            this.$notify("onEnd");
+            return;
+        }
+        if(this.inputEnded) this.state = "draining";
+        elseif(this.$output.completedBytes == this.pcmBytes) this.state = "buffering";
+        else this.state = "playing";
+    };
+
+    write = function(data) {
+        if(this.done || this.inputEnded) return null, "音频流已关闭或已结束输入";
+        if(this.$busy) return null, "不能重入 write/finish";
+        if(!type.isString(data)) return null, "write 参数必须是 MP3 string 或 buffer";
+        if(#data == 0) return true;
+
+        this.$busy = true;
+        var err = null;
+        for(first = 1; #data; 16384) {
+            var part = ..raw.slice(data, first, ..math.min(first + 16383, #data));
+            var chunks, decErr = this.$decoder.decode(part);
+            if(!chunks) {
+                err = decErr;
+                break;
+            }
+            this.receivedBytes = this.receivedBytes + #part;
+            var qok, qerr = this.$queue(chunks);
+            if(!qok) {
+                err = qerr;
+                break;
+            }
+        }
+        this.$busy = false;
+        if(err) return this.$fail(err);
+
+        this.$update();
+        if(this.pcmBytes > 0 && !this.$started && !this.done) {
+            this.$started = true;
+            this.$notify("onStart");
+        }
+        if(this.error) return null, this.error;
+        if(this.done && this.state != "ended") return null, "音频流已关闭";
+        return true;
+    };
+
+    finish = function(err) {
+        if(this.done) {
+            if(this.state == "ended") return true;
+            return null, this.error : "音频流已关闭";
+        }
+        if(this.$busy) return null, "不能重入 write/finish";
+        if(err !== null) {
+            var msg = (type(err) == "table" && err[["message"]]) ? err[["message"]] : err;
+            return this.$fail(tostring(msg));
+        }
+        if(this.inputEnded) return true;
+
+        this.inputEnded = true;
+        this.$busy = true;
+        var chunks, decErr = this.$decoder.finish();
+        if(chunks) {
+            var qok, qerr = this.$queue(chunks);
+            if(!qok) decErr = qerr;
+        }
+        this.$busy = false;
+        if(decErr) return this.$fail(decErr);
+        if(this.pcmBytes == 0) return this.$fail("未解码出音频，请检查 MP3 数据及格式参数");
+
+        this.$decoder.close();
+        this.$decoder = null;
+        if(!this.$started) {
+            this.$started = true;
+            this.$notify("onStart");
+        }
+        this.$update();
+        if(this.error) return null, this.error;
+        return true;
+    };
+
+    close = function() {
+        if(!this.done) {
+            if(this.$output) {
+                this.$output.poll();
+                this.playedSeconds = this.$output.playedSeconds;
+            }
+            this.done = true;
+            this.state = "closed";
+        }
+        return this.$release();
+    };
+
+    wait = function(timeoutMs) {
+        var started = ..time.tick();
+        while(!this.done) {
+            if(timeoutMs !== null && (..time.tick() - started) >= timeoutMs) {
+                return null, "等待播放超时（未停止播放）";
+            }
+            ..thread.delay(10);
+        }
+        if(this.state == "ended") return true;
+        return null, this.error : "播放已关闭";
+    };
+}

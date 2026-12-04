@@ -1,0 +1,353 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.image（x86/x64 统一实现）
+
+import win;
+import fsys;
+
+::User32 := ..raw.loadDll("User32.dll");
+::Gdi32 := ..raw.loadDll("Gdi32.dll");
+::Shell32 := ..raw.loadDll("Shell32.dll");
+
+::DestroyIcon := ::User32.api("DestroyIcon", "bool(pointer hIcon)");
+::DestroyCursor := ::User32.api("DestroyCursor", "bool(pointer hCur)");
+
+namespace win.image;
+
+var typeOf = ..type;
+var toNum = ..tonumber;
+var toPtr = ..topointer;
+var mathFloor = ..math.floor;
+
+var apiLoadIconStr = ::User32.api("LoadIconW", "pointer(pointer hInst, ustring name)");
+var apiLoadIconId = ::User32.api("LoadIconW", "pointer(pointer hInst, addr id)");
+var apiLoadCursorStr = ::User32.api("LoadCursorW", "pointer(pointer hInst, ustring name)");
+var apiLoadCursorId = ::User32.api("LoadCursorW", "pointer(pointer hInst, addr id)");
+var apiLoadImageStr = ::User32.api("LoadImageW", "pointer(pointer hInst, ustring name, INT uType, int cx, int cy, INT flags)");
+var apiLoadImageId = ::User32.api("LoadImageW", "pointer(pointer hInst, addr id, INT uType, int cx, int cy, INT flags)");
+var apiLoadCursorFromFileW = ::User32.api("LoadCursorFromFileW", "pointer(ustring path)");
+var apiDeleteObject = ::Gdi32.api("DeleteObject", "bool(pointer hObj)");
+var apiExtractIconW = ::Shell32.api("ExtractIconW", "pointer(pointer hInst, ustring exeFile, int idx)");
+var apiCreateCursor = ::User32.api("CreateCursor", "pointer(pointer hInst, int xHot, int yHot, int w, int h, pointer pvAND, pointer pvXOR)");
+var apiCreateIconFromResourceEx = ::User32.api("CreateIconFromResourceEx", "pointer(pointer presbits, INT dwResSize, bool fIcon, INT dwVer, int cx, int cy, INT flags)");
+var apiCreateIconFromResource = ::User32.api("CreateIconFromResource", "pointer(pointer presbits, INT dwResSize, bool fIcon, INT dwVer)");
+var apiSendMsgPtr = ::User32.api("SendMessageW", "pointer(addr hwnd, INT msg, ADDR wParam, pointer lParam)");
+var apiGetTempPathW = ::Kernel32.api("GetTempPathW", "INT(INT bufLen, pointer buf)");
+var apiGetTickCount = ::Kernel32.api("GetTickCount", "INT()");
+
+var resolveLocalFile = function(path) {
+    if(typeOf(path) != "string" || #path == 0) return null;
+    var existing = ..io.exists(path);
+    if(existing) {
+        return {
+            _path = existing;
+            path = function() { return owner._path; };
+            free = function() {};
+        };
+    }
+
+    var localP = ..io.localpath(path);
+    if(localP && ..io.exists(localP)) {
+        return {
+            _path = localP;
+            path = function() { return owner._path; };
+            free = function() {};
+        };
+    }
+
+    var data = ..string.loadBuffer(path);
+    if(data && #data > 0) {
+        var tmpBuf = ..raw.buffer(520);
+        var n = apiGetTempPathW(260, tmpBuf);
+        var tmpDir = n > 0 ? ..string.fromUtf16(tmpBuf, 65001, n) : ".";
+        var ext = ..string.match(path, "\.[^.\\/]+$") : ".tmp";
+        var tmpFile = ..io.joinpath(tmpDir, "dit_img_" ++ tostring(apiGetTickCount()) ++ ext);
+        ..string.save(tmpFile, data);
+        return {
+            _path = tmpFile;
+            isTemp = true;
+            path = function() { return owner._path; };
+            free = function() {
+                if(owner.isTemp && owner._path) {
+                    ..io.remove(owner._path);
+                    owner.isTemp = false;
+                }
+            };
+        };
+    }
+    return null;
+};
+
+var wrapGcIcon = function(hIcon) {
+    if(!hIcon) return null;
+    return ..gcdata({
+        _topointer = hIcon;
+        _gc = function() {
+            ::DestroyIcon(hIcon);
+        };
+    });
+};
+
+var wrapGcBitmap = function(hBmp) {
+    if(!hBmp) return null;
+    return ..gcdata({
+        _topointer = hBmp;
+        _gc = function() {
+            apiDeleteObject(hBmp);
+        };
+    });
+};
+
+loadIcon = function(id, hinst) {
+    if(typeOf(id) == "number") {
+        return apiLoadIconId(hinst, id);
+    }
+    return apiLoadIconStr(hinst, tostring(id));
+};
+
+loadCursor = function(id, hinst) {
+    if(typeOf(id) == "number") {
+        return apiLoadCursorId(hinst, id);
+    }
+    return apiLoadCursorStr(hinst, tostring(id));
+};
+
+loadImage = function(path, hinst, cx, cy, flags) {
+    if(typeOf(path) == "number") {
+        return apiLoadImageId(hinst, path, 0x0/*_IMAGE_BITMAP*/, cx || 0, cy || 0, flags || 0);
+    }
+    return apiLoadImageStr(hinst, tostring(path), 0x0/*_IMAGE_BITMAP*/, cx || 0, cy || 0, flags || 0);
+};
+
+loadCursorFromFile = function(path) {
+    var resfile = resolveLocalFile(path);
+    if(!resfile) error("错误的图标文件路径\n" ++ tostring(path), 2);
+
+    var hcur = apiLoadCursorFromFileW(resfile.path());
+    var p = resfile.path();
+    resfile.free();
+    if(!hcur) error("加载图标失败:" ++ p, 2);
+
+    return hcur;
+};
+
+loadImageFromFile = function(path, gc, flags) {
+    var resfile = resolveLocalFile(path);
+    if(!resfile) error("加载位图失败:" ++ tostring(path), 2);
+
+    var p = resfile.path();
+    var hBmp = apiLoadImageStr(null, p, 0x0/*_IMAGE_BITMAP*/, 0, 0, (flags || 0) | 0x10/*_LR_LOADFROMFILE*/);
+    resfile.free();
+    if(!hBmp) error("加载位图失败:" ++ p, 2);
+
+    if(!((gc || gc === null) && hBmp)) return hBmp;
+    return wrapGcBitmap(hBmp);
+};
+
+var getPathOrData = function(path) {
+    var t = typeOf(path);
+    if(t == "buffer") return null, path;
+    if(t == "string") {
+        if(#path > 0x410/*_MAX_PATH_U8*/) return null, path;
+        if(#path > 0) {
+            if(path[1] == 0) return null, path;
+            if(..io.localpath(path) && !..io.exists(path)) {
+                return null, ..string.loadBuffer(path);
+            }
+            return ..io.fullpath(path), null;
+        }
+        return null, path;
+    }
+    if(t == "table" && ..string.builder && typeOf(..string.builder.is) == "function" && ..string.builder.is(path)) {
+        return null, path.buffer();
+    }
+    return null, path;
+};
+
+class IconHeader {
+    word idreserved = 0;
+    word idtype = 0;
+    word idcount = 0;
+}
+
+class IconDirEntry {
+    BYTE bWidth = 0;
+    BYTE bHeight = 0;
+    BYTE bColorCount = 0;
+    BYTE bReserved = 0;
+    WORD wPlanes = 0;
+    WORD wBitCount = 0;
+    INT dwBytesInRes = 0;
+    INT dwImageOffset = 0;
+}
+
+queryIconFromResource = function(iconData, fIcons, queryProc, flags) {
+    if(fIcons === null) fIcons = true;
+    if(!iconData) return null;
+
+    var t = typeOf(iconData);
+    if(t == "string") {
+        if(#iconData < 6) return null;
+        if(iconData[1] != 0 && #iconData <= 0x410/*_MAX_PATH_U8*/) {
+            if(..string.endsWith(iconData, ".ico", true) || ..string.endsWith(iconData, ".cur", true)) {
+                iconData = ..string.loadBuffer(iconData);
+                if(!iconData) return null;
+            }
+        }
+    }
+
+    if(#iconData < 6) return null;
+    var buf = typeOf(iconData) == "buffer" ? iconData : ..raw.buffer(iconData);
+    var hdr = ..raw.convert(buf, IconHeader());
+    var count = hdr.idcount;
+    if(count <= 0 || #buf < 6 + count * 16) return null;
+
+    var entrys = {};
+    for(i = 0; count - 1; 1) {
+        var entry = ..raw.convert(buf, IconDirEntry(), 6 + i * 16);
+        if(!entry.bWidth) {
+            entry.bWidth = 256;
+            entry.bHeight = 256;
+        }
+        ..table.push(entrys, entry);
+    }
+
+    ..table.sort(entrys, function(b) {
+        if(owner.bWidth == b.bWidth) return owner.bColorCount > b.bColorCount;
+        return owner.bWidth < b.bWidth;
+    });
+
+    for(i = 1; #entrys; 1) {
+        var entry = entrys[i];
+        if(queryProc(count, i, entry.bWidth, entry.bHeight, entry.wBitCount, entry.bColorCount, entry.wPlanes)) {
+            var hIcon = null;
+            if(!fIcons && entry.bColorCount == 2) {
+                var offset = entry.dwImageOffset + 48;
+                var sz = mathFloor(entry.bHeight * entry.bWidth / 8);
+                hIcon = apiCreateCursor(
+                    .._HINSTANCE,
+                    entry.wPlanes,
+                    entry.wBitCount,
+                    entry.bWidth,
+                    entry.bHeight,
+                    ..raw.toPointer(buf, offset + sz),
+                    ..raw.toPointer(buf, offset)
+                );
+            } else {
+                hIcon = apiCreateIconFromResourceEx(
+                    ..raw.toPointer(buf, entry.dwImageOffset),
+                    entry.dwBytesInRes,
+                    fIcons ? true : false,
+                    0x30000,
+                    entry.bWidth,
+                    entry.bHeight,
+                    flags : 0
+                );
+            }
+            return hIcon, entry;
+        }
+    }
+    return null;
+};
+
+createIcon = function(iconData, fIcons, minWidth, maxBpp, flags) {
+    if(maxBpp === null) maxBpp = 32;
+    if(!fIcons) maxBpp = null;
+    if(minWidth) minWidth = mathFloor(minWidth);
+
+    return queryIconFromResource(iconData, fIcons, function(count, index, width, height, bpp, colorCount, planes) {
+        if((minWidth && (width + 0.1) >= minWidth) || index == count) {
+            if(maxBpp && (bpp > maxBpp)) return false;
+            return true;
+        }
+        return false;
+    }, flags);
+};
+
+createSharedIcon = function(iconData, fIcons, minWidth, maxBpp, flags) {
+    return createIcon(iconData, fIcons, minWidth, maxBpp, 0x00008000/*_LR_SHARED*/);
+};
+
+createAniCursor = function(src) {
+    if(typeOf(src) == "string" && #src <= 0x410 && ..io.exists(src)) {
+        src = ..string.loadBuffer(src);
+    }
+    if(!src || #src == 0) return null;
+    var buf = ..raw.buffer(#src + 8, src);
+    return apiCreateIconFromResource(buf, #buf, false, 0x00030000);
+};
+
+var loadIconFromFileImpl = null;
+loadIconFromFileImpl = function(path, iconData, gcBox, flags, size, ...) {
+    if(... !== null) size = { size; ... };
+
+    if(typeOf(size) == "table") {
+        var icons = {};
+        for(i = 1; #size; 1) {
+            var cx = size[i];
+            if(typeOf(cx) != "number") error("数组参数中的图标大小必须是数值", 2);
+
+            var hIcon = null;
+            if(path) {
+                var px = cx ? mathFloor(cx + 0.5) : 0;
+                hIcon = apiLoadImageStr(null, path, 1/*_IMAGE_ICON*/, px, px, (flags || 0) | 0x10/*_LR_LOADFROMFILE*/);
+            } else {
+                hIcon = createIcon(iconData, true, cx, null, flags);
+            }
+
+            if(hIcon && gcBox) {
+                hIcon = wrapGcIcon(hIcon);
+            }
+            icons[#icons + 1] = hIcon;
+        }
+        return ..table.unpackArgs(icons);
+    }
+
+    return loadIconFromFileImpl(path, iconData, gcBox, flags, { size || 0 });
+};
+
+loadIconFromFile = function(path, flags = true, size, ...) {
+    var filePath, data = getPathOrData(path);
+    var gcBox = (flags === true);
+    var rawFlags = gcBox ? 0 : (typeOf(flags) == "number" ? flags : 0);
+    return loadIconFromFileImpl(filePath, data, gcBox, rawFlags, size, ...);
+};
+
+loadSharedIconFromFile = function(path, size, ...) {
+    var filePath, data = getPathOrData(path);
+    if(!(filePath || data)) error("错误的图标文件路径", 2);
+    return loadIconFromFileImpl(filePath, data, false, 0x8000/*_LR_SHARED*/, size, ...);
+};
+
+extractIcon = function(fileName, ind = 1, gc = true) {
+    var resolved = ..io.exists(fileName);
+    if(!resolved) {
+        var lp = ..io.localpath(fileName);
+        resolved = (lp && ..io.exists(lp)) ? lp : fileName;
+    }
+    var ret = apiExtractIconW(.._HINSTANCE, resolved, ind - 1);
+    if(ind <= 0) return toNum(ret) : 0;
+    if(!(gc && ret)) return ret;
+    return wrapGcIcon(ret);
+};
+
+setIcon = function(hwnd, hIcon, big) {
+    if(typeOf(hIcon) == "string") {
+        if(typeOf(hwnd) == "table" && hwnd[["hwnd"]] && typeOf(hwnd.setIcon) == "function") {
+            return hwnd.setIcon(hIcon, big);
+        }
+        hIcon = loadIconFromFile(hIcon, false);
+    }
+
+    var hWnd = typeOf(hwnd) == "table" ? hwnd[["hwnd"]] : hwnd;
+    if(!big) {
+        return apiSendMsgPtr(hWnd, 0x80/*_WM_SETICON*/, 0, hIcon);
+    }
+    return apiSendMsgPtr(hWnd, 0x80/*_WM_SETICON*/, 1/*_ICON_BIG*/, hIcon);
+};
+
+getIcon = function(hwnd, big) {
+    var hWnd = typeOf(hwnd) == "table" ? hwnd[["hwnd"]] : hwnd;
+    return apiSendMsgPtr(hWnd, 0x7F/*_WM_GETICON*/, big ? 1/*_ICON_BIG*/ : 2/*_ICON_SMALL2*/, null);
+};
+
+self.DestroyIcon = ::DestroyIcon;
+self.DestroyCursor = ::DestroyCursor;

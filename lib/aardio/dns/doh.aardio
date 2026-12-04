@@ -1,0 +1,80 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dns.doh（RFC 8484 DNS over HTTPS / TCP 443）
+import hpsocket.ssl.httpClient;
+import base64;
+import dns.message;
+
+namespace dns.doh;
+
+var _aio = ..aio;
+var _hp  = ..hpsocket;
+var _msg = ..dns.message;
+
+// DoH query over HTTPS (RFC 8484 application/dns-message).
+// Supports Bootstrap IP (`connectHost`) + `hostHeader` + TLS SNI to avoid DNS self-lookup loops.
+query = function(connectHost, port, path, wireQuery, opts) {
+    var p = port : 443;
+    var reqPath = path : "/dns-query";
+    var o = opts : {};
+    var sni = o.serverName : o.sni : o.host : connectHost;
+    var hostHdr = o.host : sni;
+    var method = ..string.upper(o.method : "POST");
+    var to = o.timeout : 6000;
+
+    var resp = null;
+    var errMsg = null;
+    var done = false;
+
+    _aio.spawn(function() {
+        var hc = ..hpsocket.ssl.httpClient({
+            serverName = sni;
+            verify = (o.verify !== null) ? !!o.verify : true;
+            caFile = o.caFile;
+        });
+        if(!hc.start(connectHost, p, sni)) {
+            errMsg = hc.lasterr();
+            done = true;
+            return;
+        }
+        var body, status;
+        if(method == "GET") {
+            var q = ..base64.encodeUrl(wireQuery);
+            var fullPath = reqPath ++ (..string.indexOf(reqPath, "?") ? "&dns=" : "?dns=") ++ q;
+            body, status = hc.request("GET", fullPath, {
+                ["Host"] = hostHdr;
+                ["Accept"] = "application/dns-message";
+                ["Connection"] = "close";
+            }, "");
+        } else {
+            body, status = hc.request("POST", reqPath, {
+                ["Host"] = hostHdr;
+                ["Content-Type"] = "application/dns-message";
+                ["Accept"] = "application/dns-message";
+                ["Connection"] = "close";
+            }, wireQuery);
+        }
+        if(body === null) {
+            errMsg = hc.lasterr();
+            hc.stop();
+            done = true;
+            return;
+        }
+        hc.stop();
+        if(status != 200 || #body < 12) {
+            errMsg = "DoH HTTP status " ++ ..tostring(status);
+            done = true;
+            return;
+        }
+        var decoded, derr = _msg.decodeResponse(body);
+        if(!decoded) errMsg = derr;
+        else resp = decoded;
+        done = true;
+    });
+
+    var deadline = _hp.nowMs() + to;
+    while(!done && _hp.nowMs() < deadline) {
+        _aio.poll(10);
+    }
+    if(!done) return null, "DoH timeout";
+    if(!resp) return null, errMsg : "DoH failed";
+    return resp;
+};

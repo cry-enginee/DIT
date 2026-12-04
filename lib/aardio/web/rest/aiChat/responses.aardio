@@ -1,0 +1,508 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.aiChat.responses（x86/x64 统一实现）
+import JSON;
+import inet.url;
+
+namespace web.rest.aiChat.responses;
+
+cloneValue = function(value) {
+    if(type(value) !== "table") return value;
+    return ..table.assignDeep(, value);
+};
+
+textContent = function(content) {
+    var contentType = type(content);
+    if(contentType === "string") return content;
+    if(contentType !== "table") return "";
+
+    var parts = [];
+    for(i = 1; #content; 1) {
+        var part = content[i];
+        if(type.isString(part)) {
+            ..table.push(parts, part);
+        } elseif(type(part) === "table") {
+            var text = part[["text"]] || part[["refusal"]];
+            if(text && #text) ..table.push(parts, text);
+        }
+    }
+    return ..string.join(parts, '\n\n');
+};
+
+var appendSystemText = function(parts, msg) {
+    var text = textContent(msg[["content"]]);
+    if(..string.find(text, "\S")) ..table.push(parts, text);
+};
+
+messageInput = function(msg) {
+    var role = msg[["role"]];
+    if(role !== "user" && role !== "assistant" && role !== "developer") return null;
+
+    var content = msg[["content"]];
+    if(type.isString(content)) {
+        return { role = role; content = content };
+    }
+    if(type(content) !== "table") return null;
+
+    if(role === "assistant") {
+        var text = textContent(content);
+        if(#text) return { role = role; content = text };
+        return null;
+    }
+
+    var converted = [];
+    for(i = 1; #content; 1) {
+        var part = content[i];
+        if(type.isString(part)) {
+            ..table.push(converted, { type = "input_text"; text = part });
+        } elseif(type(part) === "table") {
+            var partType = part[["type"]];
+            if(role === "developer" && partType === "input_text") {
+                if(part[["text"]] && #part[["text"]]) ..table.push(converted, cloneValue(part));
+            } elseif(partType === "text" || partType === "input_text") {
+                if(part[["text"]] && #part[["text"]]) ..table.push(converted, { type = "input_text"; text = part.text });
+            } elseif(role === "developer") {
+                var text = part[["text"]] || part[["refusal"]];
+                if(text && #text) ..table.push(converted, { type = "input_text"; text = text });
+            } elseif(partType === "image_url") {
+                var image = part[["image_url"]];
+                var imageUrl = (type(image) == "table") ? image[["url"]] : image;
+                if(imageUrl && #imageUrl) {
+                    ..table.push(converted, {
+                        type = "input_image";
+                        image_url = imageUrl;
+                        detail = (type(image) == "table") ? image[["detail"]] : null;
+                    });
+                }
+            } elseif(partType === "input_image" || partType === "input_file") {
+                ..table.push(converted, cloneValue(part));
+            }
+        }
+    }
+
+    if(#converted) return { role = role; content = converted };
+    return null;
+};
+
+requestInput = function(client, chatMessages) {
+    var input = [];
+    var prefix = [];
+    var first = 1;
+    while(first <= #chatMessages && chatMessages[first][["role"]] === "system") {
+        appendSystemText(prefix, chatMessages[first]);
+        first = first + 1;
+    }
+    var hasDeveloper = #prefix > 0;
+    if(hasDeveloper) ..table.push(input, { role = "developer"; content = ..string.join(prefix, '\n\n') });
+
+    var turn = [];
+    for(i = first; #chatMessages; 1) {
+        var msg = chatMessages[i];
+        var role = msg[["role"]];
+        if(role === "system") {
+            appendSystemText(turn, msg);
+            continue;
+        }
+        var item = msg[["type"]] ? cloneValue(msg) : messageInput(msg);
+        if(!item) continue;
+        if(role === "developer") {
+            if(..string.find(textContent(item[["content"]]), "\S")) hasDeveloper = true;
+            elseif(!msg[["type"]]) continue;
+        }
+        ..table.push(input, item);
+    }
+    if(hasDeveloper && !#turn) return input, "Follow the developer guidance in input.";
+    return input, ..string.join(turn, '\n\n');
+};
+
+convertTools = function(tools) {
+    if(!tools) return null;
+    var result = [];
+    for(i = 1; #tools; 1) {
+        var tool = tools[i];
+        if(tool[["type"]] === "function" && tool[["function"]]) {
+            var func = tool["function"];
+            ..table.push(result, {
+                type = "function";
+                name = func[["name"]];
+                description = func[["description"]];
+                parameters = func[["parameters"]];
+                strict = func[["strict"]];
+            });
+        } else {
+            ..table.push(result, cloneValue(tool));
+        }
+    }
+    return result;
+};
+
+reasoningConfig = function(reasoning) {
+    if(type(reasoning) !== "table") return reasoning;
+
+    var result = cloneValue(reasoning);
+    var exclude = result[["exclude"]];
+    result.exclude = null;
+    result.maxTokens = null;
+    if(result[["summary"]] === null && !exclude && result[["effort"]] !== "none") {
+        result.summary = "auto";
+    }
+    return result;
+};
+
+includeEncryptedReasoning = function(params, cfg) {
+    if(!cfg.tools || !#cfg.tools || (cfg.reasoning && cfg.reasoning[["effort"]] === "none")) return;
+
+    var includeItems = params[["include"]];
+    if(type.isString(includeItems)) includeItems = [includeItems];
+    elseif(type(includeItems) !== "table") includeItems = [];
+    else includeItems = cloneValue(includeItems);
+
+    if(!..table.find(includeItems, "reasoning.encrypted_content")) {
+        ..table.push(includeItems, "reasoning.encrypted_content");
+    }
+    params.include = includeItems;
+};
+
+buildParams = function(client, chatMessages, sendBackProtocol) {
+    var cfg = client.config;
+    var input, turnInstructions = requestInput(client, chatMessages);
+    var reasoning = reasoningConfig(cfg.reasoning);
+
+    var apiUrlInfo = cfg.url ? ..inet.url.split(cfg.url) : null;
+    if(apiUrlInfo && apiUrlInfo[["host"]] === "ark.cn-beijing.volces.com" && type(reasoning) === "table") {
+        reasoning.summary = null;
+    }
+
+    var params = {
+        model = cfg.model;
+        input = input;
+        instructions = turnInstructions;
+        max_output_tokens = cfg.maxTokens;
+        temperature = cfg.temperature;
+        top_p = cfg.topP;
+        tools = convertTools(cfg.tools);
+        reasoning = reasoning;
+        thinking = cloneValue(cfg.thinking);
+        tool_choice = (sendBackProtocol === null) ? cfg.toolChoice : null;
+        store = false;
+    };
+
+    includeEncryptedReasoning(params, cfg);
+    return params;
+};
+
+parseOutput = function(client, response) {
+    var textParts = [];
+    var reasoningParts = [];
+    var toolCallings = [];
+    var output = response[["output"]];
+
+    if(type(output) === "table") {
+        for(i = 1; #output; 1) {
+            var item = output[i];
+            if(item[["type"]] === "message") {
+                var content = item[["content"]];
+                if(type(content) === "table") {
+                    for(k = 1; #content; 1) {
+                        var part = content[k];
+                        if(part[["type"]] === "output_text" && part[["text"]] && #part[["text"]]) {
+                            ..table.push(textParts, part.text);
+                        } elseif(part[["type"]] === "refusal" && part[["refusal"]] && #part[["refusal"]]) {
+                            ..table.push(textParts, part.refusal);
+                        }
+                    }
+                }
+            } elseif(item[["type"]] === "reasoning") {
+                var summary = item[["summary"]];
+                if(type(summary) === "table") {
+                    for(k = 1; #summary; 1) {
+                        if(summary[k][["text"]] && #summary[k][["text"]]) {
+                            ..table.push(reasoningParts, summary[k].text);
+                        }
+                    }
+                }
+                var content = item[["content"]];
+                if(type(content) === "table") {
+                    for(k = 1; #content; 1) {
+                        if(content[k][["text"]] && #content[k][["text"]]) {
+                            ..table.push(reasoningParts, content[k].text);
+                        }
+                    }
+                }
+            } elseif(item[["type"]] === "function_call") {
+                ..table.push(toolCallings, {
+                    id = item[["call_id"]];
+                    call_id = item[["call_id"]];
+                    name = item[["name"]];
+                    arguments = item[["arguments"]];
+                });
+            }
+        }
+    }
+
+    var text = ..string.join(textParts, "");
+    if(!#text) text = response[["output_text"]] || "";
+    var reasoning = ..string.join(reasoningParts, '\n\n');
+    response.output_text = text;
+    client.reasoningContent = reasoning;
+    client.toolCallings = #toolCallings ? toolCallings : null;
+    return text, reasoning, toolCallings;
+};
+
+newStreamState = function() {
+    return {
+        text = "";
+        reasoning = "";
+        toolCallings = [];
+        toolMap = {};
+        outputItems = [];
+    };
+};
+
+appendStreamToolCall = function(streamState, data, item, argumentsDone) {
+    data = data || {};
+    item = item || {};
+
+    var callId = item[["call_id"]] || data[["call_id"]];
+    var itemId = item[["id"]] || data[["item_id"]];
+    var outputIndex = data[["output_index"]];
+    var keys = [];
+    if(callId && #callId) ..table.push(keys, "call:" ++ callId);
+    if(itemId && #itemId) ..table.push(keys, "item:" ++ itemId);
+    if(outputIndex !== null) ..table.push(keys, "output:" ++ tostring(outputIndex));
+
+    var target = null;
+    for(i = 1; #keys; 1) {
+        target = streamState.toolMap[keys[i]];
+        if(target) break;
+    }
+
+    if(!target) {
+        target = {};
+        ..table.push(streamState.toolCallings, target);
+        if(!#keys) ..table.push(keys, "generated:" ++ tostring(#streamState.toolCallings));
+    }
+    for(i = 1; #keys; 1) streamState.toolMap[keys[i]] = target;
+
+    if(callId && #callId) {
+        target.id = callId;
+        target.call_id = callId;
+    }
+    if(item[["name"]] && #item[["name"]]) target.name = item.name;
+    elseif(data[["name"]] && #data[["name"]]) target.name = data.name;
+
+    var args = item[["arguments"]];
+    if(args === null) args = data[["arguments"]];
+    if(args === null) args = data[["delta"]];
+    if(args !== null) {
+        if(argumentsDone) target.arguments = args;
+        elseif(#args) target.arguments = (target[["arguments"]] || "") ++ args;
+    }
+    return target;
+};
+
+streamErrorMessage = function(data) {
+    if(type.isString(data)) return data;
+    var err = data[["error"]];
+    if(type.isString(err)) return err;
+    if(err) return ..JSON.stringify(err, true, false);
+    if(data[["code"]] !== null) return ..JSON.stringify(data, true, false);
+    if(data[["message"]] && #data[["message"]]) return data.message;
+    return ..JSON.stringify(data, true, false);
+};
+
+errorMessage = function(response) {
+    var err = response[["error"]];
+    if(type.isString(err)) return err;
+    if(err) return ..JSON.stringify(err, true, false);
+
+    if(response[["status"]] === "incomplete") {
+        var detail = response[["incomplete_details"]];
+        return detail ? ..JSON.stringify(detail, true, false) : "Responses API 返回 incomplete 状态";
+    }
+    return "Responses API 未返回 completed 状态";
+};
+
+commit = function(client, chatMessages, response, toolCallings) {
+    if(response[["status"]] !== "completed") return false;
+    if(!toolCallings || !#toolCallings) return true;
+
+    var output = response[["output"]];
+    var hasFunctionCall = false;
+    if(type(output) === "table") {
+        for(i = 1; #output; 1) {
+            var item = output[i];
+            if(type(item) === "table") {
+                if(item[["type"]] === "function_call") hasFunctionCall = true;
+                ..table.push(chatMessages, cloneValue(item));
+            }
+        }
+    }
+
+    if(!hasFunctionCall) {
+        for(i = 1; #toolCallings; 1) {
+            var tc = toolCallings[i];
+            ..table.push(chatMessages, {
+                type = "function_call";
+                call_id = tc[["call_id"]] || tc[["id"]];
+                name = tc[["name"]];
+                arguments = tc[["arguments"]];
+            });
+        }
+    }
+    return true;
+};
+
+handleStreamEvent = function(client, chatMessages, streamState, eventStream, writeDelta) {
+    if(streamState[["completed"]]) return;
+    if(streamState[["error"]]) return false;
+
+    if(type(eventStream) === "string") {
+        if(..string.trim(eventStream) === "[DONE]") return;
+        var parsed = ..JSON.tryParse(eventStream);
+        if(!parsed) {
+            streamState.error = eventStream;
+            return false;
+        }
+        eventStream = parsed;
+    }
+
+    var data = eventStream[["data"]];
+    if(type.isString(data)) {
+        if(..string.trim(data) === "[DONE]") return;
+        data = ..JSON.tryParse(data) || data;
+    }
+    if(data === null) data = eventStream;
+    if(type(data) !== "table") return;
+
+    var eventName = eventStream[["event"]] || data[["type"]];
+    if(eventName === "response.output_text.delta") {
+        var delta = data[["delta"]] || "";
+        if(#delta) {
+            streamState.text = streamState.text ++ delta;
+            streamState.hasContent = true;
+            return writeDelta(delta);
+        }
+        return;
+    }
+
+    if(eventName === "response.reasoning_summary_text.delta"
+        || eventName === "response.reasoning_text.delta") {
+        var delta = data[["delta"]] || "";
+        if(#delta) {
+            streamState.reasoning = streamState.reasoning ++ delta;
+            var reasoningType = (eventName === "response.reasoning_summary_text.delta") ? "summary" : "text";
+            return writeDelta("", delta, reasoningType);
+        }
+        return;
+    }
+
+    if(eventName === "response.output_item.added") {
+        var item = data[["item"]];
+        if(item && item[["type"]] === "function_call") appendStreamToolCall(streamState, data, item);
+        return;
+    }
+    if(eventName === "response.function_call_arguments.delta") {
+        appendStreamToolCall(streamState, data, null);
+        return;
+    }
+    if(eventName === "response.function_call_arguments.done") {
+        appendStreamToolCall(streamState, data, null, true);
+        return;
+    }
+    if(eventName === "response.output_item.done") {
+        var item = data[["item"]];
+        if(item) {
+            var outputIndex = data[["output_index"]];
+            if(outputIndex !== null) streamState.outputItems[outputIndex + 1] = cloneValue(item);
+            else ..table.push(streamState.outputItems, cloneValue(item));
+            if(item[["type"]] === "function_call") appendStreamToolCall(streamState, data, item, true);
+        }
+        return;
+    }
+
+    if(eventName === "response.completed") {
+        var response = data[["response"]] || data;
+        if(response[["status"]] === null) response.status = "completed";
+        if((!response[["output"]] || !#response[["output"]]) && #streamState.outputItems) {
+            response.output = cloneValue(streamState.outputItems);
+        }
+        streamState.response = response;
+        client.lastResponseDataObject = response;
+
+        var text, reasoning, toolCallings = parseOutput(client, response);
+        var continueReceiving = true;
+        if(!#streamState.text && #text) {
+            streamState.text = text;
+            streamState.hasContent = true;
+            if(false === writeDelta(text)) continueReceiving = false;
+        }
+        if(continueReceiving && !#streamState.reasoning && #reasoning) {
+            streamState.reasoning = reasoning;
+            if(false === writeDelta("", reasoning, "summary")) continueReceiving = false;
+        }
+
+        if(!toolCallings || !#toolCallings) {
+            var completedToolCallings = [];
+            for(i = 1; #streamState.toolCallings; 1) {
+                var tc = streamState.toolCallings[i];
+                if(tc[["name"]] && #tc[["name"]] && tc[["call_id"]] && #tc[["call_id"]]) {
+                    ..table.push(completedToolCallings, tc);
+                }
+            }
+            toolCallings = completedToolCallings;
+            client.toolCallings = #toolCallings ? toolCallings : null;
+        }
+
+        if(!commit(client, chatMessages, response, toolCallings)) {
+            client.toolCallings = null;
+            streamState.error = errorMessage(response);
+            return false;
+        }
+
+        streamState.completed = true;
+        if(!continueReceiving) return false;
+        return;
+    }
+
+    if(eventName === "response.failed" || eventName === "response.incomplete") {
+        var response = data[["response"]] || data;
+        client.toolCallings = null;
+        streamState.response = response;
+        streamState.error = errorMessage(response);
+        client.lastResponseDataObject = response;
+        client.lastResponseErrorData = streamState.error;
+        return false;
+    }
+    if(eventName === "error") {
+        client.toolCallings = null;
+        streamState.error = streamErrorMessage(data);
+        client.lastResponseDataObject = data;
+        client.lastResponseErrorData = streamState.error;
+        return false;
+    }
+};
+
+pendingToolCallings = function(chatMessages) {
+    var completed = {};
+    for(i = 1; #chatMessages; 1) {
+        var item = chatMessages[i];
+        if(item[["type"]] === "function_call_output" && item[["call_id"]] && #item[["call_id"]]) {
+            completed[item.call_id] = true;
+        }
+    }
+
+    var result = [];
+    for(i = 1; #chatMessages; 1) {
+        var item = chatMessages[i];
+        if(item[["type"]] === "function_call"
+            && item[["call_id"]] && #item[["call_id"]]
+            && !completed[item.call_id]) {
+            ..table.push(result, {
+                id = item.call_id;
+                call_id = item.call_id;
+                name = item[["name"]];
+                arguments = item[["arguments"]];
+            });
+        }
+    }
+    return #result ? result : null;
+};

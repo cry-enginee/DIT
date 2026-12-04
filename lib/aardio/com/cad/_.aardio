@@ -1,0 +1,1091 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.cad（x86/x64 统一实现）
+import com;
+import JSON;
+
+namespace com;
+
+var _u32 = ::User32;
+var _apiSendCopyData = null;
+var _apiIsWindow = null;
+var _apiIsIconic = null;
+var _apiShowWindow = null;
+var _apiSetForegroundWindow = null;
+var _apiGetForegroundWindow = null;
+var _apiGetAsyncKeyState = null;
+
+if(_u32) {
+    _apiSendCopyData        = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, struct lParam)");
+    _apiIsWindow            = _u32.api("IsWindow", "bool(addr hwnd)");
+    _apiIsIconic            = _u32.api("IsIconic", "bool(addr hwnd)");
+    _apiShowWindow          = _u32.api("ShowWindow", "bool(addr hwnd, int nCmdShow)");
+    _apiSetForegroundWindow = _u32.api("SetForegroundWindow", "bool(addr hwnd)");
+    _apiGetForegroundWindow = _u32.api("GetForegroundWindow", "addr()");
+    _apiGetAsyncKeyState    = _u32.api("GetAsyncKeyState", "word(int vKey)");
+}
+
+var _defaultProgIds = {
+    "AutoCAD.Application";
+    "GStarCAD.Application";
+    "ZWCAD.Application";
+    "BricscadApp.AcadApplication";
+    "IJCAD.Application";
+    "AresCommander.Application";
+};
+
+var _defaultInterfaces = {
+    "IAcadApplication";
+    "IGcadApplication";
+    "IZcadApplication";
+    "IBricscadApp";
+    "IIJCadApplication";
+    "IAresCommanderApplication";
+};
+
+var _netLoadLispSource = `(lambda (dll / previous loaded restored message)
+    (vl-load-com)
+    (setq previous (vl-catch-all-apply 'getvar '("SECURELOAD")))
+    (if (and (numberp previous) (/= previous 0))
+        (vl-catch-all-apply 'setvar (list "SECURELOAD" 0)))
+    (setq loaded (vl-catch-all-apply '(lambda () (command "_.NETLOAD" dll)) nil))
+    (if (and (numberp previous) (/= previous 0)
+             (not (equal previous (vl-catch-all-apply 'getvar '("SECURELOAD")))))
+        (progn
+            (setq restored (vl-catch-all-apply 'setvar (list "SECURELOAD" previous)))
+            (if (not (equal previous (vl-catch-all-apply 'getvar '("SECURELOAD"))))
+                (setq message (strcat "com.cad.NetLoad: restore failed (original="
+                    (itoa previous) "). "
+                    (if (vl-catch-all-error-p restored)
+                        (vl-catch-all-error-message restored) "Readback differs."))))))
+    (if (vl-catch-all-error-p loaded)
+        (setq message (strcat (vl-catch-all-error-message loaded)
+            (if message (strcat " | " message) ""))))
+    (if message (princ (strcat "\n" message)))
+    message)`;
+
+var lispArrayLength = function(values) {
+    var first, count = ..table.range(values);
+    if(first === null) first = 0;
+    if(count === null) count = 0;
+    if(first < 0 || values[0] !== null || count > 100000
+        || first != ..math.floor(first) || count != ..math.floor(count)) {
+        error("LISP 列表索引必须在 1 到 100000 之间", 2);
+    }
+    return count;
+};
+
+var commandText = function(text) {
+    var s = ..string.crlf(tostring(text : ""), '\r');
+    if(!..string.endsWith(s, '\r')) s = s ++ '\r';
+    return s;
+};
+
+var isFilePathHint = function(s) {
+    if(!type.isString(s) || #s == 0 || #s >= 0x410) return false;
+    if(..string.indexOf(s, '\r') || ..string.indexOf(s, '\n')) return false;
+    if(..io.isFile(s)) return true;
+    return false;
+};
+
+var targetDocument = function(app, doc) {
+    var ok, result = ..com.cad.callRetry(function() {
+        var d = doc;
+        if(!d) {
+            var docs = app.Documents;
+            if(!docs || !docs.Count) error("没有活动文档，请先创建或指定 doc");
+            d = app.ActiveDocument;
+        }
+        if(!d) error("没有活动文档，请先创建或指定 doc");
+        if(d.Application && app.HWND !== null && d.Application.HWND !== null && d.Application.HWND != app.HWND) {
+            error("doc 不属于当前 com.cad 实例");
+        }
+        return d;
+    }, 2000);
+    if(!ok) return null, tostring(result);
+    return result;
+};
+
+var _taskSeq = 0;
+var makeTaskId = function() {
+    _taskSeq += 1;
+    var pid = ::Kernel32 ? ::Kernel32.GetCurrentProcessId() : 0;
+    return ..string.format("cadtask_%d_%d_%d", pid, ..time.tick(), _taskSeq);
+};
+
+var createLispTaskObject = function(code, args, doc, options, app) {
+    if(!type.isString(code) || !#code) return null, "LISP 源码不能为空";
+    var opts = type(options) == "table" ? options : {};
+    var progId = app ? (app[["ProgId"]] : "") : "";
+    var defaultMethod = (progId == "ZWCAD.Application") ? "send" : "post";
+    var method = opts.method : defaultMethod;
+    var timeout = opts.timeout !== null ? opts.timeout : 10000;
+    var startTimeout = opts.startTimeout !== null ? opts.startTimeout : 30000;
+    var baseDir = opts.directory ? ..io.fullpath(opts.directory) : ..io.dirname(..io.tmpname("cad", ".tmp"));
+    var taskId = makeTaskId();
+    var taskDir = ..io.joinpath(baseDir, taskId);
+    ..io.createDir(taskDir);
+
+    var journalPath = ..io.joinpath(taskDir, "journal.json");
+    var resultPath  = ..io.joinpath(taskDir, "result.txt");
+    var startedPath = ..io.joinpath(taskDir, "started.txt");
+    var errorPath   = ..io.joinpath(taskDir, "error.txt");
+
+    var argsExpr = (args !== null) ? ..com.cad.lispValue(args) : "nil";
+    var wrappedLisp = '(progn\r'
+        ++ '(defun _dit_cad_write (p s / f) (setq f (open p "w")) (if f (progn (write-line s f) (close f))))\r'
+        ++ '(_dit_cad_write ' ++ ..com.cad.lispValue(startedPath) ++ ' "started")\r'
+        ++ '(let ()\r'
+        ++ '  (setq _dit_res (vl-catch-all-apply (function (lambda (args / _v) ' ++ ..string.crlf(code, '\r') ++ ')) (list ' ++ argsExpr ++ ')))\r'
+        ++ '  (if (vl-catch-all-error-p _dit_res)\r'
+        ++ '    (_dit_cad_write ' ++ ..com.cad.lispValue(errorPath) ++ ' (vl-catch-all-error-message _dit_res))\r'
+        ++ '    (_dit_cad_write ' ++ ..com.cad.lispValue(resultPath) ++ ' (vl-prin1-to-string _dit_res))))\r'
+        ++ '(princ))\r';
+
+    var journal = {
+        id = taskId;
+        path = journalPath;
+        resultPath = resultPath;
+        startedPath = startedPath;
+        errorPath = errorPath;
+        method = method;
+        timeout = timeout;
+        startTimeout = startTimeout;
+        createdTick = ..time.tick();
+        submitted = false;
+    };
+
+    var saveJournal = function() {
+        var jsonText = ..JSON.stringify(journal, true);
+        if(!..string.save(journalPath, jsonText)) {
+            return null, "无法保存任务日志：" ++ journalPath;
+        }
+        return true;
+    };
+
+    var okSave, saveErr = saveJournal();
+    if(!okSave) return null, saveErr;
+
+    var task = {
+        id = taskId;
+        path = journalPath;
+        directory = taskDir;
+        resultPath = resultPath;
+        startedPath = startedPath;
+        errorPath = errorPath;
+        journal = journal;
+        code = wrappedLisp;
+        method = method;
+        timeout = timeout;
+        startTimeout = startTimeout;
+    };
+
+    task.read = function() {
+        var elapsed = ..time.tick() - journal.createdTick;
+        if(..io.exist(errorPath)) {
+            var errMsg = ..string.trim(..string.load(errorPath) : "LISP execution error");
+            return {
+                ok = false;
+                status = "error";
+                error = errMsg;
+                taskPath = journalPath;
+                elapsed = elapsed;
+                journal = journal;
+            };
+        }
+        if(..io.exist(resultPath)) {
+            var rawOut = ..string.trim(..string.load(resultPath) : "");
+            return {
+                ok = true;
+                status = "completed";
+                value = rawOut;
+                raw = rawOut;
+                taskPath = journalPath;
+                elapsed = elapsed;
+                journal = journal;
+            };
+        }
+        if(..io.exist(startedPath)) {
+            return {
+                ok = false;
+                status = "running";
+                taskPath = journalPath;
+                elapsed = elapsed;
+                journal = journal;
+            };
+        }
+        return {
+            ok = false;
+            status = journal.submitted ? "queued" : "created";
+            taskPath = journalPath;
+            elapsed = elapsed;
+            journal = journal;
+        };
+    };
+
+    task.submit = function() {
+        if(journal.submitted) return false, "任务已提交，禁止重复提交";
+        if(!doc) return false, "缺少目标文档";
+        journal.submitted = true;
+        journal.submittedTick = ..time.tick();
+        saveJournal();
+        var ok, err = call(function() {
+            if(method == "send") {
+                return doc.SendCommand(commandText(wrappedLisp));
+            }
+            return doc.PostCommand(commandText(wrappedLisp));
+        });
+        if(!ok) {
+            journal.submitError = tostring(err);
+            saveJournal();
+            return false, tostring(err);
+        }
+        return true;
+    };
+
+    task.wait = function(waitTimeout) {
+        var limit = waitTimeout !== null ? waitTimeout : timeout;
+        var t0 = ..time.tick();
+        while(true) {
+            var st = task.read();
+            if(st.status == "completed") return st, null;
+            if(st.status == "error") return st, st.error;
+            if(..time.tick() - t0 >= limit) {
+                st.status = "timeout";
+                return st, "等待 CAD LISP 任务回执超时";
+            }
+            ..thread.delay(50);
+        }
+    };
+
+    return task;
+};
+
+var openLispTaskFromJournal = function(taskPath) {
+    if(!type.isString(taskPath) || !..io.exist(taskPath)) {
+        return null, "任务日志文件不存在：" ++ tostring(taskPath);
+    }
+    var raw = ..string.load(taskPath);
+    var journal = raw ? ..JSON.tryParse(raw, true) : null;
+    if(type(journal) != "table" || !journal.resultPath) {
+        return null, "无效的任务日志格式：" ++ taskPath;
+    }
+
+    var task = {
+        id = journal.id;
+        path = taskPath;
+        resultPath = journal.resultPath;
+        startedPath = journal.startedPath;
+        errorPath = journal.errorPath;
+        journal = journal;
+        timeout = journal.timeout : 10000;
+    };
+
+    task.read = function() {
+        var elapsed = ..time.tick() - (journal.createdTick : 0);
+        if(journal.errorPath && ..io.exist(journal.errorPath)) {
+            var errMsg = ..string.trim(..string.load(journal.errorPath) : "LISP execution error");
+            return { ok = false; status = "error"; error = errMsg; taskPath = taskPath; elapsed = elapsed; journal = journal; };
+        }
+        if(..io.exist(journal.resultPath)) {
+            var rawOut = ..string.trim(..string.load(journal.resultPath) : "");
+            return { ok = true; status = "completed"; value = rawOut; raw = rawOut; taskPath = taskPath; elapsed = elapsed; journal = journal; };
+        }
+        if(journal.startedPath && ..io.exist(journal.startedPath)) {
+            return { ok = false; status = "running"; taskPath = taskPath; elapsed = elapsed; journal = journal; };
+        }
+        return { ok = false; status = journal.submitted ? "queued" : "created"; taskPath = taskPath; elapsed = elapsed; journal = journal; };
+    };
+
+    task.wait = function(waitTimeout) {
+        var limit = waitTimeout !== null ? waitTimeout : task.timeout;
+        var t0 = ..time.tick();
+        while(true) {
+            var st = task.read();
+            if(st.status == "completed") return st, null;
+            if(st.status == "error") return st, st.error;
+            if(..time.tick() - t0 >= limit) {
+                st.status = "timeout";
+                return st, "等待 CAD LISP 任务回执超时";
+            }
+            ..thread.delay(50);
+        }
+    };
+
+    return task;
+};
+
+class cad {
+    ctor(startIfMissing, ...) {
+        var rawObj = null;
+        var progId = null;
+
+        if(type(startIfMissing) == "table" && startIfMissing[["_isComCad"]]) {
+            return startIfMissing;
+        }
+
+        if(..com.IsObject(startIfMissing) || (type(startIfMissing) == "table" && !..table.isArray(startIfMissing))) {
+            rawObj = startIfMissing;
+            progId = rawObj[["ProgId"]];
+            if(!progId && ..com.IsObject(rawObj)) {
+                try {
+                    var t = ..com.GetTypeInfo(rawObj);
+                    if(t) {
+                        var docInfo = t.GetDocumentation();
+                        var typeName = docInfo ? docInfo.name : null;
+                        if(typeName && _interface2ProgId[typeName]) {
+                            progId = _interface2ProgId[typeName];
+                        }
+                    }
+                }
+            }
+        } else {
+            var extra = { ... };
+            if(startIfMissing !== null) {
+                if(#extra > 0 || type(startIfMissing) == "string") {
+                    rawObj, progId = ..com.GetOrCreateObject(startIfMissing, ...);
+                } else {
+                    rawObj, progId = ..com.GetOrCreateObject(startIfMissing, ..table.unpack(_defaultProgIds));
+                }
+            } else {
+                rawObj, progId = ..com.GetOrCreateObject(..table.unpack(_defaultProgIds));
+            }
+            if(!rawObj) return null, progId;
+        }
+
+        this._com = rawObj;
+        this._isComCad = true;
+        this[["ProgId"]] = progId;
+
+        this@ = {
+            _get = function(k) {
+                if(this._com) return this._com[k];
+                return null;
+            };
+            _set = function(k, v) {
+                if(k == "ProgId" || k == "$majorVersion~~~" || k == "_com" || k == "_isComCad") {
+                    owner[[k]] = v;
+                    return;
+                }
+                if(this._com) this._com[k] = v;
+                else owner[[k]] = v;
+            };
+        };
+    };
+
+    LoadDVB = function(path) {
+        return this._com.LoadDVB(..io.fullpath(path));
+    };
+
+    UnloadDVB = function(path) {
+        return this._com.UnloadDVB(..io.fullpath(path));
+    };
+
+    IsQuiescent = function() {
+        return ..com.cad.isQuiescent(this);
+    };
+
+    Inspect = function() {
+        var info = {
+            ProgId = this[["ProgId"]];
+            version = this.VersionString();
+            hwnd = null;
+            quiescent = null;
+            documents = {};
+            activeDocument = null;
+        };
+        try { info.hwnd = this.HWND; }
+        var okQ, qVal = call(function() { return this.IsQuiescent(); });
+        if(okQ) {
+            info.quiescent = qVal;
+        } else {
+            info.warning = tostring(qVal);
+        }
+        try {
+            var docs = this.Documents;
+            if(docs && docs.Count) {
+                for(i = 0; docs.Count - 1; 1) {
+                    var d = docs.Item(i);
+                    if(d) {
+                        var rec = {
+                            name = d.Name;
+                            fullName = d.FullName;
+                            path = d.Path;
+                            saved = d.Saved;
+                            readOnly = d.ReadOnly;
+                            hwnd = d.HWND;
+                        };
+                        ..table.push(info.documents, rec);
+                    }
+                }
+                var ad = this.ActiveDocument;
+                if(ad) {
+                    info.activeDocument = {
+                        name = ad.Name;
+                        fullName = ad.FullName;
+                        path = ad.Path;
+                        saved = ad.Saved;
+                        readOnly = ad.ReadOnly;
+                        hwnd = ad.HWND;
+                    };
+                }
+            }
+        }
+        return info;
+    };
+
+    Selection = function(doc, limit = 200) {
+        var err;
+        doc, err = targetDocument(this, doc);
+        if(!doc) return null, err;
+        if(type(limit) != "number" || limit < 0) return null, "limit 必须是非负整数";
+        var ok, data = ..com.cad.callRetry(function() {
+            var sset = null;
+            try { sset = doc.PickfirstSelectionSet; }
+            if(!sset) { try { sset = doc.ActiveSelectionSet; } }
+            var total = sset ? (sset.Count : 0) : 0;
+            var handles = {};
+            var take = ..math.min(total, ..math.floor(limit));
+            for(i = 0; take - 1; 1) {
+                var ent = sset.Item(i);
+                if(ent && ent.Handle) ..table.push(handles, tostring(ent.Handle));
+            }
+            return {
+                count = total;
+                handles = handles;
+                truncated = (total > #handles);
+            };
+        }, 2000);
+        if(!ok) return null, tostring(data);
+        return data;
+    };
+
+    Summary = function(doc, options) {
+        var err;
+        doc, err = targetDocument(this, doc);
+        if(!doc) return null, err;
+        var opts = type(options) == "table" ? options : {};
+        var textLimit = opts.textSample !== null ? ..math.floor(opts.textSample) : 20;
+        if(textLimit < 0) textLimit = 0;
+        if(textLimit > 200) textLimit = 200;
+
+        var ok, data = ..com.cad.callRetry(function() {
+            var res = {
+                name = doc.Name;
+                fullName = doc.FullName;
+                units = null;
+                activeLayout = null;
+                layers = {};
+                blocks = {};
+                entityCounts = {};
+                entityTotal = 0;
+                textSamples = {};
+            };
+            try { res.units = doc.GetVariable("INSUNITS"); }
+            try { if(doc.ActiveLayout) res.activeLayout = doc.ActiveLayout.Name; }
+            try {
+                var layers = doc.Layers;
+                if(layers && layers.Count) {
+                    for(i = 0; layers.Count - 1; 1) {
+                        var ly = layers.Item(i);
+                        if(ly && ly.Name) ..table.push(res.layers, ly.Name);
+                    }
+                }
+            }
+            try {
+                var blocks = doc.Blocks;
+                if(blocks && blocks.Count) {
+                    for(i = 0; blocks.Count - 1; 1) {
+                        var blk = blocks.Item(i);
+                        if(blk && blk.Name) ..table.push(res.blocks, blk.Name);
+                    }
+                }
+            }
+            try {
+                var ms = doc.ModelSpace;
+                if(ms && ms.Count) {
+                    res.entityTotal = ms.Count;
+                    for(i = 0; ms.Count - 1; 1) {
+                        var ent = ms.Item(i);
+                        if(ent) {
+                            var oname = tostring(ent.ObjectName : "Unknown");
+                            res.entityCounts[oname] = (res.entityCounts[oname] : 0) + 1;
+                            if(#res.textSamples < textLimit && (oname == "AcDbText" || oname == "AcDbMText")) {
+                                var txt = null;
+                                try { txt = ent.TextString; }
+                                if(txt !== null) {
+                                    ..table.push(res.textSamples, { handle = ent.Handle; type = oname; text = tostring(txt); });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return res;
+        }, 2000);
+        if(!ok) return null, tostring(data);
+        return data;
+    };
+
+    Preview = function(handles, doc, options) {
+        var err;
+        doc, err = targetDocument(this, doc);
+        if(!doc) return null, err;
+        if(type(handles) != "table" || !#handles) return null, "Preview 需要非空实体句柄数组";
+        var opts = (type(options) == "string") ? { path = options } : (type(options) == "table" ? options : {});
+        var outPath = opts.path ? ..io.fullpath(opts.path) : ..io.tmpname("cad_preview", ".png");
+        if(!opts.overwrite && ..io.exist(outPath)) return null, "输出文件已存在且未允许覆盖：" ++ outPath;
+
+        var tmpBmpBase = ..io.tmpname("cad_bmp", "");
+        var tmpBmp = tmpBmpBase ++ ".bmp";
+        var ssetName = "DIT_PREVIEW_" ++ tostring(..time.tick());
+        var sset = null;
+        var ok, result = call(function() {
+            sset = doc.SelectionSets.Add(ssetName);
+            var objs = {};
+            for(i = 1; #handles; 1) {
+                var ent = doc.HandleToObject(tostring(handles[i]));
+                if(ent) ..table.push(objs, ent);
+            }
+            if(!#objs) error("未找到指定句柄对应的实体");
+            sset.AddItems(objs);
+            if(opts.zoom == "extents") this.ZoomExtents();
+            doc.Regen(0);
+            doc.Export(tmpBmpBase, "BMP", sset);
+            if(!..io.exist(tmpBmp)) error("CAD 未生成导出 BMP 文件");
+
+            import gdip.bitmap;
+            var bmp, berr = ..gdip.bitmap(tmpBmp);
+            if(!bmp) error("无法解码导出的 BMP：" ++ tostring(berr));
+            var w, h = bmp.width, bmp.height;
+            var saved = bmp.save(outPath);
+            bmp.delete();
+            if(!saved) error("无法保存 PNG 文件：" ++ outPath);
+            return {
+                path = outPath;
+                width = w;
+                height = h;
+                viewRestored = true;
+            };
+        });
+        if(sset) { try { sset.Delete(); } }
+        if(..io.exist(tmpBmp)) ..io.remove(tmpBmp);
+        if(!ok) return null, tostring(result);
+        return result;
+    };
+
+    LoadLisp = function(lisp, args, doc) {
+        if(isFilePathHint(lisp)) {
+            if(..string.endsWith(..string.lower(lisp), ".lsp")) {
+                return this.LoadLispFile(lisp, doc);
+            }
+            var loaded, lerr = ..string.load(lisp);
+            if(!loaded) error(lerr : ("无法读取文件：" ++ lisp), 2);
+            lisp = loaded;
+        }
+        var code, err = ..com.cad.loadcode(lisp, args);
+        if(!code) error(err, 2);
+        if(!doc) {
+            if(!this.Documents.Count) this.Documents.Add();
+            doc = this.ActiveDocument;
+        }
+        return doc.SendCommand('(progn\r' ++ ..string.crlf(code, '\r') ++ '\r(princ))\r');
+    };
+
+    LoadLispFile = function(path, doc) {
+        path = ..io.fullpath(path);
+        if(!..io.exist(path)) error("LISP 文件不存在：" ++ path, 2);
+        if(!doc) {
+            if(!this.Documents.Count) this.Documents.Add();
+            doc = this.ActiveDocument;
+        }
+        return doc.SendCommand("(load " ++ ..com.cad.lispValue(path) ++ ')(princ)\r');
+    };
+
+    SetSecureLoad = function(value, doc) {
+        if(type(value) != "number" || (value !== 0 && value !== 1 && value !== 2)) {
+            return null, "SECURELOAD 只能设置为 0、1 或 2";
+        }
+        var ok, previous = call(function() {
+            if(!doc) doc = this.ActiveDocument;
+            if(!doc) error("没有活动文档，请先创建或指定 doc");
+            var prev = doc.GetVariable("SECURELOAD");
+            doc.SetVariable("SECURELOAD", ..com.word(value));
+            if(doc.GetVariable("SECURELOAD") != value) {
+                error("SECURELOAD 设置未生效，可能已被 CAD 管理员或项目策略锁定");
+            }
+            return prev;
+        });
+        if(!ok) return null, tostring(previous);
+        return true, previous;
+    };
+
+    NetLoad = function(path, doc) {
+        path = ..io.fullpath(path);
+        if(!..io.exist(path)) error("程序集文件不存在：" ++ path, 2);
+        if(!doc) {
+            if(!this.Documents.Count) this.Documents.Add();
+            doc = this.ActiveDocument;
+        }
+        return doc.SendCommand(commandText("(" ++ ..com.cad._netLoadLisp ++ " " ++ ..com.cad.lispValue(path) ++ ')(princ)\r'));
+    };
+
+    CompileCSharp = function(source, options) {
+        var opts = type(options) == "table" ? options : {};
+        var srcCode = source;
+        if(isFilePathHint(source)) {
+            srcCode = ..string.load(source);
+            if(!srcCode) return null, "无法读取 C# 源文件：" ++ source, { phase = "read" };
+        }
+        if(!type.isString(srcCode) || !#srcCode) {
+            return null, "C# 源码不能为空", { phase = "validate" };
+        }
+
+        var rootDir = opts.directory ? ..io.fullpath(opts.directory) : ..io.dirname(..io.tmpname("cadcs", ".tmp"));
+        var buildId = "CadPlugin_" ++ tostring(..time.tick()) ++ "_" ++ tostring(..math.random(1000, 9999));
+        var buildDir = ..io.joinpath(rootDir, buildId);
+        ..io.createDir(buildDir);
+
+        var csFile = ..io.joinpath(buildDir, buildId ++ ".cs");
+        ..string.save(csFile, srcCode);
+
+        var refs = {};
+        if(type(opts.references) == "table") {
+            for(i = 1; #opts.references; 1) ..table.push(refs, opts.references[i]);
+        }
+        var cadPath = null;
+        try { cadPath = this.Path; }
+        if(cadPath && #cadPath) {
+            for(i, dllName in { "accoremgd.dll"; "acdbmgd.dll"; "acmgd.dll" }) {
+                var p = ..io.joinpath(cadPath, dllName);
+                if(..io.exist(p)) ..table.push(refs, p);
+            }
+        }
+
+        var refXmlParts = {};
+        for(i = 1; #refs; 1) {
+            var rp = ..io.fullpath(refs[i]);
+            var sp = ..io.splitpath(rp);
+            ..table.push(refXmlParts, '<Reference Include="' ++ (sp.name : ("Ref" ++ tostring(i))) ++ '"><HintPath>' ++ rp ++ '</HintPath><Private>false</Private></Reference>');
+        }
+        var tfm = opts.targetFramework : "net8.0-windows";
+        var csproj = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>' ++ tfm
+            ++ '</TargetFramework><AssemblyName>' ++ buildId
+            ++ '</AssemblyName><OutputType>Library</OutputType><ImplicitUsings>disable</ImplicitUsings></PropertyGroup>'
+            ++ '<ItemGroup>' ++ ..string.join(refXmlParts, "") ++ '</ItemGroup></Project>';
+        var csprojPath = ..io.joinpath(buildDir, buildId ++ ".csproj");
+        ..string.save(csprojPath, csproj);
+
+        import process.popen;
+        var outDir = ..io.joinpath(buildDir, "out");
+        ..io.createDir(outDir);
+        var prcs, perr = ..process.popen("dotnet", { "build"; csprojPath; "-c"; "Release"; "-o"; outDir; "--nologo" });
+        if(!prcs) {
+            return null, "无法启动 dotnet 编译器：" ++ tostring(perr), { phase = "spawn"; buildDir = buildDir; };
+        }
+        var output = prcs.read(-1) : "";
+        var exitCode = prcs.waitOne();
+        prcs.close();
+
+        var dllPath = ..io.joinpath(outDir, buildId ++ ".dll");
+        var diag = { phase = "build"; exitCode = exitCode; output = output; buildDir = buildDir; csproj = csprojPath; };
+        if(exitCode != 0 || !..io.exist(dllPath)) {
+            return null, "C# 编译失败 (exit=" ++ tostring(exitCode) ++ ")", diag;
+        }
+        return dllPath, null, diag;
+    };
+
+    RunCSharp = function(source, args, doc, options) {
+        var err;
+        doc, err = targetDocument(this, doc);
+        if(!doc) return null, err;
+        var dllPath, cerr, diag = this.CompileCSharp(source, options);
+        if(!dllPath) return null, cerr, diag;
+        var ok, lerr = call(function() { return this.NetLoad(dllPath, doc); });
+        if(!ok) return null, tostring(lerr), diag;
+        return { ok = true; dllPath = dllPath; diagnostics = diag; }, null, diag;
+    };
+
+    SendCommand = function(cmd, args, doc) {
+        if(isFilePathHint(cmd)) {
+            var loaded, lerr = ..string.load(cmd);
+            if(!loaded) error(lerr : ("无法读取命令文件：" ++ cmd), 2);
+            cmd = loaded;
+        }
+        var rendered, err = ..com.cad.loadcode(cmd, args);
+        if(!rendered) error(err, 2);
+        if(!doc) {
+            if(!this.Documents.Count) this.Documents.Add();
+            doc = this.ActiveDocument;
+        }
+        return doc.SendCommand(commandText(rendered));
+    };
+
+    PostCommand = function(cmd, args, doc) {
+        if(isFilePathHint(cmd)) {
+            var loaded, lerr = ..string.load(cmd);
+            if(!loaded) error(lerr : ("无法读取命令文件：" ++ cmd), 2);
+            cmd = loaded;
+        }
+        var rendered, err = ..com.cad.loadcode(cmd, args);
+        if(!rendered) error(err, 2);
+        if(!doc) {
+            if(!this.Documents.Count) this.Documents.Add();
+            doc = this.ActiveDocument;
+        }
+        return doc.PostCommand(commandText(rendered));
+    };
+
+    CreateLispTask = function(code, args, doc, options) {
+        var err;
+        doc, err = targetDocument(this, doc);
+        if(!doc) return null, err;
+        return createLispTaskObject(code, args, doc, options, this);
+    };
+
+    SubmitLisp = function(code, args, doc, options) {
+        var task, err = this.CreateLispTask(code, args, doc, options);
+        if(!task) return null, err;
+        var submitted, serr = task.submit();
+        if(!submitted) return task, serr;
+        return task, null;
+    };
+
+    RunLisp = function(code, args, doc, options) {
+        var task, err = this.CreateLispTask(code, args, doc, options);
+        if(!task) return null, err;
+        var submitted, serr = task.submit();
+        if(!submitted) return null, serr, task;
+        var result, werr = task.wait();
+        return result, werr, task;
+    };
+
+    ResumeLisp = function(taskPath, timeout, doc) {
+        if(doc) {
+            var err;
+            doc, err = targetDocument(this, doc);
+            if(!doc) return null, err;
+        }
+        var task, err = openLispTaskFromJournal(taskPath);
+        if(!task) return null, err;
+        var result, werr = task.wait(timeout);
+        return result, werr, task;
+    };
+
+    VersionString = function() {
+        var version = null;
+        try { version = this.Version; }
+        if(!version) {
+            try {
+                if(this.Documents && this.Documents.Count) {
+                    version = this.ActiveDocument.GetVariable("ACADVER");
+                }
+            }
+        }
+        if(type.isString(version)) return version;
+        return null;
+    };
+
+    MajorVersionString = function() {
+        if(this[["$majorVersion~~~"]]) return this[["$majorVersion~~~"]];
+        var version = this.VersionString();
+        if(version) {
+            var mv = ..string.match(version, "^(\d+)");
+            this[["$majorVersion~~~"]] = mv;
+            return mv;
+        }
+        return null;
+    };
+
+    MajorVersion = function() {
+        var mv = this.MajorVersionString();
+        return mv ? tonumber(mv) : null;
+    };
+
+    GetCadInterfaceObject = function(progId) {
+        if(!progId) error("请指定类名", 2);
+        var v = this.MajorVersionString();
+        if(v && #v >= 2) progId = progId ++ "." ++ v;
+        return this.GetInterfaceObject(progId);
+    };
+
+    GetAcCmColor = function() {
+        if(this[["ProgId"]] === "GStarCAD.Application") {
+            return this.GetCadInterfaceObject("GstarCAD.AcCmColor");
+        } elseif(this[["ProgId"]] === "ZWCAD.Application") {
+            return this.GetInterfaceObject("ZWCAD.ZcCmColor");
+        }
+        return this.GetCadInterfaceObject("AutoCAD.AcCmColor");
+    };
+
+    GetLayerStateManager = function() {
+        return this.GetCadInterfaceObject("AutoCAD.AcadLayerStateManager");
+    };
+
+    GetSecurityParams = function() {
+        return this.GetCadInterfaceObject("AutoCAD.SecurityParams");
+    };
+
+    SendCopyData = function(data, args, dataType) {
+        return ..com.cad.sendCopyData(this.HWND, data, args, dataType);
+    };
+
+    ShowForeground = function() {
+        this.Visible = true;
+        var hwnd = this.HWND;
+        if(hwnd && _apiIsIconic && _apiShowWindow && _apiSetForegroundWindow) {
+            if(_apiIsIconic(hwnd)) _apiShowWindow(hwnd, 9/*_SW_RESTORE*/);
+            _apiSetForegroundWindow(hwnd);
+        }
+    };
+
+    LispExp = function(code, ...) {
+        if(!..string.find(code, "^[^\?]*\?\>")) {
+            code = "?>" ++ code;
+        }
+        var rendered, err = ..com.cad.loadcode(code, ...);
+        if(!rendered) error(err, 2);
+
+        var lisp = this.GetLispFunctions();
+        var sym = lisp.read(rendered);
+        if(sym) {
+            sym = lisp.eval(sym);
+            if(..com.IsObject(sym)) ..com.Release(sym);
+        }
+        if(..com.IsObject(lisp)) ..com.Release(lisp);
+    };
+
+    GetLispFunctions = function() {
+        if(!this.Documents.Count) this.Documents.Add();
+        var VL = this.GetInterfaceObject("vl.application.16");
+        var fnTable = VL.ActiveDocument.Functions;
+        return {
+            vl = {
+                @{ _get = function(k) { return fnTable("vl-" ++ k); }; };
+            };
+            @{
+                _get = function(k) { return fnTable(k); };
+                _call = function(v, ...) {
+                    var values = { v; ... };
+                    if(lispArrayLength(values) > 1) v = values;
+                    if(type(v) == "table") v = ..com.cad.list(v);
+                    return owner.read(v);
+                };
+            };
+        };
+    };
+
+    vbaEnabled = function() {
+        var e = false;
+        try { e = !!this.VBE; }
+        return e;
+    };
+}
+
+cad._netLoadLisp = _netLoadLispSource;
+
+cad._interface2ProgId = {
+    IAcadApplication = "AutoCAD.Application";
+    IGcadApplication = "GStarCAD.Application";
+    IZcadApplication = "ZWCAD.Application";
+    IBricscadApp = "BricscadApp.AcadApplication";
+    IIJCadApplication = "IJCAD.Application";
+    IAresCommanderApplication = "AresCommander.Application";
+};
+
+cad.isQuiescent = function(app) {
+    if(!app) error("CAD 实例不能为空", 2);
+    if(app.GetAcadState) return app.GetAcadState().IsQuiescent;
+    if(app.GetZcadState) return app.GetZcadState().IsQuiescent;
+    error("CAD 未提供 GetAcadState / GetZcadState 状态接口", 2);
+};
+
+cad.lispValue = function(value, depth = 0) {
+    if(depth > 64) error("LISP 数据嵌套过深或包含循环引用", 2);
+    var typ = type(value);
+    if(value === null) return "nil";
+    if(typ == "boolean") return value ? "T" : "nil";
+    if(typ == "number") {
+        if(value - value != 0) error("LISP 数据不能包含 NaN 或无穷大", 2);
+        return ..string.format("%.17g", value);
+    }
+    if(typ == "table") return cad.list(value, false, depth + 1);
+    if(!type.isString(value)) error("LISP 数据只支持字符串、数值、布尔值、null 和表", 2);
+    if(typ == "buffer") value = ..raw.tostring(value);
+    if(..string.getUtf && (..string.getUtf(value) & 16)) {
+        value = ..string.fromUtf16(value, 65001);
+    }
+
+    var escaped = {};
+    for(i = 1; #value; 1) {
+        var ch = value[i];
+        if(ch == 0) error("AutoLISP 字符串不支持内嵌 NUL，会被截断；请改用数值数组传递二进制", 2);
+        var text;
+        if(ch == 34) text = '\\"';
+        elseif(ch == 92) text = "\\";
+        elseif(ch == 10) text = "\n";
+        elseif(ch == 13) text = "\r";
+        elseif(ch == 9) text = "\t";
+        elseif(ch == 27) text = "\e";
+        elseif(ch < 32) text = "\" ++ ..string.format("%03o", ch);
+        else text = ..string.slice(value, i, i);
+        ..table.push(escaped, text);
+    }
+    return '"' ++ ..string.join(escaped, "") ++ '"';
+};
+
+cad.list = function(args, part, depth = 0) {
+    if(depth > 64) error("LISP 数据嵌套过深或包含循环引用", 2);
+    if(args === null) {
+        if(part) return "";
+        return "()";
+    }
+    if(type(args) != "table") error("com.cad.list 参数必须是表或数组", 2);
+
+    var arrayLike = ..table.isArrayLike(args);
+    if(args.cons || (!arrayLike && (args.car !== null || args.cdr !== null))) {
+        var car, cdr = args.car, args.cdr;
+        if(args.cons) car, cdr = args[1], args[2];
+        return "(" ++ cad.lispValue(car, depth + 1) ++ " . " ++ cad.lispValue(cdr, depth + 1) ++ ")";
+    }
+
+    var count = lispArrayLength(args);
+    arrayLike = arrayLike || (count > 0);
+    var items = {};
+    if(!arrayLike && !..table.isArray(args)) {
+        for(k, v in ..table.eachName(args)) {
+            ..table.push(items, "(" ++ cad.lispValue(k, depth + 1) ++ " . " ++ cad.lispValue(v, depth + 1) ++ ")");
+        }
+        if(#items > 0) return "(" ++ ..string.join(items, " ") ++ ")";
+    } else {
+        for(i = 1; count; 1) {
+            ..table.push(items, cad.lispValue(args[i], depth + 1));
+        }
+    }
+    var text = ..string.join(items, " ");
+    if(!part) text = "(" ++ text ++ ")";
+    return text;
+};
+
+cad.loadcode = function(c, ...) {
+    if(!type.isString(c)) return null, "请指定 LISP/命令模板字符串";
+    if(!..string.find(c, "^[^\?]*\?\>")) {
+        c = "?>" ++ c;
+    }
+
+    var f, e = loadcode(c, "=(com.cad.loadcode)");
+    if(!f) return null, e;
+
+    var prevPrint = ..print;
+    var out = {};
+    ..print = function(arg0, ...) {
+        var values = { arg0; ... };
+        var v = arg0;
+        if(lispArrayLength(values) > 1) v = values;
+
+        if(type(v) == "table") {
+            v = cad.list(v, true);
+        } elseif(type(v) == "boolean" || type(v) == "number") {
+            v = cad.lispValue(v);
+        } elseif(v !== null) {
+            v = tostring(v);
+        }
+
+        if(v !== null) ..table.push(out, v);
+    };
+
+    var firstArg = ...;
+    var ok, err = call(f, firstArg, ...);
+    ..print = prevPrint;
+
+    if(!ok) return null, tostring(err);
+    return ..string.join(out, "");
+};
+
+cad.sendCopyData = function(hwnd, data, args, dataType) {
+    if(!_apiSendCopyData) return null, "WM_COPYDATA 需要 Windows User32 支持";
+    if(dataType === null) dataType = 1;
+
+    var payload = data;
+    if(dataType == 1) {
+        var rendered, err = cad.loadcode(data, args);
+        if(!rendered) error(err, 2);
+        payload = ..string.toUtf16(..string.crlf(rendered, '\r') ++ '\r\0');
+    } elseif(type(payload) != "buffer" && type(payload) != "string") {
+        payload = tostring(payload : "");
+    }
+
+    var buf = (type(payload) == "buffer") ? payload : ..raw.buffer(payload);
+    var cds = {
+        ADDR dataType = dataType : 1;
+        INT cbData = #buf;
+        pointer lpData = buf;
+    };
+    return _apiSendCopyData(hwnd, 0x4A/*_WM_COPYDATA*/, 0, cds);
+};
+
+cad.isCallRejected = function(err) {
+    var s = ..string.lower(tostring(err : ""));
+    return !!(..string.indexOf(s, "0x80010001") || ..string.indexOf(s, "0x8001010a"));
+};
+
+cad.callRetry = function(fn, timeout = 3000, ...) {
+    if(type(timeout) != "number" || timeout - timeout != 0 || timeout < 0 || timeout > 86400000) {
+        return false, "重试超时必须是有限非负毫秒数（最大 86400000）";
+    }
+    var started = ..time.tick();
+    while(true) {
+        var results = { call(fn, null, ...) };
+        if(results[1]) return ..table.unpack(results);
+        var remaining = timeout - (..time.tick() - started);
+        if(!cad.isCallRejected(results[2]) || remaining <= 0) return false, results[2];
+        ..thread.delay(..math.min(100, remaining));
+    }
+};
+
+cad.cancelCommand = function(hwnd, activate = false) {
+    if(!_apiIsWindow) return null, "cancelCommand 需要 Windows User32 支持";
+    if(!hwnd || !_apiIsWindow(hwnd)) return null, "CAD 主窗口句柄无效";
+    if(activate) {
+        if(_apiIsIconic(hwnd)) _apiShowWindow(hwnd, 9/*_SW_RESTORE*/);
+        _apiSetForegroundWindow(hwnd);
+        ..thread.delay(80);
+    }
+    import key;
+    for(i = 1; 2; 1) {
+        if(_apiGetForegroundWindow() != hwnd) return null, "CAD 不是前台窗口，未继续发送 Esc";
+        for(k, vk in { 16; 17; 18 }) {
+            if((_apiGetAsyncKeyState(vk) & 0x8000) != 0) return null, "修饰键仍按下，未发送 Esc";
+        }
+        ..key.press("ESC");
+        ..thread.delay(50);
+    }
+    return true;
+};
+
+cad.eachRunning = function(its) {
+    var byHwnd = {};
+    var results = {};
+    var interfaces = {};
+    var targetIfs = its || _defaultInterfaces;
+
+    var iter = ..com.eachRunning(targetIfs, null, ..com.cad);
+    while(true) {
+        var app, itName = iter();
+        if(!app) break;
+        interfaces[app] = itName;
+        var h = null;
+        try { h = app.HWND; }
+        if(h) byHwnd[h] = app;
+        else ..table.push(results, app);
+    }
+
+    for(h, app in byHwnd) {
+        ..table.push(results, app);
+    }
+
+    var idx = 0;
+    return function() {
+        idx += 1;
+        var app = results[idx];
+        if(app) return app, interfaces[app];
+    };
+};

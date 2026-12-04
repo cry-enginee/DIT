@@ -1,0 +1,242 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.gradioClient（x86/x64 统一实现）
+
+import win.guid;
+import web.rest.jsonClient;
+import inet.url;
+import JSON;
+
+namespace web.rest;
+
+var newUuid = function() {
+    var g = tostring(..win.guid.create());
+    g = ..string.replace(g, "[\{\}]", "");
+    return ..string.lower(g);
+};
+
+class gradioClient {
+    ctor(cfg, ...) {
+        if(type(cfg) == "string") {
+            cfg = ..table.mix({ src = cfg; }, ...);
+        } else {
+            cfg = ..table.mix({}, cfg, ...);
+        }
+
+        if(cfg.src === null) {
+            ..error("参数表必须指定 src 字段。", 2);
+        } else {
+            var spaceId = getSpaceId(cfg.src);
+            if(spaceId) {
+                cfg.src = "https://" ++ spaceId ++ ".hf.space/gradio_api";
+            } else {
+                var tUrl = ..inet.url.split(cfg.src);
+                if(!tUrl) ..error("src 字段指定了无效的 url", 2);
+
+                if((!tUrl.path || !#tUrl.path || tUrl.path == "/")
+                    && ..string.endsWith(tUrl.host, ".hf.space", true)) {
+                    tUrl.path = "/gradio_api";
+                    cfg.src = tostring(tUrl);
+                } elseif(..string.cmp(tUrl.host, "huggingface.co") == 0) {
+                    var sid = getSpaceId(tUrl.path);
+                    if(sid) {
+                        cfg.src = "https://" ++ sid ++ ".hf.space/gradio_api";
+                    }
+                }
+            }
+        }
+
+        this = ..web.rest.jsonClient(cfg.userAgent, cfg.proxy, cfg.proxyBypass, cfg.httpFlags);
+        this.config = cfg;
+        this.extraParameters = cfg.extraParameters;
+        this.baseApi = this.api(cfg.src);
+
+        var selfClient = this;
+        this.xcall = {
+            @{
+                _call = function(fnName, params, sseCallback) {
+                    var job, err = selfClient.submit(fnName, params);
+                    if(!job) return null, err;
+                    return job.getResult(sseCallback);
+                };
+                _get = function(fnName) {
+                    return function(params, sseCallback) {
+                        var job, err = selfClient.submit(fnName, params);
+                        if(!job) return null, err;
+                        return job.getResult(sseCallback);
+                    };
+                };
+            };
+        };
+        this.predict = this.xcall;
+
+        if(cfg.token) {
+            this.setAuthToken(cfg.token);
+        } elseif(cfg.auth) {
+            this.baseApi.login({ username = cfg.auth[1]; password = cfg.auth[2]; });
+        }
+    };
+
+    getInfo = function() {
+        return this.baseApi.info.get();
+    };
+
+    getConfig = function() {
+        return this.baseApi.config.get();
+    };
+
+    getQueueStatus = function() {
+        return this.baseApi.queue.status.get();
+    };
+
+    upload = function(files, stepProc, blockSize) {
+        var filePaths;
+        var fileInfos = {};
+        var returnSingle = false;
+
+        if(..table.isArrayLike(files)) {
+            filePaths = {};
+            for(i, path in ..table.eachIndex(files)) {
+                ..table.push(filePaths, "@" ++ path);
+                var info = ..io.splitpath(path);
+                ..table.push(fileInfos, {
+                    name = info.file;
+                    size = ..io.getSize(path);
+                });
+            }
+        } elseif(type.isString(files)) {
+            returnSingle = true;
+            filePaths = { "@" ++ files };
+            var info = ..io.splitpath(files);
+            fileInfos = {
+                { name = info.file; size = ..io.getSize(files); }
+            };
+        } else {
+            ..error("参数 @1 必须指定文件路径或者包含文件路径的数组", 2);
+        }
+
+        var result, err = this.baseApi.upload.sendMultipartForm({
+            files = filePaths;
+        }, stepProc, blockSize);
+
+        if(!result) return null, err;
+
+        var uploadedPaths = result.files || result;
+        if(!..table.isArrayLike(uploadedPaths)) {
+            return null, "上传响应格式错误";
+        }
+
+        var fileDataList = {};
+        for(i, serverPath in ..table.eachIndex(uploadedPaths)) {
+            var fi = fileInfos[i] || {};
+            ..table.push(fileDataList, {
+                path = serverPath;
+                url = this.config.src ++ "/file=" ++ serverPath;
+                origName = fi.name;
+                size = fi.size;
+                meta = { _type = "gradio.FileData"; };
+            });
+        }
+
+        if(returnSingle) {
+            return fileDataList[1];
+        }
+        return fileDataList;
+    };
+
+    download = function(filePath, savePath, stepProc, saveDir) {
+        if(..inet.url.is(filePath, -1)) {
+            return this.receiveFile(savePath, stepProc, saveDir).get(filePath);
+        }
+        return this.baseApi.receiveFile(savePath, stepProc, saveDir)["file=" ++ filePath].get();
+    };
+
+    login = function(username, password) {
+        return this.baseApi.login({ username = username; password = password; });
+    };
+
+    submit = function(fnName, params) {
+        var gradioFunction = this.baseApi.call[fnName];
+        var queueData, err = gradioFunction(params);
+        if(!queueData) {
+            return null, err || "提交任务失败";
+        }
+
+        var eventId = queueData[["event_id"]];
+        if(!eventId) {
+            return null, "未获取到事件 ID";
+        }
+
+        var selfClient = this;
+        return {
+            eventId = eventId;
+            fnName = fnName;
+            getResult = function(sseCallback) {
+                return selfClient.getResult(fnName, eventId, sseCallback);
+            };
+            cancel = function() {
+                return selfClient.baseApi.cancel({ event_id = eventId; });
+            };
+        };
+    };
+
+    getResult = function(fnName, eventId, sseCallback) {
+        var gradioFunction = this.baseApi.call[fnName];
+        var apiResult, apiErr;
+        var respData, respErr;
+
+        if(sseCallback) {
+            apiResult, apiErr = gradioFunction[eventId].get(null, function(eventStream) {
+                if(eventStream.event == "complete") {
+                    respData = eventStream.data;
+                } elseif(eventStream.event == "error") {
+                    if(eventStream.data) respErr = ..JSON.stringify(eventStream.data);
+                    else respErr = "生成失败，可能配额已用完！";
+                }
+                if(false === sseCallback(eventStream)) {
+                    this.baseApi.cancel({ event_id = eventId; });
+                    return false;
+                }
+            });
+        } else {
+            apiResult, apiErr = gradioFunction[eventId].get(null, function(eventStream) {
+                if(eventStream.event == "complete") {
+                    respData = eventStream.data;
+                } elseif(eventStream.event == "error") {
+                    if(eventStream.data) respErr = ..JSON.stringify(eventStream.data);
+                    else respErr = "生成失败，可能配额已用完！";
+                }
+            });
+        }
+
+        if(apiResult) {
+            if(respData || respErr) return respData, respErr;
+            return apiResult;
+        }
+        return null, apiErr;
+    };
+
+    cancel = function(eventId) {
+        return this.baseApi.cancel({ event_id = eventId; session_hash = this.sessionHash; });
+    };
+
+    heartbeat = function(sessionHash) {
+        this.sessionHash = sessionHash || newUuid();
+        return this.baseApi.heartbeat[this.sessionHash]();
+    };
+
+    reset = function() {
+        return this.baseApi.reset();
+    };
+}
+
+namespace gradioClient {
+    getSpaceId = function(src) {
+        if(!src) return null;
+        var u, p = ..string.match(src, "^</spaces/>?([\w\-]+)/([\w\-]+)$");
+        if(u && p) {
+            var encodedUser = ..inet.url.encode(..string.lower(u));
+            var encodedSpace = ..inet.url.encode(..string.lower(p));
+            return (..string.replace(encodedUser ++ "-" ++ encodedSpace, "_", "-"));
+        }
+        return null;
+    };
+}

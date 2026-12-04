@@ -1,0 +1,575 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.ruby（x86/x64 统一实现）
+import process;
+import process.popen;
+import fsys;
+import JSON;
+import JSON.rpcStream;
+import inet.httpFile;
+import zlib.unzip;
+
+var _searchPathExe = function(filename) {
+    if(!filename || #filename == 0) return null;
+    var pathEnv = ..string.getenv("PATH");
+    if(!pathEnv || #pathEnv == 0) return null;
+    var parts = ..string.split(pathEnv, ";");
+    for(i = 1; #parts; 1) {
+        var dir = ..string.trim(parts[i], ' \t\r\n"');
+        if(#dir > 0) {
+            var cand = ..io.joinpath(dir, filename);
+            if(..io.exists(cand)) return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+var _splitCommandLine = function(line) {
+    var tokens = {};
+    if(type(line) != "string" || #line == 0) return tokens;
+    var cur = {};
+    var inQuote = false;
+    var n = #line;
+    var i = 1;
+    while(i <= n) {
+        var ch = line[i];
+        if(ch == '"'#) {
+            inQuote = !inQuote;
+        } elseif(!inQuote && (ch == ' '# || ch == '\t'#)) {
+            if(#cur > 0) {
+                ..table.push(tokens, ..string.join(cur));
+                cur = {};
+            }
+        } else {
+            ..table.push(cur, ..string.pack(ch));
+        }
+        i += 1;
+    }
+    if(#cur > 0) {
+        ..table.push(tokens, ..string.join(cur));
+    }
+    return tokens;
+};
+
+var _collectCmdArgs = function(param, ...) {
+    var extra = { ... };
+    if(param === null && #extra == 0) return {};
+    var out = {};
+    var all = { param; ... };
+    var maxIdx = #all;
+    for(k, v in all) {
+        if(type(k) == "number" && k > maxIdx) maxIdx = k;
+    }
+    for(i = 1; maxIdx; 1) {
+        var v = all[i];
+        if(v === null) continue;
+        if(type(v) == "table") {
+            for(j = 1; #v; 1) {
+                if(v[j] !== null) ..table.push(out, tostring(v[j]));
+            }
+        } elseif(type(v) == "string") {
+            if(maxIdx == 1 && ..string.find(v, "\s") && !..io.exists(v)) {
+                var splitToks = _splitCommandLine(v);
+                for(j = 1; #splitToks; 1) ..table.push(out, splitToks[j]);
+            } else {
+                ..table.push(out, v);
+            }
+        } else {
+            ..table.push(out, tostring(v));
+        }
+    }
+    return out;
+};
+
+var PROCESS_RPC_RB = `require 'json'
+
+source_files = ENV['RUBY_SERVER_SOURCE']
+unless (source_files || "").empty?
+  source_files.split(':').each do |file|
+    require_relative file
+  end
+end
+
+def do_rpc(rpc)
+  params = rpc[:params]
+  method = rpc[:method].to_sym
+
+  begin
+    if params.is_a?(Array)
+      result = send(method, *params)
+    elsif params.is_a?(Hash)
+      result = send(method, **params)
+    elsif params.nil?
+      result = send(method)
+    else
+      result = send(method, params)
+    end
+
+    rpc_result = {
+      jsonrpc: "2.0",
+      result: result,
+      id: rpc[:id]
+    }
+  rescue StandardError => e
+    rpc_result = {
+      jsonrpc: "2.0",
+      error: {
+        code: -32601,
+        message: "Procedure not found.",
+        data: e.to_s
+      },
+      id: rpc[:id]
+    }
+  end
+
+  JSON.generate(rpc_result) + "\n"
+end
+
+$stdout.sync = true
+stdin = IO.new(0)
+loop do
+  input = stdin.gets
+  break if input.nil?
+  input = input.strip
+  next if input.empty?
+
+  begin
+    json_data = JSON.parse(input, symbolize_names: true)
+    output = do_rpc(json_data)
+    $stdout.puts output
+    $stdout.flush
+  rescue JSON::ParserError
+    $stdout.puts '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}'
+    $stdout.flush
+  end
+end
+`;
+
+var _createRubyRpcClient = function(exePath, args, startInfo) {
+    if(!exePath) return null, "未找到 ruby.exe";
+    var prcs, err = ..process.popen(exePath, args, startInfo);
+    if(!prcs) return null, err;
+    prcs.codepage = 65001;
+    prcs.killOnExit();
+
+    var stream = ..JSON.rpcStream();
+    var rpcObj = {
+        process = prcs;
+        charset = "UTF-8";
+        version = "2.0";
+        varargs = true;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastResponseData = null;
+
+        setStrictMode = function(ms) {
+            if(ms === null) ms = 30000;
+            if(ms <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.timeoutMs = ms;
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            if(!owner.process) return null, "RPC 客户端已关闭";
+            var jsonData = ..JSON.stringify(reqData);
+            if(!owner.process.writeUtf8(jsonData, '\n')) {
+                return null, "目标 Ruby 进程已关闭标准输入";
+            }
+            if(reqData.id === null) return true;
+
+            var proc = owner.process;
+            var repData, recvErr = stream.receive(reqData, function() {
+                var out, errOut = proc.peek(0);
+                return out, errOut;
+            }, owner.timeoutMs);
+            owner.lastResponseData = stream.lastResponseData;
+            if(!repData) return null, recvErr : stream.lastStderr : "Ruby RPC 无响应";
+            if(repData[["error"]]) {
+                return repData, ..JSON.stringify(repData[["error"]], true);
+            }
+            return repData;
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                params = owner.varargs ? { ... } : ...;
+            };
+            var _, perr = owner.postData(reqData);
+            if(!perr) return true;
+            return null, perr;
+        };
+
+        xcall = function(method, ...) {
+            owner.requestSequence += 1;
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = owner.requestSequence;
+                params = owner.varargs ? { ... } : ...;
+            };
+            return owner.postData(reqData);
+        };
+
+        stillActive = function() { return owner.process ? owner.process.stillActive() : false; };
+        getExitCode = function() { return owner.process ? owner.process.getExitCode() : null; };
+        wait = function(t) { return owner.process ? owner.process.wait(t) : null; };
+        waitOne = function(t) { return owner.process ? owner.process.waitOne(t) : null; };
+        terminate = function() { if(owner.process) owner.process.terminate(); };
+        close = function() {
+            if(owner.process) {
+                owner.process.close();
+                owner.process = null;
+            }
+        };
+    };
+
+    var clientMeta;
+    clientMeta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @clientMeta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    return { rpc = rpcObj; @clientMeta };
+};
+
+namespace ..process.ruby;
+
+path = null;
+workDir = ..io.fullpath("/");
+loadPath = null;
+options = {};
+
+getScriptPath = function(url) {
+    if(self.path && ..io.exists(self.path)) {
+        return ..io.fullpath(self.path);
+    }
+
+    if(!url) {
+        var found = _searchPathExe("ruby.exe");
+        if(found) {
+            self.path = found;
+            return found;
+        }
+
+        var rubyHome = ..string.getenv("RUBY_HOME");
+        if(rubyHome && #rubyHome > 0) {
+            var cand = ..io.joinpath(rubyHome, "bin", "ruby.exe");
+            if(..io.exists(cand)) {
+                self.path = ..io.fullpath(cand);
+                return self.path;
+            }
+        }
+
+        var commonRoots = { "C:\Ruby33-x64"; "C:\Ruby32-x64"; "C:\Ruby31-x64"; "C:\Ruby30-x64"; "C:\Ruby33"; "C:\Ruby32" };
+        for(i = 1; #commonRoots; 1) {
+            var cand = ..io.joinpath(commonRoots[i], "bin", "ruby.exe");
+            if(..io.exists(cand)) {
+                self.path = ..io.fullpath(cand);
+                return self.path;
+            }
+        }
+
+        var appRubyRoot = ..io.appData("aardio/std/ruby");
+        if(appRubyRoot && ..io.exists(appRubyRoot)) {
+            var foundApp = null;
+            ..fsys.enum(appRubyRoot, "*.*", function(dir, filename, fullpath) {
+                if(!filename) {
+                    var cand = ..io.joinpath(fullpath, "bin", "ruby.exe");
+                    if(..io.exists(cand)) {
+                        foundApp = ..io.fullpath(cand);
+                        return false;
+                    }
+                }
+            }, false);
+            if(foundApp) {
+                self.path = foundApp;
+                return foundApp;
+            }
+        }
+
+        return null, "未找到 ruby.exe，请安装 Ruby 或设置 process.ruby.path";
+    }
+
+    var sp = ..io.splitpath(url);
+    var pkgName = (sp && sp.name) ? sp.name : "ruby";
+    var targetExe = ..io.appData("aardio/std/ruby/" ++ pkgName ++ "/bin/ruby.exe");
+    if(targetExe && ..io.exists(targetExe)) {
+        self.path = ..io.fullpath(targetExe);
+        return self.path;
+    }
+
+    if(..string.endsWith(url, ".zip", true)) {
+        var dlDir = ..io.appData("aardio/std/ruby/down");
+        var extDir = ..io.appData("aardio/std/ruby");
+        ..io.createDir(dlDir);
+        ..io.createDir(extDir);
+        var zipPath = ..io.joinpath(dlDir, pkgName ++ ".zip");
+        var dl = ..inet.httpFile(url, zipPath);
+        var ok, err = dl.download();
+        dl.close();
+        if(!ok) return null, err : "下载 Ruby 压缩包失败";
+        var uok, uerr = ..zlib.unzip.extract(zipPath, extDir);
+        if(!uok) return null, uerr : "解压 Ruby 压缩包失败";
+        if(..io.exists(targetExe)) {
+            self.path = ..io.fullpath(targetExe);
+            return self.path;
+        }
+    }
+
+    return null, "未找到 ruby.exe，请安装 Ruby 或设置 process.ruby.path";
+};
+
+var _resolveRubyCmd = function(rubyBinDir, filename, param, ...) {
+    var args;
+    var extra = { ... };
+    if(param !== null || #extra > 0) {
+        args = _collectCmdArgs(param, ...);
+    } elseif(filename) {
+        var tokens = _splitCommandLine(filename);
+        if(#tokens > 0) {
+            filename = tokens[1];
+            args = {};
+            for(i = 2; #tokens; 1) ..table.push(args, tokens[i]);
+        } else {
+            error("参数错误", 2);
+        }
+    } else {
+        error("参数错误", 2);
+    }
+
+    var cmdExe = ..io.exists(..io.joinpath(rubyBinDir, filename ++ ".bat"))
+        : ..io.exists(..io.joinpath(rubyBinDir, filename ++ ".cmd"))
+        : ..io.exists(..io.joinpath(rubyBinDir, filename ++ ".exe"))
+        : filename;
+
+    return cmdExe, args;
+};
+
+cmd = function(filename, param, ...) {
+    var rubyPath, err = getScriptPath();
+    if(!rubyPath) return null, err;
+    var rubyBinDir = ..io.splitpath(rubyPath).dir;
+
+    var cmdExe, args = _resolveRubyCmd(rubyBinDir, filename, param, ...);
+    var prcs, perr = ..process(cmdExe, args, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.wait();
+        return true;
+    }
+    return null, perr;
+};
+
+pcmd = function(filename, param, ...) {
+    var rubyPath, err = getScriptPath();
+    if(!rubyPath) return null, err;
+    var rubyBinDir = ..io.splitpath(rubyPath).dir;
+
+    var cmdExe, args = _resolveRubyCmd(rubyBinDir, filename, param, ...);
+    var prcs, perr = ..process.popen(cmdExe, args, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        return prcs;
+    }
+    return null, perr;
+};
+
+rake = function(...) {
+    var prcs, err = pcmd("rake", ...);
+    if(!prcs) return null, err;
+    prcs.writeClose();
+    var _, out, errOut = prcs.waitOne();
+    prcs.close();
+    return out, errOut;
+};
+
+startX = function(str, param, ...) {
+    var rubyPath, err = getScriptPath();
+    if(!rubyPath) return null, err;
+
+    var args = { "--encoding=utf-8" };
+
+    if(type.isString(str)) {
+        if(#str < 0x410/*_MAX_PATH_U8*/ && !..string.find(str, "[\r\n]")) {
+            if(..io.exists(str)) {
+                ..table.push(args, ..io.fullpath(str));
+                str = null;
+            } elseif(..io.localpath(str)) {
+                var loaded = ..string.load(str);
+                if(loaded !== null) str = loaded;
+            }
+        }
+    }
+
+    if(self.loadPath) {
+        for i, v in ..table.eachIndex(self.loadPath) {
+            ..table.push(args, "-I" ++ ..io.fullpath(v));
+        }
+    }
+
+    var extraArgs = _collectCmdArgs(param, ...);
+    for(i = 1; #extraArgs; 1) {
+        ..table.push(args, extraArgs[i]);
+    }
+
+    var prcs, perr = ..process.popen(rubyPath, args, { workDir = ..io.fullpath(self.workDir) });
+    if(!prcs) return null, perr;
+    prcs.codepage = 65001;
+
+    if(str) {
+        prcs.write('# encoding: UTF-8\n');
+        prcs.write(str);
+        prcs.writeClose('\0\n');
+    }
+
+    return prcs;
+};
+
+exec = function(str, ...) {
+    var prcs, err = startX(str, ...);
+    if(!prcs) return null, err;
+
+    prcs.writeClose();
+    var ok, out, errOut, exitCode = prcs.waitOne();
+    if(ok && (!errOut || #errOut == 0)) {
+        return out;
+    }
+    return null, errOut;
+};
+
+var _startArgs = function(code, ...) {
+    var rubyPath, err = getScriptPath();
+    if(!rubyPath) return null, err;
+
+    var args = {};
+    if(type(self.options) == "table") {
+        for(i = 1; #self.options; 1) {
+            ..table.push(args, self.options[i]);
+        }
+    } elseif(type(self.options) == "string" && #self.options > 0) {
+        var optToks = _splitCommandLine(self.options);
+        for(i = 1; #optToks; 1) ..table.push(args, optToks[i]);
+    }
+    ..table.push(args, "--encoding=utf-8");
+
+    var files = {};
+    var addCodeItem = function(item) {
+        if(!type.isString(item)) return;
+        if(#item < 0x410/*_MAX_PATH_U8*/ && !..string.find(item, "[\r\n]")) {
+            if(..io.exists(item)) {
+                ..table.push(files, ..io.fullpath(item));
+            } elseif(..io.localpath(item)) {
+                var loaded = ..string.load(item);
+                ..table.push(args, "-e", loaded !== null ? loaded : item);
+            } else {
+                ..table.push(args, "-e", item);
+            }
+        } else {
+            ..table.push(args, "-e", item);
+        }
+    };
+
+    if(type.isString(code)) {
+        addCodeItem(code);
+    } elseif(type(code) == "table") {
+        for(i = 1; #code; 1) {
+            addCodeItem(code[i]);
+        }
+    }
+
+    if(self.loadPath) {
+        for i, v in ..table.eachIndex(self.loadPath) {
+            ..table.push(args, "-I" ++ ..io.fullpath(v));
+        }
+    }
+
+    for(i = 1; #files; 1) {
+        ..table.push(args, files[i]);
+    }
+
+    var extraArgs = _collectCmdArgs(...);
+    for(i = 1; #extraArgs; 1) {
+        ..table.push(args, extraArgs[i]);
+    }
+
+    return rubyPath, args, { workDir = ..io.fullpath(self.workDir) };
+};
+
+start = function(code, ...) {
+    var rubyPath, args, startInfo = _startArgs(code, ...);
+    if(!rubyPath) return null, args;
+
+    var prcs, err = ..process.popen(rubyPath, args, startInfo);
+    if(prcs) {
+        prcs.codepage = 65001;
+        prcs.killOnExit();
+    }
+    return prcs, err;
+};
+
+startRpc = function(code, ...) {
+    var items = {};
+    if(code !== null) ..table.push(items, code);
+    ..table.push(items, PROCESS_RPC_RB);
+
+    var rubyPath, args, startInfo = _startArgs(items, ...);
+    if(!rubyPath) return null, args;
+
+    return _createRubyRpcClient(rubyPath, args, startInfo);
+};
+
+self.loadcode = function(code, ...) {
+    if(!..io.exists(code)) {
+        if(!..string.find(code, '^<\xEF\xBB\xBF>?\\s*<\\?\\>>|<\\<\\?>')) {
+            code = "?>" ++ tostring(code);
+        }
+    }
+
+    var rendered, err = ..string.loadcode(code, ...);
+    if(rendered === null) error(err : "模板渲染失败", 2);
+
+    return start(rendered);
+};
+
+self.eval = function(rubyCode) {
+    var prcs, err = startX();
+    if(!prcs) return null, err;
+
+    prcs.write('# encoding: UTF-8\n');
+    prcs.write('require "json"\n');
+    prcs.write('puts JSON.generate( (');
+    prcs.write(tostring(rubyCode : "nil"));
+    prcs.writeClose(') )\0\n');
+
+    var ok, out, errOut, exitCode = prcs.waitOne();
+    if(ok && (!errOut || #errOut == 0)) {
+        return ..JSON.parse(out);
+    }
+
+    return null, errOut;
+};
+
+gem = function(...) {
+    return cmd("gem", ...);
+};
+
+gemSource = function(url, save) {
+    if(save) {
+        return gem("sources --remove https://rubygems.org/ --add " ++ tostring(url));
+    }
+    ..string.setenv("GEM_SOURCE", tostring(url));
+    return true;
+};

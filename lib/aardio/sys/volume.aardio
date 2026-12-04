@@ -1,0 +1,235 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.volume（x86/x64 统一实现）
+
+namespace sys.volume;
+
+var _k32 = ::Kernel32;
+if(!_k32) error("sys.volume library requires Windows Kernel32", 2);
+
+GetVolumeInformation = _k32.api("GetVolumeInformationW", "int(ustring root, ustring& lab, INT labSize, INT& sNum, INT& maxlen, INT& flags, ustring& fsys, INT fsysSize)");
+QueryDosDevice       = _k32.api("QueryDosDeviceW", "INT(ustring device, ustring& path, INT max)");
+
+var apiQueryDosDeviceBuf = _k32.api("QueryDosDeviceW", "INT(ustring device, pointer path, INT max)");
+var apiDefineDosDeviceW  = _k32.api("DefineDosDeviceW", "bool(INT dwFlags, ustring lpDeviceName, ustring lpTargetPath)");
+var apiSetVolumeLabelW   = _k32.api("SetVolumeLabelW", "bool(ustring lpRootPathName, ustring lpVolumeName)");
+var apiGetDriveTypeW     = _k32.api("GetDriveTypeW", "INT(ustring lpRootPathName)");
+var apiGetLogicalDrives  = _k32.api("GetLogicalDrives", "INT()");
+var apiGetVolumePathName = _k32.api("GetVolumePathNameW", "bool(ustring lpszFileName, pointer lpszVolumePathName, INT cchBufferLength)");
+var apiGetDiskFreeSpaceEx = _k32.api("GetDiskFreeSpaceExW", "bool(ustring lpDirectoryName, struct& lpFreeBytesAvailableToCaller, struct& lpTotalNumberOfBytes, struct& lpTotalNumberOfFreeBytes)");
+
+var normalizeDriveLetter = function(drv) {
+    if(type(drv) != "string" || #drv == 0) return null;
+    return ..string.slice(drv, 1, 1);
+};
+
+var eachLogicalDrive = function(filterType, driveMask) {
+    var mask = driveMask || apiGetLogicalDrives();
+    var idx = -1;
+    return function() {
+        while(idx < 25) {
+            idx += 1;
+            if((mask & (1 << idx)) != 0) {
+                var d = ..string.pack('A'# + idx) ++ ":";
+                var t = apiGetDriveTypeW(d ++ "\");
+                if(!filterType || (t === filterType)) {
+                    return d, t;
+                }
+            }
+        }
+    };
+};
+
+getFreeDrive = function() {
+    var mask = apiGetLogicalDrives();
+    for(i = 2; 25; 1) {
+        if((mask & (1 << i)) == 0) {
+            return ..string.pack('A'# + i) ++ ":";
+        }
+    }
+    return null;
+};
+
+getLogicalDrives = function(driveMask, filterType) {
+    var result = {};
+    for(d in eachLogicalDrive(filterType, driveMask)) {
+        ..table.push(result, d);
+    }
+    return result;
+};
+
+deviceDefine = function(path, device) {
+    if(!device) device = getFreeDrive();
+    if(!device) return null;
+    if(apiDefineDosDeviceW(0, device, ..io.fullpath(path))) {
+        return device;
+    }
+    return null;
+};
+
+deviceRemove = function(device, path) {
+    return apiDefineDosDeviceW(2/*_DDD_REMOVE_DEFINITION*/, device, path);
+};
+
+setLabel = function(drv, label) {
+    var letter = normalizeDriveLetter(drv);
+    if(!letter) return false;
+    return apiSetVolumeLabelW(letter ++ ":\", label);
+};
+
+getDriveType = function(drv) {
+    var letter = normalizeDriveLetter(drv);
+    if(!letter) return 0;
+    return apiGetDriveTypeW(letter ++ ":\");
+};
+
+getInfo = function(drive) {
+    if(!drive) return null;
+    drive = ..io.localpath(drive) : drive;
+    var letter = normalizeDriveLetter(drive);
+    if(!letter) return null;
+    var root = letter ++ ":\";
+    var ok, label, serialNum, maxlen, flag, fsys = GetVolumeInformation(root, 255, 255, 0, 0, 0, 255, 255);
+    if(ok && ok != 0) {
+        var uSerial = serialNum >>> 0;
+        return {
+            drive     = letter ++ ":";
+            serialNum = uSerial;
+            serial    = ..string.format("%08X", uSerial);
+            label     = label;
+            lable     = label;
+            flag      = flag;
+            fsys      = fsys;
+            maxlen    = maxlen;
+        };
+    }
+    return null;
+};
+
+getAllDevice = function() {
+    var cap = 0x10000;
+    while(cap <= 0x80000) {
+        var buf = ..raw.buffer(cap * 2);
+        var len = apiQueryDosDeviceBuf(null, buf, cap);
+        if(len && len > 2) {
+            var s = ..string.fromUtf16(buf, 65001, len - 2);
+            return ..string.split(s, '\0');
+        }
+        var _, errCode = ..lasterr();
+        if(errCode != 122/*ERROR_INSUFFICIENT_BUFFER*/) break;
+        cap = cap * 2;
+    }
+    return null;
+};
+
+getDeviceName = function(filepath) {
+    if(!filepath) return null;
+    filepath = ..io.fullpath(filepath);
+    var tfilepath = ..io.splitpath(filepath);
+    if(!tfilepath || !tfilepath.drive || #tfilepath.drive == 0) return null;
+
+    var buf = ..raw.buffer(0x208 * 2);
+    var ok = apiQueryDosDeviceBuf(tfilepath.drive, buf, 0x208);
+    if(!ok || ok == 0) return null;
+
+    var device = ..string.fromUtf16(buf, 65001, -1);
+    var restPath = ..string.slice(filepath, #tfilepath.drive + 1);
+    var note = null;
+
+    if(..string.cmp("\??\", device, 4) == 0) {
+        device = ..string.slice(device, 5);
+        return device ++ restPath, "subst";
+    }
+
+    if(..string.cmp("\Device\LanmanRedirector\", device, 25) == 0) {
+        var letter, param, sharename = ..string.match(device, "\\Device\\LanmanRedirector\\;(.):(\d)\(.+)");
+        if(!(letter && param && sharename)) return null;
+        device = "\Device\LanmanRedirector\" ++ sharename;
+        note = "share";
+    }
+
+    return device ++ restPath, note;
+};
+
+getPathName = function(devicePath) {
+    if(!devicePath) return null;
+    for(drv in eachLogicalDrive()) {
+        var root = drv ++ "\";
+        var device = getDeviceName(root);
+        if(device && ..string.cmp(device, devicePath, #device) == 0) {
+            return root ++ ..string.slice(devicePath, #device + 1);
+        }
+    }
+    return (..string.replace(devicePath, "^\\<@@Device@>\\\w+\\", "\\\\"));
+};
+
+getName = function(path) {
+    if(!path) return null, "路径不能为空";
+    var buf = ..raw.buffer(0x104 * 2);
+    var ok = apiGetVolumePathName(..io.fullpath(path), buf, 0x104);
+    if(!ok) return null, ..lasterr();
+
+    var volume = ..string.fromUtf16(buf, 65001, -1);
+    volume = ..string.replace(volume, "^\\\\\?\\", "");
+    return ..string.trimRight(volume, "\");
+};
+
+getSpaceSize = function(dirName) {
+    var targetDir = ..io.fullpath(dirName || "./");
+    var availRaw = { INT lo = 0; INT hi = 0 };
+    var totalRaw = { INT lo = 0; INT hi = 0 };
+    var freeRaw  = { INT lo = 0; INT hi = 0 };
+
+    var ok, outAvail, outTotal, outFree = apiGetDiskFreeSpaceEx(targetDir, availRaw, totalRaw, freeRaw);
+    if(!ok) return null;
+    if(outAvail) availRaw = outAvail;
+    if(outTotal) totalRaw = outTotal;
+    if(outFree)  freeRaw  = outFree;
+
+    var avaliable = ..math.size64(availRaw.lo, availRaw.hi);
+    var total     = ..math.size64(totalRaw.lo, totalRaw.hi);
+    var free      = ..math.size64(freeRaw.lo, freeRaw.hi);
+
+    var ratio = (tonumber(total) > 0) ? avaliable.divf(total) : 0;
+    var availablePercentage = ..math.round(ratio, 4) * 100;
+    var freePercentage = ..math.round(ratio * 100, 0);
+
+    var result = {
+        totalSize              = total;
+        totalSizeFormatted     = total.formatSize();
+        avaliableSize          = avaliable;
+        avaliableSizeFormatted = avaliable.formatSize();
+        freeSize               = free;
+        freeSizeFormatted      = free.formatSize();
+        availablePercentage    = availablePercentage;
+        avaliablePercentage    = availablePercentage;
+        freePercentage         = freePercentage;
+    };
+    result@ = {
+        _tostring = function() {
+            return owner.totalSizeFormatted ++ "(" ++ tostring(100 - owner.freePercentage) ++ "%)";
+        };
+        _concat = function(b) {
+            return tostring(owner) ++ tostring(b);
+        };
+    };
+    return result;
+};
+
+maxSpace = function(path) {
+    var list = {};
+    for(drive in eachLogicalDrive(3/*_DRIVE_FIXED*/)) {
+        var sizeInfo = getSpaceSize(drive ++ "\");
+        if(sizeInfo) {
+            sizeInfo.drive = drive;
+            ..table.push(list, sizeInfo);
+        }
+    }
+
+    if(#list > 1) {
+        ..table.sort(list, function(b) {
+            return tonumber(owner.avaliableSize) > tonumber(b.avaliableSize);
+        });
+    }
+
+    var bestDrive = (#list > 0 && list[1].drive) ? list[1].drive : "C:";
+    return ..io.joinpath(bestDrive, path);
+};

@@ -1,0 +1,690 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：crypt.cert（x86/x64 统一实现）
+
+import base64;
+import crypt;
+import crypt.rsa;
+import util.metaProperty;
+
+namespace crypt;
+
+var makeContainerId = function() {
+    var rnd = ..crypt.randomBytes(16);
+    if(rnd && #rnd >= 16) {
+        var out = {};
+        for(i = 1; 16; 1) {
+            ..table.push(out, ..string.format("%02x", rnd[i]));
+        }
+        return ..string.join(out);
+    }
+    return tostring(..time.tick()) ++ "_" ++ tostring(..math.random(100000, 999999));
+};
+
+var decodePemBlock = function(pem) {
+    if(!pem || #pem == 0) return null;
+    var s = tostring(pem);
+    var b1 = ..string.indexOf(s, "-----BEGIN ");
+    if(b1) {
+        var bEnd = ..string.indexOf(s, "-----", b1 + 11);
+        var e1 = ..string.indexOf(s, "-----END ", bEnd ? bEnd + 5 : b1 + 11);
+        if(bEnd && e1 && e1 > bEnd + 5) {
+            s = ..string.slice(s, bEnd + 5, e1 - 1);
+        }
+    }
+    s = ..string.replace(s, "[\r\n\t ]", "");
+    if(#s == 0) return null;
+    return ..base64.decode(s);
+};
+
+var decodeHexString = function(hexStr) {
+    if(!hexStr || type(hexStr) != "string") return null;
+    var clean = ..string.replace(hexStr, "[\s:\-]", "");
+    if(#clean == 0 || (#clean % 2) != 0) return null;
+    var outLen = #clean / 2;
+    var buf = ..raw.buffer(outLen);
+    for(i = 1; outLen; 1) {
+        var pair = ..string.slice(clean, i * 2 - 1, i * 2);
+        var val = tonumber(pair, 16);
+        if(val === null) return null;
+        buf[i] = val;
+    }
+    return buf;
+};
+
+var formatPemCert = function(der) {
+    if(!der) return null;
+    var b64 = ..base64.encode(der, 64);
+    b64 = ..string.trimRight(b64, '\r\n');
+    return '-----BEGIN CERTIFICATE-----\r\n' ++ b64 ++ '\r\n-----END CERTIFICATE-----\r\n';
+};
+
+class cert {
+    ctor(certData, len) {
+        this.pCertContext = null;
+
+        if(type(certData) == "pointer") {
+            this.pCertContext = CertDuplicateCertificateContext(certData);
+        } elseif(type(certData) == "string" || type(certData) == "buffer") {
+            if(type(certData) == "string" && #certData < 260 && ..io.exists(certData)) {
+                certData = ..string.load(certData);
+            }
+
+            if(certData && type(certData) == "string" && ..string.find(certData, "-----BEGIN")) {
+                var bin = decodePemBlock(certData);
+                if(bin) certData = bin;
+            }
+
+            if(certData && #certData > 0) {
+                this.pCertContext = CertCreateCertificateContext(
+                    0x10001/*X509_ASN_ENCODING|PKCS_7_ASN_ENCODING*/,
+                    certData,
+                    len || #certData
+                );
+            }
+        }
+
+        if(!this.pCertContext) return null, ..lasterr(null, "加载证书失败");
+
+        ..table.gc(this, "release");
+        this@ = _metaProperty;
+    };
+
+    release = function() {
+        if(this.pCertContext) {
+            CertFreeCertificateContext(this.pCertContext);
+            this.pCertContext = null;
+        }
+        if(this.hStore) {
+            CertCloseStore(this.hStore, 0);
+            this.hStore = null;
+        }
+        if(this.$csp) {
+            this.$csp.delete();
+            this.$csp = null;
+        }
+    };
+
+    exportPfx = function(password, savePath) {
+        if(!this.pCertContext) return null, "证书对象无效";
+
+        var hStore = this.hStore;
+        var needClose = false;
+
+        if(!hStore) {
+            hStore = CertOpenStore(topointer(2)/*CERT_STORE_PROV_MEMORY*/, 0, null, 0, null);
+            if(!hStore) return null, ..lasterr(null, "打开内存证书存储失败");
+            CertAddCertificateContextToStore(hStore, this.pCertContext, 1/*CERT_STORE_ADD_NEW*/, null);
+            needClose = true;
+        }
+
+        var pfxBlob = { INT cbData = 0; pointer pbData = null };
+        var pwdStr = (password !== null) ? tostring(password) : null;
+
+        var okSize, outBlob = PFXExportCertStoreEx(hStore, pfxBlob, pwdStr, null, 5/*EXPORT_PRIVATE_KEYS | REPORT_NO_PRIVATE_KEY*/);
+        if(!okSize) {
+            if(needClose) CertCloseStore(hStore, 0);
+            return null, ..lasterr(null, "计算 PFX 大小失败(确认证书是否包含私钥)");
+        }
+        if(outBlob) pfxBlob = outBlob;
+
+        var pfxBuf = ..raw.buffer(pfxBlob.cbData);
+        pfxBlob.pbData = pfxBuf;
+
+        var ok = PFXExportCertStoreEx(hStore, pfxBlob, pwdStr, null, 5);
+        if(needClose) CertCloseStore(hStore, 0);
+
+        if(!ok) return null, ..lasterr(null, "导出 PFX 失败");
+
+        if(savePath) {
+            ..string.save(savePath, pfxBuf);
+            return ..io.fullpath(savePath), pwdStr;
+        }
+        return pfxBuf, pwdStr;
+    };
+
+    exportDer = function() {
+        if(!this.pCertContext) return null;
+        var info = ..raw.convert(this.pCertContext, {
+            INT dwCertEncodingType;
+            pointer pbCertEncoded;
+            INT cbCertEncoded;
+        });
+        if(!info.pbCertEncoded || !info.cbCertEncoded || info.cbCertEncoded <= 0) return null;
+        return ..raw.tostring(info.pbCertEncoded, 1, info.cbCertEncoded);
+    };
+
+    exportPem = function() {
+        var der = this.exportDer();
+        if(der) return formatPemCert(der);
+        return null;
+    };
+
+    verify = function() {
+        if(!this.pCertContext) return false, "证书无效";
+
+        var chainPara = {
+            INT cbSize = 0;
+            struct RequestedUsage = {
+                INT dwType = 0;
+                struct Usage = {
+                    INT cUsageIdentifier = 0;
+                    pointer rgpszUsageIdentifier;
+                };
+            };
+        };
+        chainPara.cbSize = ..raw.sizeof(chainPara);
+
+        var ok, pChainContext = CertGetCertificateChain(
+            null,
+            this.pCertContext,
+            null,
+            this.hStore,
+            chainPara,
+            0,
+            null,
+            null
+        );
+        if(!ok || !pChainContext) return false, ..lasterr(null, "构建证书链失败");
+
+        var policyPara = {
+            INT cbSize = 0;
+            INT dwFlags = 0;
+            pointer pvExtraPolicyPara;
+        };
+        policyPara.cbSize = ..raw.sizeof(policyPara);
+
+        var policyStatus = {
+            INT cbSize = 0;
+            INT dwError = 0;
+            int lChainIndex = 0;
+            int lElementIndex = 0;
+            pointer pvExtraPolicyStatus;
+        };
+        policyStatus.cbSize = ..raw.sizeof(policyStatus);
+
+        var valid, outStatus = CertVerifyCertificateChainPolicy(
+            topointer(1)/*CERT_CHAIN_POLICY_BASE*/,
+            pChainContext,
+            policyPara,
+            policyStatus
+        );
+        if(outStatus) policyStatus = outStatus;
+
+        CertFreeCertificateChain(pChainContext);
+
+        if(valid && policyStatus.dwError == 0) return true;
+        return false, "证书链验证失败: 错误代码 " ++ tostring(policyStatus.dwError);
+    };
+}
+
+namespace cert {
+    ::Crypt32 := ..raw.loadDll("Crypt32.dll");
+
+    CertOpenStore                     = ::Crypt32.api("CertOpenStore", "pointer(pointer lpszStoreProvider, INT dwEncodingType, pointer hCryptProv, INT dwFlags, ustring pvPara)");
+    CertCloseStore                    = ::Crypt32.api("CertCloseStore", "bool(pointer hCertStore, INT dwFlags)");
+    CertCreateCertificateContext      = ::Crypt32.api("CertCreateCertificateContext", "pointer(INT dwCertEncodingType, pointer pbCertEncoded, INT cbCertEncoded)");
+    CertDuplicateCertificateContext   = ::Crypt32.api("CertDuplicateCertificateContext", "pointer(pointer pCertContext)");
+    CertFreeCertificateContext        = ::Crypt32.api("CertFreeCertificateContext", "bool(pointer pCertContext)");
+    CertAddEncodedCertificateToStore  = ::Crypt32.api("CertAddEncodedCertificateToStore", "bool(pointer hCertStore, INT dwCertEncodingType, pointer pbCertEncoded, INT cbCertEncoded, INT dwAddDisposition, pointer& ppCertContext)");
+    CertAddCertificateContextToStore  = ::Crypt32.api("CertAddCertificateContextToStore", "bool(pointer hCertStore, pointer pCertContext, INT dwAddDisposition, pointer ppStoreContext)");
+    CertSetCertificateContextProperty = ::Crypt32.api("CertSetCertificateContextProperty", "bool(pointer pCertContext, INT dwPropId, INT dwFlags, struct pvData)");
+    CertGetCertificateContextProperty = ::Crypt32.api("CertGetCertificateContextProperty", "bool(pointer pCertContext, INT dwPropId, pointer pvData, INT& pcbData)");
+    CertEnumCertificatesInStore       = ::Crypt32.api("CertEnumCertificatesInStore", "pointer(pointer hCertStore, pointer pPrevCertContext)");
+    CertGetNameStringW                = ::Crypt32.api("CertGetNameStringW", "INT(pointer pCertContext, INT dwType, INT dwFlags, pointer pvTypePara, pointer pszNameString, INT cchNameString)");
+    CertStrToNameW                    = ::Crypt32.api("CertStrToNameW", "bool(INT dwCertEncodingType, ustring pszX500, INT dwStrType, pointer pvReserved, pointer pbEncoded, INT& pcbEncoded, pointer ppszError)");
+    PFXImportCertStore                = ::Crypt32.api("PFXImportCertStore", "pointer(struct pPFX, ustring szPassword, INT dwFlags)");
+    PFXExportCertStoreEx              = ::Crypt32.api("PFXExportCertStoreEx", "bool(pointer hStore, struct& pPFX, ustring szPassword, pointer pvPara, INT dwFlags)");
+    CertCreateSelfSignCertificate     = ::Crypt32.api("CertCreateSelfSignCertificate", "pointer(pointer hProv, struct pSubjectIssuerBlob, INT dwFlags, struct pKeyProvInfo, struct pSignatureAlgorithm, struct pStartTime, struct pEndTime, pointer pExtensions)");
+    CertGetCertificateChain           = ::Crypt32.api("CertGetCertificateChain", "bool(pointer hChainEngine, pointer pCertContext, pointer pTime, pointer hAdditionalStore, struct pChainPara, INT dwFlags, pointer pvReserved, pointer& ppChainContext)");
+    CertFreeCertificateChain          = ::Crypt32.api("CertFreeCertificateChain", "void(pointer pChainContext)");
+    CertVerifyCertificateChainPolicy  = ::Crypt32.api("CertVerifyCertificateChainPolicy", "bool(pointer pszPolicyOID, pointer pChainContext, struct pPolicyPara, struct& pPolicyStatus)");
+    CertFindCertificateInStore        = ::Crypt32.api("CertFindCertificateInStore", "pointer(pointer hCertStore, INT dwCertEncodingType, INT dwFindFlags, INT dwFindType, pointer pvFindPara, pointer pPrevCertContext)");
+
+    var readCertInfoPtr = function(pCertContext) {
+        if(!pCertContext) return null;
+        var info = ..raw.convert(pCertContext, {
+            INT dwCertEncodingType;
+            pointer pbCertEncoded;
+            INT cbCertEncoded;
+            pointer pCertInfo;
+        });
+        return info.pCertInfo;
+    };
+
+    _metaProperty = ..util.metaProperty({
+        subject = {
+            _get = function() {
+                if(!owner.pCertContext) return null;
+                var len = CertGetNameStringW(owner.pCertContext, 4/*CERT_NAME_SIMPLE_DISPLAY_TYPE*/, 0, null, null, 0);
+                if(len && len > 1) {
+                    var buf = ..raw.buffer(len * 2);
+                    CertGetNameStringW(owner.pCertContext, 4, 0, null, buf, len);
+                    return ..string.fromUtf16(buf, 65001, -1);
+                }
+                return null;
+            };
+        };
+
+        issuer = {
+            _get = function() {
+                if(!owner.pCertContext) return null;
+                var len = CertGetNameStringW(owner.pCertContext, 4, 1/*CERT_NAME_ISSUER_FLAG*/, null, null, 0);
+                if(len && len > 1) {
+                    var buf = ..raw.buffer(len * 2);
+                    CertGetNameStringW(owner.pCertContext, 4, 1, null, buf, len);
+                    return ..string.fromUtf16(buf, 65001, -1);
+                }
+                return null;
+            };
+        };
+
+        serialNumber = {
+            _get = function() {
+                var pInfo = readCertInfoPtr(owner.pCertContext);
+                if(!pInfo) return null;
+                var certInfo = ..raw.convert(pInfo, {
+                    INT dwVersion;
+                    struct SerialNumber = { INT cbData; pointer pbData };
+                });
+                if(certInfo.SerialNumber.cbData > 0 && certInfo.SerialNumber.pbData) {
+                    var s = ..raw.tostring(certInfo.SerialNumber.pbData, 1, certInfo.SerialNumber.cbData);
+                    return ..string.hex(..string.reverse(s), "");
+                }
+                return null;
+            };
+        };
+
+        validFrom = {
+            _get = function() {
+                var pInfo = readCertInfoPtr(owner.pCertContext);
+                if(!pInfo) return null;
+                var certInfo = ..raw.convert(pInfo, {
+                    INT dwVersion;
+                    struct SerialNumber = { INT cb; pointer pb };
+                    struct SignatureAlgorithm = { pointer pszObjId; struct Parameters = { INT cb; pointer pb } };
+                    struct Issuer = { INT cb; pointer pb };
+                    struct NotBefore = { INT dwLowDateTime; INT dwHighDateTime };
+                });
+                var tm = ..time();
+                tm.fromFileTime(certInfo.NotBefore);
+                return tm;
+            };
+        };
+
+        validTo = {
+            _get = function() {
+                var pInfo = readCertInfoPtr(owner.pCertContext);
+                if(!pInfo) return null;
+                var certInfo = ..raw.convert(pInfo, {
+                    INT dwVersion;
+                    struct SerialNumber = { INT cb; pointer pb };
+                    struct SignatureAlgorithm = { pointer pszObjId; struct Parameters = { INT cb; pointer pb } };
+                    struct Issuer = { INT cb; pointer pb };
+                    struct NotBefore = { INT dwLowDateTime; INT dwHighDateTime };
+                    struct NotAfter = { INT dwLowDateTime; INT dwHighDateTime };
+                });
+                var tm = ..time();
+                tm.fromFileTime(certInfo.NotAfter);
+                return tm;
+            };
+        };
+
+        isValid = {
+            _get = function() {
+                var vf = owner.validFrom;
+                var vt = owner.validTo;
+                if(!vf || !vt) return false;
+                var nowTs = tonumber(..time());
+                return nowTs >= tonumber(vf) && nowTs <= tonumber(vt);
+            };
+        };
+
+        hasPrivateKey = {
+            _get = function() {
+                if(!owner.pCertContext) return false;
+                var ok = CertGetCertificateContextProperty(owner.pCertContext, 2/*CERT_KEY_PROV_INFO_PROP_ID*/, null, 0);
+                return ok ? true : false;
+            };
+        };
+
+        algorithm = {
+            _get = function() {
+                var pInfo = readCertInfoPtr(owner.pCertContext);
+                if(!pInfo) return null;
+                var certInfo = ..raw.convert(pInfo, {
+                    INT dwVersion;
+                    struct SerialNumber = { INT cb; pointer pb };
+                    struct SignatureAlgorithm = { pointer pszObjId; struct Parameters = { INT cb; pointer pb } };
+                });
+                if(certInfo.SignatureAlgorithm.pszObjId) {
+                    return ..raw.str(certInfo.SignatureAlgorithm.pszObjId);
+                }
+                return null;
+            };
+        };
+
+        thumbprint = {
+            _get = function() {
+                if(!owner.pCertContext) return null;
+                var pbHash = ..raw.buffer(20);
+                var ok, outLen = CertGetCertificateContextProperty(owner.pCertContext, 3/*CERT_SHA1_HASH_PROP_ID*/, pbHash, 20);
+                if(ok && outLen && outLen > 0) {
+                    return ..string.hex(..raw.tostring(pbHash, 1, outLen), "");
+                }
+                return null;
+            };
+        };
+    });
+
+    loadPfx = function(pfxData, password) {
+        if(type(pfxData) == "string" && #pfxData < 260 && ..io.exists(pfxData)) {
+            pfxData = ..string.load(pfxData);
+        }
+        if(!pfxData || #pfxData == 0) return null, "无效的数据";
+
+        var blob = { INT cbData = #pfxData; pointer pbData = pfxData };
+        var pwdStr = (password !== null) ? tostring(password) : null;
+        var hStore = PFXImportCertStore(blob, pwdStr, 1/*CRYPT_EXPORTABLE*/);
+        if(!hStore) return null, ..lasterr(null, "解析 PFX 失败");
+
+        var pCertContext = CertEnumCertificatesInStore(hStore, null);
+        if(!pCertContext) {
+            CertCloseStore(hStore, 0);
+            return null, "PFX 中未包含证书";
+        }
+
+        var obj, err = ..crypt.cert(pCertContext);
+        CertFreeCertificateContext(pCertContext);
+        if(!obj) {
+            CertCloseStore(hStore, 0);
+            return null, err;
+        }
+
+        obj.hStore = hStore;
+        return obj;
+    };
+
+    fromPem = function(keyPem, certPem) {
+        var certDerList = {};
+        if(certPem && type(certPem) == "string") {
+            for(part in ..string.gmatch(certPem, "(-+BEGIN[^\-]+CERTIFICATE-.+?-+END[^\-]+CERTIFICATE-+)")) {
+                var bin = decodePemBlock(part);
+                if(bin && #bin > 0) ..table.push(certDerList, bin);
+            }
+            if(#certDerList == 0) {
+                var bin = decodePemBlock(certPem);
+                if(bin && #bin > 0) ..table.push(certDerList, bin);
+            }
+        }
+        if(#certDerList == 0) return null, "无效的证书数据";
+
+        var hStore = CertOpenStore(topointer(2)/*CERT_STORE_PROV_MEMORY*/, 0, null, 0, null);
+        if(!hStore) return null, "创建证书存储失败";
+
+        var pLeafCert = null;
+        for(i = 1; #certDerList; 1) {
+            var certDer = certDerList[i];
+            var ok, pCert = CertAddEncodedCertificateToStore(
+                hStore, 1/*X509_ASN_ENCODING*/, certDer, #certDer,
+                3/*CERT_STORE_ADD_REPLACE_EXISTING*/, null
+            );
+            if(ok && pCert) {
+                if(!pLeafCert) {
+                    pLeafCert = pCert;
+                } else {
+                    CertFreeCertificateContext(pCert);
+                }
+            }
+        }
+
+        if(!pLeafCert) {
+            CertCloseStore(hStore, 0);
+            return null, "未找到有效证书";
+        }
+
+        var containerName = "DIT_CERT_" ++ makeContainerId();
+        var csp = ..crypt.rsa(null, null, containerName, 8/*CRYPT_NEWKEYSET*/);
+        if(!csp) {
+            CertFreeCertificateContext(pLeafCert);
+            CertCloseStore(hStore, 0);
+            return null, ..lasterr(null, "创建密钥容器失败");
+        }
+
+        var keyType = csp.importPemKey(keyPem);
+        if(!keyType) {
+            var err = ..lasterr();
+            csp.delete();
+            CertFreeCertificateContext(pLeafCert);
+            CertCloseStore(hStore, 0);
+            return null, "导入私钥失败: " ++ tostring(err : "");
+        }
+
+        var keySpec = csp.getKeySpec();
+        var wContainer = ..raw.buffer(..string.toUtf16(containerName) ++ '\0\0');
+        var wProvName  = ..raw.buffer(..string.toUtf16(csp._provider) ++ '\0\0');
+        var provInfo = {
+            pointer pwszContainerName = wContainer;
+            pointer pwszProvName      = wProvName;
+            INT dwProvType            = csp._provType;
+            INT dwFlags               = 0;
+            INT cProvParam            = 0;
+            pointer rgProvParam       = null;
+            INT dwKeySpec             = keySpec;
+        };
+
+        if(!CertSetCertificateContextProperty(pLeafCert, 2/*CERT_KEY_PROV_INFO_PROP_ID*/, 0, provInfo)) {
+            var err = ..lasterr();
+            csp.delete();
+            CertFreeCertificateContext(pLeafCert);
+            CertCloseStore(hStore, 0);
+            return null, "关联私钥失败: " ++ tostring(err : "");
+        }
+
+        var obj, objErr = ..crypt.cert(pLeafCert);
+        CertFreeCertificateContext(pLeafCert);
+        if(!obj) {
+            csp.delete();
+            CertCloseStore(hStore, 0);
+            return null, objErr;
+        }
+
+        obj.hStore = hStore;
+        obj.$csp   = csp;
+        return obj;
+    };
+
+    var CERT_EXTENSION = class {
+        pointer pszObjId;
+        int fCritical;
+        struct Value = { INT cbData; pointer pbData };
+    };
+
+    createSelfSigned = function(subjectName, validYears = 10, extensions) {
+        if(!subjectName) subjectName = "CN=localhost";
+        if(!..string.startsWith(subjectName, "CN=", true)) {
+            subjectName = "CN=" ++ subjectName;
+        }
+
+        var containerName = "DIT_CERT_" ++ makeContainerId();
+        var csp = ..crypt.rsa(null, null, containerName, 8/*CRYPT_NEWKEYSET*/);
+        if(!csp) return null, ..lasterr(null, "创建CSP失败");
+
+        if(!csp.genKey(1/*AT_KEYEXCHANGE*/, 1/*CRYPT_EXPORTABLE*/, 2048)) {
+            csp.delete();
+            return null, ..lasterr(null, "生成密钥失败");
+        }
+
+        var okLen, cbSubject = CertStrToNameW(0x10001, subjectName, 3/*CERT_X500_NAME_STR*/, null, null, 0, null);
+        if(!okLen || !cbSubject || cbSubject <= 0) {
+            csp.delete();
+            return null, ..lasterr(null, "解析主题名称失败");
+        }
+
+        var pbSubject = ..raw.buffer(cbSubject);
+        var okEnc = CertStrToNameW(0x10001, subjectName, 3, null, pbSubject, cbSubject, null);
+        if(!okEnc) {
+            csp.delete();
+            return null, ..lasterr(null, "编码主题名称失败");
+        }
+
+        var subjectBlob = {
+            INT cbData = cbSubject;
+            pointer pbData = pbSubject;
+        };
+
+        var wContainer = ..raw.buffer(..string.toUtf16(containerName) ++ '\0\0');
+        var wProvName  = ..raw.buffer(..string.toUtf16(csp._provider) ++ '\0\0');
+        var keyProvInfo = {
+            pointer pwszContainerName = wContainer;
+            pointer pwszProvName      = wProvName;
+            INT dwProvType            = csp._provType;
+            INT dwFlags               = 0;
+            INT cProvParam            = 0;
+            pointer rgProvParam       = null;
+            INT dwKeySpec             = 1/*AT_KEYEXCHANGE*/;
+        };
+
+        var oidBuf  = ..raw.buffer("1.2.840.113549.1.1.11" ++ '\0');
+        var asnNull = ..raw.buffer('\x05\x00');
+        var sigAlgo = {
+            pointer pszObjId = oidBuf;
+            struct Parameters = {
+                INT cbData = 2;
+                pointer pbData = asnNull;
+            };
+        };
+
+        var stStart = ..time();
+        var stEnd   = ..time();
+        stEnd.addYears(validYears);
+
+        var pCertExtensions = null;
+        var rawExtensions = null;
+        var keepAlive = {};
+
+        if(extensions && type(extensions) == "table" && #extensions > 0) {
+            var count = #extensions;
+            var structSize = ..raw.sizeof(CERT_EXTENSION());
+            rawExtensions = ..raw.buffer(structSize * count);
+
+            for(i = 1; count; 1) {
+                var extData = extensions[i];
+                var extOidBuf = ..raw.buffer(tostring(extData.oid) ++ '\0');
+                var extValBuf = (type(extData.val) == "buffer") ? extData.val : ..raw.buffer(extData.val : "");
+                ..table.push(keepAlive, extOidBuf, extValBuf);
+
+                var extStruct = {
+                    pointer pszObjId = extOidBuf;
+                    int fCritical    = extData.critical ? 1 : 0;
+                    struct Value = {
+                        INT cbData     = #extValBuf;
+                        pointer pbData = extValBuf;
+                    };
+                };
+                ..raw.convert(extStruct, rawExtensions, (i - 1) * structSize);
+            }
+
+            var certExts = {
+                INT cExtension      = count;
+                pointer rgExtension = rawExtensions;
+            };
+            pCertExtensions = ..raw.buffer(certExts);
+        }
+
+        var pCertContext = CertCreateSelfSignCertificate(
+            null, subjectBlob, 0, keyProvInfo, sigAlgo, stStart, stEnd, pCertExtensions
+        );
+
+        if(!pCertContext) {
+            csp.delete();
+            return null, ..lasterr(null, "创建证书失败");
+        }
+
+        var obj, objErr = ..crypt.cert(pCertContext);
+        CertFreeCertificateContext(pCertContext);
+        if(!obj) {
+            csp.delete();
+            return null, objErr;
+        }
+
+        obj.$csp = csp;
+        return obj;
+    };
+
+    createSelfSignedFile = function(path, password, ...) {
+        var crt, err = createSelfSigned(...);
+        if(!crt) return false, err;
+        var res, pwd = crt.exportPfx(password, path);
+        crt.release();
+        return res, pwd;
+    };
+
+    createSelfSignedFileIf = function(path, ...) {
+        if(..io.exists(path)) return true;
+        return createSelfSignedFile(path, ...);
+    };
+
+    createPfx = function(savePath, password, subjectName, validYears) {
+        var crt, err = createSelfSigned(subjectName, validYears);
+        if(!crt) return null, err;
+
+        var result, pwd = crt.exportPfx(password, savePath);
+        crt.release();
+        return result, pwd;
+    };
+
+    find = function(storeName, findValue, findType) {
+        if(!storeName) storeName = "MY";
+        if(!findValue) return null, "请指定查找值";
+
+        if(findType === null) {
+            if(#findValue == 40 && !..string.find(findValue, "\s")) {
+                findType = "thumbprint";
+            } else {
+                findType = "subject";
+            }
+        }
+
+        var hStore = CertOpenStore(
+            topointer(10)/*CERT_STORE_PROV_SYSTEM*/, 0, null,
+            0x10000/*CERT_SYSTEM_STORE_CURRENT_USER*/,
+            storeName
+        );
+        if(!hStore) return null, ..lasterr(null, "打开证书存储失败");
+
+        var dwFindType;
+        var pvFindPara;
+        var hashBlobBuf;
+        var hashBuf;
+
+        if(findType == "thumbprint") {
+            hashBuf = decodeHexString(findValue);
+            if(!hashBuf) {
+                CertCloseStore(hStore, 0);
+                return null, "无效的指纹格式";
+            }
+            var hashBlob = { INT cbData = #hashBuf; pointer pbData = hashBuf };
+            hashBlobBuf = ..raw.buffer(hashBlob);
+            dwFindType = 0x10000/*CERT_FIND_SHA1_HASH*/;
+            pvFindPara = hashBlobBuf;
+        } else {
+            dwFindType = 0x80007/*CERT_FIND_SUBJECT_STR*/;
+            pvFindPara = ..raw.buffer(..string.toUtf16(tostring(findValue)) ++ '\0\0');
+        }
+
+        var pCert = CertFindCertificateInStore(hStore, 0x10001, 0, dwFindType, pvFindPara, null);
+        if(!pCert) {
+            CertCloseStore(hStore, 0);
+            return null;
+        }
+
+        var obj, objErr = ..crypt.cert(pCert);
+        CertFreeCertificateContext(pCert);
+        if(!obj) {
+            CertCloseStore(hStore, 0);
+            return null, objErr;
+        }
+
+        obj.hStore = hStore;
+        return obj;
+    };
+}

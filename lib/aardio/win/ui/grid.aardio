@@ -1,0 +1,979 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.grid（x86/x64 统一实现）
+
+import win;
+import win.ui;
+
+namespace win.ui;
+
+var _win = ..win;
+var _u32 = ::User32;
+var _g32 = ::Gdi32;
+var _type = ..type;
+var _table = ..table;
+var _math = ..math;
+var _is64 = (.._PTR_SIZE == 8);
+
+import win.backend;
+..win.backend.ensureInitControls(0xFF/*_ICC_WIN95_CLASSES*/);
+var _comctl32 = ::Comctl32;
+var apiImageListCreate = null;
+var apiImageListAddMasked = null;
+var apiImageListDestroy = null;
+if(_comctl32) {
+    apiImageListCreate = _comctl32.api("ImageList_Create", "pointer(int cx, int cy, INT flags, int cInitial, int cGrow)");
+    apiImageListAddMasked = _comctl32.api("ImageList_AddMasked", "int(pointer himl, pointer hbmImage, INT crMask)");
+    apiImageListDestroy = _comctl32.api("ImageList_Destroy", "bool(pointer himl)");
+}
+
+var apiSendMsgInt    = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMsgPtr    = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, pointer lParam)");
+var apiSendMsgStruct = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, struct& lParam)");
+var apiGetDC         = _u32.api("GetDC", "addr(addr hwnd)");
+var apiReleaseDC     = _u32.api("ReleaseDC", "int(addr hwnd, addr hdc)");
+var apiFillRect      = _u32.api("FillRect", "int(addr hdc, struct rc, addr hbr)");
+var apiCreateCompDC  = _g32.api("CreateCompatibleDC", "addr(addr hdc)");
+var apiCreateCompBmp = _g32.api("CreateCompatibleBitmap", "pointer(addr hdc, int cx, int cy)");
+var apiSelectObj     = _g32.api("SelectObject", "pointer(addr hdc, pointer hObj)");
+var apiDeleteDC      = _g32.api("DeleteDC", "bool(addr hdc)");
+var apiDeleteObj     = _g32.api("DeleteObject", "bool(pointer hObj)");
+var apiCreateBrush   = _g32.api("CreateSolidBrush", "addr(INT color)");
+var apiSetPixel      = _g32.api("SetPixel", "INT(addr hdc, int x, int y, INT color)");
+var apiCreateFontW   = _g32.api("CreateFontW", "addr(int h, int w, int esc, int ori, int wt, INT ital, INT und, INT strike, INT cs, INT outP, INT clipP, INT qual, INT pf, ustring face)");
+
+// Create a 2-image header sort arrow ImageList (index 0 = up arrow, index 1 = down arrow)
+var createSortImageList = function(scaleX) {
+    if(!apiImageListCreate || !apiImageListAddMasked || !apiImageListDestroy) return null;
+    var s = 1;
+    if(scaleX >= 3) s = 3;
+    elseif(scaleX >= 2) s = 2;
+
+    var w = 16 * s;
+    var h = 15 * s;
+    var himl = apiImageListCreate(w, h, 0x21/*_ILC_COLOR32 | _ILC_MASK*/, 2, 0);
+    if(!himl) return null;
+
+    var hdcScreen = apiGetDC(0);
+    var hdcMem = apiCreateCompDC(hdcScreen);
+    var hbmp = apiCreateCompBmp(hdcScreen, w * 2, h);
+    var oldBmp = apiSelectObj(hdcMem, hbmp);
+
+    var maskClr = 0xFF00FF;
+    var arrowClr = 0x808080;
+    var bgBrush = apiCreateBrush(maskClr);
+    apiFillRect(hdcMem, ::RECT(0, 0, w * 2, h), bgBrush);
+    apiDeleteObj(topointer(bgBrush));
+
+    // Draw up arrow in slot 0 [0..w)
+    var midY = _math.floor(h / 2);
+    var triH = 4 * s;
+    var cx0 = _math.floor(w / 2);
+    for(row = 0; triH - 1; 1) {
+        var y = midY - _math.floor(triH / 2) + row;
+        for(dx = -row; row; 1) {
+            apiSetPixel(hdcMem, cx0 + dx, y, arrowClr);
+        }
+    }
+
+    // Draw down arrow in slot 1 [w..2*w)
+    var cx1 = w + _math.floor(w / 2);
+    for(row = 0; triH - 1; 1) {
+        var y = midY - _math.floor(triH / 2) + row;
+        var span = (triH - 1) - row;
+        for(dx = -span; span; 1) {
+            apiSetPixel(hdcMem, cx1 + dx, y, arrowClr);
+        }
+    }
+
+    apiSelectObj(hdcMem, oldBmp);
+    apiImageListAddMasked(himl, hbmp, maskClr);
+    apiDeleteObj(hbmp);
+    apiDeleteDC(hdcMem);
+    apiReleaseDC(0, hdcScreen);
+
+    return {
+        handle = himl;
+        destroy = function() {
+            if(owner.handle) {
+                apiImageListDestroy(owner.handle);
+                owner.handle = null;
+            }
+        };
+    };
+};
+
+// Unified x86/x64 Win32 ListView structs
+class LVCOLUMN {
+    INT mask = 0;
+    int fmt = 0;
+    int cx = 0;
+    pointer text;
+    int cchTextMax = 0;
+    int iSubItem = 0;
+    int iImage = 0;
+    int iOrder = 0;
+}
+
+class LVITEM {
+    INT mask = 0;
+    int iItem = 0;
+    int iSubItem = 0;
+    INT state = 0;
+    INT stateMask = 0;
+    pointer text;
+    int cchTextMax = 0;
+    int iImage = 0;
+    addr lParam = 0;
+    int iIndent = 0;
+    int iGroupId = 0;
+    INT cColumns = 0;
+    pointer puColumns;
+}
+
+class NMLISTVIEW {
+    struct hdr = ::NMHDR();
+    int iItem = 0;
+    int iSubItem = 0;
+    INT uNewState = 0;
+    INT uOldState = 0;
+    INT uChanged = 0;
+    struct ptAction = ::POINT();
+    addr lParam = 0;
+}
+
+var lvColCls = LVCOLUMN;
+var lvItemCls = LVITEM;
+var nmLvCls = NMLISTVIEW;
+
+// Ensure a SysListView32 object has full Win32 ListView helper methods when not already provided
+var ensureListViewMethods = function(lv) {
+    if(!lv[["$lvItemData"]]) lv[["$lvItemData"]] = {};
+
+    if(_type(lv.setExtended) != "function") {
+        lv[["setExtended"]] = function(style, enable) {
+            if(!owner.hwnd) return 0;
+            if(enable === null) enable = true;
+            return apiSendMsgInt(owner.hwnd, 0x1036/*_LVM_SETEXTENDEDLISTVIEWSTYLE*/, style, enable ? style : 0);
+        };
+    }
+
+    if(_type(lv.setColumnImageList) != "function") {
+        lv[["setColumnImageList"]] = function(imgList) {
+            if(!owner.hwnd) return null;
+            var hHeader = apiSendMsgInt(owner.hwnd, 0x101F/*_LVM_GETHEADER*/, 0, 0);
+            if(!hHeader) return null;
+            var himl = (_type(imgList) == "table" ? imgList.handle : imgList);
+            return apiSendMsgPtr(hHeader, 0x1208/*_HDM_SETIMAGELIST*/, 0, himl);
+        };
+    }
+
+    if(_type(lv.getColumnCount) != "function") {
+        lv[["getColumnCount"]] = function() {
+            if(!owner.hwnd) return 0;
+            var hHeader = apiSendMsgInt(owner.hwnd, 0x101F/*_LVM_GETHEADER*/, 0, 0);
+            if(!hHeader) return 0;
+            return apiSendMsgInt(hHeader, 0x1200/*_HDM_GETITEMCOUNT*/, 0, 0);
+        };
+    }
+
+    if(_type(lv.insertColumn) != "function") {
+        lv[["insertColumn"]] = function(text, width, iSubItem, fmt) {
+            if(!owner.hwnd) return -1;
+            var col = lvColCls();
+            col.mask = 0x1/*_LVCF_FMT*/ | 0x2/*_LVCF_WIDTH*/ | 0x4/*_LVCF_TEXT*/ | 0x8/*_LVCF_SUBITEM*/;
+            col.fmt = fmt : 0;
+            col.cx = width !== null ? width : 100;
+            var u16 = ..string.toUtf16(tostring(text : ""));
+            col.text = u16;
+            col.cchTextMax = #u16;
+            var idx = iSubItem !== null ? (iSubItem - 1) : owner.getColumnCount();
+            if(idx < 0) idx = owner.getColumnCount();
+            col.iSubItem = idx;
+            return apiSendMsgStruct(owner.hwnd, 0x1061/*_LVM_INSERTCOLUMNW*/, idx, col) + 1;
+        };
+    }
+
+    if(_type(lv.delColumn) != "function") {
+        lv[["delColumn"]] = function(iCol) {
+            if(!owner.hwnd || !iCol) return false;
+            return apiSendMsgInt(owner.hwnd, 0x101C/*_LVM_DELETECOLUMN*/, iCol - 1, 0) != 0;
+        };
+    }
+
+    if(_type(lv.setColumn) != "function") {
+        lv[["setColumn"]] = function(colParam, iCol) {
+            if(!owner.hwnd || !colParam || !iCol) return false;
+            var col = lvColCls();
+            var u16 = null;
+            if(colParam.fmt !== null) { col.mask = col.mask | 0x1/*_LVCF_FMT*/; col.fmt = colParam.fmt; }
+            if(colParam.cx !== null) { col.mask = col.mask | 0x2/*_LVCF_WIDTH*/; col.cx = colParam.cx; }
+            if(colParam.text !== null) {
+                col.mask = col.mask | 0x4/*_LVCF_TEXT*/;
+                u16 = ..string.toUtf16(tostring(colParam.text));
+                col.text = u16;
+                col.cchTextMax = #u16;
+            }
+            if(colParam.iSubItem !== null) { col.mask = col.mask | 0x8/*_LVCF_SUBITEM*/; col.iSubItem = colParam.iSubItem; }
+            if(colParam.iImage !== null) { col.mask = col.mask | 0x10/*_LVCF_IMAGE*/; col.iImage = colParam.iImage; }
+            if(colParam.iOrder !== null) { col.mask = col.mask | 0x20/*_LVCF_ORDER*/; col.iOrder = colParam.iOrder; }
+            if(colParam.mask) col.mask = col.mask | colParam.mask;
+            return apiSendMsgStruct(owner.hwnd, 0x1060/*_LVM_SETCOLUMNW*/, iCol - 1, col) != 0;
+        };
+    }
+
+    if(_type(lv.getColumn) != "function") {
+        lv[["getColumn"]] = function(colParam, iCol) {
+            if(!owner.hwnd || !iCol) return null;
+            var col = lvColCls();
+            col.mask = (_type(colParam) == "table" && colParam.mask) ? colParam.mask : 0x1F;
+            var buf = ..raw.buffer(520);
+            if((col.mask & 0x4/*_LVCF_TEXT*/) != 0) {
+                col.text = buf;
+                col.cchTextMax = 260;
+            }
+            var ok;
+            ok, col = apiSendMsgStruct(owner.hwnd, 0x105F/*_LVM_GETCOLUMNW*/, iCol - 1, col);
+            if(!ok) return null;
+            var res = {
+                mask = col.mask;
+                fmt = col.fmt;
+                cx = col.cx;
+                iSubItem = col.iSubItem;
+                iImage = col.iImage;
+                iOrder = col.iOrder;
+            };
+            if((col.mask & 0x4/*_LVCF_TEXT*/) != 0) {
+                res.text = ..string.fromUtf16(buf, 65001, -1);
+            }
+            return res;
+        };
+    }
+
+    if(_type(lv.getColumnText) != "function") {
+        lv[["getColumnText"]] = function(iCol) {
+            var c = owner.getColumn({ mask = 0x4/*_LVCF_TEXT*/ }, iCol);
+            return c ? c.text : "";
+        };
+    }
+
+    if(_type(lv.setColumnText) != "function") {
+        lv[["setColumnText"]] = function(iCol, text) {
+            return owner.setColumn({ text = text }, iCol);
+        };
+    }
+
+    if(_type(lv.setColumnWidth) != "function") {
+        lv[["setColumnWidth"]] = function(width, ...) {
+            if(!owner.hwnd) return false;
+            var cols = { ... };
+            if(#cols == 0) {
+                var n = owner.getColumnCount();
+                for(i = 1; n; 1) apiSendMsgInt(owner.hwnd, 0x101E/*_LVM_SETCOLUMNWIDTH*/, i - 1, width);
+            } else {
+                for(i = 1; #cols; 1) apiSendMsgInt(owner.hwnd, 0x101E/*_LVM_SETCOLUMNWIDTH*/, cols[i] - 1, width);
+            }
+            return true;
+        };
+    }
+
+    if(_type(lv.getColumnImage) != "function") {
+        lv[["getColumnImage"]] = function(iCol) {
+            var c = owner.getColumn({ mask = 0x11/*_LVCF_FMT | _LVCF_IMAGE*/ }, iCol);
+            if(!c) return null;
+            if((c.fmt & 0x800/*_LVCFMT_IMAGE*/) == 0) return null;
+            return c.iImage;
+        };
+    }
+
+    if(_type(lv.setColumnImage) != "function") {
+        lv[["setColumnImage"]] = function(iCol, iImage, fmt) {
+            var c = owner.getColumn({ mask = 0x1/*_LVCF_FMT*/ }, iCol);
+            var baseFmt = c ? (c.fmt & (~0x1800)) : 0;
+            if(iImage === null) {
+                return owner.setColumn({ fmt = baseFmt }, iCol);
+            }
+            var newFmt = baseFmt | 0x800/*_LVCFMT_IMAGE*/ | (fmt !== null ? fmt : 0x1000/*_LVCFMT_BITMAP_ON_RIGHT*/);
+            return owner.setColumn({ fmt = newFmt; iImage = iImage }, iCol);
+        };
+    }
+
+    if(_type(lv.clearColumnImage) != "function") {
+        lv[["clearColumnImage"]] = function() {
+            var n = owner.getColumnCount();
+            for(i = 1; n; 1) owner.setColumnImage(i, null);
+        };
+    }
+
+    if(_type(lv.setColumns) != "function") {
+        lv[["setColumns"]] = function(cols, widths, align) {
+            var n = owner.getColumnCount();
+            for(i = n; 1; -1) owner.delColumn(i);
+            if(_type(cols) != "table") return;
+            for(i = 1; #cols; 1) {
+                var w = (_type(widths) == "table" ? widths[i] : widths) : 100;
+                var a = (_type(align) == "table" ? align[i] : align) : 0;
+                owner.insertColumn(cols[i], w, i, a);
+            }
+        };
+    }
+
+    if(_type(lv.addItem) != "function") {
+        lv[["addItem"]] = function(text, row, iImage) {
+            if(!owner.hwnd) return 0;
+            var count = apiSendMsgInt(owner.hwnd, 0x1004/*_LVM_GETITEMCOUNT*/, 0, 0);
+            var idx = (row !== null && row > 0) ? (row - 1) : count;
+            var item = lvItemCls();
+            item.mask = 0x1/*_LVIF_TEXT*/;
+            item.iItem = idx;
+            item.iSubItem = 0;
+            var firstText = _type(text) == "table" ? tostring(text[1] : "") : tostring(text : "");
+            var u16 = ..string.toUtf16(firstText);
+            item.text = u16;
+            item.cchTextMax = #u16;
+            if(iImage !== null) {
+                item.mask = item.mask | 0x2/*_LVIF_IMAGE*/;
+                item.iImage = iImage;
+            }
+            var inserted = apiSendMsgStruct(owner.hwnd, 0x104D/*_LVM_INSERTITEMW*/, 0, item);
+            if(inserted < 0) return 0;
+            if(_type(text) == "table") {
+                for(c = 2; #text; 1) {
+                    owner.setItemText(text[c], inserted + 1, c);
+                }
+            }
+            return inserted + 1;
+        };
+    }
+
+    if(_type(lv.getItemCount) != "function") {
+        lv[["getItemCount"]] = function() {
+            return owner.hwnd ? apiSendMsgInt(owner.hwnd, 0x1004/*_LVM_GETITEMCOUNT*/, 0, 0) : 0;
+        };
+    }
+
+    if(_type(lv.getSelection) != "function") {
+        lv[["getSelection"]] = function(prev) {
+            if(!owner.hwnd) return 0;
+            var start = prev ? (prev - 1) : -1;
+            var idx = apiSendMsgInt(owner.hwnd, 0x100C/*_LVM_GETNEXTITEM*/, start, 0x2/*_LVNI_SELECTED*/);
+            return idx >= 0 ? (idx + 1) : 0;
+        };
+    }
+
+    if(_type(lv.setSelected) != "function") {
+        lv[["setSelected"]] = function(row, selected) {
+            if(!owner.hwnd || !row) return false;
+            if(selected === null) selected = true;
+            var item = lvItemCls();
+            item.mask = 0x8/*_LVIF_STATE*/;
+            item.stateMask = 0x2/*_LVIS_SELECTED*/;
+            item.state = selected ? 0x2/*_LVIS_SELECTED*/ : 0;
+            return apiSendMsgStruct(owner.hwnd, 0x102B/*_LVM_SETITEMSTATE*/, row - 1, item) != 0;
+        };
+    }
+
+    if(_type(lv.getSelected) != "function") {
+        lv[["getSelected"]] = function(row) {
+            if(!owner.hwnd || !row) return false;
+            return apiSendMsgInt(owner.hwnd, 0x102C/*_LVM_GETITEMSTATE*/, row - 1, 0x2/*_LVIS_SELECTED*/) != 0;
+        };
+    }
+
+    if(_type(lv.setItemText) != "function") {
+        lv[["setItemText"]] = function(text, row, col) {
+            if(!owner.hwnd) return false;
+            if(row === null) row = owner.getSelection();
+            if(!row || row < 1) return false;
+            if(_type(text) == "table") {
+                var ok = true;
+                for(c = 1; #text; 1) {
+                    if(!owner.setItemText(text[c], row, c)) ok = false;
+                }
+                return ok;
+            }
+            if(col === null) col = 1;
+            var item = lvItemCls();
+            item.mask = 0x1/*_LVIF_TEXT*/;
+            item.iItem = row - 1;
+            item.iSubItem = col - 1;
+            var u16 = ..string.toUtf16(tostring(text : ""));
+            item.text = u16;
+            item.cchTextMax = #u16;
+            return apiSendMsgStruct(owner.hwnd, 0x1074/*_LVM_SETITEMTEXTW*/, row - 1, item) != 0;
+        };
+    }
+
+    if(_type(lv.getItemText) != "function") {
+        lv[["getItemText"]] = function(row, col, bufLen) {
+            if(!owner.hwnd) return "";
+            if(row === null) row = owner.getSelection();
+            if(!row || row < 1) return "";
+            if(col === null) col = 1;
+            if(col == -1) {
+                var cols = {};
+                var n = owner.getColumnCount();
+                for(c = 1; n; 1) cols[c] = owner.getItemText(row, c, bufLen);
+                return cols;
+            }
+            var maxChars = bufLen : 520;
+            var buf = ..raw.buffer((maxChars + 1) * 2);
+            var item = lvItemCls();
+            item.mask = 0x1/*_LVIF_TEXT*/;
+            item.iItem = row - 1;
+            item.iSubItem = col - 1;
+            item.text = buf;
+            item.cchTextMax = maxChars;
+            var nChars = apiSendMsgStruct(owner.hwnd, 0x1073/*_LVM_GETITEMTEXTW*/, row - 1, item);
+            if(nChars <= 0) return "";
+            return ..string.fromUtf16(buf, 65001, nChars);
+        };
+    }
+
+    if(_type(lv.getItemRect) != "function") {
+        lv[["getItemRect"]] = function(row, col, rc, code) {
+            rc = rc : ::RECT();
+            if(!owner.hwnd || !row || row < 1) return rc;
+            var area = code !== null ? code : 2/*_LVIR_LABEL*/;
+            if(col !== null && col > 1) {
+                rc.top = col - 1;
+                rc.left = area;
+                var ok;
+                ok, rc = apiSendMsgStruct(owner.hwnd, 0x1038/*_LVM_GETSUBITEMRECT*/, row - 1, rc);
+            } else {
+                rc.left = area;
+                var ok;
+                ok, rc = apiSendMsgStruct(owner.hwnd, 0x100E/*_LVM_GETITEMRECT*/, row - 1, rc);
+            }
+            return rc;
+        };
+    }
+
+    if(_type(lv.clear) != "function") {
+        lv[["clear"]] = function(clearCols) {
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x1009/*_LVM_DELETEALLITEMS*/, 0, 0);
+            owner[["$lvItemData"]] = {};
+            if(clearCols) {
+                var n = owner.getColumnCount();
+                for(i = n; 1; -1) owner.delColumn(i);
+            }
+        };
+    }
+
+    if(_type(lv.getItemData) != "function") {
+        lv[["getItemData"]] = function(row) {
+            return owner[["$lvItemData"]][row];
+        };
+    }
+
+    if(_type(lv.setItemData) != "function") {
+        lv[["setItemData"]] = function(row, data) {
+            owner[["$lvItemData"]][row] = data;
+        };
+    }
+
+    if(_type(lv.setTable) != "function") {
+        lv[["setTable"]] = function(dataTable) {
+            owner.clear(false);
+            if(_type(dataTable) != "table") return;
+            var fields = dataTable.fields;
+            var startIdx = dataTable.startIndex : 1;
+            var colCount = owner.getColumnCount();
+
+            if(colCount == 0) {
+                if(_type(fields) == "table" && #fields > 0) {
+                    owner.setColumns(fields);
+                } elseif(#dataTable > 0 && _type(dataTable[1]) == "table") {
+                    if(#dataTable[1] > 0) {
+                        var hdrs = {};
+                        for(c = 1; #dataTable[1]; 1) hdrs[c] = tostring(dataTable[1][c] : "");
+                        owner.setColumns(hdrs);
+                        if(dataTable.startIndex === null) startIdx = 2;
+                    } else {
+                        fields = {};
+                        for(k, v in dataTable[1]) _table.push(fields, k);
+                        owner.setColumns(fields);
+                    }
+                }
+            }
+
+            var maxRows = #dataTable;
+            if(dataTable.length !== null) {
+                var endRow = startIdx + dataTable.length - 1;
+                if(endRow < maxRows) maxRows = endRow;
+            }
+
+            var outRow = 0;
+            for(r = startIdx; maxRows; 1) {
+                var rowData = dataTable[r];
+                if(_type(rowData) == "table") {
+                    var vals = {};
+                    if(_type(fields) == "table" && #fields > 0) {
+                        for(c = 1; #fields; 1) vals[c] = tostring(rowData[fields[c]] : "");
+                    } else {
+                        for(c = 1; #rowData; 1) vals[c] = tostring(rowData[c] : "");
+                    }
+                    outRow = owner.addItem(vals);
+                    if(outRow > 0) owner.setItemData(outRow, rowData);
+                }
+            }
+        };
+    }
+
+    if(_type(lv.getTable) != "function") {
+        lv[["getTable"]] = function(fields) {
+            var res = {};
+            var rowCount = owner.getItemCount();
+            var colCount = owner.getColumnCount();
+
+            if(fields === true) {
+                var hdrs = {};
+                for(c = 1; colCount; 1) hdrs[c] = owner.getColumnText(c);
+                _table.push(res, hdrs);
+                for(r = 1; rowCount; 1) {
+                    var row = {};
+                    for(c = 1; colCount; 1) row[c] = owner.getItemText(r, c);
+                    _table.push(res, row);
+                }
+                return res;
+            }
+
+            if(_type(fields) == "table") {
+                res.fields = _table.clone(fields);
+                for(r = 1; rowCount; 1) {
+                    var obj = {};
+                    for(c = 1; #fields; 1) obj[fields[c]] = owner.getItemText(r, c);
+                    _table.push(res, obj);
+                }
+                return res;
+            }
+
+            for(r = 1; rowCount; 1) {
+                var row = {};
+                for(c = 1; colCount; 1) row[c] = owner.getItemText(r, c);
+                _table.push(res, row);
+            }
+            return res;
+        };
+    }
+
+    if(_type(lv.each) != "function") {
+        lv[["each"]] = function(startIdx, flags) {
+            var idx = startIdx ? (startIdx - 1) : -1;
+            var f = flags !== null ? flags : 0/*_LVNI_ALL*/;
+            var selfLv = owner;
+            return function() {
+                if(!selfLv.hwnd) return null;
+                idx = apiSendMsgInt(selfLv.hwnd, 0x100C/*_LVM_GETNEXTITEM*/, idx, f);
+                if(idx >= 0) return idx + 1;
+                return null;
+            };
+        };
+    }
+
+    if(_type(lv.eachSelected) != "function") {
+        lv[["eachSelected"]] = function(col) {
+            var c = col : 1;
+            var sel = {};
+            var idx = -1;
+            while(owner.hwnd) {
+                idx = apiSendMsgInt(owner.hwnd, 0x100C/*_LVM_GETNEXTITEM*/, idx, 0x2/*_LVNI_SELECTED*/);
+                if(idx < 0) break;
+                _table.push(sel, idx + 1);
+            }
+            var pos = #sel + 1;
+            var selfLv = owner;
+            return function() {
+                pos -= 1;
+                if(pos >= 1) {
+                    var row = sel[pos];
+                    return row, selfLv.getItemText(row, c);
+                }
+                return null;
+            };
+        };
+    }
+
+    if(_type(lv.getNotifyMessage) != "function") {
+        lv[["getNotifyMessage"]] = function(code, ptr) {
+            if(_type(ptr) != "pointer") return null;
+            var nm = ..raw.convert(ptr, nmLvCls());
+            nm.iItem = nm.iItem + 1;
+            nm.iSubItem = nm.iSubItem + 1;
+            return nm;
+        };
+    }
+
+    if(_type(lv.sendNotify) != "function") {
+        lv[["sendNotify"]] = function(code, row, col) {
+            if(!owner.hwnd) return 0;
+            var hParent = _win.getParent(owner.hwnd);
+            if(!hParent) return 0;
+            var nm = nmLvCls();
+            nm.hdr.hwndFrom = owner.hwnd;
+            nm.hdr.idFrom = owner.id : _win.getId(owner.hwnd);
+            nm.hdr.code = code;
+            nm.iItem = (row : 0) - 1;
+            nm.iSubItem = (col : 0) - 1;
+            return apiSendMsgStruct(hParent, 0x004E/*_WM_NOTIFY*/, nm.hdr.idFrom, nm);
+        };
+    }
+};
+
+// Create child inline edit control inside the ListView
+var createGridEditBox = function(gridObj) {
+    var handleEditMsg = function(editCtrl, hwnd, message, wParam, lParam) {
+        var update = false;
+        var event = editCtrl.event;
+        if(!event) return null;
+
+        if((message == 0x8/*_WM_KILLFOCUS*/) || (message == 0x101/*_WM_KEYUP*/ && wParam == 0xD/*_VK_RETURN*/)) {
+            update = true;
+        } elseif(message == 0x201/*_WM_LBUTTONDOWN*/) {
+            var x, y = _win.getMessagePos(lParam);
+            var rc = editCtrl.getClientRect();
+            if(!::PtInRect(rc, x, y)) {
+                update = true;
+            }
+            editCtrl.capture = !update;
+        } elseif(message == 0x101/*_WM_KEYUP*/) {
+            if(wParam == 0x1B/*_VK_ESC*/) {
+                editCtrl.text = gridObj.getItemText(event.iItem, event.iSubItem);
+                update = true;
+            } elseif(wParam == 8/*_VK_BACK*/ || wParam == 0x2E/*_VK_DELETE*/) {
+                if(editCtrl.autoCompleteObject && !#editCtrl.text) {
+                    editCtrl.autoCompleteObject.show();
+                }
+            }
+        }
+
+        if(update) {
+            editCtrl.show(false);
+            if(editCtrl.capture) editCtrl.capture = false;
+            var t = gridObj.getItemText(event.iItem, event.iSubItem);
+            if(t != editCtrl.text) {
+                if(_type(gridObj.onEditChanged) == "function") {
+                    if(false === gridObj.onEditChanged(editCtrl.text, event.iItem, event.iSubItem)) {
+                        return null;
+                    }
+                }
+                gridObj.setItemText(editCtrl.text, event.iItem, event.iSubItem);
+            }
+            if(_type(gridObj.onEditEnd) == "function") {
+                gridObj.onEditEnd(event.iItem, event.iSubItem);
+            }
+        }
+        return null;
+    };
+
+    if(_type(gridObj.addCtrl) == "function") {
+        gridObj.addCtrl({
+            editBox = {
+                cls = "edit";
+                font = ::LOGFONT({ h = 12 });
+                left = 0;
+                top = 0;
+                right = 50;
+                bottom = 50;
+                autoResize = false;
+                hide = 1;
+                edge = 1;
+                wndproc = function(hwnd, message, wParam, lParam) {
+                    return handleEditMsg(owner, hwnd, message, wParam, lParam);
+                };
+            };
+        });
+        return gridObj.editBox;
+    }
+
+    // Native child EDIT window directly parented to ListView HWND
+    var style = 0x40000000/*_WS_CHILD*/ | 0x00010000/*_WS_TABSTOP*/ | 0x0080/*_ES_AUTOHSCROLL*/;
+    var exStyle = 0x00000200/*_WS_EX_CLIENTEDGE*/;
+    var hEdit = ::CreateWindowEx(
+        exStyle, "EDIT", "", style,
+        0, 0, 50, 50,
+        gridObj.hwnd, 0, .._HINSTANCE, null
+    );
+    var hFont = apiCreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI");
+    if(hEdit && hFont) {
+        apiSendMsgInt(hEdit, 0x0030/*_WM_SETFONT*/, hFont, 1);
+    }
+
+    var editCtrl = {
+        hwnd = hEdit;
+        cls = "edit";
+        parent = gridObj;
+        hFont = hFont;
+        event = null;
+        autoCompleteObject = null;
+    };
+
+    editCtrl.show = function(flag) {
+        if(flag === null) flag = true;
+        return _win.show(owner.hwnd, flag);
+    };
+    editCtrl.setFocus = function() {
+        return owner.hwnd ? _win.setFocus(owner.hwnd) : 0;
+    };
+    editCtrl.getClientRect = function() {
+        return _win.getClientRect(owner.hwnd);
+    };
+    editCtrl.getRect = function(scr) {
+        return _win.getRect(owner.hwnd, scr);
+    };
+    editCtrl.setRect = function(rc, scr) {
+        return _win.setRect(owner.hwnd, rc, scr);
+    };
+    editCtrl.setPos = function(x, y, cx, cy, after, flags) {
+        return _win.setPos(owner.hwnd, x, y, cx, cy, after, flags);
+    };
+    editCtrl.autoComplete = function(strings) {
+        if(!..com || !..com[["autoComplete"]]) error("请先导入 com.autoComplete 库", 2);
+        owner.autoCompleteObject = ..com.autoComplete(owner.hwnd, strings || {});
+        return owner.autoCompleteObject;
+    };
+    editCtrl.close = function() {
+        if(owner.hwnd && _win.isWindow(owner.hwnd)) {
+            if(owner.$origWndProc) {
+                ::SetWindowPointer(owner.hwnd, -4/*_GWLP_WNDPROC*/, owner.$origWndProc);
+                owner.$origWndProc = null;
+            }
+            _win.apiDestroyWindow(owner.hwnd);
+            owner.hwnd = null;
+        }
+        if(owner.hFont) {
+            apiDeleteObj(topointer(owner.hFont));
+            owner.hFont = null;
+        }
+        owner.$subProcCb = null;
+    };
+
+    editCtrl@ = {
+        _get = function(k) {
+            if(k == "text") return _win.getText(owner.hwnd);
+            if(k == "capture") return owner.hwnd && (_u32.api("GetCapture", "addr()")() == owner.hwnd);
+            if(k == "visible") return owner.hwnd ? _win.isVisible(owner.hwnd) : false;
+            if(k == "hide") return owner.hwnd ? !_win.isVisible(owner.hwnd) : true;
+            return null;
+        };
+        _set = function(k, v) {
+            if(k == "text") {
+                _win.setText(owner.hwnd, tostring(v : ""));
+            } elseif(k == "capture") {
+                if(v) _win.setCapture(owner.hwnd);
+                else _win.releaseCapture();
+            } elseif(k == "visible") {
+                _win.show(owner.hwnd, v ? true : false);
+            } elseif(k == "hide") {
+                _win.show(owner.hwnd, !v);
+            } else {
+                owner[[k]] = v;
+            }
+        };
+    };
+
+    if(hEdit) {
+        var subProc = function(hwnd, message, wParam, lParam) {
+            handleEditMsg(editCtrl, hwnd, message, wParam, lParam);
+            if(editCtrl.$origWndProc) {
+                return ::CallWindowProc(editCtrl.$origWndProc, hwnd, message, wParam, lParam);
+            }
+            return ::DefWindowProc(hwnd, message, wParam, lParam);
+        };
+        editCtrl.$subProcCb = ..raw.tostdcall(subProc, "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+        editCtrl.$origWndProc = ::SetWindowPointer(hEdit, -4/*_GWLP_WNDPROC*/, editCtrl.$subProcCb);
+    }
+
+    gridObj.editBox = editCtrl;
+    return editCtrl;
+};
+
+class grid {
+    ctor(listview) {
+        if(!listview || !listview.hwnd) {
+            error("参数 1 必须是 listview 控件", 2);
+        }
+        var clsName = listview.className : _win.getClass(listview.hwnd);
+        if(clsName != "SysListView32") {
+            error("参数 1 必须是 listview 控件", 2);
+        }
+
+        this = listview;
+        ensureListViewMethods(this);
+
+        // Enable full-row selection and grid lines
+        this.fullRow = 1;
+        this.gridLines = 1;
+        if(_type(this.setExtended) == "function") {
+            this.setExtended(0x20/*_LVS_EX_FULLROWSELECT*/ | 0x01/*_LVS_EX_GRIDLINES*/, true);
+        }
+
+        this.readonlyColums = {};
+
+        var selfGrid = this;
+        var reloadImageList = function(scaleX) {
+            if(selfGrid.columnImageList) {
+                selfGrid.setColumnImageList(null);
+                if(_type(selfGrid.columnImageList.destroy) == "function") {
+                    selfGrid.columnImageList.destroy();
+                }
+                selfGrid.columnImageList = null;
+            }
+            var imgList = createSortImageList(scaleX || 1);
+            if(imgList) {
+                selfGrid.columnImageList = imgList;
+                selfGrid.setColumnImageList(imgList);
+            }
+        };
+
+        reloadImageList(listview.dpiScaleX || 1);
+
+        var prevDpi = this.__afterDpiChanged;
+        this.__afterDpiChanged = function(scaleX, scaleY) {
+            if(selfGrid.columnImageList) reloadImageList(scaleX);
+            if(_type(prevDpi) == "function") prevDpi(scaleX, scaleY);
+        };
+
+        var prevDestroy = this._onDestroy;
+        this._onDestroy = function() {
+            if(selfGrid.editBox && _type(selfGrid.editBox.close) == "function") {
+                selfGrid.editBox.close();
+            }
+            if(selfGrid.columnImageList) {
+                selfGrid.setColumnImageList(null);
+                if(_type(selfGrid.columnImageList.destroy) == "function") {
+                    selfGrid.columnImageList.destroy();
+                }
+                selfGrid.columnImageList = null;
+            }
+            if(_type(prevDestroy) == "function") prevDestroy();
+        };
+
+        // Also register cleanup on parent form destroyHooks if present
+        var pForm = listview.parent || listview._parentForm;
+        if(_type(pForm) == "table" && _type(pForm.destroyHooks) == "table") {
+            _table.push(pForm.destroyHooks, function() {
+                if(selfGrid._onDestroy) selfGrid._onDestroy();
+            });
+        }
+
+        createGridEditBox(this);
+
+        // Register notification handlers for both `prenotify` and `_prenotify`
+        var notifyHandlers = {
+            [0xFFFFFFFD/*_NM_DBLCLK*/] = function(id, code, ptr) {
+                var event = selfGrid.getNotifyMessage(code, ptr);
+                if(!event || (!event.iItem && event.iSubItem)) return;
+                if(_type(selfGrid.onDoubleClick) == "function") {
+                    selfGrid.onDoubleClick(event.iItem, event.iSubItem, event);
+                }
+                selfGrid.editBox.event = event;
+                selfGrid.beginEdit();
+            };
+            [0xFFFFFF65/*_LVN_KEYDOWN*/] = function(id, code, ptr) {
+                var nmkey = ..raw.convert(ptr, {
+                    struct hdr = ::NMHDR();
+                    WORD vkey;
+                    INT flags;
+                });
+                var vk = nmkey.vkey;
+                var edit = selfGrid.editBox;
+                if(!edit.event) edit.event = {};
+                edit.event.iItem = selfGrid.getSelection();
+                if(vk == 0x20/*_VK_SPACE*/) {
+                    if(!edit.event.iSubItem) edit.event.iSubItem = 1;
+                    selfGrid.beginEdit();
+                }
+            };
+            [0xFFFFFF94/*_LVN_COLUMNCLICK*/] = function(id, code, ptr) {
+                var nm = selfGrid.getNotifyMessage(code, ptr);
+                if(!nm) return;
+                var desc = (selfGrid.getColumnImage(nm.iSubItem) == 0);
+                if(_type(selfGrid.onSortColumn) == "function") {
+                    if(selfGrid.onSortColumn(nm.iSubItem, desc)) {
+                        selfGrid.clearColumnImage();
+                        selfGrid.setColumnImage(nm.iSubItem, desc ? 1 : 0);
+                    }
+                }
+            };
+        };
+
+        this.prenotify = notifyHandlers;
+        if(_type(this._prenotify) == "table") {
+            for(k, v in notifyHandlers) this._prenotify[k] = v;
+        } else {
+            this._prenotify = notifyHandlers;
+        }
+    };
+
+    autoComplete = function(strings) {
+        if(!..com || !..com[["autoComplete"]]) {
+            error("请先导入 com.autoComplete 库", 2);
+        }
+        return this.editBox.autoComplete(strings || {});
+    };
+
+    beginEdit = function(iItem, iSubItem) {
+        var edit = this.editBox;
+        if(!edit || !edit.hwnd) return false;
+        if(_win.isVisible(edit.hwnd)) return false;
+
+        var event = edit.event;
+        if(iItem === null && iSubItem === null) {
+            if(!event) return false;
+            iItem = event.iItem;
+            iSubItem = event.iSubItem;
+        } else {
+            event = {
+                iItem = iItem;
+                iSubItem = iSubItem : 1;
+            };
+            edit.event = event;
+            iSubItem = event.iSubItem;
+        }
+
+        if(!iItem || iItem < 1) return false;
+        if(this.readonlyColums[iSubItem]) return false;
+
+        var itemText = this.getItemText(iItem, iSubItem);
+        edit.text = itemText;
+
+        var rc = this.getItemRect(iItem, iSubItem, null, 2/*_LVIR_LABEL*/);
+        edit.setRect(rc.inflate(2, 2));
+
+        edit.show(true);
+        edit.setFocus();
+
+        if(_type(this.onEditBegin) == "function") {
+            this.onEditBegin(iItem, iSubItem);
+            if(!#itemText && edit.autoCompleteObject) {
+                edit.autoCompleteObject.show();
+            } else {
+                edit.capture = true;
+            }
+        } else {
+            edit.capture = true;
+        }
+
+        return true;
+    };
+
+    setReadonlyColumns = function(...) {
+        var args = { ... };
+        if(args[1] == -1) {
+            this.readonlyColums = {};
+            this.readonlyColums@ = { _get = function() { return true; }; };
+            return;
+        }
+        if(this.readonlyColums@) {
+            this.readonlyColums = {};
+        }
+        var cols = _type(args[1]) == "table" ? args[1] : args;
+        for(i = 1; #cols; 1) {
+            this.readonlyColums[cols[i]] = 1;
+        }
+    };
+
+    sortColumn = function(col, desc) {
+        owner.setColumnImage(col, !desc ? 1 : 0);
+        return owner.sendNotify(0xFFFFFF94/*_LVN_COLUMNCLICK*/, 0, col);
+    };
+}

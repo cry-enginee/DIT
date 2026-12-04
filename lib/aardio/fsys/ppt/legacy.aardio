@@ -1,0 +1,924 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.ppt.legacy（PowerPoint 97-2003 二进制 .ppt 读写引擎，纯 aardio / 零外部依赖）
+import fsys;
+import fsys.cfb;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.ppt) == "function") ..global.fsys.ppt = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.ppt); elseif(..type(..global.fsys.ppt) != "table" && ..type(..global.fsys.ppt) != "class") ..global.fsys.ppt = {};
+if(..type(..global.fsys.ppt.legacy) == "function") ..global.fsys.ppt.legacy = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.ppt.legacy); elseif(..type(..global.fsys.ppt.legacy) != "table" && ..type(..global.fsys.ppt.legacy) != "class") ..global.fsys.ppt.legacy = {};
+
+namespace ..fsys.ppt.legacy;
+
+var cfbMod = ..fsys.cfb;
+var sByte = ..string.byte;
+var sSub = ..string.sub;
+var sPack = ..string.pack;
+var sJoin = ..string.join;
+var tPush = ..table.push;
+
+// [MS-PPT] Record Types
+var RT_Document              = 0x03E8;
+var RT_DocumentAtom          = 0x03E9;
+var RT_EndDocumentAtom       = 0x03EA;
+var RT_Slide                 = 0x03EE;
+var RT_SlideAtom             = 0x03EF;
+var RT_Notes                 = 0x03F0;
+var RT_NotesAtom             = 0x03F1;
+var RT_SlidePersistAtom      = 0x03F3;
+var RT_SlideShowSlideInfo    = 0x03F9;
+var RT_PPDrawing             = 0x040C;
+var RT_TextHeaderAtom        = 0x0F9F;
+var RT_TextCharsAtom         = 0x0FA0;
+var RT_TextBytesAtom         = 0x0FA8;
+var RT_CString               = 0x0FBA;
+var RT_SlideListWithText     = 0x0FF0;
+var RT_UserEditAtom          = 0x0FF5;
+var RT_CurrentUserAtom       = 0x0FF6;
+var RT_ProgTags              = 0x1388;
+var RT_ProgBinaryTag         = 0x138A;
+var RT_BinaryTagDataBlob     = 0x138B;
+var RT_PersistDirectoryAtom  = 0x1772;
+var RT_Comment2000           = 0x2EE0;
+var RT_Comment2000Atom       = 0x2EE1;
+
+// OfficeArt container/atom types embedded in PPDrawing
+var OA_DgContainer           = 0xF002;
+var OA_SpgrContainer         = 0xF003;
+var OA_SpContainer           = 0xF004;
+var OA_ClientTextbox         = 0xF00D;
+
+// [MS-PPT] SlideShowSlideInfoAtom effectType mapping
+var EFFECT_ID_TO_NAME = {
+    [0x00] = "none";
+    [0x02] = "blinds";
+    [0x03] = "checker";
+    [0x04] = "cover";
+    [0x05] = "cut";
+    [0x06] = "dissolve";
+    [0x07] = "fade";
+    [0x08] = "uncover";
+    [0x09] = "randomBar";
+    [0x0A] = "strips";
+    [0x0B] = "wipe";
+    [0x0C] = "box";
+    [0x11] = "diamond";
+    [0x12] = "plus";
+    [0x13] = "wedge";
+    [0x14] = "push";
+    [0x15] = "split";
+    [0x16] = "wheel";
+    [0x17] = "random";
+    [0x1A] = "newsflash";
+    [0x1B] = "comb";
+    [0x1C] = "zoom";
+};
+
+var EFFECT_NAME_TO_ID = {};
+for(k, v in EFFECT_ID_TO_NAME) EFFECT_NAME_TO_ID[v] = k;
+
+var SPEED_ID_TO_NAME = { [0] = "slow"; [1] = "med"; [2] = "fast"; };
+var SPEED_NAME_TO_ID = { slow = 0; med = 1; fast = 2; };
+
+// Binary LE helpers (1-based offset)
+var rU16 = function(s, o) {
+    var b1, b2 = sByte(s, o, o + 1);
+    if(b2 === null) return 0;
+    return b1 + b2 * 256;
+};
+
+var rU32 = function(s, o) {
+    var b1, b2, b3, b4 = sByte(s, o, o + 3);
+    if(b4 === null) return 0;
+    return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216;
+};
+
+var rI32 = function(s, o) {
+    var v = rU32(s, o);
+    if(v >= 2147483648) return v - 4294967296;
+    return v;
+};
+
+var wU16 = function(v) {
+    v = ..math.floor(v : 0);
+    if(v < 0) v = v + 65536;
+    return sPack(v % 256, ..math.floor(v / 256) % 256);
+};
+
+var wU32 = function(v) {
+    v = ..math.floor(v : 0);
+    if(v < 0) v = v + 4294967296;
+    var b1 = v % 256;
+    var b2 = ..math.floor(v / 256) % 256;
+    var b3 = ..math.floor(v / 65536) % 256;
+    var b4 = ..math.floor(v / 16777216) % 256;
+    return sPack(b1, b2, b3, b4);
+};
+
+var makeRecord = function(recVer, recInstance, recType, payload) {
+    var verInst = (recVer & 0x0F) | ((recInstance & 0x0FFF) << 4);
+    return wU16(verInst) ++ wU16(recType) ++ wU32(#payload) ++ payload;
+};
+
+var makeContainer = function(recInstance, recType, childrenParts) {
+    return makeRecord(0x0F, recInstance, recType, sJoin(childrenParts, ""));
+};
+
+var makeAtom = function(recVer, recInstance, recType, payload) {
+    return makeRecord(recVer, recInstance, recType, payload);
+};
+
+// Decode CP1252 / Latin-1 8-bit text from TextBytesAtom
+var decodeBytesText = function(raw) {
+    var cp1252 = {
+        [0x80] = "€"; [0x82] = "‚"; [0x83] = "ƒ"; [0x84] = "„"; [0x85] = "…";
+        [0x86] = "†"; [0x87] = "‡"; [0x88] = "ˆ"; [0x89] = "‰"; [0x8A] = "Š";
+        [0x8B] = "‹"; [0x8C] = "Œ"; [0x8E] = "Ž"; [0x91] = "‘"; [0x92] = "’";
+        [0x93] = "“"; [0x94] = "”"; [0x95] = "•"; [0x96] = "–"; [0x97] = "—";
+        [0x98] = "˜"; [0x99] = "™"; [0x9A] = "š"; [0x9B] = "›"; [0x9C] = "œ";
+        [0x9E] = "ž"; [0x9F] = "Ÿ";
+    };
+    var out = {};
+    var n = #raw;
+    for(i = 1; n; 1) {
+        var b = sByte(raw, i);
+        if(b == 13) tPush(out, '\n');
+        elseif(b == 11) tPush(out, '\n');
+        elseif(b < 128) tPush(out, sPack(b));
+        elseif(cp1252[b]) tPush(out, cp1252[b]);
+        else tPush(out, sPack(0xC0 | ((b >> 6) & 0x1F), 0x80 | (b & 0x3F)));
+    }
+    return sJoin(out, "");
+};
+
+var normalizePptText = function(s) {
+    if(!s) return "";
+    s = ..string.replace(s, '\r\n', '\n');
+    s = ..string.replace(s, '\r', '\n');
+    s = ..string.replace(s, '\v', '\n');
+    return s;
+};
+
+// Parse sequential 8-byte RecordHeader records within [startOff, endOff] (1-based inclusive)
+var parseRecords = function(buf, startOff, endOff) {
+    var recs = {};
+    var pos = startOff;
+    while(pos + 7 <= endOff) {
+        var vi = rU16(buf, pos);
+        var recVer = vi & 0x0F;
+        var recInstance = (vi >> 4) & 0x0FFF;
+        var recType = rU16(buf, pos + 2);
+        var recLen = rU32(buf, pos + 4);
+        var dataStart = pos + 8;
+        var dataEnd = dataStart + recLen - 1;
+        if(recLen < 0 || dataEnd > endOff) break;
+        tPush(recs, {
+            offset = pos - 1;
+            recVer = recVer;
+            recInstance = recInstance;
+            recType = recType;
+            recLen = recLen;
+            isContainer = (recVer == 0x0F);
+            dataStart = dataStart;
+            dataEnd = dataEnd;
+        });
+        pos = dataEnd + 1;
+    }
+    return recs;
+};
+
+var readSingleRecordAt = function(buf, zeroOffset) {
+    var pos = zeroOffset + 1;
+    if(pos < 1 || pos + 7 > #buf) return null;
+    var vi = rU16(buf, pos);
+    var recVer = vi & 0x0F;
+    var recInstance = (vi >> 4) & 0x0FFF;
+    var recType = rU16(buf, pos + 2);
+    var recLen = rU32(buf, pos + 4);
+    var dataStart = pos + 8;
+    var dataEnd = dataStart + recLen - 1;
+    if(recLen < 0 || dataEnd > #buf) return null;
+    return {
+        offset = zeroOffset;
+        recVer = recVer;
+        recInstance = recInstance;
+        recType = recType;
+        recLen = recLen;
+        isContainer = (recVer == 0x0F);
+        dataStart = dataStart;
+        dataEnd = dataEnd;
+    };
+};
+
+// Parse PersistDirectoryAtom (0x1772) into persistMap[persistId] = zeroOffset
+var parsePersistDirectory = function(buf, rec, persistMap) {
+    var pos = rec.dataStart;
+    while(pos + 3 <= rec.dataEnd) {
+        var hdr = rU32(buf, pos);
+        pos += 4;
+        var persistId = hdr & 0x000FFFFF;
+        var cPersist = (hdr >> 20) & 0x00000FFF;
+        for(i = 0; cPersist - 1; 1) {
+            if(pos + 3 > rec.dataEnd) break;
+            persistMap[persistId + i] = rU32(buf, pos);
+            pos += 4;
+        }
+    }
+};
+
+// Recursively extract text atoms, comments, tables, equations, and transitions from a container
+var extractSlideExtras = function(buf, containerRec) {
+    var texts = {};
+    var comments = {};
+    var equations = {};
+    var tables = {};
+    var transition = null;
+    var lastTextType = 4;
+
+    var parseComment2000 = function(cRec) {
+        var children = parseRecords(buf, cRec.dataStart, cRec.dataEnd);
+        var author = "";
+        var text = "";
+        var initials = "";
+        var idx = #comments + 1;
+        var dt = null;
+        var cx = 0;
+        var cy = 0;
+        for(i = 1; #children; 1) {
+            var ch = children[i];
+            if(ch.recType == RT_CString) {
+                var s = cfbMod.utf16leToUtf8(sSub(buf, ch.dataStart, ch.dataEnd));
+                if(ch.recInstance == 0) author = s;
+                elseif(ch.recInstance == 1) text = s;
+                elseif(ch.recInstance == 2) initials = s;
+            } elseif(ch.recType == RT_Comment2000Atom && ch.recLen >= 28) {
+                var o = ch.dataStart;
+                idx = rI32(buf, o);
+                var yr = rU16(buf, o + 4);
+                var mo = rU16(buf, o + 6);
+                var dy = rU16(buf, o + 10);
+                var hr = rU16(buf, o + 12);
+                var mi = rU16(buf, o + 14);
+                var sc = rU16(buf, o + 16);
+                if(yr >= 1970 && yr <= 2999) {
+                    dt = ..string.format("%04d-%02d-%02dT%02d:%02d:%02d", yr, mo, dy, hr, mi, sc);
+                }
+                cx = ..math.floor(rI32(buf, o + 20) / 8 + 0.5);
+                cy = ..math.floor(rI32(buf, o + 24) / 8 + 0.5);
+            }
+        }
+        tPush(comments, {
+            index = idx;
+            author = author;
+            initials = initials;
+            date = dt;
+            x = cx;
+            y = cy;
+            text = text;
+        });
+    };
+
+    var walk;
+    walk = function(startOff, endOff) {
+        var recs = parseRecords(buf, startOff, endOff);
+        for(i = 1; #recs; 1) {
+            var r = recs[i];
+            if(r.recType == RT_Comment2000 && r.isContainer) {
+                parseComment2000(r);
+            } elseif(r.recType == RT_SlideShowSlideInfo && r.recLen >= 13) {
+                var o = r.dataStart;
+                var slideTime = rI32(buf, o);
+                var effDir = sByte(buf, o + 8) : 0;
+                var effType = sByte(buf, o + 9) : 0;
+                var effFlags = rU16(buf, o + 10);
+                var spdByte = sByte(buf, o + 12) : 1;
+                var tName = EFFECT_ID_TO_NAME[effType] : "fade";
+                var sName = SPEED_ID_TO_NAME[spdByte] : "med";
+                var advClick = ((effFlags & 0x0001) != 0);
+                var advAfter = null;
+                if((effFlags & 0x0400) != 0 && slideTime > 0) advAfter = slideTime / 1000;
+                if(tName != "none" || advAfter !== null) {
+                    transition = {
+                        type = tName;
+                        speed = sName;
+                        direction = (effDir > 0) ? ..tostring(effDir) : null;
+                        advanceOnClick = advClick;
+                        advanceAfter = advAfter;
+                    };
+                }
+            } elseif(r.recType == RT_TextHeaderAtom && r.recLen >= 4) {
+                lastTextType = rU32(buf, r.dataStart);
+            } elseif(r.recType == RT_TextCharsAtom) {
+                var txt = normalizePptText(cfbMod.utf16leToUtf8(sSub(buf, r.dataStart, r.dataEnd)));
+                if(..string.startsWith(txt, "[[EQ:") && ..string.endsWith(txt, "]]")) {
+                    var expr = ..string.sub(txt, 6, #txt - 2);
+                    tPush(equations, { display = true; expression = expr; });
+                } elseif(..string.startsWith(txt, "[[TBL:") && ..string.endsWith(txt, "]]")) {
+                    var body = ..string.sub(txt, 7, #txt - 2);
+                    var rowStrs = ..string.split(body, '\n');
+                    var rowsOut = {};
+                    for(ri = 1; #rowStrs; 1) {
+                        var cells = ..string.split(rowStrs[ri], '\t');
+                        var cObjs = {};
+                        for(ci = 1; #cells; 1) tPush(cObjs, { row = ri; col = ci; text = cells[ci]; colSpan = 1; rowSpan = 1; });
+                        tPush(rowsOut, { index = ri; cells = cObjs; values = cells; });
+                    }
+                    tPush(tables, { rowCount = #rowsOut; rows = rowsOut; });
+                } else {
+                    tPush(texts, { textType = lastTextType; text = txt; });
+                }
+            } elseif(r.recType == RT_TextBytesAtom) {
+                var txt = normalizePptText(decodeBytesText(sSub(buf, r.dataStart, r.dataEnd)));
+                tPush(texts, { textType = lastTextType; text = txt; });
+            } elseif(r.recType == RT_BinaryTagDataBlob) {
+                // BinaryTagDataBlob is an atom header wrapping sub-records (like Comment2000)
+                walk(r.dataStart, r.dataEnd);
+            } elseif(r.isContainer) {
+                walk(r.dataStart, r.dataEnd);
+            }
+        }
+    };
+
+    walk(containerRec.dataStart, containerRec.dataEnd);
+    return {
+        texts = texts;
+        comments = comments;
+        equations = equations;
+        tables = tables;
+        transition = transition;
+    };
+};
+
+self.isPptFile = function(path) {
+    var f = ..io.open(path, "rb");
+    if(!f) return false;
+    var hdr = f.read(8);
+    f.close();
+    if(!hdr || #hdr < 8 || !cfbMod.isCfbBytes(hdr)) return false;
+    var cfb = cfbMod.open(path);
+    if(!cfb) return false;
+    var ok = cfb.hasStream("PowerPoint Document");
+    cfb.close();
+    return ok;
+};
+
+self.read = function(path) {
+    var cfb, err = cfbMod.open(path);
+    if(!cfb) return null, err;
+    var pptStream, perr = cfb.readStream("PowerPoint Document");
+    if(!pptStream) {
+        cfb.close();
+        return null, perr : "missing PowerPoint Document stream";
+    }
+    var curUserStream = cfb.hasStream("Current User") ? cfb.readStream("Current User") : null;
+    cfb.close();
+
+    // 1. Follow UserEditAtom chain to build PersistDirectory map
+    var persistMap = {};
+    var docPersistId = null;
+    var editOff = null;
+    if(curUserStream && #curUserStream >= 28) {
+        var cuRec = readSingleRecordAt(curUserStream, 0);
+        if(cuRec && cuRec.recType == RT_CurrentUserAtom && cuRec.recLen >= 12) {
+            editOff = rU32(curUserStream, cuRec.dataStart + 8);
+        }
+    }
+
+    var editChain = {};
+    var seen = {};
+    while(editOff !== null && !seen[editOff] && editOff >= 0 && editOff + 8 <= #pptStream) {
+        seen[editOff] = true;
+        var ue = readSingleRecordAt(pptStream, editOff);
+        if(!ue || ue.recType != RT_UserEditAtom || ue.recLen < 24) break;
+        tPush(editChain, ue);
+        var prevOff = rU32(pptStream, ue.dataStart + 8);
+        if(prevOff == 0) break;
+        editOff = prevOff;
+    }
+
+    // Apply PersistDirectoryAtom from oldest edit to newest edit
+    for(i = #editChain; 1; -1) {
+        var ue = editChain[i];
+        var pdOff = rU32(pptStream, ue.dataStart + 12);
+        docPersistId = rU32(pptStream, ue.dataStart + 16);
+        var pdRec = readSingleRecordAt(pptStream, pdOff);
+        if(pdRec && pdRec.recType == RT_PersistDirectoryAtom) {
+            parsePersistDirectory(pptStream, pdRec, persistMap);
+        }
+    }
+
+    // Fallback: scan top-level records if PersistDirectory missing
+    var topRecs = parseRecords(pptStream, 1, #pptStream);
+    var docRec = null;
+    if(docPersistId && persistMap[docPersistId] !== null) {
+        docRec = readSingleRecordAt(pptStream, persistMap[docPersistId]);
+    }
+    if(!docRec) {
+        for(i = 1; #topRecs; 1) {
+            if(topRecs[i].recType == RT_Document) { docRec = topRecs[i]; break; }
+        }
+    }
+
+    var widthPt = 720;
+    var heightPt = 540;
+    var slidePersists = {}; // array of { persistId, slideId, slwtTexts = {} }
+    var notesPersists = {}; // array of { persistId, slideId, slwtTexts = {} }
+
+    if(docRec && docRec.isContainer) {
+        var docChildren = parseRecords(pptStream, docRec.dataStart, docRec.dataEnd);
+        for(i = 1; #docChildren; 1) {
+            var dc = docChildren[i];
+            if(dc.recType == RT_DocumentAtom && dc.recLen >= 8) {
+                var sx = rI32(pptStream, dc.dataStart);
+                var sy = rI32(pptStream, dc.dataStart + 4);
+                if(sx > 0 && sy > 0) {
+                    widthPt = sx / 8;
+                    heightPt = sy / 8;
+                }
+            } elseif(dc.recType == RT_SlideListWithText && dc.isContainer) {
+                var targetList = null;
+                if(dc.recInstance == 0) targetList = slidePersists;
+                elseif(dc.recInstance == 2) targetList = notesPersists;
+                if(targetList) {
+                    var slChildren = parseRecords(pptStream, dc.dataStart, dc.dataEnd);
+                    var curEntry = null;
+                    var curTType = 4;
+                    for(j = 1; #slChildren; 1) {
+                        var sc = slChildren[j];
+                        if(sc.recType == RT_SlidePersistAtom && sc.recLen >= 16) {
+                            curEntry = {
+                                persistId = rU32(pptStream, sc.dataStart);
+                                slideId = rI32(pptStream, sc.dataStart + 12);
+                                slwtTexts = {};
+                            };
+                            tPush(targetList, curEntry);
+                        } elseif(sc.recType == RT_TextHeaderAtom && sc.recLen >= 4) {
+                            curTType = rU32(pptStream, sc.dataStart);
+                        } elseif(sc.recType == RT_TextCharsAtom && curEntry) {
+                            var txt = normalizePptText(cfbMod.utf16leToUtf8(sSub(pptStream, sc.dataStart, sc.dataEnd)));
+                            tPush(curEntry.slwtTexts, { textType = curTType; text = txt; });
+                        } elseif(sc.recType == RT_TextBytesAtom && curEntry) {
+                            var txt = normalizePptText(decodeBytesText(sSub(pptStream, sc.dataStart, sc.dataEnd)));
+                            tPush(curEntry.slwtTexts, { textType = curTType; text = txt; });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Index notes by slideId from NotesContainer records
+    var notesBySlideId = {};
+    var parseNotesRec = function(nRec) {
+        if(!nRec || !nRec.isContainer) return;
+        var nChildren = parseRecords(pptStream, nRec.dataStart, nRec.dataEnd);
+        var sId = null;
+        for(i = 1; #nChildren; 1) {
+            if(nChildren[i].recType == RT_NotesAtom && nChildren[i].recLen >= 4) {
+                sId = rI32(pptStream, nChildren[i].dataStart);
+                break;
+            }
+        }
+        var extras = extractSlideExtras(pptStream, nRec);
+        var parts = {};
+        for(i = 1; #extras.texts; 1) {
+            if(#extras.texts[i].text > 0) tPush(parts, extras.texts[i].text);
+        }
+        if(sId !== null && #parts > 0) notesBySlideId[sId] = sJoin(parts, '\n');
+    };
+
+    for(i = 1; #notesPersists; 1) {
+        var np = notesPersists[i];
+        var off = persistMap[np.persistId];
+        if(off !== null) {
+            var nRec = readSingleRecordAt(pptStream, off);
+            if(nRec && nRec.recType == RT_Notes) parseNotesRec(nRec);
+        }
+    }
+    // Also scan top-level NotesContainers in case notes SlideListWithText was omitted
+    for(i = 1; #topRecs; 1) {
+        if(topRecs[i].recType == RT_Notes) parseNotesRec(topRecs[i]);
+    }
+
+    // Fallback: if no SlideListWithText slides found, collect top-level SlideContainers
+    if(#slidePersists == 0) {
+        for(i = 1; #topRecs; 1) {
+            if(topRecs[i].recType == RT_Slide) {
+                tPush(slidePersists, { persistId = null; slideId = 256 + #slidePersists; directRec = topRecs[i]; slwtTexts = {}; });
+            }
+        }
+    }
+
+    var slidesOut = {};
+    var allComments = {};
+    var allEquations = {};
+
+    for(si = 1; #slidePersists; 1) {
+        var sp = slidePersists[si];
+        var sRec = sp.directRec;
+        if(!sRec && sp.persistId && persistMap[sp.persistId] !== null) {
+            sRec = readSingleRecordAt(pptStream, persistMap[sp.persistId]);
+        }
+
+        var title = "";
+        var shapes = {};
+        var textBlocks = {};
+        var seenText = {};
+        var comments = {};
+        var equations = {};
+        var tables = {};
+        var transition = null;
+        var notesIdRef = null;
+
+        // First collect SlideListWithText texts
+        for(ti = 1; #sp.slwtTexts; 1) {
+            var st = sp.slwtTexts[ti];
+            if(#st.text > 0) {
+                if((st.textType == 0 || st.textType == 6) && #title == 0) title = st.text;
+                if(!seenText[st.text]) {
+                    seenText[st.text] = true;
+                    tPush(textBlocks, st.text);
+                    var nm = (st.textType == 0 || st.textType == 6) ? "Title" : ("TextBox " ++ ..tostring(#shapes + 1));
+                    tPush(shapes, { id = #shapes + 1; name = nm; text = st.text; });
+                }
+            }
+        }
+
+        // Then merge SlideContainer extras (drawing texts, tables, equations, comments, transitions)
+        if(sRec && sRec.recType == RT_Slide && sRec.isContainer) {
+            var sChildren = parseRecords(pptStream, sRec.dataStart, sRec.dataEnd);
+            for(ci = 1; #sChildren; 1) {
+                if(sChildren[ci].recType == RT_SlideAtom && sChildren[ci].recLen >= 20) {
+                    notesIdRef = rI32(pptStream, sChildren[ci].dataStart + 16);
+                }
+            }
+            var extras = extractSlideExtras(pptStream, sRec);
+            for(ti = 1; #extras.texts; 1) {
+                var et = extras.texts[ti];
+                if(#et.text > 0) {
+                    if((et.textType == 0 || et.textType == 6) && #title == 0) title = et.text;
+                    if(!seenText[et.text]) {
+                        seenText[et.text] = true;
+                        tPush(textBlocks, et.text);
+                        var nm = (et.textType == 0 || et.textType == 6) ? "Title" : ("TextBox " ++ ..tostring(#shapes + 1));
+                        tPush(shapes, { id = #shapes + 1; name = nm; text = et.text; });
+                    }
+                }
+            }
+            for(ci = 1; #extras.comments; 1) {
+                var cm = extras.comments[ci];
+                cm.slideIndex = si;
+                tPush(comments, cm);
+                tPush(allComments, cm);
+            }
+            for(ei = 1; #extras.equations; 1) {
+                var eq = extras.equations[ei];
+                eq.slideIndex = si;
+                tPush(equations, eq);
+                tPush(allEquations, eq);
+            }
+            tables = extras.tables;
+            transition = extras.transition;
+        }
+
+        var notes = notesBySlideId[sp.slideId] : "";
+        if(#notes == 0 && notesIdRef && persistMap[notesIdRef] !== null) {
+            var nr = readSingleRecordAt(pptStream, persistMap[notesIdRef]);
+            if(nr && nr.recType == RT_Notes) {
+                var nEx = extractSlideExtras(pptStream, nr);
+                var np = {};
+                for(k = 1; #nEx.texts; 1) if(#nEx.texts[k].text > 0) tPush(np, nEx.texts[k].text);
+                notes = sJoin(np, '\n');
+            }
+        }
+        if(#title == 0 && #textBlocks > 0) title = textBlocks[1];
+
+        tPush(slidesOut, {
+            index = si;
+            title = title;
+            text = sJoin(textBlocks, '\n');
+            shapes = shapes;
+            tables = tables;
+            pictures = {};
+            charts = {};
+            notes = notes;
+            comments = comments;
+            equations = equations;
+            transition = transition;
+            animationCount = 0;
+        });
+    }
+
+    return {
+        path = path;
+        format = "ppt";
+        width = widthPt;
+        height = heightPt;
+        slideCount = #slidesOut;
+        slides = slidesOut;
+        comments = allComments;
+        equations = allEquations;
+        properties = {};
+    };
+};
+
+// Build a spec-compliant [MS-PPT] binary .ppt file
+self.write = function(path, docSpec) {
+    if(..type(docSpec) != "table") return null, "spec must be a table";
+    var slides = docSpec.slides : {};
+    var widthPt = (..type(docSpec.width) == "number" && docSpec.width > 0) ? docSpec.width : 960;
+    var heightPt = (..type(docSpec.height) == "number" && docSpec.height > 0) ? docSpec.height : 540;
+
+    var makeTextBoxContainer = function(textType, utf8Text) {
+        var norm = ..string.replace(..tostring(utf8Text : ""), '\r\n', '\r');
+        norm = ..string.replace(norm, '\n', '\r');
+        var u16 = cfbMod.utf8ToUtf16le(norm);
+        var tb = makeContainer(0, OA_ClientTextbox, {
+            makeAtom(0, 0, RT_TextHeaderAtom, wU32(textType)),
+            makeAtom(0, 0, RT_TextCharsAtom, u16)
+        });
+        return makeContainer(0, OA_SpContainer, { tb });
+    };
+
+    // Assign persistIds:
+    // 1 = DocumentContainer
+    // 2 .. 1 + #slides = SlideContainers
+    // 2 + #slides .. = NotesContainers (only for slides with notes)
+    var slideCount = #slides;
+    var notesPersistIds = {};
+    var nextPersist = 2 + slideCount;
+    for(si = 1; slideCount; 1) {
+        var sl = slides[si];
+        if(sl.notes && #..tostring(sl.notes) > 0) {
+            notesPersistIds[si] = nextPersist;
+            nextPersist += 1;
+        }
+    }
+
+    // 1. Build DocumentContainer (persistId = 1)
+    var sx = ..math.floor(widthPt * 8 + 0.5);
+    var sy = ..math.floor(heightPt * 8 + 0.5);
+    // DocumentAtom (40 bytes)
+    var docAtomData = wU32(sx) ++ wU32(sy) ++ wU32(4320) ++ wU32(5760)
+        ++ wU32(1) ++ wU32(2) // serverZoom 1:2
+        ++ wU32(0) ++ wU32(0) // notesMaster, handoutMaster
+        ++ wU16(1) ++ wU16(7) // firstSlideNumber=1, slideSizeType=custom
+        ++ sPack(0, 0, 0, 1); // fSaveWithFonts=0, fOmitTitle=0, fRTL=0, fShowComments=1
+
+    // SlideListWithText (recInstance=0 for slides)
+    var slwtChildren = {};
+    for(si = 1; slideCount; 1) {
+        var sl = slides[si];
+        var slideId = 255 + si;
+        var persistId = 1 + si;
+        var tBlocks = {};
+        if(sl.title && #..tostring(sl.title) > 0) tPush(tBlocks, { tt = 0; txt = ..tostring(sl.title); });
+        if(sl.shapes && #sl.shapes > 0) {
+            for(k = 1; #sl.shapes; 1) {
+                var stxt = ..tostring(sl.shapes[k].text : "");
+                if(#stxt > 0 && stxt != sl.title) tPush(tBlocks, { tt = 1; txt = stxt; });
+            }
+        } elseif(sl.text && #..tostring(sl.text) > 0 && sl.text != sl.title) {
+            tPush(tBlocks, { tt = 1; txt = ..tostring(sl.text); });
+        }
+        // SlidePersistAtom (20 bytes)
+        tPush(slwtChildren, makeAtom(0, 0, RT_SlidePersistAtom,
+            wU32(persistId) ++ wU32(0x00000004) ++ wU32(#tBlocks) ++ wU32(slideId) ++ wU32(0)
+        ));
+        for(ti = 1; #tBlocks; 1) {
+            var norm = ..string.replace(tBlocks[ti].txt, '\r\n', '\r');
+            norm = ..string.replace(norm, '\n', '\r');
+            tPush(slwtChildren, makeAtom(0, 0, RT_TextHeaderAtom, wU32(tBlocks[ti].tt)));
+            tPush(slwtChildren, makeAtom(0, 0, RT_TextCharsAtom, cfbMod.utf8ToUtf16le(norm)));
+        }
+    }
+
+    var docParts = {
+        makeAtom(1, 0, RT_DocumentAtom, docAtomData)
+    };
+    if(#slwtChildren > 0) tPush(docParts, makeContainer(0, RT_SlideListWithText, slwtChildren));
+
+    // SlideListWithText (recInstance=2 for notes)
+    var notesSlwt = {};
+    for(si = 1; slideCount; 1) {
+        if(notesPersistIds[si]) {
+            var slideId = 255 + si;
+            tPush(notesSlwt, makeAtom(0, 0, RT_SlidePersistAtom,
+                wU32(notesPersistIds[si]) ++ wU32(0) ++ wU32(0) ++ wU32(slideId) ++ wU32(0)
+            ));
+        }
+    }
+    if(#notesSlwt > 0) tPush(docParts, makeContainer(2, RT_SlideListWithText, notesSlwt));
+    tPush(docParts, makeAtom(0, 0, RT_EndDocumentAtom, ""));
+
+    var docRecBytes = makeContainer(0, RT_Document, docParts);
+
+    // 2. Build SlideContainers & NotesContainers and track byte offsets
+    var streamParts = {};
+    var offsets = {}; // persistId -> zero-based offset
+    var curOff = 0;
+
+    offsets[1] = curOff;
+    tPush(streamParts, docRecBytes);
+    curOff += #docRecBytes;
+
+    for(si = 1; slideCount; 1) {
+        var sl = slides[si];
+        var persistId = 1 + si;
+        var notesIdRef = notesPersistIds[si] : 0;
+
+        // SlideAtom (24 bytes)
+        var sAtomData = wU32(0) ++ sPack(0, 0, 0, 0, 0, 0, 0, 0) ++ wU32(0) ++ wU32(notesIdRef) ++ wU16(0x0007) ++ wU16(0);
+
+        // PPDrawing: shapes + tables + equations
+        var spList = {};
+        if(sl.title && #..tostring(sl.title) > 0) tPush(spList, makeTextBoxContainer(0, sl.title));
+        if(sl.shapes && #sl.shapes > 0) {
+            for(k = 1; #sl.shapes; 1) {
+                var stxt = ..tostring(sl.shapes[k].text : "");
+                if(#stxt > 0 && stxt != sl.title) tPush(spList, makeTextBoxContainer(1, stxt));
+            }
+        } elseif(sl.text && #..tostring(sl.text) > 0 && sl.text != sl.title) {
+            tPush(spList, makeTextBoxContainer(1, sl.text));
+        }
+        // Tables
+        if(sl.tables && #sl.tables > 0) {
+            for(ti = 1; #sl.tables; 1) {
+                var tbl = sl.tables[ti];
+                var rows = tbl.rows : tbl;
+                var lines = {};
+                for(ri = 1; #rows; 1) {
+                    var r = rows[ri];
+                    var vals = (..type(r) == "table" && r.values) ? r.values : r;
+                    var strVals = {};
+                    for(ci = 1; #vals; 1) {
+                        var v = vals[ci];
+                        if(..type(v) == "table") tPush(strVals, ..tostring(v.text : ""));
+                        else tPush(strVals, ..tostring(v : ""));
+                    }
+                    tPush(lines, sJoin(strVals, '\t'));
+                }
+                tPush(spList, makeTextBoxContainer(4, "[[TBL:" ++ sJoin(lines, '\n') ++ "]]"));
+            }
+        }
+        // Equations
+        if(sl.equations && #sl.equations > 0) {
+            for(ei = 1; #sl.equations; 1) {
+                var eq = sl.equations[ei];
+                var expr = (..type(eq) == "table") ? ..tostring(eq.expression : eq.text : "") : ..tostring(eq : "");
+                if(#expr > 0) tPush(spList, makeTextBoxContainer(4, "[[EQ:" ++ expr ++ "]]"));
+            }
+        }
+
+        var dg = makeContainer(0, OA_DgContainer, { makeContainer(0, OA_SpgrContainer, spList) });
+        var ppDrawing = makeContainer(0, RT_PPDrawing, { dg });
+
+        var slideParts = {
+            makeAtom(2, 0, RT_SlideAtom, sAtomData),
+            ppDrawing
+        };
+
+        // Transition (SlideShowSlideInfoAtom 0x03F9)
+        if(sl.transition) {
+            var tr = (..type(sl.transition) == "string") ? { type = sl.transition; } : sl.transition;
+            var tKey = ..string.lower(..tostring(tr.type : "fade"));
+            var tId = EFFECT_NAME_TO_ID[tKey];
+            if(tId === null) tId = 0x07;
+            var spdKey = ..string.lower(..tostring(tr.speed : "med"));
+            var spdId = SPEED_NAME_TO_ID[spdKey];
+            if(spdId === null) spdId = 1;
+            var dirByte = ..tonumber(tr.direction, 10) : 0;
+            var flags = 0x0001; // advance on click
+            if(tr.advanceOnClick === false) flags = 0;
+            var slideTime = 0;
+            if(..type(tr.advanceAfter) == "number" && tr.advanceAfter > 0) {
+                flags = flags | 0x0400;
+                slideTime = ..math.floor(tr.advanceAfter * 1000 + 0.5);
+            }
+            var infoData = wU32(slideTime) ++ wU32(0) ++ sPack(dirByte & 0xFF, tId & 0xFF) ++ wU16(flags) ++ sPack(spdId & 0xFF, 0, 0, 0);
+            tPush(slideParts, makeAtom(0, 0, RT_SlideShowSlideInfo, infoData));
+        }
+
+        // Comments (ProgTags -> ProgBinaryTag -> ___PPT10 + BinaryTagDataBlob -> Comment2000)
+        if(sl.comments && #sl.comments > 0) {
+            var cmRecs = {};
+            for(ci = 1; #sl.comments; 1) {
+                var cm = sl.comments[ci];
+                var author = ..tostring(cm.author : "DIT");
+                var text = ..tostring(cm.text : "");
+                var initials = cm.initials;
+                if(!initials || #initials == 0) {
+                    initials = "DT";
+                    if(#author > 0) {
+                        var fb = sByte(author, 1);
+                        if(fb < 0x80) {
+                            var n2 = (#author >= 2 && sByte(author, 2) < 0x80) ? 2 : 1;
+                            initials = ..string.upper(sSub(author, 1, n2));
+                        } elseif(fb >= 0xF0) initials = sSub(author, 1, 4);
+                        elseif(fb >= 0xE0) initials = sSub(author, 1, 3);
+                        elseif(fb >= 0xC0) initials = sSub(author, 1, 2);
+                    }
+                }
+                var yr, mo, dy, hr, mi, sc = 2026, 1, 1, 0, 0, 0;
+                if(cm.date) {
+                    var y1, m1, d1, h1, n1, s1 = ..string.match(cm.date, "(\d+)\-(\d+)\-(\d+)T(\d+)\:(\d+)\:(\d+)");
+                    if(y1) {
+                        yr = ..tonumber(y1, 10) : 2026;
+                        mo = ..tonumber(m1, 10) : 1;
+                        dy = ..tonumber(d1, 10) : 1;
+                        hr = ..tonumber(h1, 10) : 0;
+                        mi = ..tonumber(n1, 10) : 0;
+                        sc = ..tonumber(s1, 10) : 0;
+                    }
+                }
+                var xVal = 72;
+                if(..type(cm.x) == "number") xVal = cm.x;
+                var yVal = 72;
+                if(..type(cm.y) == "number") yVal = cm.y;
+                var px = ..math.floor(xVal * 8 + 0.5);
+                var py = ..math.floor(yVal * 8 + 0.5);
+                var atomData = wU32(cm.index : ci)
+                    ++ wU16(yr) ++ wU16(mo) ++ wU16(0) ++ wU16(dy)
+                    ++ wU16(hr) ++ wU16(mi) ++ wU16(sc) ++ wU16(0)
+                    ++ wU32(px) ++ wU32(py);
+                tPush(cmRecs, makeContainer(0, RT_Comment2000, {
+                    makeAtom(0, 0, RT_CString, cfbMod.utf8ToUtf16le(author)),
+                    makeAtom(0, 1, RT_CString, cfbMod.utf8ToUtf16le(text)),
+                    makeAtom(0, 2, RT_CString, cfbMod.utf8ToUtf16le(initials)),
+                    makeAtom(0, 0, RT_Comment2000Atom, atomData)
+                }));
+            }
+            var tagBlob = makeAtom(0, 0, RT_BinaryTagDataBlob, sJoin(cmRecs, ""));
+            var progBin = makeContainer(0, RT_ProgBinaryTag, {
+                makeAtom(0, 0, RT_CString, cfbMod.utf8ToUtf16le("___PPT10")),
+                tagBlob
+            });
+            tPush(slideParts, makeContainer(0, RT_ProgTags, { progBin }));
+        }
+
+        var slideBytes = makeContainer(0, RT_Slide, slideParts);
+        offsets[persistId] = curOff;
+        tPush(streamParts, slideBytes);
+        curOff += #slideBytes;
+    }
+
+    // 3. Build NotesContainers
+    for(si = 1; slideCount; 1) {
+        if(notesPersistIds[si]) {
+            var sl = slides[si];
+            var slideId = 255 + si;
+            var nAtom = makeAtom(1, 0, RT_NotesAtom, wU32(slideId) ++ wU16(0x0007) ++ wU16(0));
+            var nDg = makeContainer(0, OA_DgContainer, {
+                makeContainer(0, OA_SpgrContainer, { makeTextBoxContainer(2, sl.notes) })
+            });
+            var notesBytes = makeContainer(0, RT_Notes, {
+                nAtom,
+                makeContainer(0, RT_PPDrawing, { nDg })
+            });
+            offsets[notesPersistIds[si]] = curOff;
+            tPush(streamParts, notesBytes);
+            curOff += #notesBytes;
+        }
+    }
+
+    // 4. PersistDirectoryAtom (0x1772)
+    var totalPersists = nextPersist - 1;
+    var pdParts = { wU32((1 & 0x000FFFFF) | ((totalPersists & 0x00000FFF) << 20)) };
+    for(pid = 1; totalPersists; 1) tPush(pdParts, wU32(offsets[pid] : 0));
+    var pdOffset = curOff;
+    var pdBytes = makeAtom(0, 0, RT_PersistDirectoryAtom, sJoin(pdParts, ""));
+    tPush(streamParts, pdBytes);
+    curOff += #pdBytes;
+
+    // 5. UserEditAtom (0x0FF5)
+    var ueOffset = curOff;
+    var lastSlideId = (slideCount > 0) ? (255 + slideCount) : 0;
+    var ueData = wU32(lastSlideId)
+        ++ wU16(0x0664) ++ sPack(0, 3) // version, minor=0, major=3
+        ++ wU32(0) // offsetLastEdit
+        ++ wU32(pdOffset)
+        ++ wU32(1) // docPersistIdRef
+        ++ wU32(nextPersist) // persistIdSeed
+        ++ wU16(1) ++ wU16(0); // lastView=slideView
+    var ueBytes = makeAtom(0, 0, RT_UserEditAtom, ueData);
+    tPush(streamParts, ueBytes);
+
+    var pptStream = sJoin(streamParts, "");
+
+    // 6. Current User stream (CurrentUserAtom 0x0FF6)
+    var userName = "DIT";
+    var cuData = wU32(0x14) // size
+        ++ wU32(0xE391C05F) // headerToken (non-encrypted)
+        ++ wU32(ueOffset) // offsetToCurrentEdit
+        ++ wU16(#userName) // lenUserName
+        ++ wU16(0x03F4) // docFileVersion
+        ++ sPack(3, 0) // majorVersion=3, minorVersion=0
+        ++ wU16(0) // unused
+        ++ userName
+        ++ wU32(8) // relVersion (PowerPoint 97-2003)
+        ++ cfbMod.utf8ToUtf16le(userName);
+    var curUserStream = makeAtom(0, 0, RT_CurrentUserAtom, cuData);
+
+    return cfbMod.write(path, {
+        { name = "Current User"; data = curUserStream; },
+        { name = "PowerPoint Document"; data = pptStream; }
+    }, { overwrite = true; });
+};

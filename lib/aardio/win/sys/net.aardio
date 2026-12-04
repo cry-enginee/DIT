@@ -1,0 +1,211 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.net（x86/x64 统一实现）
+
+import fsys.drives;
+import inet.url;
+
+namespace win.net;
+
+_mpr := ..raw.loadDll("Mpr.dll");
+
+var apiWNetAddConnection2W = _mpr.api("WNetAddConnection2W", "INT(struct lpNetResource, ustring lpPassword, ustring lpUserName, INT dwFlags)");
+var apiWNetAddConnection3W = _mpr.api("WNetAddConnection3W", "INT(addr hwndOwner, struct lpNetResource, ustring lpPassword, ustring lpUserName, INT dwFlags)");
+var apiWNetCancelConnection2W = _mpr.api("WNetCancelConnection2W", "INT(ustring lpName, INT dwFlags, bool fForce)");
+var apiWNetOpenEnumRoot = _mpr.api("WNetOpenEnumW", "INT(INT dwScope, INT dwType, INT dwUsage, pointer lpNetResource, pointer& lphEnum)");
+var apiWNetOpenEnumSub  = _mpr.api("WNetOpenEnumW", "INT(INT dwScope, INT dwType, INT dwUsage, struct lpNetResource, pointer& lphEnum)");
+var apiWNetEnumResource = _mpr.api("WNetEnumResourceW", "INT(pointer hEnum, INT& lpcCount, pointer lpBuffer, INT& lpBufferSize)");
+var apiWNetCloseEnum    = _mpr.api("WNetCloseEnum", "INT(pointer hEnum)");
+var apiWNetGetLastError = _mpr.api("WNetGetLastErrorW", "INT(INT& lpError, pointer lpErrorBuf, INT nErrorBufSize, pointer lpNameBuf, INT nNameBufSize)");
+var apiWNetGetResourceInfo = _mpr.api("WNetGetResourceInformationW", "INT(struct lpNetResource, pointer lpBuffer, INT& lpcbBuffer, pointer& lplpSystem)");
+var apiWNetGetUserW     = _mpr.api("WNetGetUserW", "INT(ustring lpName, pointer lpUserName, INT& lpnLength)");
+
+class NETRESOURCE {
+    INT scope;
+    INT type;
+    INT displayType;
+    INT usage;
+    ustring localName;
+    ustring remoteName;
+    ustring comment;
+    ustring provider;
+}
+
+urlToUnc = function(remoteName) {
+    if(..type(remoteName) == "string" && ..string.match(remoteName, "^[hH][tT][tT][pP][sS]?\:")) {
+        var tUrl = ..inet.url.split(remoteName);
+        if(tUrl && tUrl.host) {
+            var path = tUrl.path;
+            if(!path || !#path || path == "/") {
+                path = "DavWWWRoot";
+            } else {
+                path = ..string.replace(path, "/", "\");
+            }
+            var isHttps = (tUrl.schemeNum == 4/*_INTERNET_SCHEME_HTTPS*/) || (..string.lower(tUrl.scheme : "") == "https");
+            var port = tUrl.port : (isHttps ? 443 : 80);
+            if(isHttps) {
+                return ..io.joinpath("\\" ++ tUrl.host ++ "@SSL@" ++ tostring(port), path);
+            } else {
+                return ..io.joinpath("\\" ++ tUrl.host ++ "@" ++ tostring(port), path);
+            }
+        }
+    }
+    return remoteName;
+};
+
+addConnection = function(localName, remoteName, username, password, hwnd, flags) {
+    var netResource;
+    if(..type(localName) != "table") {
+        netResource = NETRESOURCE();
+        netResource.remoteName = urlToUnc(remoteName);
+        netResource.localName = localName || ..fsys.drives.free();
+        netResource.type = 1/*_RESOURCETYPE_DISK*/;
+    } else {
+        netResource = localName;
+        username, password, hwnd, flags = remoteName, username, password, hwnd;
+        if(!netResource._struct) {
+            netResource = ..table.assign(NETRESOURCE(), netResource);
+        }
+    }
+
+    if(flags === null) flags = 1/*_CONNECT_UPDATE_PROFILE*/;
+    if(..type(hwnd) == "table") hwnd = hwnd[["hwnd"]];
+
+    var err;
+    if(hwnd) {
+        err = apiWNetAddConnection3W(hwnd, netResource, password, username, flags);
+    } else {
+        err = apiWNetAddConnection2W(netResource, password, username, flags);
+    }
+
+    if(err == 0) return netResource;
+    return null, ..lasterr(err);
+};
+
+cancelConnection = function(remoteName, flags, force) {
+    var name = (..type(remoteName) == "table") ? (remoteName[["localName"]] || remoteName[["remoteName"]]) : remoteName;
+    name = urlToUnc(name);
+    if(!name) return false;
+    return 0 == apiWNetCancelConnection2W(name, flags : 0, force ? true : false);
+};
+
+var enumResourceAux;
+enumResource = function(callback, resType, scope = 2/*_RESOURCE_GLOBALNET*/, usage) {
+    if(..type(callback) != "function") ..error("参数@1必须是回调函数", 2);
+    return enumResourceAux(callback, resType : 0, scope, usage : 0, null);
+};
+
+enumResourceAux = function(callback, resType, scope, usage, container) {
+    var err, hEnum;
+    if(container) {
+        err, hEnum = apiWNetOpenEnumSub(scope, resType, usage, container, null);
+    } else {
+        err, hEnum = apiWNetOpenEnumRoot(scope, resType, usage, null, null);
+    }
+    if(err != 0 || !hEnum) return;
+
+    var bufSize = 16384;
+    var buffer = ..raw.buffer(bufSize);
+    var nrSize = ..raw.sizeof(NETRESOURCE());
+    var aborted = false;
+
+    while(true) {
+        var count = 0xFFFFFFFF;
+        var cb = bufSize;
+        var e, outCount, outBytes = apiWNetEnumResource(hEnum, count, buffer, cb);
+        if(e == 0xEA/*_ERROR_MORE_DATA*/ && outBytes > bufSize) {
+            bufSize = outBytes;
+            buffer = ..raw.buffer(bufSize);
+            count = 0xFFFFFFFF;
+            cb = bufSize;
+            e, outCount, outBytes = apiWNetEnumResource(hEnum, count, buffer, cb);
+        }
+
+        if(e == 0x103/*_ERROR_NO_MORE_ITEMS*/) break;
+        if(e != 0 || !outCount) break;
+
+        for(i = 0; outCount - 1; 1) {
+            var item = NETRESOURCE();
+            ..raw.convert(buffer, item, i * nrSize);
+            if(false === callback(item, container)) {
+                aborted = true;
+                break;
+            }
+            if((scope == 2/*_RESOURCE_GLOBALNET*/) && (item.usage & 2/*_RESOURCEUSAGE_CONTAINER*/)) {
+                if(false === enumResourceAux(callback, resType, scope, usage, item)) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if(aborted) break;
+    }
+
+    apiWNetCloseEnum(hEnum);
+    if(aborted) return false;
+    return true;
+};
+
+lasterr = function() {
+    var errBuf = ..raw.buffer(1024);
+    var nameBuf = ..raw.buffer(512);
+    var e, errCode = apiWNetGetLastError(0, errBuf, 512, nameBuf, 256);
+    if(e == 0 && errCode) {
+        var msg = ..string.trimright(..string.fromUtf16(errBuf), '\0');
+        var provider = ..string.trimright(..string.fromUtf16(nameBuf), '\0');
+        return msg, provider, errCode;
+    }
+};
+
+getInfo = function(netResource) {
+    if(..type(netResource) == "string") {
+        var r = NETRESOURCE();
+        r.remoteName = urlToUnc(netResource);
+        netResource = r;
+    } elseif(..type(netResource) == "table") {
+        if(!netResource._struct) {
+            netResource = ..table.assign(NETRESOURCE(), netResource);
+        }
+        if(netResource.remoteName) {
+            netResource.remoteName = urlToUnc(netResource.remoteName);
+        }
+    } else {
+        return;
+    }
+
+    var cb = 1024;
+    var buffer = ..raw.buffer(cb);
+    var e, outCb, pSystem = apiWNetGetResourceInfo(netResource, buffer, cb, null);
+    if(e == 0xEA/*_ERROR_MORE_DATA*/ && outCb > cb) {
+        cb = outCb;
+        buffer = ..raw.buffer(cb);
+        e, outCb, pSystem = apiWNetGetResourceInfo(netResource, buffer, cb, null);
+    }
+
+    if(e == 0) {
+        var nr = NETRESOURCE();
+        ..raw.convert(buffer, nr);
+        var sysName = null;
+        if(pSystem) {
+            sysName = ..string.fromUtf16(..raw.str(pSystem, true));
+        }
+        return nr, sysName;
+    }
+};
+
+getUser = function(remoteName) {
+    var name = remoteName;
+    if(..type(remoteName) == "table") name = remoteName[["remoteName"]] || remoteName[["localName"]];
+    if(name) name = urlToUnc(name);
+
+    var chars = 512;
+    var buffer = ..raw.buffer(chars * 2);
+    var e, outChars = apiWNetGetUserW(name, buffer, chars);
+    if(e == 0xEA/*_ERROR_MORE_DATA*/ && outChars > chars) {
+        chars = outChars;
+        buffer = ..raw.buffer(chars * 2);
+        e, outChars = apiWNetGetUserW(name, buffer, chars);
+    }
+
+    if(e == 0) {
+        return ..string.trimright(..string.fromUtf16(buffer), '\0');
+    }
+};

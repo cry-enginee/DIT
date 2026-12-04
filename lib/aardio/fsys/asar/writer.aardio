@@ -1,0 +1,270 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.asar.writer（x86/x64 统一实现）
+import fsys;
+import JSON;
+
+namespace ..fsys.asar;
+
+var canonicalize = ..fsys.path.canonicalize;
+var lower = ..string.lower;
+var push = ..table.push;
+
+var packU32LE = function(n) {
+    var v = ..math.floor(n : 0);
+    return ..string.pack(
+        v & 0xFF,
+        (v >>> 8) & 0xFF,
+        (v >>> 16) & 0xFF,
+        (v >>> 24) & 0xFF
+    );
+};
+
+class writer {
+    ctor() {
+        this.allFiles = {};
+        this.map = {};
+        this.rootDirectory = null;
+        this.totalSize = null;
+        this.info = null;
+        this.lasterr = null;
+        this.filter = null;
+    };
+
+    add = function(path) {
+        if(!path) return;
+        path = canonicalize(path);
+        if(this.filter && !this.filter(path)) return;
+
+        var lowPath = lower(path);
+        if(this.map[lowPath]) return;
+        this.map[lowPath] = true;
+
+        push(this.allFiles, path);
+        if(!..fsys.isDir(path)) return;
+
+        var selfObj = this;
+        return ..fsys.enum(path, "*.*", function(dir, filename, fullpath) {
+            return selfObj.add(fullpath);
+        }, false);
+    };
+
+    _fsysEnumCallback = function(dir, filename, fullpath) {
+        return this.add(fullpath);
+    };
+
+    remove = function(path) {
+        if(!path) return 0;
+        if(this.rootDirectory && !..string.indexOf(path, ":")) {
+            path = ..io.joinpath(this.rootDirectory, path);
+        }
+        path = lower(canonicalize(path));
+        var dir = ..fsys.path.addBackslash(path);
+
+        var t = this.allFiles;
+        var count = 0;
+        for(i = #t; 1; -1) {
+            var f = lower(t[i]);
+            if((f === path) || ..string.startsWith(f, dir)) {
+                ..table.remove(t, i);
+                this.map[f] = null;
+                count += 1;
+            }
+        }
+        return count;
+    };
+
+    clear = function() {
+        this.allFiles = {};
+        this.map = {};
+        this.totalSize = null;
+        this.info = null;
+        this.lasterr = null;
+    };
+
+    createInfo = function() {
+        if(!#this.allFiles) {
+            return null, "未添加任何文件";
+        }
+
+        ..table.sort(this.allFiles, function(b) {
+            return #owner < #b;
+        });
+
+        if(!this.rootDirectory) {
+            if(!..fsys.isDir(this.allFiles[1])) {
+                this.rootDirectory = ..fsys.getParentDir(this.allFiles[1]);
+            } else {
+                this.rootDirectory = this.allFiles[1];
+            }
+        }
+
+        var allFiles = this.allFiles;
+        var info = { files = {}; };
+        var offset = 0;
+        for(i = 1; #allFiles; 1) {
+            var fullpath = allFiles[i];
+            var relPath = ..fsys.path.relativeUnder(fullpath, this.rootDirectory, false);
+            if(!relPath || !#relPath || relPath == ".") continue;
+
+            var t = ..string.split(relPath, "\/");
+            var f = info.files;
+            for(j = 1; #t - 1; 1) {
+                if(!#t[j]) continue;
+                if(!f[t[j]]) {
+                    f[t[j]] = { files = {}; };
+                }
+                f = f[t[j]].files;
+            }
+
+            var filename = t[#t];
+            if(!filename || !#filename || f[filename]) continue;
+            if(..fsys.isDir(fullpath)) {
+                f[filename] = { files = {}; };
+            } else {
+                var fi = {};
+                fi.offset = ..tostring(offset);
+                var file = ..io.file(fullpath, "rb");
+                if(!file) {
+                    return null, "打开文件失败" ++ fullpath;
+                }
+                var sz = file.size(1) : 0;
+                file.close();
+                fi.size = sz;
+                offset += sz;
+                f[filename] = fi;
+            }
+        }
+
+        this.totalSize = offset;
+        this.info = info;
+        return info;
+    };
+
+    treeData = function() {
+        this.lasterr = null;
+        var info, err = this.createInfo();
+        if(!info) return null, err;
+
+        var result = {};
+        var walk;
+        walk = function(node, td, parent) {
+            if(!node || !node.files) return;
+            for(k, v in node.files) {
+                var p = (parent && #parent > 0) ? (parent ++ "\" ++ k) : k;
+                if(v.files) {
+                    var children = { text = k; path = p; };
+                    push(td, children);
+                    walk(v, children, p);
+                } else {
+                    push(td, { text = k; path = p; size = v.size; });
+                }
+            }
+        };
+        walk(info, result, "");
+        return result;
+    };
+
+    eachPack = function(asarpath, buf) {
+        if(!(asarpath && ..string.endsWith(asarpath, ".asar", true))) {
+            ..error("文件后缀名必须是 .asar", 2);
+        }
+
+        this.lasterr = null;
+        var info, err = this.createInfo();
+        if(!info) {
+            this.lasterr = ..string.concat("创建asar文件头时遇到错误,", err);
+            return function() {};
+        }
+
+        var parentDir = ..io.splitpath(asarpath).dir;
+        if(parentDir && #parentDir > 0) ..fsys.createDir(parentDir);
+
+        var asarfile = ..io.file(asarpath, "w+b");
+        if(!asarfile) {
+            this.lasterr = "创建asar文件失败";
+            return function() {};
+        }
+
+        var json = ..JSON.stringify(info);
+        var jsonLen = #json;
+        var pad = (4 - (jsonLen % 4)) % 4;
+        var jsonPickleSize = jsonLen + pad + 4;
+        var headerSizeField = jsonPickleSize + 4;
+
+        var hdrBytes = packU32LE(4)
+            ++ packU32LE(headerSizeField)
+            ++ packU32LE(jsonPickleSize)
+            ++ packU32LE(jsonLen);
+        asarfile.write(hdrBytes);
+        asarfile.write(json);
+        if(pad > 0) {
+            asarfile.write(..string.repeat(pad, '\0'));
+        }
+
+        if(!buf) buf = ..raw.buffer(0x100000);
+
+        var fileQueue = {};
+        for(i = 1; #this.allFiles; 1) {
+            var fullpath = this.allFiles[i];
+            var relPath = ..fsys.path.relativeUnder(fullpath, this.rootDirectory, false);
+            if(!relPath || !#relPath || relPath == ".") continue;
+            if(!..fsys.isDir(fullpath)) {
+                push(fileQueue, { fullpath = fullpath; relPath = relPath; });
+            }
+        }
+
+        var idx = 0;
+        var curFile = null;
+        var curRelPath = null;
+        var totalReadSize = 0;
+        var totalSize = (this.totalSize && this.totalSize > 0) ? this.totalSize : 1;
+        var done = false;
+        var selfObj = this;
+
+        var next;
+        next = function() {
+            if(done) return null;
+
+            while(true) {
+                if(!curFile) {
+                    idx += 1;
+                    if(idx > #fileQueue) {
+                        done = true;
+                        asarfile.close();
+                        return null;
+                    }
+                    var item = fileQueue[idx];
+                    curRelPath = item.relPath;
+                    curFile = ..io.file(item.fullpath, "rb");
+                    if(!curFile) {
+                        done = true;
+                        asarfile.close();
+                        selfObj.lasterr = "打开文件失败" ++ item.fullpath;
+                        return null;
+                    }
+                }
+
+                var readSize = curFile.readBuffer(buf);
+                if(readSize && readSize > 0) {
+                    totalReadSize += readSize;
+                    asarfile.writeBuffer(buf, readSize);
+                    return curRelPath, totalReadSize, totalReadSize / totalSize;
+                }
+
+                curFile.close();
+                curFile = null;
+            }
+        };
+        return next;
+    };
+
+    eachPackeFiber = function(asarpath, buf) {
+        for(p, sz, prog in this.eachPack(asarpath, buf)) {
+            if(..fiber && ..fiber.yield) ..fiber.yield(p, sz, prog);
+        }
+    };
+
+    pack = function(asarpath) {
+        for(p, sz, prog in this.eachPack(asarpath)) {}
+        return !this.lasterr;
+    };
+}

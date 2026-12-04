@@ -1,0 +1,225 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：crypt.hash（x86/x64 统一实现）
+import crypt;
+
+namespace ..crypt;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+class hash {
+    ctor(cryptContent, algid = 0x8003/*_CALG_MD5*/, hKey, flag = 0) {
+        if(!apiCreateHash) return null, "Advapi32.dll unavailable";
+
+        this.cryptContent = cryptContent;
+        this.hKey = hKey;
+        this.$ownedProv = null;
+
+        var hProv = null;
+        if(..type(cryptContent) == "table" && cryptContent.hCryptProv) {
+            hProv = cryptContent.hCryptProv;
+        } elseif(..type(cryptContent) == "pointer") {
+            hProv = cryptContent;
+        } else {
+            var okProv, tmpProv = apiAcquireContextW(
+                null,
+                null,
+                "Microsoft Enhanced RSA and AES Cryptographic Provider",
+                0x18/*_PROV_RSA_AES*/,
+                0xF0000000/*_CRYPT_VERIFYCONTEXT*/
+            );
+            if(!okProv || !tmpProv) {
+                okProv, tmpProv = apiAcquireContextW(null, null, null, 0x18, 0xF0000000);
+            }
+            if(!okProv || !tmpProv) {
+                return null, ..lasterr(null, "CryptAcquireContextW");
+            }
+            hProv = tmpProv;
+            this.$ownedProv = tmpProv;
+        }
+
+        this.$hProv = hProv;
+        var ret, hHash = apiCreateHash(hProv, algid, hKey ? topointer(hKey) : null, flag : 0, null);
+        if(!ret || !hHash) {
+            if(this.$ownedProv) {
+                apiReleaseContext(this.$ownedProv, 0);
+                this.$ownedProv = null;
+            }
+            return null, ..lasterr(null, "CryptCreateHash");
+        }
+
+        this.handle = hHash;
+        ..table.gc(this, "destroy");
+    };
+
+    size = function() {
+        if(!this.handle) return 0;
+        var szBuf = ..raw.buffer(4);
+        var ok, cbLen = apiGetHashParam(this.handle, 0x4/*_HP_HASHSIZE*/, szBuf, 4, 0);
+        if(!ok || cbLen < 4) return 0;
+        var st = { INT v = 0 };
+        ..raw.convert(szBuf, st);
+        return st.v;
+    };
+
+    getValue = function() {
+        if(!this.handle) return null;
+        var sz = this.size();
+        if(!sz || sz <= 0) return null;
+        var valBuf = ..raw.buffer(sz);
+        var ok, outLen = apiGetHashParam(this.handle, 0x2/*_HP_HASHVAL*/, valBuf, sz, 0);
+        if(!ok) return null;
+        return ..raw.tostring(valBuf, 1, outLen > 0 ? outLen : sz);
+    };
+
+    getBase64Value = function() {
+        var v = this.getValue();
+        if(!v) return null;
+        return ..crypt.encodeBin(v);
+    };
+
+    getHexValue = function(upper = true, b16) {
+        var raw = this.getValue();
+        if(!raw) return null;
+        var fmt = upper ? "%02X" : "%02x";
+        var parts = {};
+        for(i = 1; #raw; 1) {
+            ..table.push(parts, ..string.format(fmt, raw[i] & 0xFF));
+        }
+        var s = ..string.join(parts);
+        if(b16) {
+            if(..type(b16) == "number") {
+                if(b16 > 0) return ..string.slice(s, 1, b16);
+                return ..string.slice(s, b16, -1);
+            }
+            return ..string.slice(s, 9, 24);
+        }
+        return s;
+    };
+
+    hashData = function(data, len) {
+        if(!this.handle || data === null) return false;
+        var buf = (..type(data) == "string" || ..type(data) == "buffer") ? data : tostring(data);
+        var n = (len === null) ? #buf : len;
+        if(n < 0) return false;
+        return !!apiHashData(this.handle, buf, n, 0);
+    };
+
+    setParamStruct = function(param, data, flag = 0) {
+        if(!this.handle) return false;
+        return !!apiSetHashParamStruct(this.handle, param, data, flag : 0);
+    };
+
+    hashFile = function(path, bufSize) {
+        if(!this.handle) return null, "hash handle closed";
+        if(!bufSize || bufSize <= 0) bufSize = 0x100000;
+
+        var f, err = ..io.file(path, "rb");
+        if(!f) return null, err;
+
+        while(true) {
+            var data = f.read(bufSize);
+            if(!data || #data == 0) break;
+            this.hashData(data, #data);
+        }
+        f.close();
+        return true;
+    };
+
+    hashBuffer = function(buffer, l) {
+        if(!this.handle || !buffer) return false;
+        if(..type(buffer) == "table" && buffer[["_struct"]]) {
+            buffer = ..raw.buffer(buffer);
+        }
+        var m = #buffer;
+        if(!l) l = m;
+        elseif(l > m) l = m;
+        elseif(l < 0) return false;
+        return !!apiHashData(this.handle, buffer, l, 0);
+    };
+
+    deriveKey = function(algId = 0x6801/*_CALG_RC4*/, flag = 0, bits = 0) {
+        if(!this.handle) return null, "hash handle closed";
+        if(algId == 0x6801 && bits === null) bits = 128;
+        var deriveFlags = (flag : 0) | ((bits : 0) << 16);
+        var ret, hKey = apiDeriveKey(this.$hProv, algId, this.handle, deriveFlags, null);
+        if(ret && hKey) {
+            if(..type(this.cryptContent) == "table" && this.cryptContent.setKey) {
+                this.cryptContent.setKey(hKey);
+            }
+            return true, hKey;
+        }
+        return null, ..lasterr(null, "deriveKey");
+    };
+
+    sign = function(keySpec = 2/*_AT_SIGNATURE*/, flags = 0) {
+        if(!this.handle) return null;
+        var okLen, sigLen = apiSignHashW(this.handle, keySpec, null, flags : 0, null, 0);
+        if(okLen && sigLen && sigLen > 0) {
+            var buf = ..raw.buffer(sigLen);
+            var okSig, outLen = apiSignHashW(this.handle, keySpec, null, flags : 0, buf, sigLen);
+            if(okSig) {
+                return ..raw.tostring(buf, 1, outLen > 0 ? outLen : sigLen);
+            }
+        }
+        return null, ..lasterr(null, "CryptSignHashW");
+    };
+
+    destroy = function() {
+        if(this.handle) {
+            apiDestroyHash(this.handle);
+            if(..type(this.cryptContent) == "table" && this.cryptContent.lastHash == this) {
+                this.cryptContent.lastHash = null;
+            }
+            this.handle = null;
+            if(this.hKey) {
+                apiDestroyKey(this.hKey);
+                this.hKey = null;
+            }
+        }
+        if(this.$ownedProv) {
+            apiReleaseContext(this.$ownedProv, 0);
+            this.$ownedProv = null;
+        }
+    };
+
+    @_meta;
+}
+
+namespace hash {
+    _meta = {
+        _topointer = function() {
+            return owner.handle;
+        };
+    };
+
+    apiAcquireContextW    = null;
+    apiReleaseContext     = null;
+    apiCreateHash         = null;
+    apiDestroyHash        = null;
+    apiDestroyKey         = null;
+    apiHashData           = null;
+    apiGetHashParam       = null;
+    apiSetHashParamStruct = null;
+    apiDeriveKey          = null;
+    apiSignHashW          = null;
+
+    if(::Advapi32) {
+        apiAcquireContextW    = ::Advapi32.api("CryptAcquireContextW", "bool(pointer& phProv, ustring szContainer, ustring szProvider, INT dwProvType, INT dwFlags)");
+        apiReleaseContext     = ::Advapi32.api("CryptReleaseContext", "bool(pointer hProv, INT dwFlags)");
+        apiCreateHash         = ::Advapi32.api("CryptCreateHash", "bool(pointer hProv, INT algid, pointer hKey, INT flags, pointer& phHash)");
+        apiDestroyHash        = ::Advapi32.api("CryptDestroyHash", "bool(pointer hHash)");
+        apiDestroyKey         = ::Advapi32.api("CryptDestroyKey", "bool(pointer hKey)");
+        apiHashData           = ::Advapi32.api("CryptHashData", "bool(pointer hHash, pointer pbData, INT dwDataLen, INT flags)");
+        apiGetHashParam       = ::Advapi32.api("CryptGetHashParam", "bool(pointer hHash, INT dwParam, pointer pbData, INT& pdwDataLen, INT flags)");
+        apiSetHashParamStruct = ::Advapi32.api("CryptSetHashParam", "bool(pointer hHash, INT dwParam, struct pbData, INT dwFlags)");
+        apiDeriveKey          = ::Advapi32.api("CryptDeriveKey", "bool(pointer hProv, INT algid, pointer hBaseData, INT flags, pointer& phKey)");
+        apiSignHashW          = ::Advapi32.api("CryptSignHashW", "bool(pointer hHash, INT keySpec, ustring sDesc, INT flags, pointer pbSignature, INT& pdwSigLen)");
+    }
+
+    // Legacy alias names compatible with official aardio crypt.hash namespace
+    CreateHash              = apiCreateHash;
+    DestroyHash             = apiDestroyHash;
+    HashData                = apiHashData;
+    CryptSetHashParamStruct = apiSetHashParamStruct;
+    DeriveKey               = apiDeriveKey;
+    CryptSignHash           = apiSignHashW;
+}

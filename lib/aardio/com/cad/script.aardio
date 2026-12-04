@@ -1,0 +1,704 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.cad.script（x86/x64 统一实现）
+import com.cad.task;
+import com.cad.csharp;
+import process.mutex;
+import process.popen;
+import JSON;
+import crypt;
+import win.guid;
+
+namespace com.cad.script;
+
+var hostSource = /****
+// Small, synchronous AutoCAD C# script host. Not a sandbox or a REPL.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Runtime;
+
+using AcApplication = Autodesk.AutoCAD.ApplicationServices.Core.Application;
+using Exception = System.Exception;
+
+namespace aardio.CadScript
+{
+    public sealed class Host : IExtensionApplication
+    {
+        private const string HostId = "HOST_TOKEN";
+        private static readonly List<WeakReference> contexts = new();
+        private static readonly Assembly[] cadAssemblies = new[] {
+            typeof(Document).Assembly, typeof(Database).Assembly, typeof(Editor).Assembly
+        }.Distinct().ToArray();
+        private static readonly Type[] signature = {
+            typeof(Document), typeof(Database), typeof(Editor), typeof(Transaction), typeof(JsonElement)
+        };
+        private static string[] references;
+        private static int busy, observed;
+        private static CompilerContext compilerContext;
+        private static MethodInfo compileMethod;
+        private static string compilerVersion;
+
+        public void Initialize() { }
+        public void Terminate() { }
+
+        private sealed class CompilerContext : AssemblyLoadContext
+        {
+            private readonly string directory;
+            public CompilerContext(string dir) : base("aardio-compiler-" + HostId, isCollectible: false) { directory = dir; }
+            protected override Assembly Load(AssemblyName name)
+            {
+                if (name.Name != "Microsoft.CodeAnalysis" && name.Name != "Microsoft.CodeAnalysis.CSharp") return null;
+                return LoadFromAssemblyPath(Path.Combine(directory, name.Name + ".dll"));
+            }
+        }
+        private static void EnsureCompiler()
+        {
+            if (compileMethod != null) return;
+            string directory = Path.GetDirectoryName(typeof(Host).Assembly.Location);
+            compilerContext = new CompilerContext(directory);
+            var assembly = compilerContext.LoadFromAssemblyPath(Path.Combine(directory, "COMPILER_FILE_TOKEN"));
+            var service = assembly.GetType("aardio.CadScript.CompilerService", throwOnError: true);
+            var method = service.GetMethod("Compile", BindingFlags.Public | BindingFlags.Static);
+            compilerVersion = (string)service.GetProperty("Version").GetValue(null);
+            compileMethod = method;
+        }
+
+        [LispFunction("AA_CSHARP_HOST_HOST_TOKEN")]
+        public static string Invoke(ResultBuffer input)
+        {
+            var reply = new Reply { hostId = HostId };
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
+            { reply.error = "This script host is already executing; nested execution is not supported."; return JsonSerializer.Serialize(reply); }
+            var total = Stopwatch.StartNew();
+            try
+            {
+                var values = input?.AsArray();
+                if (values == null || values.Length != 2 || values[0].Value is not string file || values[1].Value is not string hash)
+                    throw new ArgumentException("Expected request file and SHA256.");
+                var info = new FileInfo(file);
+                if (!info.Exists || info.Length > 4 * 1024 * 1024) throw new ArgumentException("Missing request file or request exceeds 4 MiB.");
+                byte[] bytes = File.ReadAllBytes(file);
+                if (!string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), hash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Request file changed after task creation; nothing executed.");
+                using var json = JsonDocument.Parse(bytes);
+                var request = json.RootElement;
+                reply.requestId = request.GetProperty("id").GetString();
+                string operation = request.GetProperty("operation").GetString();
+                if (operation == "stats")
+                {
+                    bool collect = request.TryGetProperty("collect", out var flag) && flag.GetBoolean();
+                    reply.data = Statistics(collect); reply.ok = true; reply.phase = "stats";
+                }
+                else if (operation == "run" || operation == "loadOnly")
+                {
+                    string source = request.GetProperty("source").GetString();
+                    if (string.IsNullOrWhiteSpace(source)) throw new ArgumentException("C# source is empty.");
+                    var args = request.TryGetProperty("args", out var value) ? value : JsonSerializer.SerializeToElement<object>(null);
+                    CompileAndExecute(source, args, reply, operation == "loadOnly");
+                }
+                else throw new ArgumentException("Unknown script operation.");
+            }
+            catch (Exception ex) { SetError(reply, ex); }
+            finally { Volatile.Write(ref busy, 0); }
+            reply.totalMs = total.Elapsed.TotalMilliseconds;
+            return JsonSerializer.Serialize(reply);
+        }
+
+        private static string[] GetReferences()
+        {
+            if (references != null) return references;
+            string core = Path.GetDirectoryName(typeof(object).Assembly.Location);
+            string desktop = Path.GetDirectoryName(typeof(System.Windows.Forms.Form).Assembly.Location);
+            var paths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")).Split(Path.PathSeparator)
+                .Where(p => string.Equals(Path.GetDirectoryName(p), core, StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(Path.GetDirectoryName(p), desktop, StringComparison.OrdinalIgnoreCase))
+                .Concat(cadAssemblies.Select(a => a.Location)).Distinct(StringComparer.OrdinalIgnoreCase);
+            references = paths.ToArray();
+            return references;
+        }
+
+        private sealed class ScriptContext : AssemblyLoadContext
+        {
+            public ScriptContext() : base(isCollectible: true) { }
+            protected override Assembly Load(AssemblyName name)
+            {
+                foreach (var assembly in cadAssemblies)
+                    if (AssemblyName.ReferenceMatchesDefinition(assembly.GetName(), name)) return assembly;
+                return null;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void CompileAndExecute(string source, JsonElement args, Reply reply, bool loadOnly)
+        {
+            reply.phase = "compiler";
+            var timer = Stopwatch.StartNew();
+            EnsureCompiler();
+            reply.phase = "compile";
+            var built = (object[])compileMethod.Invoke(null, new object[] { source, GetReferences() });
+            reply.compileMs = timer.Elapsed.TotalMilliseconds;
+            using (var diagnostics = JsonDocument.Parse((string)built[1])) reply.diagnostics = diagnostics.RootElement.Clone();
+            if (built[0] is not byte[] image) { reply.error = "C# compilation failed."; return; }
+            using var pe = new MemoryStream(image, writable: false);
+            var context = new ScriptContext();
+            contexts.RemoveAll(w => !w.IsAlive);
+            contexts.Add(new WeakReference(context, trackResurrection: true));
+            observed++;
+            timer.Restart();
+            try
+            {
+                reply.phase = "entry";
+                var assembly = context.LoadFromStream(pe);
+                if (loadOnly) { reply.ok = true; reply.phase = "loaded"; return; }
+                var entry = assembly.GetType("Script", false)?.GetMethod("Execute", BindingFlags.Public | BindingFlags.Static, null, signature, null);
+                if (entry == null || entry.ReturnType != typeof(object) || entry.ContainsGenericParameters
+                    || entry.GetCustomAttribute<AsyncStateMachineAttribute>() != null)
+                    throw new ArgumentException("Required synchronous entry: public static object Script.Execute(Document doc, Database db, Editor ed, Transaction tr, JsonElement args).");
+                reply.phase = "context";
+                var doc = AcApplication.DocumentManager.MdiActiveDocument;
+                if (doc == null) throw new InvalidOperationException("No active document.");
+                using (doc.LockDocument())
+                using (var tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    reply.phase = "execute";
+                    var value = entry.Invoke(null, new object[] { doc, doc.Database, doc.Editor, tr, args });
+                    reply.executeMs = timer.Elapsed.TotalMilliseconds;
+                    reply.phase = "result";
+                    var encode = Stopwatch.StartNew();
+                    using (var data = JsonDocument.Parse(ResultJson.Encode(value))) reply.data = data.RootElement.Clone();
+                    reply.encodeMs = encode.Elapsed.TotalMilliseconds;
+                    if (AcApplication.DocumentManager.MdiActiveDocument != doc)
+                        throw new InvalidOperationException("Script changed the active document.");
+                    reply.phase = "commit";
+                    tr.Commit();
+                    reply.committed = true;
+                }
+                reply.ok = true; reply.phase = "complete";
+            }
+            catch (Exception ex) { SetError(reply, ex); }
+            finally { context.Unload(); reply.unloadRequested = true; }
+        }
+
+        private static void SetError(Reply reply, Exception ex)
+        {
+            if (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
+            reply.ok = false;
+            reply.errorType = ex.GetType().FullName;
+            reply.error = ex.Message;
+            var stack = ex.StackTrace;
+            reply.stack = stack != null && stack.Length > 6000 ? stack.Substring(0, 6000) : stack;
+        }
+
+        private static JsonElement Statistics(bool collect)
+        {
+            EnsureCompiler();
+            int aliveBefore = contexts.Count(w => w.IsAlive);
+            if (collect)
+                for (int i = 0; i < 5 && contexts.Any(w => w.IsAlive); i++)
+                { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }
+            int alive = contexts.Count(w => w.IsAlive);
+            contexts.RemoveAll(w => !w.IsAlive);
+            using var process = Process.GetCurrentProcess();
+            return JsonSerializer.SerializeToElement(new {
+                runtime = Environment.Version.ToString(), hostId = HostId, observed, aliveBefore, alive,
+                managedBytes = GC.GetTotalMemory(false), privateBytes = process.PrivateMemorySize64,
+                workingSetBytes = process.WorkingSet64, referenceCount = references?.Length ?? 0,
+                compilerVersion,
+                compilerAlc = compilerContext.Name,
+                defaultCompilerVersion = AssemblyLoadContext.Default.Assemblies.FirstOrDefault(a => a.GetName().Name == "Microsoft.CodeAnalysis.CSharp")?.GetName().Version.ToString(),
+                hostAlc = AssemblyLoadContext.GetLoadContext(typeof(Host).Assembly).Name,
+                cadAlc = AssemblyLoadContext.GetLoadContext(typeof(Document).Assembly).Name,
+                applicationContext = AcApplication.DocumentManager.IsApplicationContext
+            });
+        }
+
+        private sealed class Reply
+        {
+            public string api { get; set; } = "aardio.cad.script";
+            public int version { get; set; } = 1;
+            public string hostId { get; set; }
+            public string requestId { get; set; }
+            public bool ok { get; set; }
+            public string phase { get; set; } = "request";
+            public JsonElement? data { get; set; }
+            public string error { get; set; }
+            public string errorType { get; set; }
+            public string stack { get; set; }
+            public JsonElement? diagnostics { get; set; }
+            public bool committed { get; set; }
+            public bool unloadRequested { get; set; }
+            public double compileMs { get; set; }
+            public double executeMs { get; set; }
+            public double encodeMs { get; set; }
+            public double totalMs { get; set; }
+        }
+    }
+
+    internal static class ResultJson
+    {
+        public static byte[] Encode(object value)
+        {
+            using var stream = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(stream))
+            {
+                int budget = 100000;
+                Write(writer, value, 0, ref budget);
+            }
+            if (stream.Length > 2 * 1024 * 1024) throw new InvalidOperationException("Script result exceeds 2 MiB.");
+            return stream.ToArray();
+        }
+        private static void Write(Utf8JsonWriter w, object value, int depth, ref int budget)
+        {
+            if (depth > 32 || --budget < 0) throw new InvalidOperationException("Script result is cyclic, too deep or too large.");
+            switch (value)
+            {
+                case null: w.WriteNullValue(); return;
+                case string v: w.WriteStringValue(v); return;
+                case char v: w.WriteStringValue(v.ToString()); return;
+                case bool v: w.WriteBooleanValue(v); return;
+                case byte v: w.WriteNumberValue(v); return;
+                case sbyte v: w.WriteNumberValue(v); return;
+                case short v: w.WriteNumberValue(v); return;
+                case ushort v: w.WriteNumberValue(v); return;
+                case int v: w.WriteNumberValue(v); return;
+                case uint v: w.WriteNumberValue(v); return;
+                case long v: w.WriteNumberValue(v); return;
+                case ulong v: w.WriteNumberValue(v); return;
+                case float v: w.WriteNumberValue(v); return;
+                case double v: w.WriteNumberValue(v); return;
+                case decimal v: w.WriteNumberValue(v); return;
+                case DateTime v: w.WriteStringValue(v); return;
+                case DateTimeOffset v: w.WriteStringValue(v); return;
+                case Guid v: w.WriteStringValue(v); return;
+                case Enum v: w.WriteStringValue(v.ToString()); return;
+                case JsonElement v: v.WriteTo(w); return;
+                case Delegate or MemberInfo or Assembly or Task or IDisposable:
+                    throw new InvalidOperationException("Return plain data, not live CAD objects, tasks, delegates or reflection objects.");
+                case IDictionary map:
+                    w.WriteStartObject();
+                    foreach (DictionaryEntry entry in map)
+                    {
+                        if (entry.Key is not string key) throw new InvalidOperationException("Result dictionary keys must be strings.");
+                        w.WritePropertyName(key); Write(w, entry.Value, depth + 1, ref budget);
+                    }
+                    w.WriteEndObject(); return;
+                case IEnumerable list:
+                    w.WriteStartArray();
+                    foreach (var item in list) Write(w, item, depth + 1, ref budget);
+                    w.WriteEndArray(); return;
+            }
+            var typ = value.GetType();
+            var properties = typ.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.CanRead && p.GetIndexParameters().Length == 0).ToArray();
+            var fields = typ.GetFields(BindingFlags.Public | BindingFlags.Instance);
+            if (properties.Length + fields.Length == 0) throw new InvalidOperationException("Unsupported result type: " + typ.FullName);
+            w.WriteStartObject();
+            foreach (var p in properties) { w.WritePropertyName(p.Name); Write(w, p.GetValue(value), depth + 1, ref budget); }
+            foreach (var f in fields) { w.WritePropertyName(f.Name); Write(w, f.GetValue(value), depth + 1, ref budget); }
+            w.WriteEndObject();
+        }
+    }
+}
+****/;
+
+var compilerSource = /****
+using System;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+
+namespace aardio.CadScript
+{
+    public static class CompilerService
+    {
+        private static MetadataReference[] references;
+        public static string Version => typeof(CSharpCompilation).Assembly.GetName().Version.ToString();
+
+        public static object[] Compile(string source, string[] paths)
+        {
+            references ??= paths.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+            var compilation = CSharpCompilation.Create("AA_Script_" + Guid.NewGuid().ToString("N"),
+                new[] { CSharpSyntaxTree.ParseText(source, path: "Script.cs", encoding: Encoding.UTF8) },
+                references, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
+                    optimizationLevel: OptimizationLevel.Release, allowUnsafe: false));
+            using var pe = new MemoryStream();
+            var emitted = compilation.Emit(pe);
+            var diagnostics = emitted.Diagnostics.Where(d => d.Severity >= DiagnosticSeverity.Warning).Take(30)
+                .Select(d => { var span = d.Location.GetLineSpan(); return new {
+                    id = d.Id, severity = d.Severity.ToString(), message = d.GetMessage(CultureInfo.InvariantCulture),
+                    line = d.Location.IsInSource ? span.StartLinePosition.Line + 1 : 0,
+                    column = d.Location.IsInSource ? span.StartLinePosition.Character + 1 : 0
+                }; }).ToArray();
+            return new object[] { emitted.Success ? pe.ToArray() : null, JsonSerializer.Serialize(diagnostics) };
+        }
+    }
+}
+****/;
+
+var loaderTemplate = `((lambda (/ dll name file hash message)
+    (setq dll (nth 0 args) name (nth 1 args) file (nth 2 args) hash (nth 3 args))
+    (if (not (car (atoms-family 1 (list name))))
+        (progn
+            (setq message (__NETLOAD_FUNCTION__ dll))
+            (if (and (not message) (not (car (atoms-family 1 (list name)))))
+                (setq message "ScriptHost entry was not registered after NETLOAD; check the CAD prompt."))))
+    (if message (list (cons "scriptLoadError" message))
+        (apply (read name) (list file hash)))))`;
+
+var loader = ..string.replaceLiteral(loaderTemplate, "__NETLOAD_FUNCTION__", ..com.cad._netLoadLisp);
+var prepared = {};
+
+var resolveDotnet = function(series, sdkOptions) {
+    var hasMod = false;
+    try {
+        ..global.import("process.dotnet");
+        hasMod = (..process[["dotnet"]] !== null);
+    }
+    if(hasMod) {
+        return ..process.dotnet(series, sdkOptions);
+    }
+
+    var exe = "dotnet";
+    var progFiles = ..string.getenv("ProgramFiles");
+    if(progFiles) {
+        var cand = ..io.joinpath(progFiles, "dotnet", "dotnet.exe");
+        if(..io.exist(cand)) exe = cand;
+    }
+
+    var prcs, perr = ..process.popen(exe, { "--list-sdks" });
+    if(!prcs) return null, "未找到 .NET SDK：" ++ ..tostring(perr), { exe = exe };
+    var out = prcs.read(-1) : "";
+    prcs.waitOne();
+    prcs.close();
+
+    var sdks = {};
+    for(line in ..string.lines(out)) {
+        var ver, baseDir = ..string.match(line, "^\s*([^\s]+)\s+\[([^\]]+)\]");
+        if(ver && baseDir) {
+            var ma, mi, pa = ..string.match(ver, "^(\d+)\.(\d+)\.(\d+)");
+            if(ma) {
+                ..table.push(sdks, {
+                    version = ver;
+                    maj = ..tonumber(ma) : 0;
+                    min = ..tonumber(mi) : 0;
+                    pat = ..tonumber(pa) : 0;
+                    sdkDir = ..io.joinpath(baseDir, ver);
+                    path = exe;
+                });
+            }
+        }
+    }
+    if(!#sdks) return null, "未检测到已安装的 .NET SDK", { exe = exe };
+
+    ..table.sort(sdks, function(b) {
+        if(owner.maj != b.maj) return owner.maj > b.maj;
+        if(owner.min != b.min) return owner.min > b.min;
+        return owner.pat > b.pat;
+    });
+
+    var chosen = null;
+    if(series && series != "latest") {
+        var wMaj, wMin = ..string.match(series, "^(\d+)\.(\d+)");
+        wMaj, wMin = ..tonumber(wMaj), ..tonumber(wMin);
+        for(i = 1; #sdks; 1) {
+            if(sdks[i].maj == wMaj && sdks[i].min == wMin) {
+                chosen = sdks[i];
+                break;
+            }
+        }
+    }
+    if(!chosen) chosen = sdks[1];
+    return chosen;
+};
+
+var validOptions = function(options) {
+    if(options === null) return {};
+    if(..type(options) != "table") return null, "options 必须是表";
+    if(options.sdkOptions !== null && ..type(options.sdkOptions) != "table") return null, "sdkOptions 必须是表";
+    if(options.hostDirectory !== null && (..type(options.hostDirectory) != "string" || !#options.hostDirectory)) {
+        return null, "hostDirectory 必须是目录路径";
+    }
+    return options;
+};
+
+var prepareCore = function(app, options, info) {
+    info.phase = "cad";
+    if(!app) return null, "请显式传入 CAD Application";
+    if(..type(app.Path) != "string" || !#app.Path) return null, "CAD Application 缺少有效安装路径";
+
+    var target, terr = ..com.cad.csharp.resolveRuntime(app);
+    if(!target) return null, terr;
+    ..table.assign(info, target);
+
+    if(target.product != "AutoCAD") {
+        return null, "RunCSharp 短脚本宿主目前仅支持 AutoCAD；" ++ target.product ++ " 可使用 CompileCSharp DLL 或 COM/LISP";
+    }
+    if(target.backend != "sdk") {
+        return null, "短脚本宿主需要 .NET 8+ AutoCAD；旧 Framework CAD 请使用 CompileCSharp 插件路线";
+    }
+
+    var cadPath = ..io.fullpath(app.Path);
+    info.phase = "sdk";
+    var dotnet, derr, detail = resolveDotnet(target.series : "latest", options.sdkOptions);
+    if(!dotnet) {
+        info.sdkError = detail;
+        return null, derr;
+    }
+
+    var common = ..io.joinpath(dotnet.sdkDir, "Roslyn/bincore/Microsoft.CodeAnalysis.dll");
+    var csharp = ..io.joinpath(dotnet.sdkDir, "Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll");
+    if(!..io.exists(common) || !..io.exists(csharp)) return null, "所选 SDK 缺少 Roslyn 编译程序集";
+
+    var parts = { hostSource; compilerSource; cadPath; app.Version; dotnet.version; target.series : "latest" };
+    var mgdNames = { "AcCoreMgd.dll"; "AcDbMgd.dll"; "AcMgd.dll" };
+    for(i = 1; #mgdNames; 1) {
+        var name = mgdNames[i];
+        var data = ..string.load(..io.joinpath(cadPath, name));
+        if(!data) return null, "无法读取 CAD 托管程序集：" ++ name;
+        ..table.push(parts, ..crypt.sha256(data));
+    }
+
+    var key = ..crypt.sha256(..string.join(parts, '\0'));
+    var root = ..io.fullpath(options.hostDirectory : ..io.getSpecial(0x1c, "aardio/com.cad/script-hosts"));
+    var cacheFile = ..io.joinpath(root, key ++ ".json");
+    info.phase = "cache";
+    info.cacheFile = cacheFile;
+
+    var cacheKey = ..string.lower(cacheFile);
+    var cached = prepared[cacheKey];
+    if(!cached && ..io.exists(cacheFile)) cached = ..JSON.load(cacheFile);
+
+    var valid = function(value) {
+        return ..type(value) == "table"
+            && value.key === key
+            && ..type(value.dll) == "string"
+            && value.entry == "AA_CSHARP_HOST_" ++ value.id
+            && ..io.exists(value.dll)
+            && ..type(value.compilerDll) == "string"
+            && ..io.exists(value.compilerDll)
+            && ..io.exists(..io.joinpath(..io.splitpath(value.dll).dir, "Microsoft.CodeAnalysis.dll"))
+            && ..io.exists(..io.joinpath(..io.splitpath(value.dll).dir, "Microsoft.CodeAnalysis.CSharp.dll"));
+    };
+
+    if(valid(cached)) {
+        prepared[cacheKey] = cached;
+        return ..table.assign({}, cached, { reused = true });
+    }
+
+    var mutex = ..process.mutex("Local\aardio-cad-script-" ++ key, false);
+    var locked = false;
+    var ok, host, err = call(function() {
+        locked = mutex.waitOne(120000);
+        if(!locked) return null, "等待 ScriptHost 构建锁超时";
+        if(..io.exists(cacheFile)) cached = ..JSON.load(cacheFile);
+        if(valid(cached)) return ..table.assign({}, cached, { reused = true });
+
+        info.phase = "compiler_build";
+        var compilerDll, cerr, compilerBuild = ..com.cad.csharp.compile(app, compilerSource, {
+            directory = root;
+            references = { common; csharp };
+            sdkOptions = options.sdkOptions;
+        });
+        info.compilerBuild = compilerBuild;
+        if(!compilerDll) return null, cerr;
+
+        info.phase = "build";
+        var id = ..string.left(key, 24);
+        var source = ..string.replaceLiteral(hostSource, "HOST_TOKEN", id);
+        source = ..string.replaceLiteral(source, "COMPILER_FILE_TOKEN", ..io.splitpath(compilerDll).file);
+        var dll, berr, build = ..com.cad.csharp.compile(app, source, {
+            directory = root;
+            sdkOptions = options.sdkOptions;
+        });
+        info.build = build;
+        if(!dll) return null, berr;
+
+        var outputDir = ..io.splitpath(dll).dir;
+        var deps = { compilerDll; common; csharp };
+        for(i = 1; #deps; 1) {
+            var p = deps[i];
+            if(!..io.copy(p, ..io.joinpath(outputDir, ..io.splitpath(p).file), true)) {
+                return null, "复制编译器组件失败：" ++ p;
+            }
+        }
+        compilerDll = ..io.joinpath(outputDir, ..io.splitpath(compilerDll).file);
+
+        var builtHost = {
+            key = key;
+            id = id;
+            entry = "AA_CSHARP_HOST_" ++ id;
+            dll = dll;
+            cacheFile = cacheFile;
+            compilerDll = compilerDll;
+            targetFramework = build.targetFramework;
+            compilerSdkVersion = dotnet.version;
+            warning = build.warning;
+            build = build;
+            compilerBuild = compilerBuild;
+            reused = false;
+        };
+        if(!..JSON.save(cacheFile, builtHost, true)) return null, "宿主已编译，但缓存清单写入失败：" ++ cacheFile;
+        return builtHost;
+    });
+
+    if(locked) mutex.release();
+    mutex.close();
+    if(!ok) return null, ..tostring(host);
+    if(!host) return null, err;
+
+    prepared[cacheKey] = host;
+    info.phase = "complete";
+    return host;
+};
+
+prepare = function(app, options) {
+    var validOpts, oerr = validOptions(options);
+    if(!validOpts) return null, oerr;
+    var info = {};
+    var ok, host, err = call(prepareCore, null, app, validOpts, info);
+    if(!ok) return null, ..tostring(host), info;
+    return host, err, info;
+};
+
+var makeTask = function(task, meta) {
+    var decode = function(raw, err) {
+        if(!raw) return null, err;
+        raw.taskPath = task.path;
+        if(!raw.ok) return raw, err : raw.error;
+        if(..type(raw.data) == "table" && raw.data.scriptLoadError) {
+            raw.transportState = raw.state;
+            raw.state = "error";
+            raw.ok = false;
+            raw.phase = "host_load";
+            raw.error = raw.data.scriptLoadError;
+            return raw, raw.error;
+        }
+        var ok, reply = call(..JSON.parse, null, raw.data);
+        if(!ok || ..type(reply) != "table" || reply.api !== "aardio.cad.script" || reply.version !== 1
+            || reply.hostId !== meta.hostId
+            || (reply.requestId !== meta.id && !(reply.requestId === null && !reply.ok && reply.phase == "request"))) {
+            raw.transportState = raw.state;
+            raw.state = "error";
+            raw.ok = false;
+            raw.phase = "script_response";
+            raw.error = "C# 回执无效或身份不匹配";
+            return raw, raw.error;
+        }
+        reply.taskPath = task.path;
+        reply.taskId = task.id;
+        reply.terminal = true;
+        reply.nudged = raw.nudged;
+        reply.transportState = raw.state;
+        reply.state = reply.ok ? "completed" : "error";
+        if(!reply.ok) return reply, reply.error;
+        return reply;
+    };
+    return {
+        path = task.path;
+        id = task.id;
+        target = task.target;
+        requestPath = meta.path;
+        hostId = meta.hostId;
+        submit = function(doc) { return task.submit(doc); };
+        read = function() { return decode(task.read()); };
+        wait = function(timeout) { return decode(task.wait(timeout)); };
+        cancel = function() { return task.cancel(); };
+        nudge = function() { return task.nudge(); };
+    };
+};
+
+var createRequest = function(app, doc, request, options) {
+    if(!app || !doc) return null, "请显式传入 com.cad 实例和 Document";
+    if(doc.Application.HWND != app.HWND) return null, "doc 不属于当前 com.cad 实例";
+    var validOpts, oerr = validOptions(options);
+    if(!validOpts) return null, oerr;
+
+    request.id = ..win.guid.create().toString("%x");
+    var text = ..JSON.stringify(request);
+    if(#text > 4 * 1024 * 1024) return null, "C# 请求不能超过 4 MiB";
+
+    var host, herr = prepare(app, validOpts);
+    if(!host) return null, herr;
+
+    var path = ..io.getSpecial(0x1c, "aardio/com.cad/script-requests", request.id ++ ".json");
+    if(!..string.save(path, text)) return null, "无法写入 C# 请求：" ++ path;
+
+    var task, terr = app.CreateLispTask(loader, { host.dll; host.entry; path; ..crypt.sha256(text) }, doc, validOpts);
+    if(!task) {
+        ..io.remove(path);
+        return null, terr;
+    }
+
+    var meta = { format = 1; id = request.id; path = path; hostId = host.id };
+    if(!..JSON.save(..io.joinpath(task.path, "script.meta.json"), meta, true)) {
+        return null, "C# 恢复元数据写入失败，尚未提交：" ++ task.path;
+    }
+    return makeTask(task, meta);
+};
+
+var createSource = function(app, source, args, doc, options) {
+    if(!..type.isString(source)) return null, "请指定 C# 源码或 .cs 文件路径";
+    if(..type(source) == "buffer") source = ..raw.tostring(source);
+    source = ..string.removeBom(..string.fromUtf16If(source));
+    if(#source < 4096 && !..string.find(source, "[\r\n]") && ..string.endsWith(source, ".cs", true)) {
+        var path = ..io.fullpath(source);
+        source = ..string.load(path);
+        if(!source) return null, "无法读取 C# 源码：" ++ path;
+        source = ..string.removeBom(..string.fromUtf16If(source));
+    }
+    if(!#..string.trim(source)) return null, "C# 源码不能为空";
+    return createRequest(app, doc, { operation = "run"; source = source; args = args }, options);
+};
+
+create = function(app, source, args, doc, options) {
+    var ok, task, err = call(createSource, null, app, source, args, doc, options);
+    if(!ok) return null, ..tostring(task);
+    return task, err;
+};
+
+run = function(app, source, args, doc, options) {
+    var started = ..time.tick();
+    var task, err = create(app, source, args, doc, options);
+    if(!task) return null, err;
+    var result, rerr = ..com.cad.task.runTask(task, doc, options);
+    if(result) result.elapsed = ..time.tick() - started;
+    return result, rerr, task;
+};
+
+open = function(path, doc) {
+    if(..type(path) != "string" || !#path) return null, "请指定 C# 任务目录路径";
+    var ok, meta = call(..JSON.load, null, ..io.joinpath(path, "script.meta.json"));
+    if(!ok || ..type(meta) != "table" || meta.format !== 1
+        || ..type(meta.id) != "string" || ..type(meta.path) != "string" || ..type(meta.hostId) != "string") {
+        return null, "无效的 C# 任务恢复元数据";
+    }
+    var task, err = ..com.cad.task.open(path, doc);
+    if(!task) return null, err;
+    return makeTask(task, meta);
+};
+
+stats = function(app, collect = false, doc, options) {
+    if(..type(collect) != "boolean") return null, "collect 必须是布尔值；true 才显式请求全局GC诊断";
+    var ok, task, err = call(createRequest, null, app, doc, { operation = "stats"; collect = collect }, options);
+    if(!ok) return null, ..tostring(task);
+    if(!task) return null, err;
+    return ..com.cad.task.runTask(task, doc, options);
+};

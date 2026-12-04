@@ -1,0 +1,277 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.asyncServer（x86/x64 统一实现）
+
+import wsock;
+import wsock.err;
+import wsock.tcp.asyncClient;
+import win.ui;
+
+namespace wsock.tcp;
+
+class asyncServer {
+    ctor() {
+        this._form = ..win.form();
+        this._form.messageOnly();
+
+        this.clients = {};
+        this.acceptCount = 0;
+        this.maxConnection = 1000;
+        this.keepAliveTimeout = -1;
+        this.clientBufferSize = 0x100000;
+
+        this._form.wndproc = function(hwnd, message, wParam, lParam) {
+            if(message == 0xACD2) {
+                var hSocket = ..wsock.toSocket(wParam);
+                var event = lParam & 0xFFFF;
+                var err = (lParam >> 16) & 0xFFFF;
+                if(hSocket != this.hSocket) return;
+
+                select(event) {
+                    case 0x8 { // FD_ACCEPT
+                        var s = ..wsock.accept(this.hSocket);
+                        if(..wsock.isInvalidSocket(s)) return;
+
+                        if(this.acceptCount >= this.maxConnection) {
+                            this.clearKeepAliveTimeout();
+                            if(this.acceptCount >= this.maxConnection) {
+                                ..wsock.closesocket(s);
+                                return;
+                            }
+                        }
+
+                        var c = ..wsock.tcp.asyncClient(s);
+                        if(!c) {
+                            ..wsock.closesocket(s);
+                            return;
+                        }
+                        c.bufferSize = this.clientBufferSize;
+                        c.lastActiveTime = tonumber(..time());
+                        c.asyncSelect(0x1 | 0x20 | 0x4 | 0x2, 0xACD1, this._form.hwnd);
+                        this.clients[s] = c;
+                        this.acceptCount = this.acceptCount + 1;
+
+                        c._onClosed = function() {
+                            var cs = owner.hSocket;
+                            if(this._onClientClosed) this._onClientClosed(cs);
+                            if(this.onClientClosed) this.onClientClosed(cs);
+                            if(this.acceptCount > 0) this.acceptCount = this.acceptCount - 1;
+                            if(cs !== null) this.clients[cs] = null;
+                        };
+
+                        this[["(currentClient)"]] = c;
+                        if(this.onOpen) this.onOpen(s, err);
+                    }
+                    case 0x20 { // FD_CLOSE
+                        if(this.onStop) this.onStop(err);
+                        this.stop();
+                    }
+                }
+            } elseif(message == 0xACD1) {
+                var hSocket = ..wsock.toSocket(wParam);
+                var event = lParam & 0xFFFF;
+                var err = (lParam >> 16) & 0xFFFF;
+                var c = this.clients[hSocket];
+                if(!c) return;
+
+                this[["(currentClient)"]] = c;
+                select(event) {
+                    case 0x1 { // FD_READ
+                        if(this.onReceive) {
+                            this.onReceive(hSocket, err);
+                        } elseif(this.onRead) {
+                            var ok, prevEvent = c.asyncSelect(c.lastSelectEvent & ~0x1);
+                            if(ok) {
+                                this.onRead(hSocket, err);
+                                if(c.hSocket !== null) c.asyncSelect(prevEvent);
+                            }
+                        }
+                    }
+                    case 0x20 { // FD_CLOSE
+                        if(this.onClose) this.onClose(hSocket, err);
+                        if(this.clients[hSocket]) this.clients[hSocket].close();
+                        this.clients[hSocket] = null;
+                    }
+                    case 0x2 { // FD_WRITE
+                        var cur = this.clients[hSocket];
+                        if(!cur) return;
+
+                        var bufList = cur.sendbuffer10035;
+                        if(#bufList > 0) {
+                            while(#bufList > 0) {
+                                var task = bufList[1];
+                                var ret, werr = cur.writeBuffer(task.buffer, task.len, task.offset, task);
+                                if(!ret) {
+                                    cur.sendbuffer10035 = {};
+                                    cur.shutdown();
+                                    return;
+                                }
+                                if(werr == 10035) break;
+                                ..table.shift(bufList, 1);
+                            }
+                            if(#bufList == 0 && cur.shuttingDown10035 !== null) {
+                                ..wsock.shutdown(cur.hSocket, cur.shuttingDown10035);
+                                cur.shuttingDown10035 = null;
+                            }
+                        } elseif(this.onSend) {
+                            this.onSend(hSocket, err);
+                        }
+                    }
+                    case 0x4 { // FD_OOB
+                        if(this.onOutOfBandData) this.onOutOfBandData(hSocket, err);
+                    }
+                }
+
+                c.lastActiveTime = tonumber(..time());
+            } elseif(message == 0x2) {
+                this.stop();
+            }
+        };
+
+        ..table.gc(this, "stop");
+    };
+
+    bind = function(ip, port) {
+        if(this.hSocket === null) error("无效套接字", 2);
+
+        if(..table.isArrayLike(port)) {
+            for(i, p in port) {
+                if(this.bind(ip, p)) return ..wsock.ntohs(this.serverAddress.sin_port);
+            }
+            return null;
+        }
+
+        var service = ..wsock.sockaddr_in(ip, port : 0);
+        if(!service) return null, "无效的地址参数";
+        service.sin_family = 2;
+        if(..wsock.bind(this.hSocket, service, ..raw.sizeof(service)) == -1) {
+            return null, ..wsock.err.lasterr();
+        }
+        var ok, outAddr = ..wsock.getsockname(this.hSocket, this.serverAddress, ..raw.sizeof(this.serverAddress));
+        if(ok == 0 && outAddr) {
+            this.serverAddress = outAddr;
+        }
+        return true;
+    };
+
+    listen = function(backlog) {
+        if(this.hSocket === null) error("无效套接字", 2);
+        if(..wsock.listen(this.hSocket, backlog : 5) == -1) {
+            return null, ..wsock.err.lasterr();
+        }
+        return true;
+    };
+
+    start = function(ip, port, backlog) {
+        this.stop();
+
+        if(!..wsock.open()) {
+            error((..wsock.err.lasterr()), 2);
+        }
+
+        var hSocket = ..wsock.socket(2, 1, 6);
+        if(..wsock.isInvalidSocket(hSocket)) {
+            ..wsock.close();
+            return null, ..wsock.err.lasterr();
+        }
+        this.hSocket = hSocket;
+        this.serverAddress = ..wsock.sockaddr_in();
+        this.clients = {};
+
+        var err = ..wsock.WSAAsyncSelect(hSocket, this._form.hwnd, 0xACD2, 0x8 | 0x20);
+        if(err == -1) {
+            this.stop();
+            return null, ..wsock.err.lasterr();
+        }
+
+        var ok, errMsg = this.bind(ip, port);
+        if(!ok) {
+            this.stop();
+            return null, errMsg;
+        }
+
+        var ok2, errMsg2 = this.listen(backlog);
+        if(!ok2) {
+            this.stop();
+            return null, errMsg2;
+        }
+        return true;
+    };
+
+    client = function(hSocket) {
+        return this.clients[..wsock.toSocket(hSocket)];
+    };
+
+    isClosed = function(hSocket) {
+        var c = this.clients[..wsock.toSocket(hSocket)];
+        if(!c) return true;
+        if(c.hSocket === null) return true;
+        if(c.readyState == 3) return true;
+        return false;
+    };
+
+    isConnected = function(hSocket) {
+        var c = this.clients[..wsock.toSocket(hSocket)];
+        if(!c) return false;
+        if(c.hSocket === null) return false;
+        return c.readyState == 1;
+    };
+
+    getLocalPort = function() {
+        var addr = this.serverAddress;
+        if(addr && addr[["sin_port"]] !== null) {
+            return ..wsock.ntohs(addr.sin_port);
+        }
+    };
+
+    getLocalIp = function() {
+        var addr = this.serverAddress;
+        if(addr) {
+            return ..wsock.inet_ntoa(addr.sin_addr), ..wsock.ntohs(addr.sin_port);
+        }
+    };
+
+    getRemoteIp = function(hSocket) {
+        var c = this.clients[..wsock.toSocket(hSocket)];
+        if(c) return c.getRemoteIp();
+    };
+
+    clearKeepAliveTimeout = function() {
+        if(this.keepAliveTimeout < 0) return;
+
+        var now = tonumber(..time());
+        for(s, c in this.clients) {
+            if(c.lastActiveTime && (now - c.lastActiveTime > this.keepAliveTimeout)) {
+                if(!c.dontClearKeepAliveTimeout) c.close();
+            }
+        }
+    };
+
+    shutdown = function(how) {
+        if(how === null) how = 2;
+        if(this.hSocket !== null) {
+            for(s, c in this.clients) {
+                c.shutdown(how);
+            }
+            ..wsock.shutdown(this.hSocket, how);
+        }
+    };
+
+    stop = function() {
+        if(this.hSocket !== null) {
+            if(this.beforeStop) this.beforeStop();
+            if(this._beforeStop) this._beforeStop();
+
+            for(s, c in this.clients) {
+                c.close();
+                this.clients[s] = null;
+            }
+            this.acceptCount = 0;
+
+            ..wsock.closesocket(this.hSocket);
+            ..wsock.close();
+            this.hSocket = null;
+            this.serverAddress = null;
+        }
+    };
+}
+
+asynServer = asyncServer;

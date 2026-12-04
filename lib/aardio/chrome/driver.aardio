@@ -1,0 +1,789 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：chrome.driver（x86/x64 统一实现）
+
+import web.rest.jsonClient;
+import fsys;
+import fsys.version;
+import fsys.lnk;
+import inet.http;
+import inet.url;
+import zlib.unzip;
+import wsock;
+import string.cmdline;
+import process;
+import process.cache;
+import process.popen;
+import win;
+import win.reg;
+import winex;
+
+namespace chrome;
+
+var findBrowserExe = function(chromeFirst) {
+    var list;
+    if(chromeFirst) {
+        list = { "chrome.exe", "msedge.exe", "2345Explorer.exe", "360chrome.exe" };
+    } else {
+        list = { "msedge.exe", "chrome.exe", "2345Explorer.exe", "360chrome.exe" };
+    }
+    for(i = 1; #list; 1) {
+        var filename = list[i];
+        var p = null;
+        var reg = ..win.reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" ++ filename, true);
+        if(reg) {
+            p = reg.queryValue("");
+            reg.close();
+        }
+        if(!p || !#p) {
+            var reg2 = ..win.reg("HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\" ++ filename, true);
+            if(reg2) {
+                p = reg2.queryValue("");
+                reg2.close();
+            }
+        }
+        if(p && #p && ..io.exist(p)) return p;
+    }
+    for(i = 1; #list; 1) {
+        var filename = list[i];
+        var p = ..process.cache.find(filename, null, false);
+        if(!p && ..fsys.lnk && ..fsys.lnk.searchInDesktop) {
+            p = ..fsys.lnk.searchInDesktop(filename);
+        }
+        if(p && #p && ..io.exist(p)) return p;
+    }
+    var fallbacks = {
+        "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+    };
+    for(i = 1; #fallbacks; 1) {
+        if(..io.exist(fallbacks[i])) return fallbacks[i];
+    }
+    return null;
+};
+
+var downloadAndExtractZip = function(url, saveDir, zipName, referer) {
+    ..io.createDir(saveDir);
+    var zipPath = ..io.joinpath(saveDir, zipName || "driver.zip");
+    var http = ..inet.http();
+    var headers = referer ? ("Referer: " ++ referer ++ '\r\n') : null;
+    var data = http.get(url, headers);
+    http.close();
+    if(!data || !#data) return false;
+    ..string.save(zipPath, data);
+    var ok = ..zlib.unzip.extract(zipPath, saveDir);
+    ..io.remove(zipPath);
+    return ok;
+};
+
+class driver {
+    ctor(chromePath, driverPath, installTitle) {
+        if(!driverPath) {
+            if(type(chromePath) != "string") {
+                chromePath = findBrowserExe(chromePath === true);
+            }
+            if(!chromePath) return null, "未找到 Chrome 或 Edge 浏览器";
+
+            driverPath = ..io.exist(..fsys.path.replaceFile(chromePath, "chromedriver.exe"));
+            if(!driverPath) {
+                driverPath = ..io.exist(..fsys.path.replaceFile(chromePath, "msedgedriver.exe"));
+            }
+
+            if(!driverPath) {
+                var vInfo = ..fsys.version.getInfo(chromePath);
+                if(!vInfo || !vInfo[["productVersion"]] || !vInfo[["productVersion"]][["major"]]) {
+                    return null, "获取 chrome 版本失败";
+                }
+
+                var productVersion = vInfo.productVersion;
+                var convert = versionConvert[vInfo.productName];
+                if(convert) {
+                    var v2 = convert(tostring(vInfo.productVersion));
+                    if(v2) productVersion = v2;
+                }
+
+                if(!productVersion) {
+                    return null, "未找到匹配的 chromeDriver 版本";
+                }
+
+                this.chromeVersion = productVersion;
+                driverPath = requirePath(productVersion, installTitle, vInfo.productName);
+                if(!driverPath) {
+                    return null, "未找到匹配的 chromeDriver 版本";
+                }
+            }
+        } elseif(!..io.exist(driverPath)) {
+            driverPath = requirePath(tostring(driverPath), installTitle);
+            if(!driverPath) {
+                return null, "未找到匹配的 chromeDriver 版本";
+            }
+        }
+
+        this.chromePath = chromePath;
+        this.driverPath = driverPath;
+        this.client = ..web.rest.jsonClient();
+        this.client._chromeDriver = this;
+        this.chromeArguments = { "--edge-skip-compat-layer-relaunch" };
+    };
+
+    startServer = function(port, ...) {
+        if(this.server) return this.server;
+        if(!port) port = ..wsock.getFreePort();
+        this.port = port;
+
+        if(type(...) == "table") {
+            this.server = ..process.popen(this.driverPath, { "--port=" ++ tostring(port) }, ...);
+        } else {
+            this.server = ..process.popen(this.driverPath, "--port=" ++ tostring(port), ...);
+        }
+
+        if(!this.server) return null, "启动 chromeDriver 失败";
+        this.server.beforeClose = function() {
+            if(this.server && this.server.process) {
+                this.server.process.terminate();
+            }
+        };
+        this.url = "http://localhost:" ++ tostring(this.port);
+        this.clientApi = this.client.api(this.url);
+        return this.server;
+    };
+
+    addArguments = function(...) {
+        if(!this.chromeArguments) this.chromeArguments = {};
+        if(type(...) == "table") ..table.append(this.chromeArguments, ...);
+        else ..table.push(this.chromeArguments, ...);
+    };
+
+    removeArguments = function(...) {
+        if(!this.excludeSwitches) this.excludeSwitches = {};
+        if(type(...) == "table") ..table.append(this.excludeSwitches, ...);
+        else ..table.push(this.excludeSwitches, ...);
+    };
+
+    setOptions = function(opt) {
+        if(!this.chromeOptions) this.chromeOptions = {};
+        this.chromeOptions = ..table.assign(this.chromeOptions, opt);
+    };
+
+    setProxy = function(proxy) {
+        if(!this.chromeProxy) this.chromeProxy = {};
+        this.chromeProxy = ..table.assign(this.chromeProxy, proxy);
+    };
+
+    getCapabilities = function(cap) {
+        if(!cap) cap = {};
+        cap.browserName = "chrome";
+
+        cap.chromeOptions = ..table.assign(cap.chromeOptions || {}, this.chromeOptions || {}, {
+            binary = this.chromePath;
+        });
+
+        if(this.chromeProxy && !cap.proxy) {
+            cap.proxy = this.chromeProxy;
+        }
+
+        var enableLogging = false;
+        if(this.chromeArguments) {
+            cap.chromeOptions.args = ..table.append(cap.chromeOptions.args : {}, this.chromeArguments);
+            enableLogging = ..table.some(this.chromeArguments, function(v) { return !!..string.indexOf(v, "--enable-logging"); });
+            this.isHeadless = ..table.some(this.chromeArguments, function(v) { return !!..string.indexOf(v, "--headless"); });
+        }
+
+        if(!enableLogging) {
+            cap.chromeOptions.excludeSwitches = ..table.append({ "enable-logging" }, cap.chromeOptions.excludeSwitches || {});
+        }
+
+        if(this.excludeSwitches) {
+            cap.chromeOptions.excludeSwitches = ..table.append(cap.chromeOptions.excludeSwitches : {}, this.excludeSwitches);
+        }
+
+        if(cap.chromeOptions.excludeSwitches) {
+            cap.chromeOptions.excludeSwitches = ..table.map(cap.chromeOptions.excludeSwitches, function(v) {
+                if(..string.startsWith(v, "--")) return ..string.right(v, -3);
+                return v;
+            });
+        }
+
+        if(this.debuggerPort) {
+            this.debuggerAddress = "127.0.0.1:" ++ tostring(this.debuggerPort);
+        }
+
+        if(this.debuggerAddress) {
+            cap.chromeOptions = ..table.assign(cap.chromeOptions, this.chromeOptions || {}, {
+                debuggerAddress = this.debuggerAddress;
+            });
+        }
+
+        if(cap.chromeOptions.debuggerAddress) {
+            cap.chromeOptions.binary = null;
+            cap.chromeOptions.excludeSwitches = null;
+        }
+
+        cap.edgeOptions = ..table.mix({}, cap.chromeOptions);
+        return cap;
+    };
+
+    createBrowser = function(desiredCapabilities, requiredCapabilities) {
+        if(!this.startServer()) return null;
+
+        return ..thread.lock("chrome.driver.3F5D9C63-5F8D-4190-83F7-F5C82DAF4E5A", function() {
+            var chromeWins = {};
+            for(hwnd, title, threadId, processId in ..winex.each("Chrome_WidgetWin_1")) {
+                chromeWins[hwnd] = processId;
+            }
+
+            var ses = this.clientApi.session({
+                desiredCapabilities = this.getCapabilities(desiredCapabilities);
+                requiredCapabilities = requiredCapabilities;
+            });
+
+            if(this.isHeadless || !ses) {
+                return ses;
+            }
+
+            for(hwnd, title, threadId, processId in ..winex.each("Chrome_WidgetWin_1")) {
+                if(!chromeWins[hwnd]) {
+                    if(!..win.isVisible(hwnd)) continue;
+                    if(..win.getOwner(hwnd)) continue;
+                    ses.hwndChrome = hwnd;
+                }
+            }
+            return ses;
+        });
+    };
+
+    startBrowser = function(desiredCapabilities, requiredCapabilities) {
+        var sessionInfo = this.createBrowser(desiredCapabilities, requiredCapabilities);
+
+        if(sessionInfo && sessionInfo[["sessionId"]]) {
+            if(sessionInfo[["status"]] !== 0 && sessionInfo[["status"]] !== null) {
+                ..error(sessionInfo[["value"]] ? sessionInfo[["value"]][["message"]] : "创建会话失败", 2);
+            }
+
+            this.sessionInfo = sessionInfo;
+            var ses = this.clientApi.session[sessionInfo.sessionId];
+            if(ses) {
+                ses = chromeSessionEx(ses);
+                ses.restClient = this.client;
+                ses.hwndChrome = sessionInfo.hwndChrome || 0;
+                ses.isHeadless = !!this.isHeadless;
+
+                ses[["sessionInfo"]] = sessionInfo.value || {};
+                ses.browserName = ses[["sessionInfo"]].browserName : "";
+                ses.browser = ses[["sessionInfo"]].msedge ? ses.ms : ses.goog;
+                if(ses.browser) {
+                    ses.browser.name = ses[["sessionInfo"]].browserName : "";
+                    ses.browser.version = ses[["sessionInfo"]].version : "";
+                    if(ses[["sessionInfo"]].msedge) {
+                        ses.browser.userDataDir = sessionInfo.msedge ? sessionInfo.msedge[["userDataDir"]] : null;
+                    } else {
+                        ses.browser.userDataDir = sessionInfo.chrome ? sessionInfo.chrome[["userDataDir"]] : null;
+                    }
+                }
+                return ses;
+            }
+        }
+        return null;
+    };
+
+    attach = function(debuggerPort, desiredCap, requiredCap) {
+        if(debuggerPort === null) {
+            ..error("必须指定调试端口", 2);
+        }
+        this.debuggerPort = debuggerPort;
+        return this.startBrowser(desiredCap, requiredCap);
+    };
+
+    startAppBrowser = function(appObj, args, desiredCap, requiredCap) {
+        if(type(appObj) == "string") {
+            this.setOptions({ args = { "--app=" ++ appObj }; });
+            return this.startBrowser(desiredCap, requiredCap);
+        }
+
+        if(args) {
+            args = ..string.cmdline('"" ' ++ ..process.cmdArgs(args));
+            this.setOptions({ args = args; });
+        }
+
+        var ses;
+        if(..string.startsWith(appObj.indexUrl, "http:", true) || ..string.startsWith(appObj.indexUrl, "https:", true)) {
+            ses = this.startBrowser(desiredCap, requiredCap);
+        } else {
+            var afterSend = this.client.afterSend;
+            this.client.afterSend = function() { ..thread.delay(500); };
+            ses = this.startBrowser(desiredCap, requiredCap);
+            this.client.afterSend = afterSend;
+        }
+
+        if(ses) {
+            ses.loadScript(appObj.getUrl("/aardio.js"));
+            ..win.delay(100);
+            return ses;
+        }
+        return null;
+    };
+
+    lastRequestUrl = function() {
+        return this.client.lastRequestUrl;
+    };
+
+    lastResponse = function() {
+        return this.client.lastResponse();
+    };
+
+    close = function() {
+        if(this.server) {
+            this.server.close();
+            this.server = null;
+        }
+    };
+}
+
+namespace driver {
+    class chromeElementEx {
+        ctor(parent, element, id) {
+            this = element[id];
+            this.ELEMENT = id;
+            ..table.define(this, "ELEMENT");
+
+            this.query = parent.query;
+            this.queryAll = parent.queryAll;
+            this.querySelector = parent.querySelector;
+            this.querySelectorAll = parent.querySelectorAll;
+            this.waitEle = parent.waitEle;
+        };
+
+        sendKeys = function(...) {
+            var keys = ..chrome.driver.KEYS;
+            var items = (type(...) == "table") ? ... : { ... };
+            return this.value({
+                value = ..table.map(items, function(v) {
+                    var k = (type(v) == "string") ? keys[..string.upper(v)] : null;
+                    return k || v || keys.NULL;
+                });
+            });
+        };
+
+        setValue = function(...) {
+            return this.value({ value = { ... }; });
+        };
+
+        getValue = function() {
+            var r = this.value.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        innerText = function() {
+            var r = this.text.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        isSelected = function() {
+            var r = this.selected.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getAttribute = function(name) {
+            var r = this.attribute[name].get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getProperty = function(name) {
+            var r = this.property[name].get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getStyle = function(name) {
+            var r = this.css[name].get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getName = function() {
+            var r = this.name.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getRect = function() {
+            var r = this.rect.get();
+            if(r && r[["status"]] === 0) return ::RECT(r.value);
+            return null;
+        };
+
+        getSize = function() {
+            var r = this.size.get();
+            if(r && r[["status"]] === 0) {
+                var v = r.value;
+                return ::SIZE(v.width, v.height);
+            }
+            return null;
+        };
+
+        isDisplayed = function() {
+            var r = this.displayed.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        isEnabled = function() {
+            var r = this.enabled.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+    }
+
+    class chromeSessionEx {
+        ctor(session) {
+            this = session;
+        };
+
+        go = function(url) {
+            return owner.url({ url = url; });
+        };
+
+        close = function() {
+            this.window.delete();
+        };
+
+        closeAll = function() {
+            for(index, window, title, url in this.eachWindow()) {
+                this.window.delete();
+            }
+        };
+
+        query = function(opt) {
+            var ele;
+            if(opt) {
+                var k, v = ..table.next(opt);
+                if(!k) return null;
+                ele = owner.element({ using = k; value = v; });
+            } else {
+                ele = owner.element.active();
+            }
+            var id = (ele && ele[["value"]]) ? ele[["value"]][["ELEMENT"]] : null;
+            if(id) return chromeElementEx(owner, this.element, id);
+            return null;
+        };
+
+        queryAll = function(opt) {
+            var k, v = ..table.next(opt);
+            if(!k) return null;
+            var eles = owner.elements({ using = k; value = v; });
+            if(eles && eles[["status"]] === 0) {
+                var result = {};
+                for(i, e in ..table.eachIndex(eles[["value"]] || {})) {
+                    if(e && e[["ELEMENT"]]) {
+                        ..table.push(result, chromeElementEx(owner, this.element, e[["ELEMENT"]]));
+                    }
+                }
+                return result;
+            }
+            return null;
+        };
+
+        querySelector = function(css) {
+            return owner.query({ ["css selector"] = css; });
+        };
+
+        querySelectorAll = function(css) {
+            return owner.queryAll({ ["css selector"] = css; });
+        };
+
+        cdp = function(cmd, cmdArgs) {
+            return owner.browser.cdp.execute({ cmd = cmd; params = cmdArgs; });
+        };
+
+        doScript = function(script, ...) {
+            var ret = owner.execute({
+                script = script;
+                args = { ... };
+            });
+
+            if(ret && ret[["status"]] === 0) {
+                var r = ret.value;
+                if(type(r) == "table") {
+                    if(r.ELEMENT) return chromeElementEx(owner, this.element, r[["ELEMENT"]]);
+                    return ..table.mapDeep(r, function(v, k, result) {
+                        if(k == "ELEMENT") {
+                            var e = chromeElementEx(this, this.element, v);
+                            ..table.assign(result, e);
+                            result@ = e@;
+                            return;
+                        }
+                        return v;
+                    });
+                }
+                return r;
+            }
+            return null, ret;
+        };
+
+        sendKeys = function(...) {
+            var keys = ..chrome.driver.KEYS;
+            var items = (type(...) == "table") ? ... : { ... };
+            return this.keys({
+                value = ..table.map(items, function(v) {
+                    var k = (type(v) == "string") ? keys[..string.upper(v)] : null;
+                    return k || v || keys.NULL;
+                });
+            });
+        };
+
+        loadScript = function(jsfile) {
+            this.restClient.notify(function() {
+                var js = ..string.load(jsfile);
+                if(js) return this.doScript(js);
+                this.doScript("var head=document.getElementsByTagName('head').item(0);var js=document.createElement('script');js.src=arguments[0];js.type='text/javascript';js.defer=true;head.appendChild(js);", jsfile);
+            });
+        };
+
+        notify = function(func, ...) {
+            this.restClient.notify(func, ...);
+        };
+
+        getCurrentUrl = function() {
+            var result = this.url.get();
+            if(result && result[["status"]] == 0) return result.value;
+            return null;
+        };
+
+        getCurrentTitle = function() {
+            var result = this.title.get();
+            if(result && result[["status"]] == 0) return result.value;
+            return null;
+        };
+
+        getSource = function() {
+            var r = this.source.get();
+            if(r && r[["status"]] === 0) return r.value;
+            return null;
+        };
+
+        getCurrentWindow = function() {
+            var result = this.window_handle.get();
+            if(result && result[["status"]] == 0) return result.value;
+            return null;
+        };
+
+        switchWindow = function(wnd) {
+            if(type(wnd) == "number") {
+                var info = this.window_handles.get();
+                if(!info || info[["status"]] != 0 || !info.value[wnd]) return false;
+                wnd = info.value[wnd];
+            }
+            var result = this.window.post({ name = wnd; });
+            return !!(result && result[["status"]] == 0);
+        };
+
+        findTitle = function(str) {
+            var cur = this.getCurrentWindow();
+            for(index, window, title, url in this.eachWindow()) {
+                if(title && ..string.find(title, str)) return true;
+            }
+            if(cur) this.switchWindow(cur);
+            return false;
+        };
+
+        findUrl = function(str) {
+            str = ..string.hex(str, "\%", '\x80');
+            var cur = this.getCurrentWindow();
+            for(index, window, title, url in this.eachWindow()) {
+                if(url && ..string.find(url, str)) return url;
+            }
+            if(cur) this.switchWindow(cur);
+            return null;
+        };
+
+        waitEle = function(css, ...) {
+            var selfObj = owner;
+            return ..win.wait(function() { return selfObj.query({ ["css selector"] = css; }); }, owner.hwndChrome, ...);
+        };
+
+        waitTitle = function(str, ...) {
+            return ..win.wait(function() { return this.findTitle(str); }, owner.hwndChrome, ...);
+        };
+
+        waitUrl = function(str, ...) {
+            return ..win.wait(function() { return this.findUrl(str); }, owner.hwndChrome, ...);
+        };
+
+        waitUrlParam = function(str, k, ...) {
+            return ..win.wait(function() { return ..inet.url.getParams(this.findUrl(str), k); }, owner.hwndChrome, ...);
+        };
+
+        eachWindow = function() {
+            var info = this.window_handles.get();
+            if(!info || info[["status"]] != 0) return function() {};
+
+            var windows = info.value;
+            var i, wnd;
+            return function() {
+                i, wnd = ..table.next(windows, i);
+                if(i) {
+                    var result = this.window.post({ name = wnd; });
+                    if(result && result[["status"]] == 0) {
+                        return i, wnd, this.getCurrentTitle(), this.getCurrentUrl();
+                    }
+                }
+            };
+        };
+    }
+
+    var predatesChromeDriverVersion = {
+        ["100.0.4896.20"] = "100.0.4896.20"; ["100.0.4896.60"] = "100.0.4896.60";
+        ["101.0.4951.15"] = "101.0.4951.15"; ["101.0.4951.41"] = "101.0.4951.41";
+        ["102.0.5005.27"] = "102.0.5005.27"; ["102.0.5005.61"] = "102.0.5005.61";
+        ["103.0.5060.24"] = "103.0.5060.24"; ["103.0.5060.53"] = "103.0.5060.53"; ["103.0.5060.134"] = "103.0.5060.134";
+        ["104.0.5112.20"] = "104.0.5112.20"; ["104.0.5112.29"] = "104.0.5112.29"; ["104.0.5112.79"] = "104.0.5112.79";
+        ["105.0.5195.19"] = "105.0.5195.19"; ["105.0.5195.52"] = "105.0.5195.52";
+        ["106.0.5249.21"] = "106.0.5249.21"; ["106.0.5249.61"] = "106.0.5249.61";
+        ["107.0.5304.18"] = "107.0.5304.18"; ["107.0.5304.62"] = "107.0.5304.62";
+        ["108.0.5359.22"] = "108.0.5359.22"; ["108.0.5359.71"] = "108.0.5359.71";
+        ["109.0.5414.25"] = "109.0.5414.25"; ["109.0.5414.74"] = "109.0.5414.74";
+        ["110.0.5481.30"] = "110.0.5481.30"; ["110.0.5481.77"] = "110.0.5481.77";
+        ["111.0.5563.19"] = "111.0.5563.19"; ["111.0.5563.41"] = "111.0.5563.41"; ["111.0.5563.64"] = "111.0.5563.64";
+        ["112.0.5615.28"] = "112.0.5615.28"; ["112.0.5615.49"] = "112.0.5615.49";
+        ["113.0.5672.24"] = "113.0.5672.24"; ["113.0.5672.63"] = "113.0.5672.63";
+        ["114.0.5735.16"] = "114.0.5735.16"; ["114.0.5735.90"] = "114.0.5735.90";
+        ["74"] = "74.0.3729.6"; ["75"] = "75.0.3770.8"; ["76"] = "76.0.3809.12";
+        ["77"] = "77.0.3865.40"; ["78"] = "78.0.3904.70"; ["79"] = "79.0.3945.16";
+        ["80"] = "80.0.3987.106"; ["81"] = "81.0.4044.138"; ["83"] = "83.0.4103.14";
+        ["84"] = "84.0.4147.30"; ["85"] = "85.0.4183.38"; ["86"] = "86.0.4240.22";
+        ["87"] = "87.0.4280.20"; ["88"] = "88.0.4324.27"; ["89"] = "89.0.4389.23";
+        ["90"] = "90.0.4430.24"; ["91"] = "91.0.4472.19"; ["92"] = "92.0.4515.43";
+        ["93.0.4577.15"] = "93.0.4577.15"; ["93.0.4577.63"] = "93.0.4577.63";
+        ["94.0.4606.41"] = "94.0.4606.41"; ["94.0.4606.61"] = "94.0.4606.61"; ["94.0.4606.113"] = "94.0.4606.113";
+        ["95.0.4638.10"] = "95.0.4638.10"; ["95.0.4638.17"] = "95.0.4638.17"; ["95.0.4638.54"] = "95.0.4638.54"; ["95.0.4638.69"] = "95.0.4638.69";
+        ["96.0.4664.18"] = "96.0.4664.18"; ["96.0.4664.35"] = "96.0.4664.35"; ["96.0.4664.45"] = "96.0.4664.45";
+        ["97.0.4692.20"] = "97.0.4692.20"; ["97.0.4692.36"] = "97.0.4692.36"; ["97.0.4692.71"] = "97.0.4692.71";
+        ["98.0.4758.48"] = "98.0.4758.48"; ["98.0.4758.80"] = "98.0.4758.80"; ["98.0.4758.102"] = "98.0.4758.102";
+        ["99.0.4844.17"] = "99.0.4844.17"; ["99.0.4844.35"] = "99.0.4844.35"; ["99.0.4844.51"] = "99.0.4844.51";
+    };
+
+    matchPredatesChromeDriverVersion = function(ver, versionMap, desc) {
+        ver = ..fsys.version(ver);
+        if(!ver) return null;
+        ver.build = 0;
+        ver.revision = 0;
+
+        var keys = {};
+        for(k, v in versionMap) ..table.push(keys, k);
+        ..table.sort(keys, function(b) {
+            if(desc) return ..fsys.version(owner) > ..fsys.version(b);
+            return ..fsys.version(owner) < ..fsys.version(b);
+        });
+        for(i = 1; #keys; 1) {
+            var src = keys[i];
+            if(desc) {
+                if(ver >= ..fsys.version(src)) return versionMap[src];
+            } else {
+                if(ver <= ..fsys.version(src)) return versionMap[src];
+            }
+        }
+        return null;
+    };
+
+    requirePath = function(vc, installTitle, productName) {
+        if(productName === "Microsoft Edge") {
+            var edgeVersionInfo = ..fsys.version(vc);
+            if(edgeVersionInfo && edgeVersionInfo.major >= 85) {
+                var dir = ..io.appData("aardio/edgeDriver/" ++ tostring(edgeVersionInfo));
+                var path = ..io.joinpath(dir, "msedgedriver.exe");
+                if(..io.exist(path)) return path;
+
+                var driverUrl = "https://msedgedriver.microsoft.com/" ++ tostring(edgeVersionInfo) ++ "/edgedriver_win32.zip";
+                if(200 != ..inet.http.status(driverUrl)) {
+                    var versionUtf16 = ..inet.http.get("https://msedgedriver.azureedge.net/LATEST_RELEASE_" ++ tostring(edgeVersionInfo.major) ++ "_WINDOWS");
+                    if(versionUtf16) {
+                        var verStr = ..string.trim(..string.removeBom(versionUtf16));
+                        driverUrl = "https://msedgedriver.microsoft.com/" ++ verStr ++ "/edgedriver_win32.zip";
+                    } else {
+                        edgeVersionInfo.revision = 0;
+                        driverUrl = "https://msedgedriver.microsoft.com/" ++ tostring(edgeVersionInfo) ++ "/edgedriver_win32.zip";
+                    }
+                }
+                downloadAndExtractZip(driverUrl, dir, "edgedriver_win32.zip");
+                return ..io.exist(path);
+            }
+        }
+
+        var chromeVersionInfo = ..fsys.version(vc);
+        if(!chromeVersionInfo) return null;
+
+        var driverUrl, driverVersion, driverDir, driverPath, referer;
+        if(chromeVersionInfo.major >= 115) {
+            driverVersion = tostring(chromeVersionInfo, "%d.%d.%d.%d");
+            var platform = (..raw.sizeof("pointer") == 8) ? "win64" : "win32";
+            driverDir = ..io.appData("aardio/chromeDriver/" ++ driverVersion);
+            driverPath = ..io.joinpath(driverDir, "chromedriver-" ++ platform, "chromedriver.exe");
+            if(..io.exist(driverPath)) return driverPath;
+
+            driverUrl = "https://storage.googleapis.com/chrome-for-testing-public/" ++ driverVersion ++ "/" ++ platform ++ "/chromedriver-" ++ platform ++ ".zip";
+            if(200 != ..inet.http.status(driverUrl)) {
+                driverVersion = ..inet.http.get("https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_" ++ tostring(chromeVersionInfo, "%d.%d.%d"));
+                if(driverVersion) {
+                    driverVersion = ..string.trim(driverVersion);
+                } else {
+                    chromeVersionInfo.revision = 0;
+                    driverVersion = tostring(chromeVersionInfo, "%d.%d.%d.%d");
+                }
+                driverUrl = "https://storage.googleapis.com/chrome-for-testing-public/" ++ driverVersion ++ "/" ++ platform ++ "/chromedriver-" ++ platform ++ ".zip";
+            }
+            driverDir = ..io.appData("aardio/chromeDriver/" ++ driverVersion);
+            driverPath = ..io.joinpath(driverDir, "chromedriver-" ++ platform, "chromedriver.exe");
+        } else {
+            driverVersion = matchPredatesChromeDriverVersion(chromeVersionInfo, predatesChromeDriverVersion, false);
+            if(!driverVersion) return null, "匹配 ChromeDriver 版本失败";
+            driverDir = ..io.appData("aardio/chromeDriver/" ++ driverVersion);
+            driverPath = ..io.joinpath(driverDir, "chromedriver.exe");
+            driverUrl = "https://cdn.npmmirror.com/binaries/chromedriver/" ++ driverVersion ++ "/chromedriver_win32.zip";
+            referer = "https://registry.npmmirror.com/binary.html?path=chromedriver/" ++ driverVersion;
+        }
+
+        if(..io.exist(driverPath)) return driverPath;
+        downloadAndExtractZip(driverUrl, driverDir, "chromedriver.zip", referer);
+        return ..io.exist(driverPath);
+    };
+
+    versionConvert = {
+        ["Electron"] = function(v) {
+            var electron2Chrome = {
+                ["0.20"] = "39"; ["0.21"] = "41"; ["0.25"] = "42"; ["0.27"] = "43";
+                ["0.30"] = "44"; ["0.31"] = "45"; ["0.36"] = "47"; ["0.37"] = "49";
+                ["1.1"] = "50"; ["1.2"] = "51"; ["1.3"] = "52"; ["1.4"] = "54";
+                ["1.6"] = "56"; ["1.7"] = "58"; ["1.8"] = "59"; ["2.0"] = "61";
+                ["3.0"] = "66"; ["4.0"] = "69"; ["5.0"] = "72"; ["6.0"] = "76";
+                ["7.0"] = "78"; ["8.0"] = "80"; ["9.0"] = "83"; ["10.0"] = "85"; ["11.0"] = "87";
+            };
+            return matchPredatesChromeDriverVersion(v, electron2Chrome, true);
+        };
+    };
+
+    var puaKey = function(offset) {
+        return ..string.pack(0xEE, 0x80, 0x80 + offset);
+    };
+
+    KEYS = {
+        NULL = puaKey(0x00); CANCEL = puaKey(0x01); HELP = puaKey(0x02); BACKSPACE = puaKey(0x03);
+        TAB = puaKey(0x04); CLEAR = puaKey(0x05); RETURN = puaKey(0x06); ENTER = puaKey(0x07);
+        SHIFT = puaKey(0x08); CONTROL = puaKey(0x09); CTRL = puaKey(0x09); ALT = puaKey(0x0A);
+        PAUSE = puaKey(0x0B); ESCAPE = puaKey(0x0C); SPACE = puaKey(0x0D); PGUP = puaKey(0x0E);
+        PGDN = puaKey(0x0F); END = puaKey(0x10); HOME = puaKey(0x11); LEFT = puaKey(0x12);
+        UP = puaKey(0x13); RIGHT = puaKey(0x14); DOWN = puaKey(0x15); INSERT = puaKey(0x16);
+        DELETE = puaKey(0x17); SEMICOLON = puaKey(0x18); EQUALS = puaKey(0x19);
+        NUMPAD0 = puaKey(0x1A); NUMPAD1 = puaKey(0x1B); NUMPAD2 = puaKey(0x1C); NUMPAD3 = puaKey(0x1D);
+        NUMPAD4 = puaKey(0x1E); NUMPAD5 = puaKey(0x1F); NUMPAD6 = puaKey(0x20); NUMPAD7 = puaKey(0x21);
+        NUMPAD8 = puaKey(0x22); NUMPAD9 = puaKey(0x23); MULTIPLY = puaKey(0x24); ADD = puaKey(0x25);
+        SEPARATOR = puaKey(0x26); SUBTRACT = puaKey(0x27); DECIMAL = puaKey(0x28); DIVIDE = puaKey(0x29);
+        F1 = puaKey(0x31); F2 = puaKey(0x32); F3 = puaKey(0x33); F4 = puaKey(0x34);
+        F5 = puaKey(0x35); F6 = puaKey(0x36); F7 = puaKey(0x37); F8 = puaKey(0x38);
+        F9 = puaKey(0x39); F10 = puaKey(0x3A); F11 = puaKey(0x3B); F12 = puaKey(0x3C);
+        META = puaKey(0x3D); COMMAND = puaKey(0x3D);
+    };
+}

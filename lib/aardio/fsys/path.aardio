@@ -1,0 +1,245 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.path（x86/x64 统一实现）
+namespace fsys.path;
+
+var _isWin = (..win32 && ..win32.available && ..win32.available());
+
+if(_isWin) {
+    ::Shlwapi := ..raw.loadDll("Shlwapi.dll");
+    PathCompactPath    = ::Shlwapi.api("PathCompactPath", "int(pointer hdc, ustring&lpszPath, INT dx)");
+    PathCanonicalize   = ::Shlwapi.api("PathCanonicalize", "int(ustring &dst,ustring src)");
+    PathCommonPrefix   = ::Shlwapi.api("PathCommonPrefix", "int(ustring,ustring,ustring&)");
+    PathRelativePathTo = ::Shlwapi.api("PathRelativePathTo", "bool(ustring& pszPath,ustring pszFrom,INT dwAttrFrom,ustring pszTo,INT dwAttrTo)");
+    GetShortPathName   = ::Kernel32.api("GetShortPathNameW", "int(ustring long,ustring&short,int cchBuffer)");
+    GetLongPathName    = ::Kernel32.api("GetLongPathNameW", "int(ustring short,ustring&long,int cchBuffer)");
+}
+
+var _normPosix = function(path) {
+    var p = ..string.replace(path, "\\", "/");
+    var isAbsP = (#p > 0 && p[1] == '/'#);
+    var parts = ..string.split(p, "/");
+    var stack = {};
+    for(i = 1; #parts; 1) {
+        var seg = parts[i];
+        if(#seg == 0 || seg == ".") continue;
+        if(seg == "..") {
+            if(#stack > 0 && stack[#stack] != "..") {
+                ..table.pop(stack);
+            } elseif(!isAbsP) {
+                ..table.push(stack, "..");
+            }
+        } else {
+            ..table.push(stack, seg);
+        }
+    }
+    var joined = ..string.join(stack, "/");
+    if(isAbsP) return "/" ++ joined;
+    return #joined > 0 ? joined : ".";
+};
+
+hasTrailingSlash = function(path) {
+    return path ? (..string.indexAny(path, "\/", #path));
+};
+
+removeBackslash = function(path, safe) {
+    if(!path) error("路径参数不能为空", 2);
+    if(safe) {
+        if(path[2] == ':'# && #path <= 3) return path;
+        if(#path == 1) return;
+    }
+    return ..string.trimRight(path, "\/");
+};
+
+addBackslash = function(path) {
+    if(path) return ..io.joinpath(path, _isWin ? "\" : "/");
+};
+
+long = function(path) {
+    if(!path) error("参数不能为空", 2);
+    if(!_isWin || !GetLongPathName) return ..io.fullpath(path);
+    if(!..io.exist(path)) return ..io.fullpath(path);
+    var len, res = GetLongPathName(..io.fullpath(path), 0x208, 0x104);
+    if(len) return res;
+    return ..io.fullpath(path);
+};
+
+short = function(path) {
+    if(!path) error("参数不能为空", 2);
+    if(!..string.indexAny(path, "/\")) return path;
+    if(!_isWin || !GetShortPathName) return ..io.fullpath(path);
+    var len, res = GetShortPathName(..io.fullpath(path), 0x208, 0x104);
+    if(len) return res;
+};
+
+isDir = function(path) {
+    if(!path) return false;
+    if(..string.indexAny(path, "\/", #path)) return true;
+    if(!_isWin || !::Kernel32) return ..io.isDir(path) ? true : false;
+    var a = ::Kernel32.GetFileAttributesW(path);
+    return (a != -1) && ((a & 0x10) != 0);
+};
+
+isAbs = function(path) {
+    if(..type(path) != "string") return false;
+    var a, b = path[1], path[2];
+    if(!_isWin && a == '/'#) return true;
+    return (b == ':'# || ((b == '/'# || b == '\\'#) && (b === a || a == '~'#)));
+};
+
+canonicalize = function(path, lng = true) {
+    if(!path) error("路径参数不能为空", 2);
+    if(!#path) return path;
+    if(!_isWin) {
+        var fp = lng ? ..io.fullpath(path) : path;
+        return _normPosix(fp);
+    }
+    path = ..string.replace(path, "/", "\");
+    if(path[#path] == ':'#) path = path ++ "\";
+    if(lng) path = long(path);
+    if(!#path) return;
+    path = ..string.replace(path, "[a-z]\:", function(c) {
+        return ..string.upper(c);
+    });
+    var ret, cp = PathCanonicalize(0x208, path);
+    if(ret) {
+        if(#path == 3 && path[2] == ':'# && path[3] == '\\'#) return cp;
+        return (removeBackslash(cp));
+    }
+    return removeBackslash(..io.fullpath(path), true);
+};
+
+cmp = function(path, path2) {
+    if(!path || !path2) return -1;
+    return ..string.cmp(canonicalize(path), canonicalize(path2));
+};
+
+cmpName = function(path, name) {
+    if(!path || !name) return -1;
+    if(..string.indexAny(name, "/\")) return cmp(path, name);
+    return ..string.cmp(..io.splitpath(path).file, name);
+};
+
+validName = function(name) {
+    if(..type(name) == "string") return (..string.replace(name, `[|/\\\:*?"<>\r\n]`, ""));
+};
+
+contains = function(dir, path) {
+    if(!(dir && path)) return;
+    dir = addBackslash(canonicalize(dir, true));
+    path = canonicalize(path, true);
+    if(path) {
+        if(..string.startWith(path, dir, true)) return true;
+        if(..string.cmp(path ++ "\", dir) == 0) return true;
+    }
+};
+
+relativeTo = function(base, target, baseAttr, targetAttr) {
+    if(!(base && target)) error("请指定正确的参数", 2);
+    base = long(base);
+    target = long(target);
+    if(!_isWin || !PathRelativePathTo) {
+        var b = _normPosix(base);
+        var t = _normPosix(target);
+        if(baseAttr === 0 || (baseAttr === null && ..io.exist(b) && !isDir(b))) {
+            var sp = ..io.splitpath(b);
+            b = sp && sp.dir ? _normPosix(sp.dir) : ".";
+        }
+        var bp = ..string.split(..string.trim(b, "/"), "/");
+        var tp = ..string.split(..string.trim(t, "/"), "/");
+        if(#bp == 1 && bp[1] == "") bp = {};
+        if(#tp == 1 && tp[1] == "") tp = {};
+        var i = 1;
+        while(i <= #bp && i <= #tp && bp[i] == tp[i]) i += 1;
+        var out = {};
+        for(k = i; #bp; 1) ..table.push(out, "..");
+        for(k = i; #tp; 1) ..table.push(out, tp[k]);
+        return #out > 0 ? ..string.join(out, "/") : ".";
+    }
+    if(baseAttr === null) {
+        baseAttr = 0x10;
+        if(..io.exist(base)) {
+            if(!isDir(base)) baseAttr = 0;
+        }
+    }
+    if(targetAttr === null) {
+        targetAttr = 0;
+        if((..io.exist(target) && isDir(target)) || hasTrailingSlash(target)) {
+            if(isDir(target)) targetAttr = 0x10;
+        }
+    }
+    var ok, res = PathRelativePathTo(0x208, base, baseAttr, target, targetAttr);
+    if(ok) return res;
+};
+
+relativeUnder = function(target, baseDir, leadingSlash = true, targetAttr) {
+    if(!(target && baseDir)) error("请指定正确的参数", 2);
+    baseDir = addBackslash(baseDir);
+    var r = relativeTo(baseDir, target, 0x10, targetAttr);
+    if(!r) return (!isAbs(target)) ? target : null;
+    var sep = _isWin ? "\" : "/";
+    if(..string.startWith(r, ".\") || ..string.startWith(r, "./")) {
+        if(leadingSlash) return ..string.right(r, -2);
+        return #r > 2 ? ..string.right(r, -3) : ".";
+    }
+    if(..string.startWith(r, "..") || ..string.startWith(r, "\..") || ..string.startWith(r, "/..")) {
+        if(cmp(target, baseDir)) return;
+        return leadingSlash ? sep : ".";
+    }
+    if(leadingSlash) {
+        if(r[1] == '\\'# || r[1] == '/'#) return r;
+        if(r === ".") return sep;
+        return sep ++ r;
+    }
+    if(r[1] == '\\'# || r[1] == '/'#) return ..string.right(r, -2);
+    return r;
+};
+
+compact = function(path, pix = 300) {
+    if(!_isWin || !PathCompactPath) return path;
+    var re, res = PathCompactPath(, path, pix);
+    return res;
+};
+
+commonPrefix = function(path, path2) {
+    if(!_isWin || !PathCommonPrefix) {
+        var p1 = ..string.split(canonicalize(path), "/");
+        var p2 = ..string.split(canonicalize(path2), "/");
+        var out = {};
+        var n = #p1 < #p2 ? #p1 : #p2;
+        for(i = 1; n; 1) {
+            if(p1[i] != p2[i]) break;
+            ..table.push(out, p1[i]);
+        }
+        if(#out == 0) return null;
+        return addBackslash(..string.join(out, "/"));
+    }
+    var l, p = PathCommonPrefix(canonicalize(path), canonicalize(path2), 0x208);
+    if(l) return addBackslash(p);
+};
+
+replaceDir = function(path, dir, newDir) {
+    return ..io.joinpath(newDir, relativeUnder(path, dir));
+};
+
+replaceFile = function(path, filename) {
+    if(!path) error("路径参数不能为空", 2);
+    path = ..string.trimRight(path, "\/");
+    return ..io.joinpath(..io.splitpath(path).dir, filename);
+};
+
+replaceExt = function(path, ext) {
+    if(!path) error("路径参数不能为空", 2);
+    var t = ..io.splitpath(path);
+    return ..io.joinpath(t.dir, t.name ++ ext);
+};
+
+full = function(path, baseDir) {
+    if(!path) error("参数 @1 必须指定字符串", 2);
+    if(baseDir) return canonicalize(..io.fullpath2(path, baseDir));
+    return canonicalize(..io.fullpath(path));
+};
+
+append = ..io.joinpath;
+eofBackslash = hasTrailingSlash;
+ischild = contains;
+isChild = contains;
+relative = relativeUnder;

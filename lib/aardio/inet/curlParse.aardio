@@ -1,0 +1,229 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：inet.curlParse（x86/x64 统一实现）
+import JSON;
+import inet.url;
+import string.curlParse;
+import util.table;
+
+namespace ..inet;
+
+class curlParse {
+    ctor(curlCommand, setting) {
+        var result, err = ..string.curlParse(curlCommand);
+        if(!(result && result.url && #result.url > 0)) {
+            return null, err : "输入文本不是有效的 curl 命令";
+        }
+
+        var lines = {};
+        var push = ..table.push;
+        var useWhttp = !!(setting && setting[["whttp"]]);
+        var httpLib = useWhttp ? "inet.whttp" : "inet.http";
+
+        var quoteStr = function(s) {
+            if(!s || #s == 0) return '""';
+            var es = ..string.escape(s);
+            if(es) return "'" ++ es ++ "'";
+            return '"' ++ s ++ '"';
+        };
+
+        var tableToSource = function(t, indent, sortKeys) {
+            if(..type(t) != "table") return ..tostring(t);
+            var s = ..util.table.tostring(t, indent || '\t', sortKeys);
+            if(s && indent === true) {
+                s = ..string.replace(s, '\n\}?!', '\n\t');
+            }
+            return s;
+        };
+
+        var headers = result.headers || {};
+        var headersLower = {};
+        for(k, v in headers) headersLower[..string.lower(k)] = v;
+
+        var contentType = headersLower["content-type"] : "";
+        var hasFormData = result.formData && ..table.count(result.formData) > 0;
+        var isJsonRequest = !!..string.find(contentType, "json")
+            || (result.data && !!..string.match(..string.trim(result.data), "^[\{\[]"));
+        var hasCookies = result.cookies && ..table.count(result.cookies) > 0;
+
+        push(lines, "import console;");
+        push(lines, "import " ++ httpLib ++ ";");
+        if(hasFormData) push(lines, "import web.multipartFormData;");
+        if(isJsonRequest) push(lines, "import JSON;");
+        if(result.compressed) push(lines, "import zlib; // 支持 gzip 自动解压");
+        push(lines, "");
+
+        if(hasCookies && !useWhttp) {
+            push(lines, "inet.setCookie(" ++ tableToSource({
+                domain = result.domain;
+                cookies = result.cookies;
+            }, true, { "domain" }) ++ ");");
+            push(lines, "");
+        }
+
+        var initStr = "()";
+        var userAgent = (setting && setting[["userAgent"]]) ? result.userAgent : null;
+        var proxy = result.proxy;
+        if(userAgent || proxy) {
+            var cfg = {};
+            if(userAgent) cfg.userAgent = userAgent;
+            if(proxy) cfg.proxy = proxy;
+            var body = tableToSource(cfg, true, { "userAgent" });
+            initStr = "(" ++ ..string.slice(body, 2, -2) ++ ")";
+        }
+
+        push(lines, "var http = " ++ httpLib ++ initStr ++ ";");
+
+        if(hasCookies && useWhttp) {
+            push(lines, "http.extraCookies = " ++ tableToSource(result.cookies, true, { "domain" }) ++ ";");
+            push(lines, "");
+        }
+
+        if(result.connectTimeout || result.maxTime) {
+            var t = (result.connectTimeout : result.maxTime) * 1000;
+            push(lines, "http.setTimeouts(" ++ ..tostring(t) ++ ", " ++ ..tostring(t) ++ ", " ++ ..tostring(t) ++ ");");
+        }
+
+        if(result.auth) {
+            var u, p = ..string.match(result.auth, "^([^\:]*)\:(.*)$");
+            if(u) push(lines, "http.setAuth(" ++ quoteStr(u) ++ ", " ++ quoteStr(p) ++ ");");
+        }
+
+        if(result.proxyAuth) {
+            var u, p = ..string.match(result.proxyAuth, "^([^\:]*)\:(.*)$");
+            if(u) push(lines, "http.setProxyAuth(" ++ quoteStr(u) ++ ", " ++ quoteStr(p) ++ ");");
+        }
+
+        var referer = headersLower["referer"];
+        if(referer) push(lines, "http.referer = " ++ quoteStr(referer) ++ ";");
+
+        var accept = headersLower["accept"];
+        if(accept && accept != "*/*") push(lines, "http.accept = " ++ quoteStr(accept) ++ ";");
+
+        if(!result.location) push(lines, "http.disableRedirects();");
+
+        var ignoreHeaders = {
+            ["content-type"] = 1; ["content-length"] = 1; ["host"] = 1; ["connection"] = 1;
+            ["accept-encoding"] = 1; ["user-agent"] = 1; ["cookie"] = 1; ["referer"] = 1;
+            ["accept"] = 1;
+        };
+
+        if(setting && setting[["cleanHeaders"]]) {
+            var noiseHeaders = {
+                ["cache-control"] = 1; ["pragma"] = 1; ["upgrade-insecure-requests"] = 1; ["dnt"] = 1;
+                ["sec-ch-ua"] = 1; ["sec-ch-ua-mobile"] = 1; ["sec-ch-ua-platform"] = 1;
+                ["sec-fetch-site"] = 1; ["sec-fetch-mode"] = 1; ["sec-fetch-user"] = 1; ["sec-fetch-dest"] = 1;
+                ["accept-language"] = 1; ["priority"] = 1; ["origin"] = 1;
+            };
+            ..table.mixin(ignoreHeaders, noiseHeaders);
+        }
+
+        var customHeaders = {};
+        for(k, v in headers) {
+            var kLower = ..string.lower(k);
+            if(!ignoreHeaders[kLower] && v && #v > 0) {
+                push(customHeaders, k ++ ": " ++ v);
+            }
+        }
+        if(#customHeaders > 0) {
+            var headerStr = ..string.join(customHeaders, '\r\n');
+            push(lines, 'http.defaultHeaders = /***\n' ++ headerStr ++ '\n***/;');
+        }
+
+        push(lines, "");
+
+        var method = ..string.upper(result.method : "GET");
+        var postDataCode = null;
+        var postDataIsTable = false;
+
+        if(hasFormData) {
+            push(lines, "// 构建 multipart 表单");
+            push(lines, "var formData = web.multipartFormData();");
+            for(k, v in result.formData) {
+                if(v.type == "file") {
+                    push(lines, "formData.add(" ++ quoteStr(k) ++ ", " ++ quoteStr("@" ++ (v.path : "")) ++ ");");
+                } else {
+                    push(lines, "formData.add(" ++ quoteStr(k) ++ ", " ++ quoteStr(v.value : "") ++ ");");
+                }
+            }
+            push(lines, "");
+            push(lines, "// 挂载发送回调");
+            push(lines, "http.onSendBegin = function(){");
+            push(lines, '\treturn formData.size();');
+            push(lines, "}");
+            push(lines, "http.onSend = function(remainSize){");
+            push(lines, '\treturn formData.read(remainSize);');
+            push(lines, "}");
+            push(lines, "");
+            push(lines, "// 设置本次请求头");
+            push(lines, 'http.tempHeaders = "Content-Type: " ++ formData.contentType();');
+            push(lines, "");
+            push(lines, 'console.showLoading("正在上传文件");');
+            push(lines, "var ret, err, errCode = http.post(" ++ quoteStr(result.url) ++ ");");
+        } elseif(result.data) {
+            var dataStr = ..string.trim(result.data);
+            if(#dataStr > 0 && (dataStr[1] == 0x7B || dataStr[1] == 0x5B)) {
+                var ok, tab = ..call(..JSON.parse, null, dataStr);
+                if(ok && tab) {
+                    postDataCode = "JSON.stringify(" ++ tableToSource(tab) ++ ")";
+                } else {
+                    postDataCode = quoteStr(dataStr);
+                }
+                if(!..string.find(contentType, "json")) {
+                    push(lines, 'http.tempHeaders = "Content-Type: application/json";');
+                }
+            } elseif(..string.find(dataStr, "=") && !..string.find(dataStr, "[\{\}<>]")) {
+                var tab = ..inet.url.splitParametersCs ? ..inet.url.splitParametersCs(dataStr) : ..inet.url.splitParameters(dataStr);
+                if(tab && ..table.count(tab) > 0) {
+                    postDataCode = tableToSource(tab);
+                    postDataIsTable = true;
+                } else {
+                    postDataCode = quoteStr(dataStr);
+                }
+            } else {
+                postDataCode = quoteStr(dataStr);
+            }
+
+            push(lines, 'console.showLoading("正在发送请求");');
+            if(method == "GET") {
+                if(postDataIsTable) {
+                    push(lines, "var params = " ++ postDataCode ++ ";");
+                    push(lines, "var url = inet.url.appendExtraInfo(" ++ quoteStr(result.url) ++ ", params);");
+                } else {
+                    push(lines, "var url = inet.url.appendExtraInfo(" ++ quoteStr(result.url) ++ ", " ++ postDataCode ++ ");");
+                }
+                push(lines, "var ret = http.get(url);");
+            } elseif(method == "POST") {
+                push(lines, "var ret = http.post(" ++ quoteStr(result.url) ++ ", " ++ postDataCode ++ ");");
+            } else {
+                push(lines, "var ret = http.request(" ++ quoteStr(result.url) ++ ", " ++ postDataCode ++ ', null, null, null, "' ++ method ++ '");');
+            }
+        } else {
+            push(lines, 'console.showLoading("正在发送请求");');
+            if(method == "GET") {
+                push(lines, "var ret = http.get(" ++ quoteStr(result.url) ++ ");");
+            } elseif(method == "HEAD") {
+                push(lines, "var ret = http.head(" ++ quoteStr(result.url) ++ ");");
+            } elseif(method == "POST") {
+                push(lines, "var ret = http.post(" ++ quoteStr(result.url) ++ ");");
+            } else {
+                push(lines, "var ret = http.request(" ++ quoteStr(result.url) ++ ', null, null, null, null, "' ++ method ++ '");');
+            }
+        }
+
+        push(lines, "");
+        push(lines, "if(ret){");
+        push(lines, '\tconsole.log(ret);');
+        push(lines, "}");
+        push(lines, "else {");
+        push(lines, '\tconsole.error("请求失败，状态码:", http.statusCode, http.lasterr());');
+        push(lines, "}");
+        push(lines, "");
+        push(lines, "http.close();");
+        push(lines, "console.pause();");
+
+        return ..string.join(lines, '\r\n');
+    };
+}
+
+namespace curlParse {
+    test = ..string.curlParse.test;
+}

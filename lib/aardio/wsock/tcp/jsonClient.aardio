@@ -1,0 +1,284 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.jsonClient（x86/x64 统一实现）
+
+import inet.httpStatusCode;
+import JSON;
+import JSON.rpcStream;
+import wsock;
+import wsock.tcp.client;
+
+namespace wsock.tcp;
+
+class jsonClient {
+    ctor(ip, port, connectTimeoutMs) {
+        var waitStep = function(ms) {
+            if(..win && ..win[["delay"]]) {
+                return ..win.delay(ms) !== false;
+            }
+            ..sleep(ms);
+            return true;
+        };
+
+        this.rpc = {
+            host = ip;
+            port = port;
+            client = ..wsock.tcp.client();
+            charset = "UTF-8";
+            version = "2.0";
+            endCallback = {};
+            varargs = true;
+            requestSequence = 0;
+            timeoutMs = 30000;
+
+            setStrictMode = function(timeoutMs = 30000) {
+                if(timeoutMs <= 0) return null, "timeoutMs 必须大于 0";
+                owner.strict = true;
+                owner.timeoutMs = timeoutMs;
+                if(!owner.stream) owner.stream = ..JSON.rpcStream();
+                owner.client.setTimeouts(timeoutMs, 0);
+                return true;
+            };
+
+            postData = function(reqData) {
+                owner.lastResponseData = null;
+                owner.lastStatusCode = null;
+                owner.lastDelivery = "not_sent";
+
+                if(!owner.client) return null, "RPC 客户端已关闭";
+                var jsonData = ..JSON.stringify(reqData);
+                owner.lastDelivery = "unknown";
+                if(!owner.client.write(jsonData, '\n')) {
+                    return null, "服务端已断开";
+                }
+
+                var isTransaction = (#reqData > 0 && owner.transaction);
+                if(reqData.id === null) {
+                    if(!isTransaction) {
+                        return;
+                    } else {
+                        var hasRep = false;
+                        for(i, v in reqData) {
+                            if(v && v.id !== null) {
+                                hasRep = true;
+                                break;
+                            }
+                        }
+                        if(!hasRep) return;
+                    }
+                }
+
+                var repData = null;
+                if(owner.strict) {
+                    var rpc = owner;
+                    var err = null;
+                    repData, err = owner.stream.receive(reqData, function() {
+                        var tcp = rpc.client;
+                        if(!tcp || tcp.hSocket === null) return null, null, true;
+                        var fds = ..wsock.fd_set().set(tcp.hSocket);
+                        var ready = ..wsock.select(0, fds, null, null, 0.01);
+                        if(ready < 0) return null, null, true;
+                        if(ready > 0) {
+                            var out = tcp.recv(65536);
+                            return out, null, (!out || #out == 0);
+                        }
+                    }, owner.timeoutMs);
+                    owner.lastResponseData = owner.stream.lastResponseData;
+                    if(!repData) return null, err;
+                } else {
+                    var len = 100;
+                    var json = "";
+                    var inputCodepage = null;
+                    if(..string.upper(owner.charset : "UTF-8") != "UTF-8") {
+                        inputCodepage = 0;
+                    }
+
+                    var deadline = ..time.tick() + (owner.timeoutMs : 30000);
+                    while(waitStep(10)) {
+                        var c, err = owner.client.peek(len);
+                        if(err) {
+                            owner.client.close();
+                            return null, "服务端已断开";
+                        }
+
+                        if(c && #c > 0) {
+                            owner.client.read(#c);
+                            json = json ++ c;
+
+                            repData = ..JSON.tryParse(json, null, inputCodepage);
+                            if(repData) {
+                                var matched = (repData[["id"]] == reqData.id)
+                                    || (isTransaction && type(repData) == "table" && repData[1] && repData[1][["id"]] !== null)
+                                    || repData[["error"]];
+                                if(matched) {
+                                    owner.lastResponseData = json;
+                                    break;
+                                }
+                            }
+                        }
+                        if(..time.tick() > deadline) {
+                            return null, "接收响应超时";
+                        }
+                    }
+                }
+
+                if(repData) {
+                    owner.lastDelivery = "responded";
+
+                    if(isTransaction) {
+                        if(#repData > 0) {
+                            for(i = 1; #repData; 1) {
+                                if(repData[i] && repData[i].id !== null) {
+                                    var cb = owner.endCallback[repData[i].id];
+                                    if(cb) {
+                                        owner.endCallback[repData[i].id] = null;
+                                        if(cb["end"]) {
+                                            cb["end"](repData[i].result, repData[i].error);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+
+                    if(repData[["error"]]) {
+                        return repData, ..JSON.stringify(repData[["error"]], true);
+                    }
+                    return repData;
+                }
+            };
+
+            notify = function(method, ...) {
+                var reqData = {
+                    jsonrpc = owner.version;
+                    method = method;
+                };
+
+                if(owner.varargs) {
+                    reqData.params = { ... };
+                } else {
+                    reqData.params = ...;
+                }
+
+                if(owner[["beforeRequest"]]) {
+                    reqData = owner.beforeRequest(reqData);
+                }
+
+                if(owner[["transaction"]]) {
+                    ..table.push(owner.transaction, reqData);
+                    return;
+                }
+
+                var _, err = owner.postData(reqData);
+                if(!err) return true;
+                return null, err;
+            };
+
+            xcall = function(method, ...) {
+                var reqData = {
+                    jsonrpc = owner.version;
+                    method = method;
+                    id = method;
+                };
+                if(owner.strict) {
+                    owner.requestSequence = owner.requestSequence + 1;
+                    reqData.id = "aardio-" ++ tostring(owner.requestSequence);
+                }
+                if(owner.varargs) {
+                    reqData.params = { ... };
+                } else {
+                    reqData.params = ...;
+                }
+
+                if(owner[["beforeRequest"]]) {
+                    reqData = owner.beforeRequest(reqData);
+                }
+
+                if(owner[["transaction"]]) {
+                    var cb = { method = method; };
+                    if(owner.strict) {
+                        owner.endCallback[reqData.id] = cb;
+                    } else {
+                        reqData.id = ..table.push(owner.endCallback, cb);
+                    }
+                    ..table.push(owner.transaction, reqData);
+                    return cb;
+                }
+                return owner.postData(reqData);
+            };
+
+            beginTrans = function() {
+                owner.transaction = {};
+                owner.endCallback = {};
+            };
+
+            commitTrans = function() {
+                var ok, err = owner.postData(owner.transaction);
+                if(owner.strict) {
+                    owner.transaction = null;
+                    owner.endCallback = null;
+                }
+                return ok, err;
+            };
+
+            rollbackTrans = function() {
+                owner.transaction = null;
+                owner.endCallback = null;
+            };
+
+            lastStatusMessage = function() {
+                if(owner.lastStatusCode) {
+                    return ..inet.httpStatusCode[owner.lastStatusCode], owner.lastStatusCode;
+                }
+            };
+
+            lastResponse = function() {
+                var s = owner[["lastResponseData"]];
+                if(..console && _STUDIO_INVOKED) ..console.log(s);
+                else ..io.print(s);
+                return s;
+            };
+
+            close = function() {
+                if(owner.client) {
+                    owner.client.close();
+                    owner.client = null;
+                }
+            };
+        };
+
+        var connected = false;
+        if(connectTimeoutMs !== null) {
+            connected = this.rpc.client.connectTimeout(ip, port, connectTimeoutMs / 1000);
+        } else {
+            connected = this.rpc.client.connect(ip, port);
+        }
+        if(!connected) {
+            this.rpc.client.close();
+            return null, "连接服务端失败";
+        }
+    };
+
+    @_meta;
+}
+
+namespace jsonClient {
+    _meta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullKey = k;
+                if(owner[["method"]]) {
+                    fullKey = owner[["method"]] ++ "." ++ k;
+                }
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullKey;
+                    @_meta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+}

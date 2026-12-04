@@ -1,0 +1,1798 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.tabs（x86/x64 统一实现）
+
+import win;
+import win.ui;
+import win.ui.menu;
+import util.metaProperty;
+
+namespace win.ui;
+
+var _win = ..win;
+var _u32 = ::User32;
+var _type = ..type;
+var _table = ..table;
+var _math = ..math;
+var _is64 = (.._PTR_SIZE == 8);
+
+var apiChildWindowFromPointEx = null;
+if(_is64) {
+    apiChildWindowFromPointEx = _u32.api("ChildWindowFromPointEx", "addr(addr hwnd, LONG64 pt, INT flags)");
+} else {
+    apiChildWindowFromPointEx = _u32.api("ChildWindowFromPointEx", "addr(addr hwnd, int x, int y, INT flags)");
+}
+var apiGetCursorPos = _u32.api("GetCursorPos", "bool(struct& pt)");
+var apiSetWindowRgn = _u32.api("SetWindowRgn", "int(addr hwnd, pointer hRgn, bool bRedraw)");
+
+var childFromPoint = function(hwnd, x, y, flags) {
+    if(!hwnd) return 0;
+    var ix = _math.floor(x : 0);
+    var iy = _math.floor(y : 0);
+    if(_is64) {
+        var pt64 = (ix & 0xFFFFFFFF) | ((iy & 0xFFFFFFFF) << 32);
+        return apiChildWindowFromPointEx(hwnd, pt64, flags : 0);
+    }
+    return apiChildWindowFromPointEx(hwnd, ix, iy, flags : 0);
+};
+
+var argbToColorRef = function(argb) {
+    if(_type(argb) != "number") return null, 0;
+    var a = (argb >> 24) & 0xFF;
+    var r = (argb >> 16) & 0xFF;
+    var g = (argb >> 8) & 0xFF;
+    var b = argb & 0xFF;
+    return (r | (g << 8) | (b << 16)), a;
+};
+
+var getCtrlForm = function(ctrl) {
+    if(!ctrl) return null;
+    if(ctrl[["_parentForm"]]) return ctrl[["_parentForm"]];
+    if(ctrl[["parent"]]) return ctrl[["parent"]];
+    if(_type(ctrl.getForm) == "function") return ctrl.getForm();
+    return null;
+};
+
+var getCtrlRect = function(ctrl, scr) {
+    if(!ctrl || !ctrl.hwnd) return ::RECT();
+    return _win.getRect(ctrl.hwnd, scr);
+};
+
+var getCtrlPos = function(ctrl, scr) {
+    if(!ctrl || !ctrl.hwnd) return 0, 0, 0, 0;
+    return _win.getPos(ctrl.hwnd, scr);
+};
+
+var formAddOne = function(form, def) {
+    if(!form) return null;
+    if(_type(form.addCtrl) == "function") {
+        var r = form.addCtrl({ def });
+        return r ? r[1] : null;
+    }
+    var r = form.add({ def });
+    return r ? r[1] : null;
+};
+
+var applyTabVisualStyle = function(ctrl) {
+    var st = ctrl[["$tabStyle"]];
+    if(_type(st) != "table") return;
+    var checked = ctrl[["$tabChecked"]] ? true : false;
+    var hovered = ctrl[["state"]] && ctrl[["state"]].hover;
+    var active = ctrl[["state"]] && ctrl[["state"]].active;
+
+    var clrGroup = (checked && _type(st.checked) == "table" && st.checked.color) ? st.checked.color : st.color;
+    var bgGroup = (checked && _type(st.checked) == "table" && st.checked.background) ? st.checked.background : st.background;
+    var fgGroup = (checked && _type(st.checked) == "table" && st.checked.foreground) ? st.checked.foreground : st.foreground;
+
+    var pickColor = function(grp) {
+        if(_type(grp) == "number") return grp;
+        if(_type(grp) != "table") return null;
+        if(active && _type(grp.active) == "number") return grp.active;
+        if(hovered && _type(grp.hover) == "number") return grp.hover;
+        if(_type(grp.default) == "number") return grp.default;
+        return null;
+    };
+
+    var txtArgb = pickColor(clrGroup);
+    if(txtArgb !== null) {
+        ctrl[["$tabArgbColor"]] = txtArgb;
+        var cref = argbToColorRef(txtArgb);
+        if(cref !== null) ctrl.color = cref;
+    }
+
+    var bgArgb = pickColor(bgGroup);
+    if(bgArgb === null) bgArgb = pickColor(fgGroup);
+    if(bgArgb !== null) {
+        var bgRef, alpha = argbToColorRef(bgArgb);
+        if(alpha > 0) ctrl.bgcolor = bgRef;
+    }
+    if(_type(ctrl.redraw) == "function") ctrl.redraw();
+};
+
+// Normalize DIT `plus` controls so checked/radioGroup/skin/orphanWindow/state work seamlessly
+var enhanceTabControl = function(ctrl, tabsObj, initialDefRect) {
+    if(!ctrl) return null;
+    if(!ctrl[["_defRect"]]) {
+        ctrl[["_defRect"]] = initialDefRect || getCtrlRect(ctrl, false);
+    }
+    if(!ctrl[["state"]]) {
+        ctrl[["state"]] = { hover = false; active = false; checked = false };
+    }
+    if(ctrl[["$ditTabsEnhanced"]]) return ctrl;
+
+    // Only wrap controls that do not already provide full native `plus` skin/radio semantics
+    if(_type(ctrl.skin) != "function") {
+        ctrl[["$ditTabsEnhanced"]] = true;
+        ctrl[["$tabChecked"]] = false;
+        ctrl[["$tabDisabledText"]] = null;
+        ctrl[["$tabSavedText"]] = null;
+        ctrl[["$tabNotify"]] = true;
+
+        ctrl[["getPos"]] = function(scr) { return _win.getPos(owner.hwnd, scr); };
+        ctrl[["getRect"]] = function(scr) { return _win.getRect(owner.hwnd, scr); };
+        ctrl[["invalidate"]] = function() {
+            if(owner.hwnd) _win.apiInvalidateRect(owner.hwnd, null, true);
+        };
+        ctrl[["redrawTransparent"]] = function() {
+            if(_type(owner.redraw) == "function") owner.redraw();
+        };
+        ctrl[["getFont"]] = function() {
+            return ::LOGFONT();
+        };
+        ctrl[["setTimeout"]] = function(fn, ms, ...) {
+            var f = getCtrlForm(owner);
+            if(f && _type(f.setTimeout) == "function") return f.setTimeout(fn, ms, ...);
+            return null;
+        };
+        ctrl[["skin"]] = function(style) {
+            owner[["$tabStyle"]] = style;
+            if(_type(style) == "table" && style.group) {
+                owner[["radioGroup"]] = style.group;
+            }
+            applyTabVisualStyle(owner);
+        };
+        ctrl[["_onStateChange"]] = function() {
+            applyTabVisualStyle(owner);
+        };
+        ctrl[["orphanWindow"]] = function(transparent) {
+            if(!owner.hwnd) return;
+            var f = getCtrlForm(owner);
+            var hOwner = f ? f.hwnd : 0;
+            _win.modifyStyle(owner.hwnd, 0x40000000/*_WS_CHILD*/, 0x80000000/*_WS_POPUP*/);
+            _win.setParent(owner.hwnd, 0);
+            if(hOwner) _win.setOwner(owner.hwnd, hOwner);
+            if(transparent) _win.modifyStyleEx(owner.hwnd, 0, 0x00080000/*_WS_EX_LAYERED*/);
+        };
+
+        var origMeta = ctrl@;
+        var origGet = origMeta ? origMeta._get : null;
+        var origSet = origMeta ? origMeta._set : null;
+
+        ctrl@ = {
+            _get = function(k) {
+                if(k == "checked") return owner[["$tabChecked"]] ? true : false;
+                if(k == "notify") return owner[["$tabNotify"]] ? true : false;
+                if(k == "disabledText") return owner[["$tabDisabledText"]];
+                if(k == "argbColor") return owner[["$tabArgbColor"]] : 0xFF000000;
+                if(k == "foreground") return owner[["$tabForeground"]];
+                if(origGet) {
+                    var _, r = ..call(origGet, owner, k);
+                    return r;
+                }
+                return null;
+            };
+            _set = function(k, v) {
+                if(k == "checked") {
+                    var flag = v ? true : false;
+                    var prev = owner[["$tabChecked"]] ? true : false;
+                    if(flag && tabsObj && tabsObj.tabList) {
+                        var grp = owner[["radioGroup"]];
+                        if(grp) {
+                            for(i = 1; #tabsObj.tabList; 1) {
+                                var other = tabsObj.tabList[i];
+                                if(other && other != owner && other[["radioGroup"]] == grp && other[["$tabChecked"]]) {
+                                    other[["$tabChecked"]] = false;
+                                    if(other[["state"]]) other[["state"]].checked = false;
+                                    applyTabVisualStyle(other);
+                                }
+                            }
+                        }
+                    }
+                    owner[["$tabChecked"]] = flag;
+                    if(owner[["state"]]) owner[["state"]].checked = flag;
+                    applyTabVisualStyle(owner);
+                    if(flag && !prev && _type(owner.onSelectChange) == "function") {
+                        ..call(owner.onSelectChange, owner);
+                    }
+                    return;
+                }
+                if(k == "notify") {
+                    owner[["$tabNotify"]] = v ? true : false;
+                    return;
+                }
+                if(k == "disabledText") {
+                    if(v !== null) {
+                        if(owner[["$tabSavedText"]] === null) owner[["$tabSavedText"]] = owner.text;
+                        owner[["$tabDisabledText"]] = v;
+                        owner.disabled = true;
+                        if(_type(v) == "string") owner.text = v;
+                        elseif(_type(v) == "table" && #v > 0) owner.text = tostring(v[1]);
+                    } else {
+                        owner[["$tabDisabledText"]] = null;
+                        owner.disabled = false;
+                        if(owner[["$tabSavedText"]] !== null) {
+                            owner.text = owner[["$tabSavedText"]];
+                            owner[["$tabSavedText"]] = null;
+                        }
+                    }
+                    return;
+                }
+                if(k == "argbColor") {
+                    owner[["$tabArgbColor"]] = v;
+                    var cref = argbToColorRef(v);
+                    if(cref !== null) owner.color = cref;
+                    return;
+                }
+                if(k == "foreground") {
+                    owner[["$tabForeground"]] = v;
+                    return;
+                }
+                if(origSet) {
+                    ..call(origSet, owner, k, v);
+                    return;
+                }
+                owner[[k]] = v;
+            };
+        };
+    }
+
+    return ctrl;
+};
+
+var panelShowChildren = function(panel, formsList, show) {
+    if(panel && _type(panel.showChildren) == "function") {
+        panel.showChildren(show);
+        return;
+    }
+    if(panel && panel.hwnd) {
+        for(h in _win.eachChild(panel.hwnd)) {
+            _win.show(h, show ? true : false);
+        }
+    }
+    if(_type(formsList) == "table") {
+        for(i = 1; #formsList; 1) {
+            var f = formsList[i];
+            if(f && !f[["fake"]] && f[["hwnd"]]) {
+                _win.show(f.hwnd, show ? true : false);
+            }
+        }
+    }
+};
+
+var panelPreloadForm = function(panel, arg, ...) {
+    if(panel && _type(panel.preloadForm) == "function") {
+        return panel.preloadForm(arg, ...);
+    }
+    if(!panel || !panel.hwnd) {
+        error("请在选项卡一侧添加一个 custom 控件作为页面容器", 3);
+    }
+
+    var rc = panel.getClientRect();
+    var pw = rc.right - rc.left;
+    var ph = rc.bottom - rc.top;
+    if(pw <= 0) pw = 200;
+    if(ph <= 0) ph = 200;
+
+    if(_type(arg) == "table" && arg.isForm && arg.hwnd) {
+        _win.modifyStyle(arg.hwnd, 0x80000000/*_WS_POPUP*/ | 0x00CF0000/*_WS_OVERLAPPEDWINDOW*/, 0x40000000/*_WS_CHILD*/);
+        _win.setParent(arg.hwnd, panel.hwnd);
+        arg.setRect(rc);
+        arg.show(false);
+        return arg;
+    }
+
+    if(_type(arg) == "string") {
+        var extra = { ... };
+        var path = arg;
+        return ..win.form({
+            fake = true;
+            loadForm = function() {
+                var child = _win.loadForm(path, null, panel, _table.unpack(extra));
+                if(child && child.hwnd) {
+                    _win.modifyStyle(child.hwnd, 0x80000000 | 0x00CF0000, 0x40000000);
+                    _win.setParent(child.hwnd, panel.hwnd);
+                    child.setRect(panel.getClientRect());
+                }
+                return child;
+            };
+        });
+    }
+
+    var cfg = _type(arg) == "table" ? _table.assign({}, arg) : {};
+    cfg.mode = "child";
+    cfg.border = "none";
+    cfg.parent = panel;
+    cfg.left = 0;
+    cfg.top = 0;
+    cfg.right = pw;
+    cfg.bottom = ph;
+    var child = ..win.form(cfg);
+    child.show(false);
+    return child;
+};
+
+var panelLoadImmediateForm = function(panel, formObj) {
+    if(panel && _type(panel.loadForm) == "function") {
+        return panel.loadForm(formObj);
+    }
+    return panelPreloadForm(panel, formObj);
+};
+
+class tabs {
+    ctor(tab1, tab2, ...) {
+        if(!tab1) {
+            error('至少要指定2个已创建的plus控件模板\n创建高级选项卡以后可以调用clear函数清空控件模板', 2);
+        }
+
+        if(tab1.isForm && !tab2) {
+            var vert = {};
+            var horz = {};
+            var iter = _type(tab1.eachControlEx) == "function" ? tab1.eachControlEx("plus") : tab1.eachControl("plus");
+            for(_, ctrl in iter) {
+                var x, y = getCtrlPos(ctrl);
+                if(!vert[x]) vert[x] = {};
+                _table.push(vert[x], ctrl);
+                if(!horz[y]) horz[y] = {};
+                _table.push(horz[y], ctrl);
+            }
+
+            var rcClient = tab1.getClientRect();
+            var w = rcClient.right - rcClient.left;
+            var h = rcClient.bottom - rcClient.top;
+
+            var items = {};
+            for(x, v in vert) {
+                if(#v >= 2) _table.push(items, { _math.min(x, w - x); v });
+            }
+            for(y, v in horz) {
+                if(#v >= 2) _table.push(items, { _math.min(y, h - y); v });
+            }
+
+            if(#items == 0) {
+                error("请在窗体上添加至少 2 个顶端对齐或左侧对齐、相同大小的 plus 控件。", 2);
+            }
+            _table.sort(items, function(b) { return owner[1] < b[1]; });
+            if(_type(tab1.resize) == "function") tab1.resize();
+            this.tabList = items[1][2];
+            tab1 = this.tabList[1];
+        } else {
+            var parentForm = getCtrlForm(tab1);
+            if(parentForm && _type(parentForm.resize) == "function") parentForm.resize();
+            this.tabList = { tab1; tab2; ... };
+            for(i = #this.tabList; 1; -1) {
+                var v = this.tabList[i];
+                if(v && v[["cls"]] == "custom") {
+                    this.panel = v;
+                    _table.remove(this.tabList, i);
+                    break;
+                }
+            }
+        }
+
+        this.mode = "tabs";
+
+        if(!(this.tabList[1] && this.tabList[2])) {
+            error('至少要指定2个已创建的plus控件模板\n创建高级选项卡以后可以调用clear函数清空控件模板', 2);
+        }
+
+        for(i = 1; #this.tabList; 1) {
+            enhanceTabControl(this.tabList[i], this);
+        }
+
+        var defRc = this.tabList[1]._defRect;
+        var defRc3 = this.tabList[#this.tabList]._defRect;
+        this.horizontal = _math.abs(defRc3.left - defRc.left) > _math.abs(defRc3.top - defRc.top);
+
+        this._form = getCtrlForm(this.tabList[1]);
+        this.selHistory = {};
+        this._radioGroup = "#" ++ tostring(this);
+        for(i = 1; #this.tabList; 1) {
+            this.tabList[i].radioGroup = this._radioGroup;
+        }
+
+        var isHorz = this.horizontal;
+        _table.sort(this.tabList, function(b) {
+            if(isHorz) return owner._defRect.left < b._defRect.left;
+            return owner._defRect.top < b._defRect.top;
+        });
+
+        var hTabPanel = 0;
+        defRc = this.tabList[1]._defRect;
+        var defRc2 = this.tabList[2]._defRect;
+        var x, y, cx, cy = getCtrlPos(this.tabList[1]);
+        this.startRect = getCtrlRect(this.tabList[1]);
+
+        if(this.horizontal) {
+            this.itemMargin = defRc2.left - defRc.right;
+            if(!this.panel && this._form && this._form.hwnd) {
+                hTabPanel = childFromPoint(this._form.hwnd, x + cx, y + cy + cy, 2 | 1 | 4);
+                if(!hTabPanel) hTabPanel = childFromPoint(this._form.hwnd, x + cx, y - cy, 2 | 1 | 4);
+            }
+        } else {
+            this.itemMargin = defRc2.top - defRc.bottom;
+            if(!this.panel && this._form && this._form.hwnd) {
+                hTabPanel = childFromPoint(this._form.hwnd, x + cx + cx, y + cy, 2 | 1 | 4);
+                if(!hTabPanel) hTabPanel = childFromPoint(this._form.hwnd, x - cx, y + cy, 2 | 1 | 4);
+            }
+        }
+
+        this.designTimeItemWidth = defRc2.right - defRc2.left;
+        this.designTimeItemHeight = defRc2.bottom - defRc2.top;
+
+        if(!this.panel && this._form) {
+            if(hTabPanel && _type(this._form.getCtrl) == "function") {
+                var c = this._form.getCtrl(hTabPanel);
+                if(c && c[["cls"]] == "custom") this.panel = c;
+            }
+            if(!this.panel && _type(this._form.eachControl) == "function") {
+                var probeRect = getCtrlRect(this.tabList[1]);
+                if(this.horizontal) probeRect.inflate(0, cy);
+                else probeRect.inflate(cx, 0);
+
+                for(_, ctrl in this._form.eachControl("custom")) {
+                    if(getCtrlRect(ctrl).intersectsWith(probeRect)) {
+                        this.panel = ctrl;
+                        break;
+                    }
+                }
+                if(!this.panel) {
+                    for(_, ctrl in this._form.eachControl("custom")) {
+                        this.panel = ctrl;
+                        break;
+                    }
+                }
+            }
+        }
+
+        this.forms = {};
+
+        var first = this.tabList[1];
+        var last = this.tabList[#this.tabList];
+        this.designTimeBeginRect = ::RECT(first._defRect.left, first._defRect.top, first._defRect.right, first._defRect.bottom);
+        if(this.horizontal) {
+            this.designTimeBeginRect.offset(-((first._defRect.right - first._defRect.left) + this.itemMargin), 0);
+            this.keepSpace = !(last.dl || last.dr);
+        } else {
+            this.designTimeBeginRect.offset(0, -((first._defRect.bottom - first._defRect.top) + this.itemMargin));
+            this.keepSpace = !(last.dt || last.db);
+        }
+
+        this.template = {
+            cls = last.cls;
+            bkBottom = last.bkBottom;
+            bkLeft = last.bkLeft;
+            bkRight = last.bkRight;
+            bkTop = last.bkTop;
+            paddingLeft = last.paddingLeft;
+            paddingRight = last.paddingRight;
+            paddingTop = last.paddingTop;
+            paddingBottom = last.paddingBottom;
+            textPadding = last.textPadding;
+            color = last.color;
+            valign = last.valign;
+            align = last.align;
+            x = last.x;
+            y = last.y;
+            dl = last.dl;
+            dt = last.dt;
+            dr = last.dr;
+            db = last.db;
+            clipch = last.clipch;
+            backgroundColor = last.backgroundColor;
+            background = last.background;
+            foreground = last.foreground;
+            foreRepeat = last.foreRepeat;
+            border = last.border;
+            repeat = last.repeat;
+            notify = last.notify;
+            font = _type(last.getFont) == "function" ? last.getFont() : null;
+            iconStyle = last.iconStyle;
+            iconText = last.iconText;
+            iconColor = last.iconColor;
+            focusOnClick = false;
+            hide = 1;
+            z = 1;
+        };
+
+        var ddParam = {
+            cls = last.cls;
+            left = last.right;
+            top = last.top;
+            width = 30;
+            height = 30;
+            dl = last.dl;
+            dt = last.dt;
+            dr = last.dr;
+            db = last.db;
+            notify = 1;
+            text = this.horizontal ? "4" : "6";
+            font = ::LOGFONT({ name = "Marlett"; h = -16 });
+            focusOnClick = false;
+            z = 1;
+            hide = 1;
+        };
+        if(this.horizontal) ddParam.align = "left";
+        else ddParam.valign = "top";
+
+        var selfTabs = this;
+        this.dropButton = enhanceTabControl(formAddOne(this._form, ddParam), this);
+        if(this.dropButton) {
+            this.dropButton.skin(dropButtonStyle);
+            this.dropButton.oncommand = function() {
+                var lastIdx = selfTabs.lastVisibleIndex();
+                if(!lastIdx) return;
+
+                var menu = ..win.ui.popmenu(selfTabs._form);
+                for(i = lastIdx + 1; #selfTabs.tabList; 1) {
+                    var targetIdx = i;
+                    menu.add(
+                        selfTabs.tabList[targetIdx].text,
+                        function(id) {
+                            selfTabs.tabList[lastIdx].show(0/*_SW_HIDE*/);
+                            selfTabs.swap(targetIdx, lastIdx);
+                            selfTabs.tabList[lastIdx].show(4/*_SW_SHOWNOACTIVATE*/);
+                            selfTabs.selIndex = lastIdx;
+                        }
+                    );
+                }
+
+                var rect = getCtrlRect(selfTabs.dropButton);
+                menu.popup(rect.right, rect.bottom);
+            };
+        }
+
+        var ddWidth = this.dropButton ? (this.dropButton.width : 30) : 30;
+        this.dropButtonMargin = _math.max(this.itemMargin, 10);
+        this.margin = ddWidth + this.dropButtonMargin;
+
+        // Floating close button shown when hovering a tab with `hasCloseButton = true`
+        this.closeButton = enhanceTabControl(formAddOne(this._form, {
+            cls = "plus";
+            text = "×";
+            left = 0;
+            top = 0;
+            width = 16;
+            height = 16;
+            hide = 1;
+            z = 1;
+        }), this);
+        if(this.closeButton) {
+            this.closeButton.orphanWindow(true);
+            this.closeButton.oncommand = function() {
+                if(selfTabs.closeButton.hoverTab) {
+                    selfTabs.deleteByTab(selfTabs.closeButton.hoverTab);
+                    selfTabs.closeButton.hoverTab = null;
+                }
+                selfTabs.closeButton.hide = true;
+            };
+            this.closeButton.onMouseLeave = function(wParam, lParam) {
+                var ht = owner.hoverTab;
+                if(!ht || !ht[["state"]] || !ht[["state"]][["hover"]]) {
+                    owner.hide = true;
+                    owner.hoverTab = null;
+                }
+            };
+        }
+
+        this._preMouseHover = function(wParam, lParam) {
+            var tab = owner;
+            if(_type(selfTabs.onMouseHover) == "function") selfTabs.onMouseHover(tab, wParam, lParam);
+            if(!tab.hasCloseButton || !selfTabs.closeButton) return;
+
+            var rcTab = getCtrlRect(tab);
+            var rcClose = getCtrlRect(selfTabs.closeButton);
+            var cxPos, cyPos;
+            if(_type(selfTabs.beforeShowCloseButton) == "function") {
+                cxPos, cyPos = selfTabs.beforeShowCloseButton(tab, rcTab, rcClose, tab.dpiScaleX : 1, tab.dpiScaleY : 1);
+                if(cxPos === null) return;
+            } else {
+                cxPos = rcTab.right - (rcClose.right - rcClose.left) + 2;
+                cyPos = rcTab.top - 2;
+            }
+
+            cxPos, cyPos = _win.toScreen(selfTabs._form.hwnd, cxPos, cyPos);
+            selfTabs.closeButton.setPos(cxPos, cyPos);
+            selfTabs.closeButton.show(0x4/*_SW_SHOWNOACTIVATE*/);
+            selfTabs.closeButton.hoverTab = tab;
+        };
+
+        this._preMouseLeave = function(wParam, lParam) {
+            if(_type(selfTabs.onMouseLeave) == "function") selfTabs.onMouseLeave(owner, wParam, lParam);
+            if(selfTabs.closeButton && (!selfTabs.closeButton.state || !selfTabs.closeButton.state.hover)) {
+                selfTabs.closeButton.hide = true;
+                selfTabs.closeButton.hoverTab = null;
+            }
+        };
+
+        this._preMouseDown = function(wParam, lParam) {
+            var tab = owner;
+            if(_type(selfTabs.onMouseDown) == "function") selfTabs.onMouseDown(tab, wParam, lParam);
+            var hFocus = _win.getFocus();
+            var sf = selfTabs.selForm;
+            if(sf && sf[["hwnd"]] && _win.isChild(sf[["hwnd"]], hFocus)) {
+                sf["$lostFocusInTabs"] = hFocus;
+            }
+        };
+
+        this._preSelectChange = function(prevTab) {
+            selfTabs.selIndex = selfTabs.selIndex;
+        };
+
+        this._preMouseUp = function(id, event) {
+            var tab = owner;
+            if(_type(selfTabs.onMouseUp) == "function") selfTabs.onMouseUp(tab, id, event);
+            if(_type(selfTabs.oncommand) == "function") selfTabs.oncommand(tab, id, event);
+
+            if(selfTabs.mode == "popup") {
+                if(_type(selfTabs.onOk) == "function") selfTabs.onOk(selfTabs.selTab);
+                selfTabs.popup(false);
+                return;
+            }
+
+            var sf = selfTabs.selForm;
+            if(sf && sf[["$lostFocusInTabs"]]) {
+                _win.setFocus(sf[["$lostFocusInTabs"]]);
+                sf[["$lostFocusInTabs"]] = null;
+            }
+        };
+
+        this._preCommand = function(id, event) {
+            var tab = owner;
+            if(!tab.notify) return;
+            var idx = selfTabs.indexOfTab(tab);
+            if(idx) selfTabs.selIndex = idx;
+            selfTabs._preMouseUp(id, event);
+        };
+
+        this._preFocusGot = function(hFocusLost) {
+            if(_type(selfTabs.onFocusGot) == "function") return selfTabs.onFocusGot(hFocusLost);
+        };
+
+        this._preMouseActivate = function(hwndTop, hitTest, message) {
+            if(selfTabs.isPopup()) return 3/*_MA_NOACTIVATE*/;
+        };
+
+        this._preFocusLost = function(hFocusGot) {
+            if(_type(selfTabs.onFocusLost) == "function") {
+                for(i = 1; #selfTabs.tabList; 1) {
+                    if(hFocusGot === selfTabs.tabList[i].hwnd) return;
+                }
+                return selfTabs.onFocusLost(hFocusGot);
+            }
+        };
+
+        if(this.dropButton) {
+            this.dropButton.preadjust = function() {
+                selfTabs.adjustLayout();
+            };
+        }
+        if(this._form && _type(this._form.resizeHooks) == "table") {
+            _table.push(this._form.resizeHooks, function() {
+                selfTabs.adjustLayout();
+            });
+        }
+
+        for(i = 1; #this.tabList; 1) {
+            var v = this.tabList[i];
+            v.onMouseDown = this._preMouseDown;
+            v.onSelectChange = this._preSelectChange;
+            v.onMouseUp = this._preMouseUp;
+            v.onMouseHover = this._preMouseHover;
+            v.onMouseLeave = this._preMouseLeave;
+            v.onFocusGot = this._preFocusGot;
+            v.onFocusLost = this._preFocusLost;
+            v.onMouseActivate = this._preMouseActivate;
+            if(v[["$ditTabsEnhanced"]]) v.oncommand = this._preCommand;
+        }
+
+        if(defaultStyle && this._form && _type(this._form.setTimeout) == "function") {
+            this._form.setTimeout(
+                function() {
+                    if(!selfTabs.style && selfTabs.tabList[1] && selfTabs.tabList[1].hwnd && _win.isWindow(selfTabs.tabList[1].hwnd)) {
+                        var fixDefaultStyle = {
+                            color = selfTabs.tabList[1].argbColor;
+                            foreground = selfTabs.tabList[1].foreground;
+                        };
+                        selfTabs.skin(_table.clone(defaultStyle));
+                        selfTabs.$fixDefaultStyle = fixDefaultStyle;
+                    }
+                },
+                100
+            );
+        }
+    };
+
+    isVisible = function() {
+        return #this.tabList > 0 && !this.tabList[1].hide;
+    };
+
+    addItems = function(items, ...) {
+        if(_type(items) == "table" && #items > 0) {
+            for(i = 1; #items; 1) {
+                this.add(items[i], ...);
+            }
+        }
+    };
+
+    setItems = function(items, limit, selIndex) {
+        var tabList = this.tabList;
+        var countItems = _type(items) == "table" ? #items : 0;
+        if(!limit) limit = countItems;
+        else limit = _math.min(limit, countItems);
+
+        if(limit >= #tabList) {
+            for(i = 1; #tabList; 1) {
+                if(_type(items[i]) == "table") _table.assign(tabList[i], items[i]);
+            }
+            for(i = #tabList + 1; limit; 1) {
+                this.add(items[i]);
+            }
+        } else {
+            for(i = 1; limit; 1) {
+                if(_type(items[i]) == "table") _table.assign(tabList[i], items[i]);
+            }
+            for(i = #tabList; limit + 1; -1) {
+                this.delete(i);
+            }
+        }
+
+        if(selIndex && selIndex <= #this.tabList) {
+            this.selIndex = selIndex;
+        } else {
+            var cur = this.selIndex;
+            if(cur) this.selIndex = cur;
+        }
+        return #this.tabList;
+    };
+
+    setItemTexts = function(items, limit, selIndex) {
+        var mapped = {};
+        if(_type(items) == "table") {
+            for(i = 1; #items; 1) mapped[i] = { text = items[i] };
+        }
+        return this.setItems(mapped, limit, selIndex);
+    };
+
+    add = function(tabProperties, ...) {
+        if(_type(tabProperties) == "string") {
+            tabProperties = { text = tabProperties };
+        }
+        if(_type(tabProperties) == "table" && #tabProperties > 0 && _type(tabProperties[1]) == "table") {
+            for(i = 1; #tabProperties; 1) {
+                this.add(tabProperties[i], ...);
+            }
+            return;
+        }
+
+        var isPopup = this.isPopup();
+        tabProperties = _table.assign({}, this.template, tabProperties);
+        if(isPopup) {
+            tabProperties.dt = 1;
+            tabProperties.dl = 1;
+        }
+
+        var last = this.tabList[#this.tabList];
+        var rcDesignTime = last ? last._defRect : this.designTimeBeginRect;
+        var itemW = rcDesignTime.right - rcDesignTime.left;
+        var itemH = rcDesignTime.bottom - rcDesignTime.top;
+
+        if(this.horizontal) {
+            tabProperties.top = rcDesignTime.top;
+            tabProperties.bottom = rcDesignTime.bottom;
+            tabProperties.left = rcDesignTime.right + this.itemMargin;
+            tabProperties.right = tabProperties.left + itemW;
+            tabProperties.width = itemW;
+            tabProperties.height = itemH;
+        } else {
+            tabProperties.left = rcDesignTime.left;
+            tabProperties.right = rcDesignTime.right;
+            tabProperties.top = rcDesignTime.bottom + this.itemMargin;
+            tabProperties.bottom = tabProperties.top + itemH;
+            tabProperties.width = itemW;
+            tabProperties.height = itemH;
+        }
+
+        var initDefRect = ::RECT(tabProperties.left, tabProperties.top, tabProperties.right, tabProperties.bottom);
+        var tab = enhanceTabControl(formAddOne(this._form, tabProperties), this, initDefRect);
+        if(!tab) return null;
+
+        if(this.itemRegion && _type(this.itemRegion.updateWindow) == "function") {
+            this.itemRegion.updateWindow(tab.hwnd, true, true);
+        }
+
+        tab.onDrawString = this[["(onDrawString)"]];
+        tab.onDrawForeground = this[["(onDrawForeground)"]];
+        tab.onDrawComplete = this[["(onDrawComplete)"]];
+
+        var idx = _table.push(this.tabList, tab);
+        _win.setTop(tab.hwnd);
+
+        tab.radioGroup = this._radioGroup;
+        if(this.style) tab.skin(this.style);
+
+        tab.onMouseDown = this._preMouseDown;
+        tab.onSelectChange = this._preSelectChange;
+        tab.onMouseUp = this._preMouseUp;
+        tab.onMouseHover = this._preMouseHover;
+        tab.onMouseLeave = this._preMouseLeave;
+        tab.onFocusGot = this._preFocusGot;
+        tab.onFocusLost = this._preFocusLost;
+        tab.onMouseActivate = this._preMouseActivate;
+        if(tab[["$ditTabsEnhanced"]]) tab.oncommand = this._preCommand;
+
+        if(isPopup) {
+            tab.orphanWindow(this.transparent);
+            return idx;
+        }
+
+        var extra = { ... };
+        if(#extra > 0 && this.panel) {
+            var frm = this.forms[idx];
+            if(frm) frm.close();
+            this.forms[idx] = panelPreloadForm(this.panel, ...);
+        }
+
+        if(this.margin && this._form && this._form.hwnd) {
+            var rect = this._form.getClientRect();
+            if(this.horizontal) {
+                var margin = this.margin * (this._form.dpiScaleX : 1);
+                if(tab.right + margin > rect.right) {
+                    var v = this.lastVisibleIndex();
+                    if(v && v != idx) {
+                        this.swap(idx, v);
+                        this.tabList[idx].hide = true;
+                        tab.invalidate();
+                        tab.show(4/*_SW_SHOWNOACTIVATE*/);
+                        this.showDropButton(true);
+                        return v;
+                    }
+                }
+            } else {
+                var margin = this.margin * (this._form.dpiScaleY : 1);
+                if(tab.bottom + margin > rect.bottom) {
+                    var v = this.lastVisibleIndex();
+                    if(v && v != idx) {
+                        this.swap(idx, v);
+                        this.tabList[idx].hide = true;
+                        tab.invalidate();
+                        tab.show(4/*_SW_SHOWNOACTIVATE*/);
+                        this.showDropButton(true);
+                        return v;
+                    }
+                }
+            }
+        }
+
+        tab.invalidate();
+        tab.show(4/*_SW_SHOWNOACTIVATE*/);
+        return idx;
+    };
+
+    adjust = function() {};
+
+    adjustLayout = function() {
+        if(!this.isVisible()) return;
+
+        if(this.tabList[1]) {
+            this.startRect = getCtrlRect(this.tabList[1]);
+        }
+
+        if(!this._form || !this._form.hwnd) return this.adjust();
+        var rect = this._form.getClientRect();
+        if(!((rect.right - rect.left) > 0 && (rect.bottom - rect.top) > 0)) return this.adjust();
+
+        var last = 1;
+        var keepSpace = this.keepSpace && (!this.itemRegion);
+        if(this.horizontal) {
+            var margin = this.margin * (this._form.dpiScaleX : 1);
+            while(true) {
+                var tab = this.tabList[last];
+                if(!(tab && ((tab.right + margin) < rect.right))) break;
+                if(keepSpace && (last > 1)) {
+                    _win.setPos(tab.hwnd, this.tabList[last - 1].right + this.itemMargin, tab.top, null, null, null, 0x1C);
+                    tab.invalidate();
+                }
+                if(tab.hide) tab.show(4/*_SW_SHOWNOACTIVATE*/);
+                last += 1;
+            }
+        } else {
+            var margin = this.margin * (this._form.dpiScaleY : 1);
+            while(true) {
+                var tab = this.tabList[last];
+                if(!(tab && ((tab.bottom + margin) < rect.bottom))) break;
+                if(keepSpace && (last > 1)) {
+                    _win.setPos(tab.hwnd, tab.left, this.tabList[last - 1].bottom + this.itemMargin, null, null, null, 0x1C);
+                    tab.invalidate();
+                }
+                if(tab.hide) tab.show(4/*_SW_SHOWNOACTIVATE*/);
+                last += 1;
+            }
+        }
+
+        if(!this.margin) return this.adjust();
+        this.showDropButton(false);
+
+        if((last <= #this.tabList) && (last > 1)) {
+            var curSel = this.selIndex;
+            if(curSel && curSel >= last) {
+                this.swap(last - 1, curSel);
+                this.tabList[last - 1].show(4/*_SW_SHOWNOACTIVATE*/);
+            }
+            for(i = last; #this.tabList; 1) {
+                this.tabList[i].hide = true;
+            }
+            this.showDropButton(true);
+        }
+
+        return this.adjust();
+    };
+
+    setPos = function(x, y) {
+        if(#this.tabList == 0) {
+            if(this.startRect) this.startRect.setPos(x, y);
+            return;
+        }
+        var x1, y1 = getCtrlPos(this.tabList[1]);
+        for(i = 1; #this.tabList; 1) {
+            var tab = this.tabList[i];
+            var x2, y2 = getCtrlPos(tab);
+            tab.setPos(x + x2 - x1, y + y2 - y1);
+        }
+    };
+
+    getPos = function() {
+        if(#this.tabList > 0) {
+            this.startRect = getCtrlRect(this.tabList[1]);
+        }
+        var rc = this.startRect;
+        var len = #this.tabList;
+        if(len > 1) {
+            var x, y, cx, cy = getCtrlPos(this.tabList[len]);
+            x, y, cx, cy = rc.left, rc.top, x + cx - rc.left, y + cy - rc.top;
+            for(i = 2; len - 1; 1) {
+                var x2, y2, cx2, cy2 = getCtrlPos(this.tabList[i]);
+                x = _math.min(x, x2);
+                y = _math.min(y, y2);
+                cx = _math.max(cx, x2 + cx2 - x);
+                cy = _math.max(cy, y2 + cy2 - y);
+            }
+            return x, y, cx, cy;
+        } elseif(len == 0) {
+            return rc.left, rc.top, 0, 0;
+        }
+        return rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top;
+    };
+
+    hitTest = function(x, y) {
+        for(i = 1; #this.tabList; 1) {
+            var rc = getCtrlRect(this.tabList[i], true);
+            if(::PtInRect(rc, x, y)) {
+                return this.tabList[i], i;
+            }
+        }
+        return null;
+    };
+
+    swap = function(a, b) {
+        var ia = this.tabList[a];
+        var ib = this.tabList[b];
+        if(!(ia && ib)) return null;
+
+        var ax, ay = getCtrlPos(ia);
+        var bx, by = getCtrlPos(ib);
+        ib.setPos(ax, ay);
+        ia.setPos(bx, by);
+
+        this.tabList[a], this.tabList[b] = this.tabList[b], this.tabList[a];
+        this.forms[a], this.forms[b] = this.forms[b], this.forms[a];
+        return true;
+    };
+
+    showDropButton = function(v) {
+        if(!this.dropButton) return;
+        if(!v) {
+            this.dropButton.hide = true;
+            return;
+        }
+
+        var last = this.lastVisibleItem();
+        if(!last) return;
+
+        if(this.horizontal) {
+            this.dropButton.setPos(
+                last.right + this.dropButtonMargin,
+                last.top + _math.floor((last.height - this.dropButton.height) / 2)
+            );
+        } else {
+            this.dropButton.setPos(
+                last.left + _math.floor((last.width - this.dropButton.width) / 2),
+                last.bottom + this.dropButtonMargin
+            );
+        }
+        _win.setTop(this.dropButton.hwnd);
+        this.dropButton.redrawTransparent();
+        this.dropButton.show(4/*_SW_SHOWNOACTIVATE*/);
+    };
+
+    loadForm = function(idx, ...) {
+        if(idx === null) {
+            idx = #this.forms + 1;
+        } else {
+            var t = _type(idx);
+            if(t != "number") {
+                if(t == "string") idx = { text = idx };
+                return this.loadForm(null, idx, ...);
+            } elseif(idx < 0) {
+                idx = #this.tabList + idx + 1;
+            }
+        }
+
+        if(this.forms[idx]) {
+            this.forms[idx].close();
+        }
+
+        if(!this.tabList[idx]) {
+            var firstExtra = ...;
+            if(_type(firstExtra) == "table" && firstExtra.text !== null) {
+                this.add({ text = firstExtra.text });
+            } else {
+                error("请先添加对应索引的选项卡", 2);
+            }
+        }
+
+        if(!this.panel) {
+            error("请在选项卡一侧添加一个 custom 控件作为页面容器", 2);
+        }
+
+        var selfTabs = this;
+        var targetIdx = idx;
+        this.forms[idx] = panelPreloadForm(this.panel, ...);
+        if(this.forms[idx]) {
+            this.forms[idx][["onCreated"]] = function(realForm) {
+                selfTabs.forms[targetIdx] = realForm;
+                var hFocus = _win.getFocus();
+                if(realForm && realForm.hwnd && _win.isChild(realForm.hwnd, hFocus)) {
+                    realForm["$lostFocusInTabs"] = hFocus;
+                }
+            };
+        }
+        return this.forms[idx];
+    };
+
+    preloadForm = function(idx, show) {
+        var form = this.forms[idx];
+        if(!form) return null;
+        if(show !== null) form.show(show);
+        if(_type(form.this) == "function") return form.this();
+        return form;
+    };
+
+    create = function(tabProperties) {
+        var idx = this.add(tabProperties);
+        if(idx && this.panel) {
+            this.forms[idx] = panelLoadImmediateForm(this.panel, ..win.form({ mode = "child"; border = "none"; parent = this.panel }));
+        }
+        return this.tabList[idx], this.forms[idx];
+    };
+
+    indexOfTab = function(tab) {
+        for(i = 1; #this.tabList; 1) {
+            if(this.tabList[i] == tab) return i;
+        }
+        return null;
+    };
+
+    indexOfForm = function(form) {
+        for(i = 1; #this.forms; 1) {
+            if(this.forms[i] == form) return i;
+        }
+        return null;
+    };
+
+    delete = function(idx) {
+        var selIndex = null;
+        var tab = this.tabList[idx];
+        if(tab) {
+            for(i = #this.selHistory; 1; -1) {
+                var hTab = this.selHistory[i];
+                if((hTab == tab) || (!hTab.hwnd) || (!_win.isWindow(hTab.hwnd))) {
+                    _table.remove(this.selHistory, i);
+                }
+            }
+
+            selIndex = this.selIndex;
+            if(selIndex == idx) {
+                var preTab = _table.pop(this.selHistory, 1);
+                var preIdx = preTab ? this.indexOfTab(preTab) : null;
+                if(preIdx) {
+                    selIndex = preIdx;
+                } else {
+                    var lastVis = this.lastVisibleIndex();
+                    if(!(lastVis && (selIndex <= lastVis))) {
+                        selIndex = null;
+                    }
+                }
+            } else {
+                selIndex = null;
+            }
+
+            var x, y = getCtrlPos(tab);
+            _table.remove(this.tabList, idx);
+            tab.close();
+
+            for(j = idx; #this.tabList; 1) {
+                var x2, y2 = getCtrlPos(this.tabList[j]);
+                this.tabList[j].setPos(x, y);
+                x, y = x2, y2;
+            }
+        }
+
+        var form = this.forms[idx];
+        if(form) {
+            _table.remove(this.forms, idx);
+            form.close();
+        }
+
+        this.adjustLayout();
+
+        if(selIndex && #this.tabList > 0) {
+            if(selIndex > #this.tabList) selIndex = #this.tabList;
+            this.selIndex = selIndex;
+        }
+    };
+
+    deleteByTab = function(tab) {
+        for(i = 1; #this.tabList; 1) {
+            if(tab == this.tabList[i]) return this.delete(i);
+        }
+    };
+
+    deleteByForm = function(form) {
+        for(i = 1; #this.forms; 1) {
+            if(form == this.forms[i]) return this.delete(i);
+        }
+    };
+
+    clear = function() {
+        for(i = 1; #this.forms; 1) {
+            if(this.forms[i]) this.forms[i].close();
+        }
+        for(i = 1; #this.tabList; 1) {
+            if(this.tabList[i]) this.tabList[i].close();
+        }
+        this.tabList = {};
+        this.forms = {};
+        this.selHistory = {};
+    };
+
+    each = function() {
+        var i = 0;
+        var selfTabs = this;
+        return function() {
+            i += 1;
+            if(i <= #selfTabs.tabList) {
+                return selfTabs.tabList[i], selfTabs.forms[i], i;
+            }
+            return null;
+        };
+    };
+
+    query = function(args) {
+        if(_type(args) == "string") args = { text = args };
+        if(_type(args) != "table") return null;
+        for(i = 1; #this.tabList; 1) {
+            var tab = this.tabList[i];
+            for(k, v in args) {
+                if(tab[k] == v) {
+                    var form = this.forms[i];
+                    if(form && form.hwnd) {
+                        if(this.selForm) this.selForm.show();
+                        return form, i;
+                    }
+                }
+            }
+        }
+        return null;
+    };
+
+    queryTab = function(args) {
+        if(_type(args) == "string") args = { text = args };
+        if(_type(args) != "table") return null;
+        for(i = 1; #this.tabList; 1) {
+            var tab = this.tabList[i];
+            for(k, v in args) {
+                if(tab[k] == v) return tab, i;
+            }
+        }
+        return null;
+    };
+
+    set = function(tabIndex, tabProperties) {
+        var tab = this.tabList[tabIndex];
+        if(!tab) error("参数 @1 指定了错误的选项索引", 2);
+        if(_type(tabProperties) == "table") _table.assign(tab, tabProperties);
+    };
+
+    setTabs = function(name, values) {
+        if(_type(values) != "table") return;
+        for(i = 1; #values; 1) {
+            if(this.tabList[i]) this.tabList[i][name] = values[i];
+        }
+    };
+
+    updateItemRegion = function(itemRegion) {
+        if(itemRegion) {
+            if(!itemRegion[["updateWindow"]]) {
+                error("参数必须是兼容 win.region.png 接口的对象", 2);
+            }
+            this.template.clipch = 1;
+            for(tab in this.each()) {
+                itemRegion.updateWindow(tab.hwnd, true, true);
+                _win.modifyStyle(tab.hwnd, 0, 0x2000000/*_WS_CLIPCHILDREN*/);
+            }
+            this.itemRegion = itemRegion;
+        } else {
+            this.itemRegion = null;
+            for(tab in this.each()) {
+                apiSetWindowRgn(tab.hwnd, null, true);
+                tab.invalidate();
+            }
+        }
+    };
+
+    isPopup = function() {
+        return this.mode == "popup";
+    };
+
+    initPopup = function(handleCtrl, transparent) {
+        if(transparent !== null) this.transparent = transparent;
+
+        if(!handleCtrl) {
+            if(!this._popHandle) {
+                this._popHandle = enhanceTabControl(formAddOne(this._form, {
+                    cls = "plus";
+                    text = "win.ui.tabs.popHandle";
+                    left = 0;
+                    top = 0;
+                    width = 0;
+                    height = 0;
+                    notify = 1;
+                    z = 1;
+                }), this);
+            }
+            this.$popHandle = this._popHandle;
+            handleCtrl = this._popHandle;
+        } else {
+            if(handleCtrl.cls == "custom") {
+                this.panel = handleCtrl;
+                return;
+            }
+            this.$popHandle = handleCtrl;
+        }
+
+        var selfTabs = this;
+        if(handleCtrl && !handleCtrl.handleWinUiTabs) {
+            var oldTranslate = handleCtrl.defaultTranslateAccelerator;
+            handleCtrl.defaultTranslateAccelerator = function(msg) {
+                if(selfTabs.isVisible() && msg.message == 0x100/*_WM_KEYDOWN*/) {
+                    if(msg.wParam == 0x1B/*_VK_ESC*/) {
+                        selfTabs.popup(false);
+                        if(_type(selfTabs.onCancel) == "function") selfTabs.onCancel();
+                        return true;
+                    } elseif(msg.wParam == 0xD/*_VK_RETURN*/) {
+                        if(selfTabs.selTab) {
+                            if(_type(selfTabs.oncommand) == "function") selfTabs.oncommand(selfTabs.selTab, selfTabs.selTab[["id"]], 0);
+                            if(_type(selfTabs.onOk) == "function") selfTabs.onOk(selfTabs.selTab);
+                        }
+                        selfTabs.popup(false);
+                        return true;
+                    }
+                }
+                if(_type(oldTranslate) == "function") {
+                    var _, r = ..call(oldTranslate, handleCtrl, msg);
+                    return r;
+                }
+                return null;
+            };
+
+            handleCtrl.wndproc = function(hwnd, message, wParam, lParam) {
+                if(message == 0x200/*_WM_MOUSEMOVE*/) {
+                    var x, y = _win.getMessagePos();
+                    var _, idx = selfTabs.hitTest(x, y);
+                    for(i = 1; #selfTabs.tabList; 1) {
+                        var t = selfTabs.tabList[i];
+                        var preHover = t.state.hover;
+                        t.state.hover = (i == idx);
+                        if(t.state.hover != preHover && _type(t._onStateChange) == "function") {
+                            t._onStateChange();
+                        }
+                    }
+                } elseif(message == 0x201/*_WM_LBUTTONDOWN*/) {
+                    if(selfTabs.isVisible()) {
+                        var x, y = _win.getMessagePos();
+                        var rc = getCtrlRect(owner, true);
+                        if(::PtInRect(rc, x, y)) return;
+                        _win.releaseCapture();
+                        var tab, idx = selfTabs.hitTest(x, y);
+                        if(!tab) {
+                            if(_type(selfTabs.onCancel) == "function") selfTabs.onCancel();
+                            selfTabs.popup(false);
+                        } else {
+                            selfTabs.selIndex = idx;
+                        }
+                    }
+                } elseif(message == 0x100/*_WM_KEYDOWN*/) {
+                    if(!selfTabs.isVisible()) return;
+                    var vk = wParam;
+                    if(vk == 0x9/*_VK_TAB*/ || vk == 0x28/*_VK_DOWN*/) {
+                        selfTabs.next();
+                        return true;
+                    } elseif(vk == 0x26/*_VK_UP*/) {
+                        selfTabs.prev();
+                        return true;
+                    } elseif(vk == 0x20/*_VK_SPACE*/ || vk == 0xD/*_VK_RETURN*/) {
+                        if(selfTabs.selTab) {
+                            if(_type(selfTabs.oncommand) == "function") selfTabs.oncommand(selfTabs.selTab, selfTabs.selTab[["id"]], 0);
+                            if(_type(selfTabs.onOk) == "function") selfTabs.onOk(selfTabs.selTab);
+                        }
+                        selfTabs.popup(false);
+                        return true;
+                    } elseif(vk == 0x1B/*_VK_ESC*/) {
+                        selfTabs.popup(false);
+                        if(_type(selfTabs.onCancel) == "function") selfTabs.onCancel();
+                        return true;
+                    }
+                } elseif(message == 8/*_WM_KILLFOCUS*/) {
+                    if(selfTabs.isVisible()) {
+                        selfTabs.popup(false);
+                        if(_type(selfTabs.onCancel) == "function") selfTabs.onCancel();
+                    }
+                    if(_type(selfTabs.onFocusLost) == "function") selfTabs.onFocusLost(wParam);
+                } elseif(message == 0x202/*_WM_LBUTTONUP*/) {
+                    if(selfTabs.isVisible()) {
+                        var x, y = _win.getMessagePos();
+                        var rc = getCtrlRect(owner, true);
+                        if(::PtInRect(rc, x, y)) return;
+                        var tab, idx = selfTabs.hitTest(x, y);
+                        if(tab) {
+                            if(_type(selfTabs.oncommand) == "function") selfTabs.oncommand(tab, tab[["id"]], 0);
+                            if(_type(selfTabs.onOk) == "function") selfTabs.onOk(selfTabs.selTab);
+                            selfTabs.popup(false);
+                        }
+                    }
+                } elseif(message == 0x87/*_WM_GETDLGCODE*/) {
+                    return 4/*_DLGC_WANTALLKEYS*/;
+                }
+            };
+            handleCtrl.handleWinUiTabs = this;
+        }
+
+        if(!this.isPopup()) {
+            this.mode = "popup";
+            this.margin = 0;
+            this.template.clipBk = null;
+            this.template.transparent = null;
+
+            for(i = 1; #this.tabList; 1) {
+                var tab = this.tabList[i];
+                tab.dt = 1;
+                tab.dl = 1;
+                tab.focusOnClick = false;
+                tab.clipBk = null;
+                tab.transparent = null;
+                tab.show(0/*_SW_HIDE*/);
+                tab.orphanWindow(this.transparent);
+            }
+        }
+    };
+
+    show = function(flag) {
+        for(i = 1; #this.tabList; 1) {
+            this.tabList[i].show(flag);
+        }
+        if(_type(this.onVisualStateChanged) == "function") {
+            this.onVisualStateChanged(flag);
+        }
+    };
+
+    popup = function(show, x, y) {
+        if(#this.tabList == 0) show = false;
+        if(!show) this.show(false);
+        if(!this.isPopup()) this.initPopup();
+
+        if(x == -1) {
+            var pt = ::POINT();
+            var ok;
+            ok, pt = apiGetCursorPos(pt);
+            x, y = pt.x, pt.y;
+        } elseif(_type(x) == "table" && x[["hwnd"]]) {
+            this.$popBuddy = x;
+            var _, _, cx, cy = this.getPos();
+            var x2, y2, cx2, cy2 = _win.getPos(x[["hwnd"]], true);
+            var mode = y;
+            if(!mode || mode == "down") {
+                y = y2 + cy2;
+                x = x2;
+            } elseif(mode == "up") {
+                y = y2 - cy;
+                x = x2;
+            } elseif(mode == "left") {
+                y = y2;
+                x = x2 - cx;
+            } elseif(mode == "right") {
+                y = y2;
+                x = x2 + cx2;
+            }
+        }
+
+        if(_type(x) == "number" && _type(y) == "number") {
+            this.setPos(x, y);
+        }
+        this.show(show ? 4/*_SW_SHOWNOACTIVATE*/ : 0/*_SW_HIDE*/);
+
+        if(!show) {
+            if(this.$popHandle) this.$popHandle.checked = false;
+            if(this.$popBuddy) this.$popBuddy.checked = false;
+            if(_type(this.onPopup) == "function") this.onPopup(false);
+            _win.releaseCapture();
+        } else {
+            if(this.$popHandle) this.$popHandle.checked = true;
+            if(this.$popBuddy) this.$popBuddy.checked = true;
+            var selfTabs = this;
+            if(this._form && _type(this._form.setTimeout) == "function") {
+                this._form.setTimeout(
+                    function() {
+                        if(selfTabs.$popHandle && selfTabs.$popHandle.hwnd && _win.isWindow(selfTabs.$popHandle.hwnd)) {
+                            _win.setFocus(selfTabs.$popHandle.hwnd);
+                            if(_type(selfTabs.onFocusGot) == "function") return selfTabs.onFocusGot(0);
+                            _win.setCapture(selfTabs.$popHandle.hwnd);
+                            if(_type(selfTabs.onPopup) == "function") selfTabs.onPopup(true);
+                        }
+                    },
+                    10
+                );
+            }
+        }
+
+        return show;
+    };
+
+    skin = function(style) {
+        if(_type(style) != "table") return;
+        if(this.$fixDefaultStyle) {
+            if(_type(style.foreground) == "table" && style.foreground.default === null) {
+                style.foreground.default = this.$fixDefaultStyle.foreground;
+            }
+            if(_type(style.color) == "table" && style.color.default === null) {
+                style.color.default = this.$fixDefaultStyle.color;
+            }
+            this.$fixDefaultStyle = null;
+        }
+
+        style.group = this._radioGroup;
+        for(i = 1; #this.tabList; 1) {
+            this.tabList[i].skin(style);
+        }
+        this.style = style;
+    };
+
+    getText = function(tabIndex) {
+        var t = this.tabList[tabIndex];
+        return t ? t.text : null;
+    };
+
+    @_metaProperty;
+}
+
+namespace tabs {
+
+    var _buildMetaProperty = function(props) {
+        var mp = {};
+        for(k, v in props) {
+            if(k != "_get" && k != "_set") mp[[k]] = v;
+        }
+        mp._isUtilMetaProperty = true;
+        mp._metaProperty_tag = true;
+        mp._get = function(k, ownerCall) {
+            var desc = mp[[k]];
+            if(desc !== null) {
+                if(_type(desc) == "table" && (_type(desc._get) == "function" || _type(desc._set) == "function")) {
+                    if(_type(desc._get) == "function") {
+                        var ok, val = ..call(desc._get, owner, ownerCall);
+                        if(!ok) error(val, 2);
+                        return val;
+                    }
+                    error("Attempt to read write-only property: " ++ tostring(k), 2);
+                }
+                return desc;
+            }
+            return null;
+        };
+        mp._set = function(k, v, ownerAttr) {
+            var desc = mp[[k]];
+            if(_type(desc) == "table" && (_type(desc._get) == "function" || _type(desc._set) == "function")) {
+                if(_type(desc._set) == "function") {
+                    var ok, err = ..call(desc._set, owner, v, ownerAttr);
+                    if(!ok) error(err, 2);
+                    return;
+                }
+                error("Attempt to write read-only property: " ++ tostring(k), 2);
+            }
+            owner[[k]] = v;
+        };
+        return mp;
+    };
+
+    _metaProperty = _buildMetaProperty({
+        next = function() {
+            var count = #owner.tabList;
+            if(count == 0) return;
+            var selIndex = (owner.selIndex : 0) + 1;
+            if(selIndex > count) selIndex = 1;
+            owner.selIndex = selIndex;
+        };
+
+        prev = function() {
+            var count = #owner.tabList;
+            if(count == 0) return;
+            var selIndex = (owner.selIndex : (count + 1)) - 1;
+            if(selIndex < 1) selIndex = count;
+            owner.selIndex = selIndex;
+        };
+
+        selIndex = {
+            _get = function() {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i].checked) return i;
+                }
+                return null;
+            };
+            _set = function(idx) {
+                if(!idx) {
+                    var tabList = owner.tabList;
+                    for(i = 1; #tabList; 1) {
+                        if(tabList[i].checked) {
+                            tabList[i].checked = false;
+                            if(tabList[i].state) {
+                                tabList[i].state.hover = false;
+                                tabList[i].state.active = false;
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                var tab = owner.tabList[idx];
+                if(!tab) error("错误的选项卡索引", 2);
+
+                var lastSel = owner.selHistory[#owner.selHistory];
+                if((lastSel == tab) && tab.checked) {
+                    if((!owner.forms[idx]) || (owner.forms[idx] && !owner.forms[idx].hide)) {
+                        return;
+                    }
+                }
+
+                var lastVisible = owner.lastVisibleIndex();
+                if(lastVisible && idx > lastVisible) {
+                    owner.tabList[lastVisible].show(0/*_SW_HIDE*/);
+                    owner.swap(idx, lastVisible);
+                    owner.tabList[lastVisible].show(4/*_SW_SHOWNOACTIVATE*/);
+                    owner.selIndex = lastVisible;
+                    return;
+                }
+
+                tab.show(4/*_SW_SHOWNOACTIVATE*/);
+
+                _table.push(owner.selHistory, tab);
+                if(#owner.selHistory > 10) {
+                    owner.selHistory = _table.slice(owner.selHistory, -10);
+                }
+
+                if(owner.panel) {
+                    panelShowChildren(owner.panel, owner.forms, false);
+                    var form = owner.forms[idx];
+                    if(form) {
+                        form.show(true);
+                        form.setRect(owner.panel.getClientRect());
+                    }
+                }
+
+                tab.checked = true;
+
+                var f = owner.onSelChange || owner.onSelChanged || owner.onSelchange;
+                if(_type(f) == "function") {
+                    ..call(f, owner, idx, owner.tabList[idx], owner.forms[idx]);
+                }
+            };
+        };
+
+        selTab = {
+            _get = function() {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i].checked) return tabList[i];
+                }
+                return null;
+            };
+            _set = function(v) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i] == v) {
+                        owner.selIndex = i;
+                        return;
+                    }
+                }
+                owner.selIndex = null;
+            };
+        };
+
+        selText = {
+            _get = function() {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i].checked) return tabList[i].text;
+                }
+                return null;
+            };
+            _set = function(v) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i].text == v) {
+                        owner.selIndex = i;
+                        return;
+                    }
+                }
+                owner.selIndex = null;
+            };
+        };
+
+        selForm = {
+            _get = function() {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    if(tabList[i].checked) return owner.forms[i];
+                }
+                return null;
+            };
+        };
+
+        disabledText = {
+            _get = function() {
+                return owner.selTab ? owner.selTab.disabledText : null;
+            };
+            _set = function(v) {
+                if(!owner.selTab) return;
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    tabList[i].disabledText = null;
+                    tabList[i].notify = !v;
+                }
+                if(owner.selTab) owner.selTab.disabledText = v;
+            };
+        };
+
+        disabled = {
+            _get = function() {
+                var tabList = owner.tabList;
+                if(tabList[1]) return tabList[1].disabled ? true : false;
+                return false;
+            };
+            _set = function(v) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    tabList[i].disabled = v;
+                    tabList[i].notify = !v;
+                }
+            };
+        };
+
+        count = {
+            _get = function(ownerCall) {
+                if(ownerCall) {
+                    var selfObj = owner;
+                    return function() { return #(selfObj.tabList); };
+                }
+                return #(owner.tabList);
+            };
+        };
+
+        lastVisibleIndex = function() {
+            var tabList = owner.tabList;
+            for(i = #tabList; 1; -1) {
+                if(!tabList[i].hide) return i;
+            }
+            return null;
+        };
+
+        lastVisibleItem = function() {
+            var tabList = owner.tabList;
+            for(i = #tabList; 1; -1) {
+                if(!tabList[i].hide) return tabList[i];
+            }
+            return null;
+        };
+
+        onDrawString = {
+            _set = function(d) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    tabList[i].onDrawString = d;
+                    tabList[i].invalidate();
+                }
+                owner[["(onDrawString)"]] = d;
+            };
+            _get = function() { return owner[["(onDrawString)"]]; };
+        };
+
+        onDrawForeground = {
+            _set = function(d) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    tabList[i].onDrawForeground = d;
+                    tabList[i].invalidate();
+                }
+                owner[["(onDrawForeground)"]] = d;
+            };
+            _get = function() { return owner[["(onDrawForeground)"]]; };
+        };
+
+        onDrawComplete = {
+            _set = function(d) {
+                var tabList = owner.tabList;
+                for(i = 1; #tabList; 1) {
+                    tabList[i].onDrawComplete = d;
+                    tabList[i].invalidate();
+                }
+                owner[["(onDrawComplete)"]] = d;
+            };
+            _get = function() { return owner[["(onDrawComplete)"]]; };
+        };
+
+        // Deprecated compatibility aliases
+        container = {
+            _set = function(v) { owner.panel = v; };
+            _get = function() { return owner.panel; };
+        };
+        strips = {
+            _set = function(v) { owner.tabList = v; };
+            _get = function() { return owner.tabList; };
+        };
+        getForm = function(i) { return owner.forms[i]; };
+        getChild = function(i) { return owner.forms[i]; };
+        remove = function(idx) { return owner.delete(idx); };
+    });
+
+    dropButtonStyle = {
+        color = {
+            hover = 0xFF99FFCC;
+            active = 0xFFFF6666;
+            default = 0xFFFFFFFF;
+        };
+    };
+
+    defaultStyle = {
+        foreground = {
+            active = 0xFFFFFFFF;
+            default = 0xE60089E4;
+            hover = 0x38FFFFFF;
+        };
+        color = {
+            hover = 0xFF99FFCC;
+            active = 0xFFFF6666;
+            default = 0xFFFFFFFF;
+        };
+        checked = {
+            foreground = { default = 0xFFFFFFFF };
+            color = { default = 0xFF42A875 };
+        };
+    };
+}

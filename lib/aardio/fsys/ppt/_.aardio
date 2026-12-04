@@ -1,0 +1,737 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.ppt（统一 PowerPoint 演示文稿读写封装，屏蔽 .ppt/.pptx 底层差异，纯 aardio / 零 COM）
+import fsys;
+import fsys.cfb;
+import fsys.openXml.pptx;
+import fsys.openXml.pptx.builder;
+import fsys.openXml.pptx.editor;
+import fsys.ppt.legacy;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.ppt) == "function") ..global.fsys.ppt = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.ppt); elseif(..type(..global.fsys.ppt) != "table" && ..type(..global.fsys.ppt) != "class") ..global.fsys.ppt = {};
+
+namespace ..fsys.ppt;
+
+var pptxMod = ..fsys.openXml.pptx;
+var pptxBuilder = ..fsys.openXml.pptx.builder;
+var pptxEditor = ..fsys.openXml.pptx.editor;
+var legacyMod = ..fsys.ppt.legacy;
+var cfbMod = ..fsys.cfb;
+var tPush = ..table.push;
+
+var inferFormatByPath = function(path) {
+    if(..type(path) != "string") return "pptx";
+    var lp = ..string.lower(path);
+    if(..string.endsWith(lp, ".ppt")) return "ppt";
+    return "pptx";
+};
+
+var detectFormat = function(path) {
+    if(..type(path) != "string" || !..io.exist(path)) return null, "file not found";
+    var f = ..io.open(path, "rb");
+    if(!f) return null, "cannot open file";
+    var hdr = f.read(8);
+    f.close();
+    if(!hdr || #hdr < 4) return null, "file too short";
+    var b1, b2, b3, b4 = ..string.byte(hdr, 1, 4);
+    if(b1 == 0x50 && b2 == 0x4B && (b3 == 0x03 || b3 == 0x05 || b3 == 0x07)) return "pptx";
+    if(#hdr >= 8 && cfbMod.isCfbBytes(hdr)) return "ppt";
+    return inferFormatByPath(path);
+};
+
+self.detectFormat = detectFormat;
+
+var cloneTable;
+cloneTable = function(t) {
+    if(..type(t) != "table") return t;
+    var out = {};
+    for(k, v in t) out[k] = cloneTable(v);
+    return out;
+};
+
+var rebuildSlideText = function(sl) {
+    var parts = {};
+    if(sl.title && #sl.title > 0) tPush(parts, sl.title);
+    for(i = 1; #sl.shapes; 1) {
+        var t = sl.shapes[i].text : "";
+        if(#t > 0 && t != sl.title) tPush(parts, t);
+    }
+    for(i = 1; #sl.equations; 1) {
+        var expr = sl.equations[i].expression : "";
+        if(#expr > 0) tPush(parts, expr);
+    }
+    sl.text = ..string.join(parts, '\n');
+};
+
+var makeSlideWrapper = function(state, rawSlide, getIdxFn) {
+    var sw = {};
+
+    sw.setTitle = function(title) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var oldTitle = rawSlide.title : "";
+        var newTitle = ..tostring(title : "");
+        rawSlide.title = newTitle;
+        var updatedShape = false;
+        for(i = 1; #rawSlide.shapes; 1) {
+            if(rawSlide.shapes[i].name == "Title" || (rawSlide.shapes[i].text == oldTitle && #oldTitle > 0)) {
+                rawSlide.shapes[i].text = newTitle;
+                updatedShape = true;
+                break;
+            }
+        }
+        if(!updatedShape && #newTitle > 0) {
+            ..table.insert(rawSlide.shapes, { id = #rawSlide.shapes + 1; name = "Title"; text = newTitle; x = 48; y = 36; width = 864; height = 56; fontSize = 28; bold = true; }, 1);
+        }
+        rebuildSlideText(rawSlide);
+        state.dirty = true;
+        if(#oldTitle > 0) {
+            tPush(state.ops, { op = "replaceText"; slideIndex = idx; oldText = oldTitle; newText = newTitle; });
+        } else {
+            tPush(state.ops, { op = "addTextBox"; slideIndex = idx; spec = { name = "Title"; text = newTitle; x = 48; y = 36; width = 864; height = 56; fontSize = 28; bold = true; }; });
+        }
+        return true;
+    };
+
+    sw.addTextBox = function(spec) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var s = (..type(spec) == "table") ? cloneTable(spec) : { text = ..tostring(spec : ""); };
+        var box = {
+            id = #rawSlide.shapes + 1;
+            name = s.name : ("TextBox " ++ ..tostring(#rawSlide.shapes + 1));
+            text = ..tostring(s.text : "");
+            x = (..type(s.x) == "number") ? s.x : 48;
+            y = (..type(s.y) == "number") ? s.y : (110 + (#rawSlide.shapes * 64));
+            width = (..type(s.width) == "number") ? s.width : 864;
+            height = (..type(s.height) == "number") ? s.height : 80;
+            fontSize = s.fontSize : 18;
+            bold = s.bold ? true : false;
+            italic = s.italic ? true : false;
+            color = s.color;
+            align = s.align;
+        };
+        if(..type(s.x) == "number" && s.x == 0) box.x = 0;
+        if(..type(s.y) == "number" && s.y == 0) box.y = 0;
+        tPush(rawSlide.shapes, box);
+        rebuildSlideText(rawSlide);
+        state.dirty = true;
+        tPush(state.ops, { op = "addTextBox"; slideIndex = idx; spec = box; });
+        return box;
+    };
+
+    sw.addTable = function(rowsOrSpec) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var rows = (..type(rowsOrSpec) == "table" && rowsOrSpec.rows) ? rowsOrSpec.rows : rowsOrSpec;
+        if(..type(rows) != "table" || #rows == 0) return null, "table requires non-empty rows";
+        var normRows = {};
+        for(ri = 1; #rows; 1) {
+            var r = rows[ri];
+            var vals = {};
+            var cells = {};
+            for(ci = 1; #r; 1) {
+                var v = (..type(r[ci]) == "table") ? ..tostring(r[ci].text : "") : ..tostring(r[ci] : "");
+                tPush(vals, v);
+                tPush(cells, { row = ri; col = ci; text = v; colSpan = 1; rowSpan = 1; });
+            }
+            tPush(normRows, { index = ri; cells = cells; values = vals; });
+        }
+        var tbl = {
+            rowCount = #normRows;
+            rows = normRows;
+            x = (..type(rowsOrSpec) == "table" && ..type(rowsOrSpec.x) == "number") ? rowsOrSpec.x : 48;
+            y = (..type(rowsOrSpec) == "table" && ..type(rowsOrSpec.y) == "number") ? rowsOrSpec.y : 180;
+            width = (..type(rowsOrSpec) == "table" && ..type(rowsOrSpec.width) == "number") ? rowsOrSpec.width : 864;
+            height = (..type(rowsOrSpec) == "table" && ..type(rowsOrSpec.height) == "number") ? rowsOrSpec.height : (#normRows * 36);
+        };
+        tPush(rawSlide.tables, tbl);
+        state.dirty = true;
+        var plainRows = {};
+        for(ri = 1; #normRows; 1) tPush(plainRows, normRows[ri].values);
+        tPush(state.ops, { op = "addTable"; slideIndex = idx; spec = { rows = plainRows; x = tbl.x; y = tbl.y; width = tbl.width; height = tbl.height; }; });
+        return tbl;
+    };
+
+    sw.addEquation = function(expr, rect) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var eq = {
+            slideIndex = idx;
+            display = true;
+            expression = ..tostring(expr : "");
+            rect = (..type(rect) == "table") ? cloneTable(rect) : null;
+        };
+        tPush(rawSlide.equations, eq);
+        tPush(state.equations, eq);
+        rebuildSlideText(rawSlide);
+        state.dirty = true;
+        tPush(state.ops, { op = "addEquation"; slideIndex = idx; expression = eq.expression; rect = eq.rect; });
+        return eq;
+    };
+
+    sw.setNotes = function(text) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        rawSlide.notes = ..tostring(text : "");
+        state.dirty = true;
+        tPush(state.ops, { op = "setNotes"; slideIndex = idx; text = rawSlide.notes; });
+        return true;
+    };
+
+    sw.addComment = function(text, author, xPt, yPt, date) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var px = 72;
+        if(..type(xPt) == "number") px = xPt;
+        var py = 72;
+        if(..type(yPt) == "number") py = yPt;
+        var cm = {
+            slideIndex = idx;
+            index = #rawSlide.comments + 1;
+            author = author : "DIT";
+            date = date : "2026-01-01T00:00:00.000";
+            x = px;
+            y = py;
+            text = ..tostring(text : "");
+        };
+        tPush(rawSlide.comments, cm);
+        tPush(state.comments, cm);
+        state.dirty = true;
+        tPush(state.ops, { op = "addComment"; slideIndex = idx; text = cm.text; author = cm.author; x = px; y = py; date = cm.date; });
+        return cm;
+    };
+
+    sw.setTransition = function(spec) {
+        if(state.closed) return null, "presentation closed";
+        var idx = getIdxFn();
+        var tr = (..type(spec) == "string") ? { type = spec; speed = "med"; } : cloneTable(spec);
+        rawSlide.transition = tr;
+        state.dirty = true;
+        tPush(state.ops, { op = "setTransition"; slideIndex = idx; spec = tr; });
+        return tr;
+    };
+
+    sw.replaceText = function(oldText, newText) {
+        if(state.closed) return 0;
+        var idx = getIdxFn();
+        var oldS = ..tostring(oldText : "");
+        var newS = ..tostring(newText : "");
+        if(#oldS == 0) return 0;
+        var count = 0;
+        if(rawSlide.title && ..string.indexOf(rawSlide.title, oldS)) {
+            var nt, c = ..string.replace(rawSlide.title, "@" ++ oldS, newS);
+            rawSlide.title = nt;
+            count += (c : 0);
+        }
+        for(i = 1; #rawSlide.shapes; 1) {
+            var st = rawSlide.shapes[i].text : "";
+            if(..string.indexOf(st, oldS)) {
+                var nt, c = ..string.replace(st, "@" ++ oldS, newS);
+                rawSlide.shapes[i].text = nt;
+                count += (c : 0);
+            }
+        }
+        rebuildSlideText(rawSlide);
+        state.dirty = true;
+        tPush(state.ops, { op = "replaceText"; slideIndex = idx; oldText = oldS; newText = newS; });
+        return count;
+    };
+
+    sw@ = {
+        _get = function(k) {
+            if(k == "index") return getIdxFn();
+            if(k == "title") return rawSlide.title;
+            if(k == "text") return rawSlide.text;
+            if(k == "shapes") return rawSlide.shapes;
+            if(k == "tables") return rawSlide.tables;
+            if(k == "notes") return rawSlide.notes;
+            if(k == "comments") return rawSlide.comments;
+            if(k == "equations") return rawSlide.equations;
+            if(k == "transition") return rawSlide.transition;
+            if(k == "animationCount") return rawSlide.animationCount : 0;
+            return null;
+        };
+    };
+
+    return sw;
+};
+
+var wrapPresentation = function(state) {
+    var prs = {};
+
+    var makeWrapperForSlide = function(rawSlide) {
+        return makeSlideWrapper(state, rawSlide, function() {
+            for(i = 1; #state.slides; 1) {
+                if(state.slides[i] === rawSlide) return i;
+            }
+            return 0;
+        });
+    };
+
+    prs.slide = function(index) {
+        if(state.closed) return null, "presentation closed";
+        var raw = state.slides[index];
+        if(!raw) return null, "slide index out of range";
+        return makeWrapperForSlide(raw);
+    };
+
+    prs.slides = function() {
+        if(state.closed) return {};
+        var out = {};
+        for(i = 1; #state.slides; 1) tPush(out, makeWrapperForSlide(state.slides[i]));
+        return out;
+    };
+
+    prs.eachSlide = function() {
+        var i = 0;
+        return function() {
+            i += 1;
+            if(i <= #state.slides) return i, makeWrapperForSlide(state.slides[i]);
+        };
+    };
+
+    prs.addSlide = function(spec) {
+        if(state.closed) return null, "presentation closed";
+        var s = (..type(spec) == "table") ? spec : { title = ..tostring(spec : ""); };
+        var raw = {
+            title = ..tostring(s.title : "");
+            text = "";
+            shapes = {};
+            tables = {};
+            notes = ..tostring(s.notes : "");
+            comments = {};
+            equations = {};
+            transition = s.transition ? ((..type(s.transition) == "string") ? { type = s.transition; speed = "med"; } : cloneTable(s.transition)) : null;
+            background = s.background;
+            animationCount = 0;
+        };
+        if(#raw.title > 0) {
+            tPush(raw.shapes, { id = 1; name = "Title"; text = raw.title; x = 48; y = 36; width = 864; height = 56; fontSize = 28; bold = true; });
+        }
+        var bodyTxt = s.text || s.body;
+        if(bodyTxt && #..tostring(bodyTxt) > 0) {
+            tPush(raw.shapes, { id = #raw.shapes + 1; name = "Body"; text = ..tostring(bodyTxt); x = 48; y = 110; width = 864; height = 340; fontSize = 18; });
+        }
+        if(s.shapes && #s.shapes > 0) {
+            for(i = 1; #s.shapes; 1) {
+                var sh = cloneTable(s.shapes[i]);
+                sh.id = #raw.shapes + 1;
+                tPush(raw.shapes, sh);
+            }
+        }
+        tPush(state.slides, raw);
+        var idx = #state.slides;
+        state.dirty = true;
+        tPush(state.ops, { op = "addSlide"; spec = { title = raw.title; text = bodyTxt; notes = (#raw.notes > 0 ? raw.notes : null); transition = raw.transition; }; });
+
+        var sw = makeWrapperForSlide(raw);
+        if(s.tables && #s.tables > 0) {
+            for(i = 1; #s.tables; 1) sw.addTable(s.tables[i]);
+        }
+        if(s.equations && #s.equations > 0) {
+            for(i = 1; #s.equations; 1) {
+                var eq = s.equations[i];
+                if(..type(eq) == "table") sw.addEquation(eq.expression : eq.text, eq.rect);
+                else sw.addEquation(eq);
+            }
+        }
+        if(s.comments && #s.comments > 0) {
+            for(i = 1; #s.comments; 1) {
+                var cm = s.comments[i];
+                sw.addComment(cm.text, cm.author, cm.x, cm.y, cm.date);
+            }
+        }
+        rebuildSlideText(raw);
+        return sw;
+    };
+
+    prs.removeSlide = function(index) {
+        if(state.closed) return null, "presentation closed";
+        if(..type(index) != "number" || index < 1 || index > #state.slides) return null, "slide index out of range";
+        if(#state.slides <= 1) return null, "cannot remove the last slide";
+        ..table.remove(state.slides, index);
+        state.dirty = true;
+        tPush(state.ops, { op = "removeSlide"; slideIndex = index; });
+        return true;
+    };
+
+    prs.comments = function() {
+        var out = {};
+        for(si = 1; #state.slides; 1) {
+            var cms = state.slides[si].comments;
+            for(ci = 1; #cms; 1) {
+                var c = cloneTable(cms[ci]);
+                c.slideIndex = si;
+                tPush(out, c);
+            }
+        }
+        return out;
+    };
+
+    prs.equations = function() {
+        var out = {};
+        for(si = 1; #state.slides; 1) {
+            var eqs = state.slides[si].equations;
+            for(ei = 1; #eqs; 1) {
+                var e = cloneTable(eqs[ei]);
+                e.slideIndex = si;
+                tPush(out, e);
+            }
+        }
+        return out;
+    };
+
+    prs.replaceText = function(oldText, newText) {
+        if(state.closed) return 0;
+        var total = 0;
+        for(si = 1; #state.slides; 1) {
+            var sw = makeWrapperForSlide(state.slides[si]);
+            total += (sw.replaceText(oldText, newText) : 0);
+        }
+        return total;
+    };
+
+    prs.toText = function() {
+        var parts = {};
+        for(si = 1; #state.slides; 1) {
+            var sl = state.slides[si];
+            if(sl.text && #sl.text > 0) tPush(parts, sl.text);
+        }
+        return ..string.join(parts, '\n\n');
+    };
+
+    var writeFreshPptx = function(targetPath) {
+        var builderSlides = {};
+        var hasPostOps = false;
+        for(si = 1; #state.slides; 1) {
+            var sl = state.slides[si];
+            var bShapes = {};
+            var curY = 36;
+            for(k = 1; #sl.shapes; 1) {
+                var sh = sl.shapes[k];
+                var xPt = 48;
+                if(..type(sh.x) == "number") xPt = sh.x;
+                var yPt = curY;
+                if(..type(sh.y) == "number") yPt = sh.y;
+                var wPt = (..type(sh.width) == "number" && sh.width > 0) ? sh.width : (state.width - 96);
+                var hPt = (..type(sh.height) == "number" && sh.height > 0) ? sh.height : 64;
+                curY = yPt + hPt + 16;
+                var sp = {
+                    kind = "text";
+                    name = sh.name : ("Shape " ++ ..tostring(k));
+                    left = xPt;
+                    top = yPt;
+                    width = wPt;
+                    height = hPt;
+                    text = ..tostring(sh.text : "");
+                    fontSize = sh.fontSize : ((k == 1 && sh.text == sl.title) ? 28 : 18);
+                };
+                if(sh.bold) sp.bold = true;
+                if(sh.italic) sp.italic = true;
+                if(sh.color) sp.color = sh.color;
+                tPush(bShapes, sp);
+            }
+            for(ti = 1; #sl.tables; 1) {
+                var tbl = sl.tables[ti];
+                var rowsData = {};
+                var maxCols = 0;
+                for(ri = 1; #tbl.rows; 1) {
+                    var r = tbl.rows[ri];
+                    var vals = r.values : r;
+                    if(#vals > maxCols) maxCols = #vals;
+                    tPush(rowsData, vals);
+                }
+                if(#rowsData > 0 && maxCols > 0) {
+                    // Pad uneven rows so builder accepts them cleanly
+                    for(ri = 1; #rowsData; 1) {
+                        while(#rowsData[ri] < maxCols) tPush(rowsData[ri], "");
+                    }
+                    var tx = 48;
+                    if(..type(tbl.x) == "number") tx = tbl.x;
+                    var ty = 200;
+                    if(..type(tbl.y) == "number") ty = tbl.y;
+                    tPush(bShapes, {
+                        kind = "table";
+                        name = "Table " ++ ..tostring(ti);
+                        left = tx;
+                        top = ty;
+                        width = (..type(tbl.width) == "number" && tbl.width > 0) ? tbl.width : (state.width - 96);
+                        height = (..type(tbl.height) == "number" && tbl.height > 0) ? tbl.height : (#rowsData * 34);
+                        rows = rowsData;
+                        header = { bold = true; fill = "E8EEF5"; };
+                        borderColor = "B0B8C4";
+                    });
+                }
+            }
+            if(#bShapes == 0) {
+                tPush(bShapes, { kind = "text"; name = "Title"; left = 48; top = 36; width = state.width - 96; height = 56; text = sl.title : ""; fontSize = 28; });
+            }
+            var bs = { shapes = bShapes; };
+            if(sl.notes && #sl.notes > 0) bs.notes = sl.notes;
+            if(sl.background) bs.background = sl.background;
+            if(sl.transition) {
+                var tr = (..type(sl.transition) == "string") ? { type = sl.transition; } : sl.transition;
+                var eff = tr.type || tr.effect || "fade";
+                if(eff == "fade" || eff == "cut" || eff == "none" || eff == "morph" || eff == "push" || eff == "wipe" || eff == "split") {
+                    var btr = { effect = eff; };
+                    if(tr.advanceOnClick !== null) btr.advanceOnClick = tr.advanceOnClick;
+                    if(tr.advanceAfter !== null) btr.advanceAfter = tr.advanceAfter;
+                    if(tr.speed == "slow") btr.duration = 1.5;
+                    elseif(tr.speed == "med") btr.duration = 0.8;
+                    elseif(tr.speed == "fast") btr.duration = 0.4;
+                    bs.transition = btr;
+                } else {
+                    hasPostOps = true;
+                }
+            }
+            if(#sl.comments > 0 || #sl.equations > 0) hasPostOps = true;
+            tPush(builderSlides, bs);
+        }
+        if(#builderSlides == 0) {
+            tPush(builderSlides, { shapes = { { kind = "text"; name = "Title"; left = 48; top = 36; width = 864; height = 56; text = ""; } }; });
+        }
+
+        var bOpts = {
+            width = state.width;
+            height = state.height;
+            overwrite = true;
+        };
+        if(state.properties) {
+            if(state.properties.title) bOpts.title = state.properties.title;
+            if(state.properties.creator || state.properties.author) bOpts.author = state.properties.creator || state.properties.author;
+            if(state.properties.subject) bOpts.subject = state.properties.subject;
+        }
+        var ok, err = pptxBuilder.write(targetPath, builderSlides, bOpts);
+        if(!ok) return null, err;
+
+        if(hasPostOps) {
+            var ed, eerr = pptxEditor.open(targetPath);
+            if(!ed) return null, eerr;
+            for(si = 1; #state.slides; 1) {
+                var sl = state.slides[si];
+                for(ci = 1; #sl.comments; 1) {
+                    var cm = sl.comments[ci];
+                    ed.addComment(si, cm.text, cm.author, cm.x, cm.y, cm.date);
+                }
+                for(ei = 1; #sl.equations; 1) {
+                    var eq = sl.equations[ei];
+                    ed.addEquation(si, eq.expression, eq.rect);
+                }
+                if(sl.transition) {
+                    var tr = (..type(sl.transition) == "string") ? { type = sl.transition; } : sl.transition;
+                    var eff = tr.type || tr.effect || "fade";
+                    if(eff != "fade" && eff != "cut" && eff != "none" && eff != "morph" && eff != "push" && eff != "wipe" && eff != "split") {
+                        ed.setTransition(si, tr, true);
+                    }
+                }
+            }
+            var sok, serr = ed.save(targetPath, { overwrite = true; allowOverwriteSource = true; });
+            ed.close();
+            if(!sok) return null, serr;
+        }
+        return true;
+    };
+
+    prs.save = function(outPath, saveOptions) {
+        if(state.closed) return null, "presentation closed";
+        var target = outPath : state.path;
+        if(!target) return null, "save path required";
+        var targetFmt = (..type(saveOptions) == "table" && saveOptions.format) ? ..string.lower(saveOptions.format) : inferFormatByPath(target);
+
+        if(targetFmt == "ppt") {
+            var ok, err = legacyMod.write(target, {
+                width = state.width;
+                height = state.height;
+                slides = state.slides;
+            });
+            if(!ok) return null, err;
+            state.path = target;
+            state.format = "ppt";
+            state.ops = {};
+            state.dirty = false;
+            return true;
+        }
+
+        // Lossless pass-through edit when source is an existing .pptx and target is .pptx
+        if(state.sourceFormat == "pptx" && state.sourcePath && ..io.exist(state.sourcePath)) {
+            var ed, eerr = pptxEditor.open(state.sourcePath);
+            if(!ed) return null, eerr;
+            for(i = 1; #state.ops; 1) {
+                var op = state.ops[i];
+                if(op.op == "replaceText") {
+                    ed.replaceText(op.oldText, op.newText, { slides = { op.slideIndex }; });
+                } elseif(op.op == "addTextBox") {
+                    ed.addTextBox(op.slideIndex, op.spec);
+                } elseif(op.op == "addTable") {
+                    ed.addTable(op.slideIndex, op.spec);
+                } elseif(op.op == "addEquation") {
+                    ed.addEquation(op.slideIndex, op.expression, op.rect);
+                } elseif(op.op == "setNotes") {
+                    var nok = ed.setNotesText(op.slideIndex, op.text);
+                    if(!nok) ed.addNotesText(op.slideIndex, op.text);
+                } elseif(op.op == "addComment") {
+                    ed.addComment(op.slideIndex, op.text, op.author, op.x, op.y, op.date);
+                } elseif(op.op == "setTransition") {
+                    ed.setTransition(op.slideIndex, op.spec, true);
+                } elseif(op.op == "addSlide") {
+                    ed.addSlide(op.spec);
+                } elseif(op.op == "removeSlide") {
+                    ed.deleteSlide(op.slideIndex);
+                }
+            }
+            var overwrite = true;
+            if(..type(saveOptions) == "table" && saveOptions.overwrite === false) overwrite = false;
+            var ok, serr = ed.save(target, { overwrite = overwrite; allowOverwriteSource = true; });
+            ed.close();
+            if(!ok) return null, serr;
+            state.path = target;
+            state.sourcePath = target;
+            state.format = "pptx";
+            state.sourceFormat = "pptx";
+            state.ops = {};
+            state.dirty = false;
+            return true;
+        }
+
+        var ok, err = writeFreshPptx(target);
+        if(!ok) return null, err;
+        state.path = target;
+        state.sourcePath = target;
+        state.format = "pptx";
+        state.sourceFormat = "pptx";
+        state.ops = {};
+        state.dirty = false;
+        return true;
+    };
+
+    prs.close = function() {
+        state.closed = true;
+        return true;
+    };
+
+    prs@ = {
+        _get = function(k) {
+            if(k == "path") return state.path;
+            if(k == "format") return state.format;
+            if(k == "width") return state.width;
+            if(k == "height") return state.height;
+            if(k == "slideCount") return #state.slides;
+            if(k == "properties") return state.properties;
+            return null;
+        };
+    };
+
+    return prs;
+};
+
+self.open = function(path, options) {
+    if(..type(path) != "string" || !..io.exist(path)) return null, "file not found: " ++ ..tostring(path);
+    var fmt, derr = detectFormat(path);
+    if(!fmt) return null, derr;
+
+    var data, err;
+    if(fmt == "ppt") data, err = legacyMod.read(path);
+    else data, err = pptxMod.read(path, options);
+    if(!data) return null, err;
+
+    var cleanSlides = {};
+    for(si = 1; #data.slides; 1) {
+        var s = data.slides[si];
+        var shapes = {};
+        if(s.shapes) {
+            for(k = 1; #s.shapes; 1) {
+                var sh = s.shapes[k];
+                var cleanSh = { id = sh.id; name = sh.name; text = sh.text : ""; };
+                if(sh.geometry) {
+                    cleanSh.x = sh.geometry.x;
+                    cleanSh.y = sh.geometry.y;
+                    cleanSh.width = sh.geometry.width;
+                    cleanSh.height = sh.geometry.height;
+                }
+                tPush(shapes, cleanSh);
+            }
+        }
+        var comments = {};
+        if(s.comments) {
+            for(k = 1; #s.comments; 1) {
+                var cm = s.comments[k];
+                tPush(comments, { slideIndex = si; index = cm.index : k; author = cm.author : ""; date = cm.date; x = cm.x : 0; y = cm.y : 0; text = cm.text : ""; });
+            }
+        }
+        var equations = {};
+        if(s.equations) {
+            for(k = 1; #s.equations; 1) {
+                var eq = s.equations[k];
+                tPush(equations, { slideIndex = si; display = eq.display ? true : false; expression = eq.expression : ""; });
+            }
+        }
+        tPush(cleanSlides, {
+            title = s.title : "";
+            text = s.text : "";
+            shapes = shapes;
+            tables = s.tables : {};
+            notes = s.notes : "";
+            comments = comments;
+            equations = equations;
+            transition = s.transition;
+            animationCount = s.animationCount : 0;
+        });
+    }
+
+    var state = {
+        path = path;
+        sourcePath = path;
+        format = fmt;
+        sourceFormat = fmt;
+        width = data.width : 960;
+        height = data.height : 540;
+        properties = data.properties : {};
+        slides = cleanSlides;
+        comments = data.comments : {};
+        equations = data.equations : {};
+        ops = {};
+        dirty = false;
+        closed = false;
+    };
+    return wrapPresentation(state);
+};
+
+self.create = function(options) {
+    var opt = (..type(options) == "table") ? options : {};
+    var state = {
+        path = opt.path;
+        sourcePath = null;
+        format = opt.format : (opt.path ? inferFormatByPath(opt.path) : "pptx");
+        sourceFormat = null;
+        width = (..type(opt.width) == "number" && opt.width > 0) ? opt.width : 960;
+        height = (..type(opt.height) == "number" && opt.height > 0) ? opt.height : 540;
+        properties = opt.properties : { title = opt.title; author = opt.author; subject = opt.subject; };
+        slides = {};
+        comments = {};
+        equations = {};
+        ops = {};
+        dirty = true;
+        closed = false;
+    };
+    return wrapPresentation(state);
+};
+
+self.convert = function(srcPath, dstPath, options) {
+    var prs, err = self.open(srcPath, options);
+    if(!prs) return null, err;
+    var ok, serr = prs.save(dstPath, options);
+    prs.close();
+    return ok, serr;
+};
+
+self@ = {
+    _call = function(pathOrOpts, options) {
+        if(..type(pathOrOpts) == "string") {
+            if(..io.exist(pathOrOpts)) return self.open(pathOrOpts, options);
+            var o = (..type(options) == "table") ? cloneTable(options) : {};
+            o.path = pathOrOpts;
+            return self.create(o);
+        }
+        return self.create(pathOrOpts);
+    };
+};

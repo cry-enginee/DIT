@@ -1,0 +1,362 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：winex.ctrl.treeview（x86/x64 统一实现）
+
+import win;
+import process;
+import win.ui.ctrl.treeview;
+
+namespace winex.ctrl;
+
+var apiSendMessageW = ::User32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+
+var toHandleInt = function(h) {
+    if(h === null) return 0;
+    if(..type(h) == "number") return h;
+    return tonumber(h) : 0;
+};
+
+class treeview {
+    ctor(hwnd) {
+        if(!hwnd || !..win.isWindow(hwnd) || ..win.getClass(hwnd) != "SysTreeView32") {
+            return null, "请指定有效的 SysTreeView32 控件句柄";
+        }
+
+        var threadId, processId = ..win.getThreadProcessId(hwnd);
+        var prcs = ..process(processId, 0x438/*_PROCESS_VM_OPERATION|_PROCESS_VM_READ|_PROCESS_VM_WRITE|_PROCESS_QUERY_INFORMATION*/);
+        if(!prcs) return null, ..lasterr();
+
+        var target64 = (.._WIN_64 && !prcs.isWow64());
+        if(target64 && .._PTR_SIZE < 8) {
+            prcs.free();
+            return null, "32 位进程暂不支持控制 64 位进程的树控件（HTREEITEM 不能截断为 32 位）";
+        }
+
+        this = ..win.ui.ctrl.treeview();
+        this.hwnd = hwnd;
+        this.process = prcs;
+        this.threadId = threadId;
+        this.target64 = target64;
+        this._customItemData = {};
+    };
+
+    getItem = function(item) {
+        if(..type(item) != "table") item = { hItem = item; mask = 1 };
+        item = copyItem(item, this.target64);
+        if(!item.hItem) item.hItem = toHandleInt(this.getSelection());
+        if(!item.hItem) return null, "未指定节点，且没有选中节点";
+        if(!item.mask) item.mask = 1/*_TVIF_TEXT*/;
+        if((item.mask & ~0x7F) != 0) return null, "仅支持 TVITEMW 的基本 mask 字段";
+        if((item.mask & 8) != 0 && item.stateMask === null) item.stateMask = 0xFFFF;
+
+        var textPtr = null;
+        if((item.mask & 1/*_TVIF_TEXT*/) != 0) {
+            if(!item.cchTextMax) item.cchTextMax = 260;
+            if(item.cchTextMax < 1 || item.cchTextMax > 32768) {
+                return null, "文本缓冲区长度应在 1 到 32768 个 UTF-16 单元之间";
+            }
+            textPtr = this.process.malloc(item.cchTextMax * 2, 4/*_PAGE_READWRITE*/);
+            if(!textPtr) return null, "无法分配目标进程文本缓冲区";
+            item.textPtr = toHandleInt(textPtr);
+        }
+
+        var ret = this.process.sendMessage(this.hwnd, 0x113E/*_TVM_GETITEMW*/, 0, item);
+        var bytes = null;
+        if(ret && textPtr) {
+            bytes = this.process.readString(textPtr, item.cchTextMax * 2);
+        }
+        if(textPtr) this.process.mfree(textPtr);
+        item.textPtr = 0;
+        if(!ret) return null, "读取树节点失败";
+        if(textPtr) {
+            if(bytes === null) return null, "读取目标进程文本缓冲区失败";
+            item.text = ..string.fromUtf16(bytes, 65001, -1);
+        }
+        item.hItem = topointer(item.hItem);
+        return item;
+    };
+
+    getItemText = function(hItem, len) {
+        var capacity = len : 260;
+        while(true) {
+            var item, err = this.getItem({ hItem = hItem; mask = 1; cchTextMax = capacity });
+            if(!item) return null, err;
+            if(len !== null || (#..string.toUtf16(item.text : "") / 2) < (capacity - 1) || capacity >= 32768) {
+                return item.text;
+            }
+            capacity = ..math.min(capacity * 2, 32768);
+        }
+    };
+
+    setItem = function(item) {
+        if(..type(item) != "table") return null, "请指定 TVITEM 或节点属性表";
+        item = copyItem(item, this.target64);
+        if(!item.hItem) item.hItem = toHandleInt(this.getSelection());
+        if(!item.hItem) return null, "未指定节点，且没有选中节点";
+        var textPtr, err = prepareItem(this.process, item);
+        if(err) return null, err;
+        var ret = this.process.sendMessage(this.hwnd, 0x113F/*_TVM_SETITEMW*/, 0, item);
+        if(textPtr) this.process.mfree(textPtr);
+        return !!ret;
+    };
+
+    setItemText = function(hItem, text) {
+        if(text === null && ..type(hItem) == "string") {
+            text = hItem;
+            hItem = null;
+        }
+        if(text === null) return null, "请指定节点文本（空文本使用空字符串）";
+        return this.setItem({ hItem = hItem; text = text });
+    };
+
+    setItemState = function(hItem, state, mask) {
+        if(mask === null) mask = 0xF000;
+        return this.setItem({ hItem = hItem; mask = 8; state = state; stateMask = mask });
+    };
+
+    getItemState = function(hItem, mask) {
+        if(mask === null) mask = 0xF000;
+        hItem = hItem : this.getSelection();
+        if(!hItem) return 0;
+        return apiSendMessageW(this.hwnd, 0x1127/*_TVM_GETITEMSTATE*/, toHandleInt(hItem), mask) & mask;
+    };
+
+    getChecked = function(hItem) {
+        return (this.getItemState(hItem : this.getSelection(), 0xF000) >> 12) >= 2;
+    };
+
+    getItemRect = function(hItem, textOnly) {
+        hItem = hItem : this.getSelection();
+        if(!hItem) return null;
+        var rcBuf;
+        if(this.target64) {
+            rcBuf = {
+                LONG64 hItem = toHandleInt(hItem);
+                int right = 0;
+                int bottom = 0;
+            };
+        } else {
+            rcBuf = ::RECT(toHandleInt(hItem), 0, 0, 0);
+        }
+        if(this.process.sendMessage(this.hwnd, 0x1104/*_TVM_GETITEMRECT*/, textOnly ? 1 : 0, rcBuf)) {
+            if(this.target64) {
+                var rawRc = ..raw.convert(..raw.buffer(rcBuf), ::RECT());
+                return rawRc;
+            }
+            return rcBuf;
+        }
+        return null;
+    };
+
+    hitTest = function(x, y, screen) {
+        if(x === null || y === null) {
+            x, y = ..win.getMessagePos();
+            screen = true;
+        }
+        if(screen) x, y = ..win.toClient(this.hwnd, x, y);
+        var info = this.target64 ? TVHITTESTINFO64() : TVHITTESTINFO32();
+        info.pt.x = x;
+        info.pt.y = y;
+        this.process.sendMessage(this.hwnd, 0x1111/*_TVM_HITTEST*/, 0, info);
+        return topointer(info.hItem), info.flags;
+    };
+
+    insertItem = function(item, parent, after) {
+        var source = item;
+        if(..type(item) == "string") {
+            item = { text = item };
+        } elseif(..type(item) != "table") {
+            return null, "请指定文本或节点属性表";
+        } elseif(..table.isArrayLike(item) && !(item.text || item.tagName)) {
+            for(i = 1; #item; 1) {
+                var h, err = this.insertItem(item[i], parent, after);
+                if(err) return null, err;
+            }
+            return parent;
+        }
+
+        if(item.tagName) {
+            if(item.tagName[1] == '?'# || item.tagName[1] == '!'#) return;
+        }
+
+        var native = copyItem(item, this.target64);
+        native.text = item.text : item.label : item.title : item.name : item.tagName;
+        if(native.text === null) return null, "节点缺少 text 字段";
+        var textPtr, err = prepareItem(this.process, native);
+        if(err) return null, err;
+
+        var parentVal = toHandleInt(parent : topointer(-0x10000/*_TVI_ROOT*/));
+        var afterVal = toHandleInt(after : topointer(-0x0FFFE/*_TVI_LAST*/));
+        var inst;
+        if(this.target64) {
+            inst = {
+                LONG64 hParent = parentVal;
+                LONG64 hInsertAfter = afterVal;
+                struct item = native;
+            };
+        } else {
+            inst = {
+                INT hParent = parentVal & 0xFFFFFFFF;
+                INT hInsertAfter = afterVal & 0xFFFFFFFF;
+                struct item = native;
+            };
+        }
+
+        var ret = this.process.sendMessage(this.hwnd, 0x1132/*_TVM_INSERTITEMW*/, 0, inst);
+        if(textPtr) this.process.mfree(textPtr);
+        var hItem = topointer(ret);
+        if(!hItem) return null, "插入树节点失败";
+
+        if(..type(source) == "table") {
+            if(!source._struct) this._customItemData[hItem] = source;
+            var children = source.children : source;
+            for(i = 1; #children; 1) {
+                if(!(source.tagName && children[i][["text"]])) {
+                    var h, childErr = this.insertItem(children[i], hItem);
+                    if(childErr) return null, childErr;
+                }
+            }
+        }
+        return hItem;
+    };
+
+    getItemPath = function(hItem, len) {
+        hItem = hItem : this.getSelection();
+        if(!hItem) return null;
+        var parts = {};
+        while(hItem) {
+            var text, err = this.getItemText(hItem, len);
+            if(text === null) return null, err;
+            ..table.unshift(parts, text);
+            hItem = this.getParentItem(hItem);
+        }
+        return ..string.join(parts, "\");
+    };
+
+    findPath = function(hParent, path) {
+        if(path === null) {
+            path = hParent;
+            hParent = null;
+        }
+        if(..type(path) != "string") return null, "请指定节点路径字符串";
+        var parts = ..string.split(path, "\");
+        return this.find(hParent, ..table.unpack(parts));
+    };
+
+    each = function(hRoot) {
+        var hNext = this.getChildItem(hRoot : topointer(-0x10000/*_TVI_ROOT*/));
+        var tv = this;
+        return function() {
+            var hItem = hNext;
+            if(hItem) hNext = tv.getNextSibling(hItem);
+            return hItem;
+        };
+    };
+
+    expandAll = function(hItem) {
+        var rootVal = topointer(-0x10000/*_TVI_ROOT*/);
+        if(hItem && hItem != rootVal) this.expand(hItem);
+        for(hChild in this.each(hItem)) {
+            this.expandAll(hChild);
+        }
+    };
+
+    expandPartial = function(hItem) {
+        return this.expand(hItem, 2/*_TVE_EXPAND*/ | 0x4000/*_TVE_EXPANDPARTIAL*/);
+    };
+
+    free = function() {
+        if(this.process) {
+            this.process.free();
+            this.process = null;
+        }
+    };
+}
+
+namespace treeview {
+    class TVITEM32 {
+        INT mask = 0;
+        INT hItem = 0;
+        INT state = 0;
+        INT stateMask = 0;
+        INT textPtr = 0;
+        int cchTextMax = 0;
+        int iImage = 0;
+        int iSelectedImage = 0;
+        int cChildren = 0;
+        int lParam = 0;
+    }
+
+    class TVITEM64 {
+        INT mask = 0;
+        LONG64 hItem = 0;
+        INT state = 0;
+        INT stateMask = 0;
+        LONG64 textPtr = 0;
+        int cchTextMax = 0;
+        int iImage = 0;
+        int iSelectedImage = 0;
+        int cChildren = 0;
+        long64 lParam = 0;
+    }
+
+    class TVHITTESTINFO32 {
+        struct pt = ::POINT();
+        INT flags = 0;
+        INT hItem = 0;
+    }
+
+    class TVHITTESTINFO64 {
+        struct pt = ::POINT();
+        INT flags = 0;
+        LONG64 hItem = 0;
+    }
+
+    copyItem = function(source, target64) {
+        var item = target64 ? TVITEM64() : TVITEM32();
+        var fields = { "mask"; "state"; "stateMask"; "cchTextMax"; "iImage"; "iSelectedImage"; "cChildren"; "lParam"; "text" };
+        for(i = 1; #fields; 1) {
+            var name = fields[i];
+            if(source[name] !== null) {
+                item[name] = source[name];
+            }
+        }
+        if(source.hItem !== null) {
+            item.hItem = toHandleInt(source.hItem);
+        }
+        if(item.mask === null) item.mask = 0;
+        return item;
+    };
+
+    prepareItem = function(prcs, item) {
+        if((item.mask & ~0x7F) != 0) return null, "仅支持 TVITEMW 的基本 mask 字段";
+        if(item.text !== null && ..type(item.text) != "string" && ..type(item.text) != "buffer") {
+            return null, "text 应指定字符串或 UTF-16 buffer，不接受本地文本指针";
+        }
+
+        if(item.text !== null) item.mask = item.mask | 0x1/*_TVIF_TEXT*/;
+        if(item.iImage !== null && item.iImage != 0) item.mask = item.mask | 0x2/*_TVIF_IMAGE*/;
+        if(item.lParam !== null && item.lParam != 0) item.mask = item.mask | 0x4/*_TVIF_PARAM*/;
+        if(item.state !== null && item.state != 0) item.mask = item.mask | 0x8/*_TVIF_STATE*/;
+        if(item.iSelectedImage !== null && item.iSelectedImage != 0) item.mask = item.mask | 0x20/*_TVIF_SELECTEDIMAGE*/;
+        if(item.cChildren !== null && item.cChildren != 0) item.mask = item.mask | 0x40/*_TVIF_CHILDREN*/;
+
+        if((item.mask & 8) != 0 && item.stateMask === null) item.stateMask = 0xFFFF;
+        if((item.mask & 1) == 0) return null, null;
+        if(item.text === null) return null, "TVIF_TEXT 需要指定 text 字段";
+
+        var bytes = ..type(item.text) == "buffer" ? item.text : ..string.toUtf16(item.text);
+        var allocSize = #bytes + 2;
+        var ptr = prcs.malloc(allocSize, 4/*_PAGE_READWRITE*/);
+        if(!ptr) return null, "无法分配目标进程文本缓冲区";
+
+        var bufWithNull = ..raw.buffer(allocSize);
+        if(#bytes > 0) ..raw.copy(bufWithNull, bytes, #bytes);
+        var p, written = prcs.writeString(ptr, bufWithNull, allocSize);
+        if(written != allocSize) {
+            prcs.mfree(ptr);
+            return null, "写入目标进程文本缓冲区失败";
+        }
+        item.textPtr = toHandleInt(ptr);
+        item.cchTextMax = ..math.floor(#bytes / 2) + 1;
+        return ptr, null;
+    };
+}

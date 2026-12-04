@@ -1,0 +1,397 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.acme（x86/x64 统一实现）
+import JSON;
+import base64;
+import crypt;
+import crypt.rsa;
+import crypt.hmac;
+import web.rest.jsonClient;
+
+namespace web;
+
+var encodeUrlBase64 = function(data) {
+    if(!data || #data == 0) return "";
+    var s = ..base64.encodeUrl(data);
+    return ..string.trimRight(s, "=");
+};
+
+var decodeUrlBase64 = function(str) {
+    if(!str || #str == 0) return "";
+    return ..base64.decodeUrl(str);
+};
+
+var decodePem = function(pem) {
+    if(!pem) return null;
+    var body = ..string.replace(pem, "\-\-\-\-\-[^\r\n]+\-\-\-\-\-", "");
+    body = ..string.replace(body, "\s+", "");
+    if(#body == 0) return null;
+    return ..base64.decode(body);
+};
+
+var reverseBytes = function(str) {
+    var n = #str;
+    if(n <= 1) return str;
+    var out = ..raw.buffer(n);
+    for(i = 1; n; 1) {
+        out[i] = str[n - i + 1];
+    }
+    return ..tostring(out);
+};
+
+var uintToBigEndianTrim = function(val) {
+    var bytes = {};
+    var v = val;
+    while(v > 0) {
+        ..table.insert(bytes, v & 0xFF, 1);
+        v = v >> 8;
+    }
+    if(#bytes == 0) ..table.push(bytes, 0);
+    return ..string.pack(..table.unpack(bytes));
+};
+
+var rsaToJwk = function(rsaKey) {
+    if(!rsaKey) return null;
+    var blob = rsaKey.exportPublicKey();
+    if(!blob || #blob < 20) return null;
+    var hdr = ..raw.convert(blob, {
+        BYTE bType;
+        BYTE bVersion;
+        WORD reserved;
+        INT aiKeyAlg;
+        INT magic;
+        INT bitlen;
+        INT pubexp;
+    });
+    if(!hdr || hdr.bitlen <= 0) return null;
+    var modLen = hdr.bitlen / 8;
+    if(#blob < 20 + modLen) return null;
+    var modLe = ..string.slice(blob, 21, 20 + modLen);
+    var modBe = reverseBytes(modLe);
+    var expBe = uintToBigEndianTrim(hdr.pubexp);
+    return {
+        e = encodeUrlBase64(expBe);
+        kty = "RSA";
+        n = encodeUrlBase64(modBe);
+    };
+};
+
+var jwkThumbprint = function(jwk) {
+    if(!jwk || !jwk.e || !jwk.kty || !jwk.n) return null;
+    var canonical = ..string.format('{"e":"%s","kty":"%s","n":"%s"}', jwk.e, jwk.kty, jwk.n);
+    var digest = ..crypt.sha256(canonical, false, false);
+    return encodeUrlBase64(digest);
+};
+
+var signJwsRs256 = function(payload, rsaKey, url, nonce, kid) {
+    if(!rsaKey) return null;
+    var header = {
+        alg = "RS256";
+        nonce = nonce;
+        url = url;
+    };
+    if(kid) {
+        header.kid = kid;
+    } else {
+        var jwk = rsaToJwk(rsaKey);
+        if(!jwk) return null;
+        header.jwk = jwk;
+    }
+
+    var protectedB64 = encodeUrlBase64(..JSON.stringify(header));
+    var payloadStr = "";
+    if(payload !== null && payload !== "") {
+        payloadStr = (..type(payload) == "string") ? payload : ..JSON.stringify(payload);
+    }
+    var payloadB64 = (#payloadStr > 0) ? encodeUrlBase64(payloadStr) : "";
+    var signingInput = protectedB64 ++ "." ++ payloadB64;
+
+    var hashObj = rsaKey.createHashBySha256(signingInput);
+    if(!hashObj) return null;
+    var sigLe = rsaKey.sign(2/*_AT_SIGNATURE*/);
+    hashObj.destroy();
+    if(!sigLe) return null;
+
+    var sigBe = reverseBytes(sigLe);
+    return {
+        protected = protectedB64;
+        payload = payloadB64;
+        signature = encodeUrlBase64(sigBe);
+    };
+};
+
+class acme {
+    ctor(directoryUrl, ...) {
+        this.http = ..web.acme.httpClient(...);
+        if(directoryUrl) {
+            this.directoryUrl = _directoryUrls[directoryUrl] : directoryUrl;
+        } else {
+            this.directoryUrl = "https://acme-v02.api.letsencrypt.org/directory";
+        }
+        this.directory = null;
+
+        var resp, err, errCode = this.http.get(this.directoryUrl);
+        if(!resp) return null, err || "无法获取 ACME 目录", errCode;
+        this.directory = resp;
+
+        var ok, nErr, nCode = this.http.fetchNonce(this.directory.newNonce);
+        if(!ok) return null, nErr, nCode;
+    };
+
+    setAccountKey = function(rsaKey) {
+        this.http.setAuthToken(rsaKey);
+    };
+
+    initAccountKey = function(pemPath) {
+        if(..io.exist(pemPath)) {
+            return this.loadAccountKey(pemPath);
+        }
+        this.generateAccountKey(2048);
+        return this.saveAccountKey(pemPath);
+    };
+
+    loadAccountKey = function(pemPath) {
+        var pem = ..string.load(pemPath);
+        if(!pem) return null, "无法读取密钥文件";
+        var rsa = ..crypt.rsa();
+        if(!rsa.importPrivateKeyPkcs8FromPem(pem)) {
+            return null, "导入密钥失败";
+        }
+        this.http.setAuthToken(rsa);
+        return true;
+    };
+
+    generateAccountKey = function(bits) {
+        var rsa = ..crypt.rsa();
+        rsa.genSignatureKey(bits || 2048);
+        this.http.setAuthToken(rsa);
+        return rsa;
+    };
+
+    saveAccountKey = function(pemPath) {
+        if(!this.http.accountKey) return null, "无账户密钥";
+        var pem = this.http.accountKey.exportPrivateKeyPkcs8ToPem();
+        return ..string.save(pemPath, pem);
+    };
+
+    register = function(email, termsAgreed, eabKid, eabHmacKey) {
+        var payload = {
+            termsOfServiceAgreed = (termsAgreed !== false);
+        };
+
+        if(email) {
+            if(..type(email) == "string") email = { email };
+            payload.contact = {};
+            for(i, e in email) {
+                ..table.push(payload.contact, "mailto:" ++ e);
+            }
+        }
+
+        if(eabKid && eabHmacKey) {
+            var eabJws, err = this.calculateEab(eabKid, eabHmacKey);
+            if(!eabJws) return null, "EAB 生成失败: " ++ ..tostring(err);
+            payload.externalAccountBinding = eabJws;
+        }
+
+        this.http.accountUrl = null;
+        var resp, err = this.http.post(this.directory.newAccount, payload);
+        if(!resp) return null, err;
+
+        this.http.accountUrl = this.http.responseLocation;
+        this.accountUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    calculateEab = function(kid, hmacKey) {
+        var accountJwk = rsaToJwk(this.http.accountKey);
+        if(!accountJwk) return null, "无法获取账户公钥 JWK";
+
+        var header = {
+            alg = "HS256";
+            kid = kid;
+            url = this.directory.newAccount;
+        };
+
+        var headerB64 = encodeUrlBase64(..JSON.stringify(header));
+        var payloadB64 = encodeUrlBase64(..JSON.stringify(accountJwk));
+        var signingInput = headerB64 ++ "." ++ payloadB64;
+
+        var hmacKeyBytes = decodeUrlBase64(hmacKey);
+        if(!hmacKeyBytes || #hmacKeyBytes == 0) hmacKeyBytes = hmacKey;
+
+        var sig = ..crypt.hmac.sha256(hmacKeyBytes, signingInput, false);
+        return {
+            protected = headerB64;
+            payload = payloadB64;
+            signature = encodeUrlBase64(sig);
+        };
+    };
+
+    findAccount = function() {
+        this.http.accountUrl = null;
+        var resp, err = this.http.post(this.directory.newAccount, {
+            onlyReturnExisting = true;
+        });
+        if(!resp) return null, err;
+        this.http.accountUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    newOrder = function(domains) {
+        if(..type(domains) == "string") domains = { domains };
+        var identifiers = {};
+        for(i, domain in domains) {
+            var idType = ..string.match(domain, "^\d+\.\d+\.\d+\.\d+$") ? "ip" : "dns";
+            ..table.push(identifiers, {
+                type = idType;
+                value = domain;
+            });
+        }
+        var resp, err = this.http.post(this.directory.newOrder, {
+            identifiers = identifiers;
+        });
+        if(!resp) return null, err;
+        resp.orderUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    getAuthorization = function(authUrl) {
+        return this.http.post(authUrl, "");
+    };
+
+    getOrder = function(orderUrl) {
+        return this.http.post(orderUrl, "");
+    };
+
+    getKeyAuthorization = function(token) {
+        var jwk = rsaToJwk(this.http.accountKey);
+        if(!jwk) return null, "无法导出 JWK";
+        var thumbprint = jwkThumbprint(jwk);
+        if(!thumbprint) return null, "无法计算 thumbprint";
+        return token ++ "." ++ thumbprint;
+    };
+
+    getDns01Value = function(token) {
+        var keyAuth, err = this.getKeyAuthorization(token);
+        if(!keyAuth) return null, err;
+        var digest = ..crypt.sha256(keyAuth, false, false);
+        return encodeUrlBase64(digest);
+    };
+
+    respondChallenge = function(challengeUrl) {
+        return this.http.post(challengeUrl, {});
+    };
+
+    finalizeOrder = function(finalizeUrl, csrDer) {
+        var csrB64 = encodeUrlBase64(csrDer);
+        return this.http.post(finalizeUrl, {
+            csr = csrB64;
+        });
+    };
+
+    downloadCertificate = function(certUrl) {
+        return this.http.post(certUrl, "");
+    };
+
+    pollStatus = function(url, targetStatus, maxAttempts, interval) {
+        maxAttempts = maxAttempts || 30;
+        interval = interval || 2000;
+        if(..type(targetStatus) == "string") targetStatus = { targetStatus };
+
+        for(i = 1; maxAttempts; 1) {
+            var resp, err = this.http.post(url, "");
+            if(!resp) return null, err;
+
+            for(_, status in targetStatus) {
+                if(resp.status == status) return resp;
+            }
+            if(resp.status == "invalid") {
+                var detail = resp.error ? resp.error.detail : "unknown";
+                return null, "验证失败: " ++ ..tostring(detail);
+            }
+            ..thread.delay(interval);
+        }
+        return null, "超时";
+    };
+
+    revokeCertificate = function(certPem, reason) {
+        var der = decodePem(certPem);
+        if(!der) return null, "无效的证书";
+        return this.http.post(this.directory.revokeCert, {
+            certificate = encodeUrlBase64(der);
+            reason = reason || 0;
+        });
+    };
+
+    getAccountUrl = function() {
+        return this.http.accountUrl;
+    };
+
+    setAccountUrl = function(url) {
+        this.http.accountUrl = url;
+    };
+
+    close = function() {
+        this.http.close();
+    };
+}
+
+namespace acme {
+    _directoryUrls = {
+        letsencrypt = "https://acme-v02.api.letsencrypt.org/directory";
+        letsencrypt_test = "https://acme-staging-v02.api.letsencrypt.org/directory";
+        zerossl = "https://acme.zerossl.com/v2/DV90";
+        google = "https://dv.acme-v02.api.pki.goog/directory";
+        google_test = "https://dv.acme-staging-v02.api.pki.goog/directory";
+    };
+
+    class httpClient {
+        ctor(...) {
+            this = ..web.rest.jsonClient(...);
+            this.strictParsing = true;
+
+            this.afterSend = function(statusCode, contentLength) {
+                this.nonce = this.readHeader("Replay-Nonce:");
+                this.responseLocation = this.readHeader("Location:");
+            };
+
+            this.parseResponseError = function(respError) {
+                var parsed = owner.parseResponseResult(respError);
+                if(..type(parsed) == "table" && parsed[["detail"]]) return parsed[["detail"]];
+                return respError;
+            };
+
+            this.nonce = null;
+            this.accountKey = null;
+            this.accountUrl = null;
+            this.lastStatusCode = null;
+            this.lastResponseData = null;
+
+            this.afterStringifyRequestParameters = function(payload, codepage) {
+                if(this.lastRequestMethod != "POST") return payload;
+                this.contentType = "application/jose+json";
+
+                if(!this.accountKey) ..error("未设置账户密钥", 5);
+                if(!this.nonce) ..error("未获取 nonce", 5);
+
+                var jws = signJwsRs256(
+                    payload || "",
+                    this.accountKey,
+                    this.lastRequestUrl,
+                    this.nonce,
+                    this.accountUrl
+                );
+                if(!jws) ..error("JWS 签名失败", 5);
+                return ..JSON.stringify(jws, false, true);
+            };
+        };
+
+        fetchNonce = function(nonceUrl) {
+            this.head(nonceUrl);
+            if(!this.nonce) return null, "无法获取 nonce";
+            return true;
+        };
+
+        setAuthToken = function(rsaKey) {
+            this.accountKey = rsaKey;
+        };
+    }
+}

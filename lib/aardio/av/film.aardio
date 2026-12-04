@@ -1,0 +1,1499 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.film（x86/x64 统一实现）
+
+import gdip.bitmap;
+import gdip.graphics;
+import gdip.solidBrush;
+import gdip.pen;
+import gdip.path;
+import gdip.font;
+import gdip.stringFormat;
+import gdip.pathGradientBrush;
+import gdip.imageAttributes;
+import av.video;
+import av.video.kernel;
+import av.video.text;
+import av.video.particles;
+import av.video.flicker;
+import av.video.gif;
+import av.audio.mixer;
+import av.audio.music;
+import sys.mediaFoundation.writer;
+import sys.mediaFoundation.reader;
+import fsys;
+
+namespace av;
+
+class film {
+    ctor(width, height, opt) {
+        if(..type(width) != "number" || ..type(height) != "number" || width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
+            ..error("视频宽高必须是正偶数", 2);
+        }
+        opt = opt : {};
+        this.width = width;
+        this.height = height;
+        this.duration = opt.duration !== null ? opt.duration : 10;
+        this.fps = opt.fps !== null ? opt.fps : 30;
+        if(..type(this.fps) != "number" || !(this.fps > 0)) ..error("fps 必须是正数", 2);
+        if(..type(this.duration) != "number" || !(this.duration > 0) || ..math.round(this.duration * this.fps) < 1) {
+            ..error("影片时长必须大于 0 且至少包含一帧", 2);
+        }
+        this.bpm = opt.bpm;
+        this.music = opt.music;
+        this.audioPolicy = ..type(opt.audio) == "table" ? opt.audio : {};
+        this.seed = opt.seed !== null ? opt.seed : 1;
+        this.grain = opt.grain;
+        var tn = opt.theme : "midnight";
+        this.themeName = ..type(tn) == "table" ? (tn.base ? (tn.base ++ "（自定义）") : "自定义") : tn;
+        this.theme = ..av.film.getTheme(tn);
+        this.scenes = {};
+        this.layer = { elements = {}; isFilm = true; start = 0; ["end"] = this.duration; film = this };
+        this.sfxList = {};
+        this.audioList = {};
+        this.order = 0;
+    };
+
+    scene = function(startT, endT, opt) {
+        var s = ..av.film.newScene(owner, startT, endT, opt : {});
+        ..table.push(owner.scenes, s);
+        return s;
+    };
+
+    sfx = function(t, name, opt) {
+        ..table.push(owner.sfxList, { t = t; name = name; opt = opt; manual = true });
+        owner.order = owner.order + 1;
+    };
+
+    text = function(content, opt) { return ..av.film.addElement(owner, owner.layer, "text", content, opt); };
+    list = function(items, opt) { return ..av.film.addElement(owner, owner.layer, "list", items, opt); };
+    counter = function(from, to, opt) {
+        var e = ..av.film.addElement(owner, owner.layer, "counter", null, opt);
+        e.from = from;
+        e.to = to;
+        return e;
+    };
+    image = function(path, opt) { return ..av.film.addElement(owner, owner.layer, "image", path, opt); };
+    burst = function(kind, opt) { return ..av.film.addElement(owner, owner.layer, "burst", kind, opt); };
+    draw = function(fn, opt) { return ..av.film.addElement(owner, owner.layer, "draw", fn, opt); };
+    code = function(src, opt) { return ..av.film.addElement(owner, owner.layer, "code", src, opt); };
+    chat = function(content, opt) { return ..av.film.addElement(owner, owner.layer, "chat", content, opt); };
+    clip = function(path, opt) { return ..av.film.addElement(owner, owner.layer, "clip", path, opt); };
+    audio = function(src, opt) { return ..av.film.addAudio(owner, owner.layer, src, opt); };
+
+    render = function(path, opt) { return ..av.film.render(owner, path, opt); };
+    gif = function(path, opt) { return ..av.film.renderGif(owner, path, opt); };
+    frame = function(t, path, opt) { return ..av.film.renderStill(owner, t, path, opt); };
+    sheet = function(path, opt) { return ..av.film.renderSheet(owner, path, opt); };
+    report = function() { return ..av.film.timeline(owner); };
+    lint = function() { return ..av.film.lint(owner); };
+    invalidate = function() {
+        owner.order = owner.order + 1;
+        return owner;
+    };
+}
+
+namespace film {
+    var vid = ..av.video;
+    var kernel = ..av.video.kernel;
+    var txtMod = ..av.video.text;
+    var math = ..math;
+    var eps = 1e-6;
+
+    var apiMoveFileExW = ::Kernel32.api("MoveFileExW", "bool(ustring existingFile, ustring newFile, INT flags)");
+
+    var num = function(v, d) {
+        if(v === null) return d;
+        return v;
+    };
+
+    themes = {
+        midnight = {
+            colors = {
+                fg = 0xFFFFFFFF; soft = 0xFFD8E1F0; dim = 0xFF8E9BB6; accent = 0xFF3BD6FF;
+                onAccent = 0xFF06132A; onAccentEmph = 0xFF06132A; flash = 0xFFFFFFFF;
+                particles = { 0xFFFFFFFF; 0xFF3BD6FF; 0xFFFFD166 };
+                confetti = { 0xFF3BD6FF; 0xFFFFFFFF; 0xFFFFD166; 0xFFFF6B9A; 0xFF7CF29C };
+                panel = 0xE60B1A2C; line = 0x593E6379; bar = 0xE6183C58; shadow = 0xFF02050A;
+                code = { keyword = "accent"; string = 0xFFE8C173; comment = "dim"; number = 0xFF9AD0FF };
+            };
+            bg = {
+                dark = { type = "radial"; stops = { { 0; 0x1B2D55 }; { 0.6; 0x0B1530 }; { 1; 0x04070F } }; cx = 0.5; cy = 0.36; radius = 1.05; vignette = 0.25; grain = 3 };
+                accent = { type = "radial"; stops = { { 0; 0x66E6FF }; { 1; 0x1597C9 } }; cx = 0.5; cy = 0.4; radius = 1.1; vignette = 0.12; grain = 3; onAccent = true };
+            };
+            font = "Microsoft YaHei UI";
+            styles = {
+                hero = { size = 150; bold = true; enter = "pop"; breathe = true; glow = 0x2A3BD6FF };
+                title = { size = 84; bold = true; enter = "rise" };
+                subtitle = { size = 50; enter = "rise"; color = "soft" };
+                body = { size = 44; enter = "rise" };
+                caption = { size = 34; enter = "fade"; color = "dim" };
+            };
+        };
+        punch = {
+            colors = {
+                fg = 0xFFFFFFFF; soft = 0xFFEDEDED; dim = 0xFFA0A0A0; accent = 0xFFFFD400;
+                onAccent = 0xFF0A0A0A; onAccentEmph = 0xFF0A0A0A; flash = 0xFFFFFFFF;
+                particles = { 0xFFFFFFFF; 0xFFFFD400; 0xFFFF4D6D };
+                confetti = { 0xFFFFD400; 0xFFFFFFFF; 0xFFFF4D6D; 0xFF4DD2FF; 0xFF7CF29C };
+                panel = 0xF2141414; line = 0x5A4A4A4A; bar = 0xF2262626; shadow = 0xFF040404;
+                code = { keyword = "accent"; string = 0xFF6FE3A2; comment = "dim"; number = 0xFFFF9E64 };
+            };
+            bg = {
+                dark = { type = "radial"; stops = { { 0; 0x262626 }; { 0.7; 0x0E0E0E }; { 1; 0x050505 } }; cx = 0.5; cy = 0.4; radius = 1.05; vignette = 0.3; grain = 3 };
+                accent = { type = "radial"; stops = { { 0; 0xFFE14D }; { 1; 0xF2B600 } }; cx = 0.5; cy = 0.4; radius = 1.1; vignette = 0.1; grain = 3; onAccent = true };
+            };
+            font = "Microsoft YaHei UI";
+            styles = {
+                hero = { size = 170; bold = true; enter = "punch"; breathe = true };
+                title = { size = 96; bold = true; enter = "pop" };
+                subtitle = { size = 56; bold = true; enter = "rise" };
+                body = { size = 46; enter = "rise" };
+                caption = { size = 36; enter = "fade"; color = "dim" };
+            };
+        };
+        light = {
+            colors = {
+                fg = 0xFF142033; soft = 0xFF2B3A52; dim = 0xFF62718A; accent = 0xFF2563EB;
+                onAccent = 0xFFFFFFFF; onAccentEmph = 0xFFFFE066; flash = 0xFFFFFFFF;
+                particles = { 0xFF2563EB; 0xFFF59E0B; 0xFF10B981 };
+                confetti = { 0xFF2563EB; 0xFFF59E0B; 0xFF10B981; 0xFFEF4444; 0xFF8B5CF6 };
+                panel = 0xF7FFFFFF; line = 0x552B3A52; bar = 0xF7EEF2F8; shadow = 0xFF9AA6B8;
+                code = { keyword = "accent"; string = 0xFF0E7C5A; comment = "dim"; number = 0xFFB45309 };
+            };
+            bg = {
+                dark = { type = "radial"; stops = { { 0; 0xFFFFFF }; { 1; 0xDDE4EF } }; cx = 0.5; cy = 0.35; radius = 1.1; vignette = 0.06; grain = 2 };
+                accent = { type = "radial"; stops = { { 0; 0x4F86F7 }; { 1; 0x1D4ED8 } }; cx = 0.5; cy = 0.4; radius = 1.1; vignette = 0.1; grain = 3; onAccent = true };
+            };
+            font = "Microsoft YaHei UI";
+            styles = {
+                hero = { size = 150; bold = true; enter = "pop"; breathe = true };
+                title = { size = 84; bold = true; enter = "rise" };
+                subtitle = { size = 50; enter = "rise"; color = "soft" };
+                body = { size = 44; enter = "rise" };
+                caption = { size = 34; enter = "fade"; color = "dim" };
+            };
+        };
+    };
+
+    getTheme = function(name) {
+        if(..type(name) == "table") {
+            if(name.base === null) return name;
+            var th = ..table.clone(getTheme(name.base));
+            for(k, v in name) {
+                if(k == "base") continue;
+                if(k == "styles" && ..type(v) == "table") {
+                    for(sn, sv in v) {
+                        if(..type(sv) == "table" && th.styles[sn]) ..table.assign(th.styles[sn], sv);
+                        else th.styles[sn] = sv;
+                    }
+                } elseif((k == "colors" || k == "bg") && ..type(v) == "table") {
+                    ..table.assign(th[k], v);
+                } else {
+                    th[k] = v;
+                }
+            }
+            return th;
+        }
+        var th = themes[name];
+        if(!th) {
+            var names = {};
+            for(k, v in themes) ..table.push(names, k);
+            ..error("未知主题：" ++ tostring(name) ++ "，可选：" ++ ..string.join(names, ","), 3);
+        }
+        return th;
+    };
+
+    var easeTbl = vid.easing;
+    presets = {
+        none = { dur = 0; state = function(p) { return { alpha = 1 }; } };
+        fade = { dur = 0.5; state = function(p) { return { alpha = easeTbl.easeOutCubic(p) }; } };
+        rise = {
+            dur = 0.6; sfx = "swish"; sfxGain = -4;
+            state = function(p) {
+                var e = easeTbl.easeOutCubic(p);
+                return { alpha = easeTbl.easeOutCubic(math.min(1, p * 1.6)); dy = (1 - e) * 0.6; scale = 0.97 + 0.03 * e };
+            };
+        };
+        slide = {
+            dur = 0.5; sfx = "swish"; sfxGain = -4;
+            state = function(p) {
+                var e = easeTbl.easeOutCubic(p);
+                return { alpha = easeTbl.easeOutCubic(math.min(1, p * 1.8)); dx = -(1 - e) * 1.2 };
+            };
+        };
+        pop = {
+            dur = 0.5; sfx = "pop";
+            state = function(p) {
+                return { alpha = math.min(1, p * 4); scale = 0.3 + 0.7 * easeTbl.easeOutBack(p) };
+            };
+        };
+        punch = {
+            dur = 0.35; sfx = "impact"; sfxGain = -8; fast = { 0; 0.2; 1.35 };
+            state = function(p) {
+                return { alpha = 1; scale = 1 + 0.3 * (1 - easeTbl.easeOutExpo(p)) };
+            };
+        };
+        slam = {
+            dur = 0.6; preroll = 0.3; sfx = "impact"; shake = true; fast = { -0.2; 0; 3 };
+            state = function(p, lt) {
+                if(lt < 0) {
+                    var q = 1 + lt / 0.3;
+                    return { alpha = math.min(1, q * 3); scale = 1 + 1.8 * (1 - easeTbl.easeInCubic(q)) };
+                }
+                return { alpha = 1; scale = 1 - 0.07 * vid.decay(lt, 3.2, 9) };
+            };
+        };
+        ["type"] = {
+            dur = 0.01; split = "char"; stagger = 0.045; sfx = "typing";
+            state = function(p) { return { alpha = 1 }; };
+        };
+    };
+
+    transitions = {
+        cut = { dur = 0 };
+        fade = { dur = 0.4 };
+        flash = { dur = 0.3; sfx = "impact"; sfxGain = -3 };
+        wipe = { dur = 0.45; sfx = "whoosh" };
+        push = { dur = 0.45; sfx = "whoosh" };
+        zoom = { dur = 0.5; sfx = "whoosh" };
+        glitch = { dur = 0.3; sfx = "glitch" };
+    };
+
+    var kindStyle = { text = "body"; list = "body"; counter = "hero" };
+    var kindEnter = { image = "fade"; burst = "none"; draw = "none"; code = "fade"; chat = "fade"; clip = "fade" };
+
+    var joinKeys = function(...) {
+        var r = {};
+        var args = { ... };
+        for(i = 1; #args; 1) {
+            var arr = args[i];
+            for(k = 1; #arr; 1) r[arr[k]] = true;
+        }
+        return r;
+    };
+
+    var optCommon = { "at"; "out"; "name"; "on"; "pos"; "x"; "y"; "opacity"; "enter"; "sfx" };
+    var optFont = { "size"; "bold"; "font" };
+    var optCard = { "width"; "height"; "radius"; "shadow"; "border"; "bg"; "title"; "caption"; "scale"; "rotate" };
+    elementOptions = {
+        text = joinKeys(optCommon, optFont, { "style"; "align"; "maxWidth"; "lineHeight"; "split"; "stagger"; "color"; "scale"; "rotate" });
+        list = joinKeys(optCommon, optFont, { "style"; "align"; "icon"; "stagger"; "color"; "row"; "step"; "border"; "bg"; "radius" });
+        counter = joinKeys(optCommon, optFont, { "style"; "align"; "color"; "scale"; "dur"; "format" });
+        image = joinKeys(optCommon, optCard, { "zoom" });
+        clip = joinKeys(optCommon, optCard, { "zoom"; "from"; "speed" });
+        draw = joinKeys(optCommon, optCard);
+        code = joinKeys(optCommon, optFont, optCard, { "lineNumbers"; "focus"; "speed"; "edits" });
+        chat = joinKeys(optCommon, optFont, optCard, { "speed"; "color" });
+        burst = joinKeys({ "at"; "name"; "on"; "x"; "y"; "opacity"; "radius"; "behind"; "sfx" });
+        audio = joinKeys({ "at"; "on"; "name"; "gain"; "text"; "words" });
+    };
+
+    typingPlan = function(e) {
+        var speed = num(e.speed, e.kind == "code" ? 50 : 12);
+        var text = "";
+        if(e.kind == "code") {
+            text = ..type(e.content) == "table" ? ..string.join(e.content, '\n') : tostring(e.content : "");
+        } elseif(e.kind == "chat") {
+            if(..type(e.content) == "table") {
+                var parts = {};
+                for(i = 1; #e.content; 1) {
+                    var msg = e.content[i];
+                    ..table.push(parts, tostring(msg[2] : msg[1] : ""));
+                }
+                text = ..string.join(parts, '\n');
+            } else {
+                text = tostring(e.content : "");
+            }
+        }
+        var chars = ..string.split(text);
+        var nChars = #chars;
+        var done = (speed > 0 && nChars > 0) ? (nChars / speed) : 0;
+        return { chars = chars; total = nChars; speed = speed; done = done; text = text };
+    };
+
+    newScene = function(f, startT, endT, opt) {
+        if(endT <= startT) ..error("场景结束时间必须大于开始时间", 3);
+        var s = {
+            film = f;
+            start = startT;
+            ["end"] = endT;
+            transition = opt.transition : "cut";
+            bg = opt.bg;
+            elements = {};
+            shakes = {};
+        };
+        s.transitionSfx = opt.transitionSfx !== null ? opt.transitionSfx : true;
+        s.index = #f.scenes + 1;
+        s.text = function(content, o) { return addElement(f, s, "text", content, o); };
+        s.list = function(items, o) { return addElement(f, s, "list", items, o); };
+        s.counter = function(from, to, o) {
+            var e = addElement(f, s, "counter", null, o);
+            e.from = from;
+            e.to = to;
+            return e;
+        };
+        s.image = function(path, o) { return addElement(f, s, "image", path, o); };
+        s.burst = function(kind, o) { return addElement(f, s, "burst", kind, o); };
+        s.draw = function(fn, o) { return addElement(f, s, "draw", fn, o); };
+        s.code = function(src, o) { return addElement(f, s, "code", src, o); };
+        s.chat = function(content, o) { return addElement(f, s, "chat", content, o); };
+        s.clip = function(path, o) { return addElement(f, s, "clip", path, o); };
+        s.audio = function(src, o) { return addAudio(f, s, src, o); };
+
+        if(!transitions[s.transition]) {
+            var names = {};
+            for(k, v in transitions) ..table.push(names, k);
+            ..error("未知转场：" ++ tostring(s.transition) ++ "，可选：" ++ ..string.join(names, ","), 3);
+        }
+        f.order = f.order + 1;
+        return s;
+    };
+
+    addElement = function(f, ownerObj, kind, content, opt) {
+        f.order = f.order + 1;
+        var keys = {};
+        if(..type(opt) == "table") {
+            for(k, v in opt) {
+                if(..type(k) == "string") ..table.push(keys, k);
+            }
+        }
+        var e = ..table.assign({}, opt : {});
+        e.$opts = keys;
+        e.kind = kind;
+        e.content = content;
+        e.owner = ownerObj;
+        e.order = f.order;
+        if(e.at === null) {
+            if(..type(e.on) == "table" && e.on.at !== null) {
+                e.at = e.on.at;
+                e.autoAt = true;
+            } else {
+                e.at = ownerObj.start;
+            }
+        }
+        if(e.autoAt) e.autoAtValue = e.at;
+        if(kind == "code" || kind == "chat") {
+            e.done = e.at + typingPlan(e).done;
+        }
+        ..table.push(ownerObj.elements, e);
+        return e;
+    };
+
+    var wordTime = function(e, str, n) {
+        if(..type(str) != "string" || #str == 0) ..error("word() 的参数应为台词里的一段文字", 3);
+        if(n === null) n = 1;
+        var text = e.$spoken !== null ? e.$spoken : (e.text !== null ? ..string.replace(e.text, "<**>", "") : null);
+        if(text === null) ..error("这段声音没有台词（text），word() 无从查找", 3);
+        var p = 0;
+        for(i = 1; n; 1) {
+            p = ..string.indexOf(text, str, p + 1);
+            if(!p) ..error("台词里找不到「" ++ str ++ "」", 3);
+        }
+        if(e.words && #e.words > 0) {
+            var pos = 1;
+            for(i = 1; #e.words; 1) {
+                var w = e.words[i];
+                if(..type(w) == "table" && ..type(w.text) == "string" && #w.text > 0 && ..type(w.at) == "number") {
+                    var b = ..string.indexOf(text, w.text, pos);
+                    if(b) {
+                        var last = b + #w.text - 1;
+                        if(p <= last) {
+                            var t = w.at;
+                            if(p > b && ..type(w.dur) == "number") {
+                                t = t + w.dur * (p - b) / (last - b + 1);
+                            }
+                            return e.at + t;
+                        }
+                        pos = last + 1;
+                    }
+                }
+            }
+            return e.done;
+        }
+        if(#text == 0) return e.at;
+        return e.at + e.duration * (p - 1) / #text;
+    };
+
+    addAudio = function(f, ownerObj, src, opt) {
+        f.order = f.order + 1;
+        var keys = {};
+        if(..type(opt) == "table") {
+            for(k, v in opt) {
+                if(..type(k) == "string") ..table.push(keys, k);
+            }
+        }
+        var e = ..table.assign({}, opt : {});
+        e.$opts = keys;
+        e.kind = "audio";
+        e.owner = ownerObj;
+        e.order = f.order;
+        if(e.at === null) {
+            if(..type(e.on) == "table" && e.on.at !== null) e.at = e.on.at;
+            else e.at = ownerObj.start;
+        }
+        if(..type(e.at) != "number") ..error("audio 的 at 应为成片秒数", 3);
+        var clip = null;
+        var err = null;
+        if(..type(src) == "string") {
+            e.path = src;
+        } elseif(..type(src) == "table" && src.buf && src.frames !== null) {
+            clip = src.copy();
+        } elseif(..type(src) == "table" && ..type(src.path) == "string") {
+            e.path = src.path;
+            if(e.text === null) e.text = src.text;
+            if(e.words === null && ..type(src.words) == "table" && #src.words > 0) e.words = src.words;
+            if(..type(src.spoken) == "string") e.$spoken = src.spoken;
+        } else {
+            err = "来源应为音频文件路径、av.audio.clip，或带 path 字段的表";
+        }
+        if(e.path) {
+            if(!..io.exists(e.path)) {
+                err = "找不到声音文件 " ++ e.path;
+            } else {
+                clip, err = ..av.audio.load(e.path);
+                if(!clip) err = "无法读取声音文件 " ++ e.path ++ "（" ++ tostring(err) ++ "）";
+            }
+        }
+        e.duration = 0;
+        if(clip) {
+            if(clip.loudness() > -70) clip.normalize(-16, "lufs");
+            clip.anchor = 0;
+            clip.trim(-50);
+            if(clip.frames > 0) {
+                e.duration = clip.duration;
+                clip.pad(0.02, 0.08);
+            } else {
+                err = "声音是静音";
+                clip = null;
+            }
+        }
+        if(e.text !== null) e.text = tostring(e.text);
+        e.word = function(str, n) {
+            return wordTime(e, str, n);
+        };
+        e.$clip = clip;
+        e.error = err;
+        e.done = e.at + e.duration;
+        ..table.push(f.audioList, e);
+        return e;
+    };
+
+    paletteFor = function(th, onAccent) {
+        var c = th.colors;
+        if(!onAccent) return ..table.assign({ emph = c.accent }, c);
+        var d = c.onAccent;
+        return ..table.assign({}, c, { fg = d; soft = d; dim = vid.fade(d, 0.72); accent = d; emph = c.onAccentEmph : d; onAccentBg = true });
+    };
+
+    var bgSpec = function(f, bg) {
+        var th = f.theme;
+        if(bg === null) return th.bg.dark, "dark";
+        if(..type(bg) == "string") {
+            if(th.bg[bg]) return th.bg[bg], bg;
+            if(bg[1] == '#'#) return { type = "linear"; stops = { vid.color(bg) & 0xFFFFFF }; grain = 0 }, bg;
+            return { image = bg }, bg;
+        }
+        if(..type(bg) == "number") return { type = "linear"; stops = { bg & 0xFFFFFF }; grain = 0 }, tostring(bg);
+        if(..type(bg) == "table") return bg, tostring(bg);
+        return th.bg.dark, "dark";
+    };
+
+    var colorOf = function(f, v, def) {
+        if(v === null) return def;
+        if(..type(v) == "string" && f.theme.colors[v]) return f.theme.colors[v];
+        return vid.color(v);
+    };
+
+    var colorsFor = function(ctx, e) {
+        var pal = e.owner.isFilm ? (ctx.curPalette : ctx.film.theme.colors) : e.owner.palette;
+        if(e.color !== null) return colorOf(ctx.film, e.color, pal.fg), pal.emph : pal.accent, pal.accent, pal;
+        var key = e.st ? e.st.color : null;
+        return (key ? pal[key] : null) : pal.fg, pal.emph : pal.accent, pal.accent, pal;
+    };
+
+    var loadImage = function(path) {
+        if(!..io.exists(path)) return null, "找不到图片：" ++ path;
+        var img = ..gdip.bitmap(path);
+        if(!img) return null, "无法载入图片：" ++ path;
+        var w = img.width;
+        var h = img.height;
+        var fr = vid.frame(w, h);
+        fr.graphics.compositingMode = 1;
+        fr.graphics.pixelOffsetMode = 0;
+        fr.graphics.drawImageRectRect(img, 0, 0, w, h, 0, 0, w, h);
+        fr.flush();
+        img.dispose();
+        var buf = fr.buffer;
+        fr.delete();
+        return { buffer = buf; width = w; height = h };
+    };
+
+    var lintAdd = function(ctx, level, t, msg) {
+        ..table.push(ctx.lint, { level = level; t = t; msg = msg });
+    };
+
+    var describe = function(e) {
+        var s = e.kind;
+        if(e.kind == "text" && ..type(e.content) == "string") s = s ++ "「" ++ ..string.left(e.content, 24, true) ++ "」";
+        elseif(e.kind == "image") s = s ++ "「" ++ tostring(e.content) ++ "」";
+        elseif(e.kind == "counter") s = s ++ "「" ++ tostring(e.from) ++ "→" ++ tostring(e.to) ++ "」";
+        elseif(e.kind == "burst") s = s ++ "「" ++ tostring(e.content) ++ "」";
+        elseif(e.kind == "clip") s = s ++ "「" ++ tostring(e.content) ++ "」";
+        elseif(e.kind == "audio") {
+            if(e.text) s = s ++ "「" ++ ..string.left(e.text, 24, true) ++ "」";
+            else s = s ++ "「" ++ (e.path ? ..io.splitpath(e.path).file : "clip") ++ "」";
+        }
+        if(e.name) s = s ++ "（" ++ tostring(e.name) ++ "）";
+        return s;
+    };
+
+    var getBg = function(ctx, spec, key) {
+        var cached = ctx.bgCache[key];
+        if(cached) return cached;
+        var buf = ..raw.buffer(ctx.dw * ctx.dh * 4);
+        if(spec.image) {
+            var img, err = loadImage(spec.image);
+            if(!img) {
+                lintAdd(ctx, "error", 0, err);
+                return buf;
+            }
+            kernel.resample(buf, ctx.dw, ctx.dh, img.buffer, img.width, img.height, { x = 0; y = 0; width = ctx.dw; height = ctx.dh }, null, { copy = true; filter = 1 });
+            if(ctx.film.grain !== false && spec.grain) {
+                kernel.grain(buf, ctx.dw, ctx.dh, spec.grain, spec.cell : 3, ctx.film.seed);
+            }
+        } else {
+            var sp = ..table.assign({}, spec);
+            if(ctx.film.grain === false) sp.grain = 0;
+            if(sp.seed === null) sp.seed = ctx.film.seed;
+            kernel.background(buf, ctx.dw, ctx.dh, sp);
+        }
+        ctx.bgCache[key] = buf;
+        return buf;
+    };
+
+    var dcMethods = {};
+    var dcMeta = { _get = function(k) { return dcMethods[k]; } };
+    var newDrawContext = function(ctx, e) {
+        var dc = { element = e; seed = e.seed : ctx.film.seed; fps = ctx.fps; $ctx = ctx; $layouts = {}; $res = {} };
+        dc@ = dcMeta;
+        return dc;
+    };
+
+    dcMethods.color = function(c, alpha) {
+        var v;
+        if(c === null) v = owner.theme.fg;
+        elseif(..type(c) == "string" && ..type(owner.theme[c]) == "number") v = owner.theme[c];
+        else v = vid.color(c);
+        if(alpha !== null && alpha < 1) v = vid.fade(v, math.max(0, alpha));
+        return v;
+    };
+
+    dcMethods.brush = function(c, alpha) {
+        var b = ..gdip.solidBrush(owner.color(c, alpha));
+        ..table.push(owner.$res, b);
+        return b;
+    };
+
+    dcMethods.pen = function(c, w, alpha) {
+        var p = ..gdip.pen(owner.color(c, alpha), num(w, 1));
+        p.lineJoin = 2;
+        ..table.push(owner.$res, p);
+        return p;
+    };
+
+    dcMethods.progress = function(a, b, easeName) {
+        var p = vid.progress(owner.t, a, b);
+        if(easeName) p = vid.ease(easeName, p);
+        return p;
+    };
+
+    dcMethods.text = function(str, x, y, opt) {
+        var ctx = owner.$ctx;
+        if(..type(opt) == "string") opt = { style = opt };
+        opt = opt : {};
+        var th = ctx.film.theme;
+        var st = th.styles[opt.style : "body"] : th.styles.body;
+        var size = num(opt.size, st.size * ctx.u);
+        var font = opt.font : st.font : th.font;
+        var bold = opt.bold !== null ? opt.bold : !!st.bold;
+        var align = opt.align : "center";
+        var split = opt.reveal !== null ? "char" : null;
+        var key = tostring(str) ++ "|" ++ tostring(size) ++ "|" ++ font ++ "|" ++ tostring(bold) ++ "|" ++ align ++ "|" ++ tostring(opt.maxWidth) ++ "|" ++ tostring(split);
+        var lay = owner.$layouts[key];
+        if(!lay) {
+            lay = txtMod.layout(tostring(str), { font = font; size = size; bold = bold; align = align; maxWidth = opt.maxWidth; lineHeight = num(opt.lineHeight, 1.2); split = split });
+            owner.$layouts[key] = lay;
+        }
+        var a = num(opt.alpha, 1);
+        if(a <= 0) return lay;
+        var lx = x - lay.width / 2;
+        if(align == "left") lx = x;
+        elseif(align == "right") lx = x - lay.width;
+        var ly = y - lay.height / 2;
+        var state = null;
+        if(split) {
+            var n = math.floor(math.clamp(opt.reveal, 0, 1) * #lay.units + 1e-6);
+            state = function(i) { if(i <= n) return { alpha = 1 }; };
+        }
+        txtMod.draw(owner.$g, lay, lx, ly, { color = owner.color(opt.color : st.color : "fg"); emphColor = owner.color(opt.emph : "emph"); alpha = a; state = state });
+        return lay;
+    };
+
+    dcMethods.image = function(path, x, y, w, h, opt) {
+        var ctx = owner.$ctx;
+        opt = opt : {};
+        path = tostring(path);
+        if(!ctx.dcImages) ctx.dcImages = {};
+        var src = ctx.dcImages[path];
+        if(!src) {
+            var err;
+            src, err = loadImage(path);
+            if(!src) ..error(err, 2);
+            ctx.dcImages[path] = src;
+        }
+        if(w === null && h === null) { w = src.width * ctx.u; h = src.height * ctx.u; }
+        elseif(h === null) h = w * src.height / src.width;
+        elseif(w === null) w = h * src.width / src.height;
+        var a = num(opt.opacity, 1);
+        if(a <= 0.002 || w <= 0 || h <= 0) return w, h;
+        var fr = owner.$fr;
+        fr.flush();
+        var sc = ctx.scale;
+        kernel.resample(fr.buffer, fr.width, fr.height, src.buffer, src.width, src.height, { x = x * sc; y = y * sc; width = w * sc; height = h * sc }, null, { opacity = a; radius = num(opt.radius, 0) * sc });
+        return w, h;
+    };
+
+    dcMethods.glow = function(x, y, radius, c, alpha) {
+        if(radius <= 0) return;
+        var col = owner.color(c : "accent", alpha);
+        var p = ..gdip.path();
+        p.addCircle(x, y, radius);
+        var br = ..gdip.pathGradientBrush(p);
+        br.setCenterPoint(x, y);
+        br.setCenterColor(col);
+        br.setSurroundColors({ col & 0xFFFFFF });
+        owner.$g.fillPath(br, p);
+        br.delete();
+        p.delete();
+    };
+
+    dcMethods.box = function(el) {
+        if(!el || !el.w || !el.ax) return null;
+        return { x = el.ax - el.w / 2; y = el.ay - el.h / 2; width = el.w; height = el.h };
+    };
+
+    var allElements = function(f) {
+        var arr = {};
+        for(i = 1; #f.scenes; 1) {
+            var s = f.scenes[i];
+            for(k = 1; #s.elements; 1) ..table.push(arr, s.elements[k]);
+        }
+        for(k = 1; #f.layer.elements; 1) ..table.push(arr, f.layer.elements[k]);
+        return arr;
+    };
+
+    prepare = function(f, scale) {
+        scale = scale : 1;
+        var dw = math.max(2, math.round(f.width * scale / 2) * 2);
+        var dh = math.max(2, math.round(f.height * scale / 2) * 2);
+        var u = math.min(f.width, f.height) / 1080;
+
+        var ctx = {
+            film = f;
+            order = f.order;
+            scale = dw / f.width;
+            dw = dw;
+            dh = dh;
+            u = u;
+            fps = f.fps;
+            scenes = {};
+            elements = allElements(f);
+            lint = {};
+            audioLint = {};
+            events = {};
+            bgCache = {};
+        };
+
+        var scList = f.scenes;
+        if(#scList == 0) {
+            scList = { { film = f; start = 0; ["end"] = f.duration; transition = "cut"; bg = null; elements = {}; shakes = {}; index = 1 } };
+        }
+
+        for(i = 1; #scList; 1) {
+            var s = scList[i];
+            var spec, key = bgSpec(f, s.bg);
+            s.bgSpec = spec;
+            s.bgKey = key;
+            s.palette = paletteFor(f.theme, !!spec.onAccent);
+            ..table.push(ctx.scenes, s);
+        }
+
+        var th = f.theme;
+        for(i = 1; #ctx.elements; 1) {
+            var e = ctx.elements[i];
+            e.seed = (e.seed !== null) ? e.seed : (f.seed + e.order * 17);
+            var stName = e.style : kindStyle[e.kind] : "body";
+            e.styleName = stName;
+            e.st = th.styles[stName] : th.styles.body;
+            var enterName = e.enter : (e.st ? e.st.enter : null) : kindEnter[e.kind] : "fade";
+            e.enterName = enterName;
+            e.preset = presets[enterName] : presets.fade;
+            var preroll = e.preset.preroll : 0;
+            e.start = e.at - preroll;
+            e.outT = e.out !== null ? e.out : e.owner["end"];
+            e.opacityVal = num(e.opacity, 1);
+
+            if(e.kind == "text") {
+                var sz = num(e.size, e.st.size * u);
+                var font = e.font : e.st.font : th.font;
+                var bold = e.bold !== null ? e.bold : !!e.st.bold;
+                var align = e.align : "center";
+                var split = e.split : e.preset.split;
+                e.splitMode = split;
+                e.unitDelay = num(e.stagger, e.preset.stagger : 0);
+                e.dynamic = (..type(e.content) == "function");
+                if(!e.dynamic) {
+                    e.$layout = txtMod.layout(tostring(e.content : ""), { font = font; size = sz; bold = bold; align = align; maxWidth = e.maxWidth : (f.width * 0.86); lineHeight = num(e.lineHeight, 1.25); split = split });
+                    e.w = e.$layout.width;
+                    e.h = e.$layout.height;
+                    e.nUnits = #e.$layout.units;
+                } else {
+                    e.w = f.width * 0.6;
+                    e.h = sz * 1.4;
+                    e.nUnits = 1;
+                }
+                e.fontSize = sz;
+                e.fontName = font;
+                e.fontBold = bold;
+            } elseif(e.kind == "list") {
+                var sz = num(e.size, e.st.size * u);
+                var font = e.font : e.st.font : th.font;
+                var bold = e.bold !== null ? e.bold : !!e.st.bold;
+                var items = ..type(e.content) == "table" ? e.content : {};
+                e.$items = {};
+                var maxW = 0;
+                var totalH = 0;
+                var gap = sz * 0.6;
+                for(k = 1; #items; 1) {
+                    var lay = txtMod.layout(tostring(items[k]), { font = font; size = sz; bold = bold; align = e.align : "left"; maxWidth = f.width * 0.78 });
+                    ..table.push(e.$items, { layout = lay; startOff = (k - 1) * num(e.stagger, 0.25) });
+                    if(lay.width > maxW) maxW = lay.width;
+                    totalH = totalH + lay.height + (k > 1 ? gap : 0);
+                }
+                e.w = maxW + (e.icon ? sz * 1.4 : 0);
+                e.h = totalH;
+                e.gap = gap;
+                e.fontSize = sz;
+                e.nUnits = #e.$items;
+                e.unitDelay = num(e.stagger, 0.25);
+            } elseif(e.kind == "counter") {
+                var sz = num(e.size, e.st.size * u);
+                e.fontSize = sz;
+                e.fontName = e.font : e.st.font : th.font;
+                e.fontBold = e.bold !== null ? e.bold : !!e.st.bold;
+                e.countDur = num(e.dur, 1.0);
+                e.w = sz * 4;
+                e.h = sz * 1.3;
+            } elseif(e.kind == "image") {
+                var img, err = loadImage(tostring(e.content));
+                if(!img) {
+                    lintAdd(ctx, "error", e.at, err);
+                } else {
+                    e.$img = img;
+                    var w = e.width;
+                    var h = e.height;
+                    if(w === null && h === null) {
+                        var scFit = math.min(f.width * 0.7 / img.width, f.height * 0.7 / img.height, 1);
+                        w = img.width * scFit;
+                        h = img.height * scFit;
+                    } elseif(h === null) {
+                        h = w * img.height / img.width;
+                    } elseif(w === null) {
+                        w = h * img.width / img.height;
+                    }
+                    e.w = w;
+                    e.h = h;
+                }
+            } elseif(e.kind == "code" || e.kind == "chat") {
+                e.$plan = typingPlan(e);
+                var sz = num(e.size, (e.kind == "code" ? 28 : 34) * u);
+                e.fontSize = sz;
+                e.fontName = e.font : (e.kind == "code" ? "Consolas" : th.font);
+                e.w = num(e.width, f.width * 0.74);
+                e.h = num(e.height, f.height * 0.56);
+            } elseif(e.kind == "burst") {
+                var pal = e.owner.isFilm ? th.colors : e.owner.palette;
+                var cols = (e.content == "confetti") ? pal.confetti : pal.particles;
+                e.$ps = ..av.video.particles.create(e.content : "sparkle", { seed = e.seed; scale = u; colors = cols; radius = e.radius });
+                e.w = 1;
+                e.h = 1;
+            } elseif(e.kind == "draw") {
+                e.$dc = newDrawContext(ctx, e);
+                e.w = e.width : f.width;
+                e.h = e.height : f.height;
+            }
+
+            // Compute element center (ax, ay)
+            var ax = e.x !== null ? e.x : (f.width / 2);
+            var ay = e.y;
+            if(ay === null) {
+                if(e.pos == "top") ay = f.height * 0.22;
+                elseif(e.pos == "bottom") ay = f.height * 0.78;
+                else ay = f.height * 0.5;
+            }
+            if(e.x === null) {
+                if(e.pos == "left") ax = f.width * 0.26;
+                elseif(e.pos == "right") ax = f.width * 0.74;
+            }
+            if(e.on && ..type(e.on) == "table" && e.on.ax !== null) {
+                if(e.x === null) ax = e.on.ax;
+                if(e.y === null) ay = e.on.ay;
+            }
+            e.ax = ax;
+            e.ay = ay;
+        }
+
+        collectSfx(f, ctx);
+        return ctx;
+    };
+
+    collectSfx = function(f, ctx) {
+        var mode = f.audioPolicy.sfxMode : "auto";
+        if(mode == "none") return;
+
+        for(i = 1; #f.sfxList; 1) {
+            var s = f.sfxList[i];
+            ..table.push(ctx.events, { t = s.t; name = s.name; opt = s.opt; manual = true });
+        }
+
+        if(mode == "auto") {
+            for(i = 2; #ctx.scenes; 1) {
+                var sc = ctx.scenes[i];
+                var tr = transitions[sc.transition];
+                if(sc.transitionSfx && tr && tr.sfx) {
+                    ..table.push(ctx.events, { t = sc.start; name = tr.sfx; opt = { gain = tr.sfxGain }; src = sc });
+                }
+            }
+            for(i = 1; #ctx.elements; 1) {
+                var e = ctx.elements[i];
+                if(e.sfx === false) continue;
+                if(..type(e.sfx) == "string") {
+                    ..table.push(ctx.events, { t = e.at; name = e.sfx; src = e });
+                } elseif(e.preset && e.preset.sfx) {
+                    ..table.push(ctx.events, { t = e.at; name = e.preset.sfx; opt = { gain = e.preset.sfxGain }; src = e });
+                }
+            }
+        }
+        ..table.sort(ctx.events, function(b) { return owner.t < b.t; });
+    };
+
+    buildAudio = function(f, ctx) {
+        var mx = ..av.audio.mixer(f.duration, { seed = f.seed });
+        var pol = f.audioPolicy;
+
+        if(f.music && pol.musicMode != "none") {
+            var mClip = null;
+            if(..type(f.music) == "table" && f.music.buf) {
+                mClip = f.music;
+            } elseif(..type(f.music) == "string") {
+                if(..av.audio.music.styles[f.music]) {
+                    mClip = ..av.audio.music(f.music, {
+                        duration = f.duration;
+                        bpm = f.bpm;
+                        seed = f.seed;
+                        mode = pol.musicMode;
+                        energy = pol.musicEnergy;
+                        beatOffset = pol.beatOffset;
+                    });
+                } elseif(..io.exists(f.music)) {
+                    var loaded, err = ..av.audio.load(f.music, f.duration);
+                    if(loaded) mClip = loaded;
+                    else ..table.push(ctx.audioLint, { level = "warn", t = 0, msg = tostring(err) });
+                }
+            }
+            if(mClip) {
+                if(pol.duck === false) mx.bus("music", { duck = false });
+                mx.music(mClip, { gain = pol.musicGain; fadeOut = pol.musicFadeOut });
+            }
+        }
+
+        for(i = 1; #f.audioList; 1) {
+            var a = f.audioList[i];
+            if(a.$clip) {
+                mx.add(a.at, a.$clip, { bus = "voice"; gain = a.gain; name = a.name : "voice"; source = "voice" });
+            } elseif(a.error) {
+                ..table.push(ctx.audioLint, { level = "error"; t = a.at; msg = a.error });
+            }
+        }
+
+        for(i = 1; #ctx.events; 1) {
+            var ev = ctx.events[i];
+            if(..av.audio.sfx.presets[ev.name]) {
+                mx.sfx(ev.t, ev.name, ev.opt);
+            }
+        }
+
+        return mx.render();
+    };
+
+    var evalEnterState = function(e, t) {
+        var preset = e.preset : presets.fade;
+        var lt = t - e.at;
+        var dur = preset.dur : 0;
+        var p = dur > 0 ? math.clamp((t - e.start) / (dur + (preset.preroll : 0)), 0, 1) : 1;
+        var st = preset.state(p, lt, e) : { alpha = 1 };
+        var alpha = num(st.alpha, 1) * e.opacityVal;
+        if(t > e.outT - 0.25 && e.out !== null) {
+            alpha = alpha * math.clamp((e.outT - t) / 0.25, 0, 1);
+        }
+        st.alpha = alpha;
+        return st;
+    };
+
+    var drawCardBg = function(g, x, y, w, h, rad, bgCol, borderCol) {
+        var p = ..gdip.path();
+        if(rad > 0) p.addRoundRect(x, y, w, h, rad);
+        else p.addRect(x, y, w, h);
+        if(bgCol) {
+            var br = ..gdip.solidBrush(bgCol);
+            g.fillPath(br, p);
+            br.delete();
+        }
+        if(borderCol) {
+            var pen = ..gdip.pen(borderCol, 1.5);
+            g.drawPath(pen, p);
+            pen.delete();
+        }
+        p.delete();
+    };
+
+    var drawElement = function(ctx, fr, e, t) {
+        if(t < e.start - eps || t >= e.outT + eps) return;
+        var g = fr.graphics;
+        var sc = ctx.scale;
+        var fg, emph, accent, pal = colorsFor(ctx, e);
+        var st = evalEnterState(e, t);
+        var alpha = st.alpha;
+        if(alpha <= 0.002) return;
+
+        var saved = g.save();
+        g.scale(sc, sc);
+
+        if(e.kind == "text") {
+            var lay = e.$layout;
+            var dynamicLay = false;
+            if(e.dynamic) {
+                var txt = tostring(e.content(t - e.at) : "");
+                lay = txtMod.layout(txt, { font = e.fontName; size = e.fontSize; bold = e.fontBold; align = e.align : "center"; maxWidth = e.maxWidth : (ctx.film.width * 0.86) });
+                dynamicLay = true;
+            }
+            if(lay) {
+                var dx = (st.dx : 0) * e.fontSize;
+                var dy = (st.dy : 0) * e.fontSize;
+                var scVal = num(st.scale, 1) * num(e.scale, 1);
+                var rot = (st.rotate : 0) + (e.rotate : 0);
+                var lx = e.ax - lay.width / 2;
+                var ly = e.ay - lay.height / 2;
+                var unitState = null;
+                if(e.splitMode && e.unitDelay > 0) {
+                    unitState = function(idx) {
+                        var ut = t - e.start - (idx - 1) * e.unitDelay;
+                        if(ut < 0) return null;
+                        var up = (e.preset.dur > 0) ? math.clamp(ut / e.preset.dur, 0, 1) : 1;
+                        var ust = e.preset.state(up, ut, e) : { alpha = 1 };
+                        return { alpha = num(ust.alpha, 1); dx = (ust.dx : 0) * e.fontSize; dy = (ust.dy : 0) * e.fontSize; scale = num(ust.scale, 1) };
+                    };
+                } else {
+                    g.translate(e.ax + dx, e.ay + dy);
+                    if(rot != 0) g.rotate(rot);
+                    if(scVal != 1) g.scale(scVal, scVal);
+                    g.translate(-e.ax, -e.ay);
+                }
+                txtMod.draw(g, lay, lx, ly, { color = fg; emphColor = emph; alpha = alpha; state = unitState });
+                if(dynamicLay) txtMod.free(lay);
+            }
+        } elseif(e.kind == "list" && e.$items) {
+            var curY = e.ay - e.h / 2;
+            for(k = 1; #e.$items; 1) {
+                var it = e.$items[k];
+                var itT = t - e.start - it.startOff;
+                if(itT >= 0) {
+                    var ip = e.preset.dur > 0 ? math.clamp(itT / e.preset.dur, 0, 1) : 1;
+                    var ist = e.preset.state(ip, itT, e) : { alpha = 1 };
+                    var ia = num(ist.alpha, 1) * e.opacityVal;
+                    if(ia > 0.002) {
+                        var lx = e.ax - e.w / 2;
+                        var dy = (ist.dy : 0) * e.fontSize;
+                        txtMod.draw(g, it.layout, lx, curY + dy, { color = fg; emphColor = emph; alpha = ia });
+                    }
+                }
+                curY = curY + it.layout.height + e.gap;
+            }
+        } elseif(e.kind == "counter") {
+            var p = math.clamp((t - e.at) / math.max(e.countDur, 0.001), 0, 1);
+            var val = e.from + (e.to - e.from) * easeTbl.easeOutCubic(p);
+            var txt = e.format ? ..string.format(e.format, val) : tostring(math.round(val));
+            var lay = txtMod.layout(txt, { font = e.fontName; size = e.fontSize; bold = e.fontBold; align = e.align : "center" });
+            txtMod.draw(g, lay, e.ax - lay.width / 2, e.ay - lay.height / 2, { color = fg; emphColor = emph; alpha = alpha });
+            txtMod.free(lay);
+        } elseif(e.kind == "image" && e.$img) {
+            fr.flush();
+            var w = e.w * num(st.scale, 1) * num(e.scale, 1);
+            var h = e.h * num(st.scale, 1) * num(e.scale, 1);
+            var x = (e.ax - w / 2) * sc;
+            var y = (e.ay - h / 2) * sc;
+            kernel.resample(fr.buffer, fr.width, fr.height, e.$img.buffer, e.$img.width, e.$img.height, { x = x; y = y; width = w * sc; height = h * sc }, null, { opacity = alpha; radius = num(e.radius, 0) * sc });
+        } elseif(e.kind == "code" || e.kind == "chat") {
+            var x = e.ax - e.w / 2;
+            var y = e.ay - e.h / 2;
+            var rad = num(e.radius, 18 * ctx.u);
+            var bgCol = vid.fade(e.bg !== null ? colorOf(ctx.film, e.bg, pal.panel) : pal.panel, alpha);
+            var bdCol = vid.fade(pal.line, alpha);
+            drawCardBg(g, x, y, e.w, e.h, rad, bgCol, bdCol);
+            var plan = e.$plan;
+            var reveal = (plan.speed > 0 && plan.total > 0) ? math.clamp((t - e.at) * plan.speed / plan.total, 0, 1) : 1;
+            var showN = math.floor(reveal * plan.total + 1e-6);
+            var shown = showN > 0 ? ..string.join(..table.slice(plan.chars, 1, showN), "") : "";
+            if(#shown > 0) {
+                var pad = 28 * ctx.u;
+                var lay = txtMod.layout(shown, { font = e.fontName; size = e.fontSize; align = "left"; plain = (e.kind == "code"); maxWidth = e.w - pad * 2; lineHeight = 1.35 });
+                txtMod.draw(g, lay, x + pad, y + pad, { color = fg; emphColor = emph; alpha = alpha });
+                txtMod.free(lay);
+            }
+        } elseif(e.kind == "burst" && e.$ps) {
+            ..av.video.particles.draw(g, e.$ps, t - e.at, e.ax, e.ay, e.opacityVal);
+        } elseif(e.kind == "draw" && ..type(e.content) == "function") {
+            var dc = e.$dc;
+            dc.t = t - e.at;
+            dc.time = t;
+            dc.width = e.w;
+            dc.height = e.h;
+            dc.theme = pal;
+            dc.$g = g;
+            dc.$fr = fr;
+            dc.$res = {};
+            if(e.width && e.height) {
+                g.translate(e.ax - e.w / 2, e.ay - e.h / 2);
+            }
+            e.content(g, dc.t, dc);
+            for(ri = 1; #dc.$res; 1) {
+                if(dc.$res[ri] && dc.$res[ri].delete) dc.$res[ri].delete();
+            }
+            dc.$res = {};
+        }
+
+        g.restore(saved);
+    };
+
+    var renderSceneInto = function(ctx, fr, sc, t) {
+        var bgBuf = getBg(ctx, sc.bgSpec, sc.bgKey);
+        ..raw.copy2(fr.buffer, 0, bgBuf, 0, ctx.dw * ctx.dh * 4);
+        ctx.curPalette = sc.palette;
+        for(i = 1; #sc.elements; 1) {
+            drawElement(ctx, fr, sc.elements[i], t);
+        }
+        fr.flush();
+    };
+
+    drawFrame = function(ctx, fr, t) {
+        var scList = ctx.scenes;
+        var cur = scList[1];
+        var curIdx = 1;
+        for(i = 1; #scList; 1) {
+            if(t >= scList[i].start - eps) {
+                cur = scList[i];
+                curIdx = i;
+            }
+        }
+
+        // Check active transition between scList[curIdx - 1] and scList[curIdx]
+        var trHandled = false;
+        if(curIdx > 1) {
+            var tr = transitions[cur.transition];
+            var td = tr ? tr.dur : 0;
+            if(td > 0 && t >= cur.start - td / 2 && t <= cur.start + td / 2) {
+                var p = math.clamp((t - (cur.start - td / 2)) / td, 0, 1);
+                var prevSc = scList[curIdx - 1];
+                if(!ctx.$tmpA) ctx.$tmpA = vid.frame(ctx.dw, ctx.dh);
+                if(!ctx.$tmpB) ctx.$tmpB = vid.frame(ctx.dw, ctx.dh);
+                renderSceneInto(ctx, ctx.$tmpA, prevSc, t);
+                renderSceneInto(ctx, ctx.$tmpB, cur, t);
+
+                if(cur.transition == "fade") {
+                    ..raw.copy2(fr.buffer, 0, ctx.$tmpA.buffer, 0, ctx.dw * ctx.dh * 4);
+                    kernel.blend(fr.buffer, ctx.$tmpB.buffer, ctx.dw * ctx.dh, math.round(p * 256));
+                } elseif(cur.transition == "glitch") {
+                    kernel.glitchMix(fr.buffer, ctx.$tmpA.buffer, ctx.$tmpB.buffer, ctx.dw, ctx.dh, 1 - math.abs(p * 2 - 1), p, math.floor(t * 15), curIdx * 97 + ctx.film.seed, 0);
+                } elseif(cur.transition == "wipe" || cur.transition == "push") {
+                    var cutX = math.round(p * ctx.dw);
+                    ..raw.copy2(fr.buffer, 0, ctx.$tmpA.buffer, 0, ctx.dw * ctx.dh * 4);
+                    if(cutX > 0) kernel.blit(fr.buffer, ctx.dw, ctx.dh, ctx.$tmpB.buffer, ctx.dw, ctx.dh, cur.transition == "push" ? (cutX - ctx.dw) : 0, 0);
+                } elseif(cur.transition == "flash") {
+                    var srcBuf = p < 0.5 ? ctx.$tmpA.buffer : ctx.$tmpB.buffer;
+                    ..raw.copy2(fr.buffer, 0, srcBuf, 0, ctx.dw * ctx.dh * 4);
+                    var flashA = 1 - math.abs(p * 2 - 1);
+                    if(flashA > 0.01) {
+                        var fb = ..gdip.solidBrush(vid.fade(ctx.film.theme.colors.flash : 0xFFFFFFFF, flashA));
+                        fr.graphics.fillRectangle(fb, 0, 0, ctx.dw, ctx.dh);
+                        fb.delete();
+                        fr.flush();
+                    }
+                } else {
+                    ..raw.copy2(fr.buffer, 0, ctx.$tmpA.buffer, 0, ctx.dw * ctx.dh * 4);
+                    kernel.blend(fr.buffer, ctx.$tmpB.buffer, ctx.dw * ctx.dh, math.round(p * 256));
+                }
+                trHandled = true;
+            }
+        }
+
+        if(!trHandled) {
+            renderSceneInto(ctx, fr, cur, t);
+        }
+
+        // Full-film overlay elements
+        ctx.curPalette = cur.palette;
+        for(i = 1; #ctx.film.layer.elements; 1) {
+            drawElement(ctx, fr, ctx.film.layer.elements[i], t);
+        }
+        fr.flush();
+    };
+
+    var getCtx = function(f, scale) {
+        scale = scale : 1;
+        var ctx = f["$ctx"];
+        if(ctx && ctx.order == f.order && math.abs(ctx.scale - scale) < 1e-4) {
+            return ctx;
+        }
+        ctx = prepare(f, scale);
+        f["$ctx"] = ctx;
+        return ctx;
+    };
+
+    var requireReady = function(items) {
+        var errs = {};
+        for(i = 1; #items; 1) {
+            if(items[i].level == "error") ..table.push(errs, items[i].msg);
+        }
+        if(#errs > 0) ..error("无法渲染：" ++ ..string.join(errs, '\n'), 3);
+    };
+
+    renderStill = function(f, t, path, opt) {
+        opt = opt : {};
+        var ctx = getCtx(f, opt.draft ? 0.5 : 1);
+        var fr = vid.frame(ctx.dw, ctx.dh);
+        drawFrame(ctx, fr, t : 0);
+        if(path) {
+            path = ..io.fullpath(path);
+            ..io.createDir(..io.splitpath(path).dir);
+            var ok, err = fr.save(path);
+            fr.delete();
+            if(!ok) ..error("保存单帧失败：" ++ path ++ "；" ++ tostring(err), 2);
+            return path;
+        }
+        var bmp = ..gdip.bitmap(ctx.dw, ctx.dh, 0xE200B/*_GdipPixelFormat32bppPARGB*/);
+        var g = ..gdip.graphics(bmp);
+        g.drawImageRectRect(fr.bitmap, 0, 0, ctx.dw, ctx.dh, 0, 0, ctx.dw, ctx.dh);
+        g.delete();
+        fr.delete();
+        return bmp;
+    };
+
+    var thumbOf = function(fr, tw, th) {
+        var buf = ..raw.buffer(tw * th * 4);
+        kernel.resample(buf, tw, th, fr.buffer, fr.width, fr.height, { x = 0; y = 0; width = tw; height = th }, null, { copy = true; filter = 1 });
+        return buf;
+    };
+
+    var saveSheet = function(f, thumbs, tw, th, path) {
+        var cols = 4;
+        var rows = math.ceil(#thumbs / cols);
+        var pad = 8;
+        var label = 26;
+        var w = cols * (tw + pad) + pad;
+        var h = rows * (th + label + pad) + pad;
+        var sheet = vid.frame(w + (w % 2), h + (h % 2));
+        sheet.clear(0xFF16181D);
+        var g = sheet.graphics;
+        var font = ..gdip.font("Microsoft YaHei UI", 15, 0, 2);
+        var b = ..gdip.solidBrush(0xFFC8CDD6);
+        for(i = 1; #thumbs; 1) {
+            var tb = thumbs[i];
+            var c = (i - 1) % cols;
+            var r = math.floor((i - 1) / cols);
+            var x = pad + c * (tw + pad);
+            var y = pad + r * (th + label + pad);
+            sheet.flush();
+            kernel.blit(sheet.buffer, sheet.width, sheet.height, tb.buffer, tw, th, x, y + label);
+            g.drawString(..string.format("%.2f s  #%d", tb.t, tb.f), font, ::RECTF(x + 2, y + 3, tw, label), null, b);
+        }
+        font.delete();
+        b.delete();
+        var ok, err = sheet.save(path);
+        sheet.delete();
+        if(!ok) ..error("保存联系表失败：" ++ path ++ "；" ++ tostring(err), 2);
+        return path;
+    };
+
+    renderSheet = function(f, path, opt) {
+        opt = opt : {};
+        var count = opt.count : 16;
+        var ctx = getCtx(f, opt.draft ? 0.5 : 1);
+        var fr = vid.frame(ctx.dw, ctx.dh);
+        var tw = 480;
+        var th = math.round(tw * f.height / f.width / 2) * 2;
+        var thumbs = {};
+        var times = opt.times;
+        if(!times) {
+            times = {};
+            var n = math.round(f.duration * f.fps);
+            for(i = 1; count; 1) ..table.push(times, math.floor((i - 0.5) * n / count) / f.fps);
+        }
+        for(i = 1; #times; 1) {
+            var t = times[i];
+            drawFrame(ctx, fr, t);
+            ..table.push(thumbs, { buffer = thumbOf(fr, tw, th); t = t; f = math.round(t * f.fps) });
+        }
+        fr.delete();
+        path = ..io.fullpath(path);
+        ..io.createDir(..io.splitpath(path).dir);
+        return saveSheet(f, thumbs, tw, th, path);
+    };
+
+    flickerExclude = function(ctx) {
+        var f = ctx.film;
+        var fps = f.fps;
+        var m = 2.5 / fps;
+        var sc = ctx.scale;
+        var whole = {};
+        var regions = {};
+        for(i = 1; #ctx.scenes; 1) {
+            var s = ctx.scenes[i];
+            var tr = transitions[s.transition];
+            if(i > 1 && tr && tr.dur > 0) ..table.push(whole, { s.start - tr.dur / 2 - m; s.start + tr.dur / 2 + m });
+        }
+        var addRegion = function(t0, t1, e, k) {
+            var w = e.w * k + 40 * ctx.u;
+            var h = e.h * k + 40 * ctx.u;
+            ..table.push(regions, { t0 = t0 - m; t1 = t1 + m; x0 = (e.ax - w / 2) * sc; y0 = (e.ay - h / 2) * sc; x1 = (e.ax + w / 2) * sc; y1 = (e.ay + h / 2) * sc });
+        };
+        for(i = 1; #ctx.elements; 1) {
+            var e = ctx.elements[i];
+            if(!e.w || !e.ax) continue;
+            if(e.kind == "counter") addRegion(e.at, e.at + e.countDur, e, 1.3);
+            elseif(e.kind == "clip" || e.zoom !== null) addRegion(e.start, e.outT, e, 1.2);
+            elseif(e.dynamic) addRegion(e.start, e.outT, e, 1.3);
+            var fw = e.preset ? e.preset.fast : null;
+            if(fw) addRegion(e.at + fw[1], e.at + fw[2], e, fw[3]);
+        }
+        return function(k) {
+            var t = k / fps;
+            for(i = 1; #whole; 1) {
+                if(t >= whole[i][1] && t <= whole[i][2]) return true;
+            }
+            var arr = null;
+            for(i = 1; #regions; 1) {
+                var r = regions[i];
+                if(t >= r.t0 && t <= r.t1) {
+                    if(!arr) arr = {};
+                    ..table.push(arr, r);
+                }
+            }
+            return arr;
+        };
+    };
+
+    render = function(f, path, opt) {
+        opt = opt : {};
+        var t0 = ..time.tick();
+        var scale = opt.draft ? 0.5 : (opt.scale : 1);
+        var ctx = getCtx(f, scale);
+        requireReady(ctx.lint);
+        for(i = 1; #ctx.scenes; 1) getBg(ctx, ctx.scenes[i].bgSpec, ctx.scenes[i].bgKey);
+        requireReady(ctx.lint);
+        var tPrep = ..time.tick() - t0;
+
+        var audio = buildAudio(f, ctx);
+        requireReady(ctx.audioLint);
+        var tAudio = ..time.tick() - t0 - tPrep;
+
+        path = ..io.fullpath(path);
+        var dir = ..io.splitpath(path).dir;
+        ..io.createDir(dir);
+        var partial = ..io.joinpath(dir, "." ++ ..io.splitpath(path).name ++ "." ++ tostring(..time.tick()) ++ ".rendering.mp4");
+        var writer, err = ..sys.mediaFoundation.writer(partial, { width = ctx.dw; height = ctx.dh; fps = f.fps; quality = opt.quality; audio = { sampleRate = audio.sampleRate; channels = 2 } });
+        if(!writer) ..error("创建 MP4 失败：" ++ tostring(err), 2);
+
+        var fr = vid.frame(ctx.dw, ctx.dh);
+        var n = math.round(f.duration * f.fps);
+        var sr = audio.sampleRate;
+        var sheetCount = (opt.sheet === false) ? 0 : 16;
+        var tw = 480;
+        var th = math.round(tw * f.height / f.width / 2) * 2;
+        var pick = {};
+        for(i = 1; sheetCount; 1) pick[math.floor((i - 0.5) * n / sheetCount)] = true;
+        var thumbs = {};
+        var tDraw = 0;
+        var tWrite = 0;
+        var tFlicker = 0;
+
+        var det = null;
+        var exFn = null;
+        if(opt.flicker !== false) {
+            det = ..av.video.flicker(ctx.dw, ctx.dh);
+            exFn = flickerExclude(ctx);
+        }
+
+        var ok, renderErr = ..pcall(function() {
+            for(k = 0; n - 1; 1) {
+                var t = k / f.fps;
+                var a = ..time.tick();
+                drawFrame(ctx, fr, t);
+                var b = ..time.tick();
+                var wOk, wErr = writer.writeFrame(fr.buffer);
+                if(!wOk) ..error("写入视频帧失败：" ++ tostring(wErr), 2);
+                var s0 = math.floor(k * sr / f.fps);
+                var s1 = math.floor((k + 1) * sr / f.fps);
+                wOk, wErr = writer.writeAudio(audio.pcm16(s0, s1 - s0, { channels = 2 }));
+                if(!wOk) ..error("写入音频失败：" ++ tostring(wErr), 2);
+                var c = ..time.tick();
+                tWrite = tWrite + (c - b);
+                tDraw = tDraw + (b - a);
+                if(det) {
+                    det.add(fr.buffer, fr.width * 4, exFn(k));
+                    tFlicker = tFlicker + (..time.tick() - c);
+                }
+                if(pick[k]) ..table.push(thumbs, { buffer = thumbOf(fr, tw, th); t = t; f = k });
+            }
+        });
+
+        var closed, closeErr = writer.close();
+        fr.delete();
+        if(!ok) ..error(tostring(renderErr), 2);
+        if(!closed) ..error("完成 MP4 失败：" ++ tostring(closeErr), 2);
+        if(!apiMoveFileExW(partial, path, 1/*_MOVEFILE_REPLACE_EXISTING*/)) {
+            ..error("替换输出文件失败：" ++ tostring(..lasterr()), 2);
+        }
+
+        var sheetPath = null;
+        if(#thumbs > 0) {
+            sheetPath = ..string.replace(path, "\.\w+$", "") ++ ".sheet.png";
+            saveSheet(f, thumbs, tw, th, sheetPath);
+        }
+
+        var size = ..io.getSize(path) : 0;
+        var lintArr = lint(f, ctx);
+        for(i = 1; #ctx.audioLint; 1) ..table.push(lintArr, ctx.audioLint[i]);
+        var flick = null;
+        if(det) {
+            var events = det.finish();
+            flick = { events = #events; maxScore = det.top[1] ? det.top[1].score : 0 };
+        }
+        ..table.sort(lintArr, function(b) { return owner.t < b.t; });
+        var lintText = {};
+        for(i = 1; #lintArr; 1) {
+            var l = lintArr[i];
+            ..table.push(lintText, ..string.format("[%s] %.2fs %s", l.level, l.t, l.msg));
+        }
+
+        return {
+            path = path;
+            sheet = sheetPath;
+            width = ctx.dw;
+            height = ctx.dh;
+            frames = n;
+            duration = n / f.fps;
+            fileSize = size;
+            mbps = math.round(size * 8 / (n / f.fps) / 1e6, 2);
+            seconds = math.round((..time.tick() - t0) / 1000, 1);
+            timings = { prepare = tPrep; audio = tAudio; draw = tDraw; write = tWrite; flicker = tFlicker };
+            audio = audio.report;
+            flicker = flick;
+            lint = lintText;
+        };
+    };
+
+    renderGif = function(f, path, opt) {
+        opt = opt : {};
+        var fps = num(opt.fps, 12.5);
+        if(..type(fps) != "number" || !(fps > 0) || fps > 50) {
+            ..error("GIF 帧率须在 0~50 之间（每帧至少 2 厘秒）", 2);
+        }
+        var ctx = getCtx(f, num(opt.scale, 1));
+        requireReady(ctx.lint);
+        for(i = 1; #ctx.scenes; 1) getBg(ctx, ctx.scenes[i].bgSpec, ctx.scenes[i].bgKey);
+        requireReady(ctx.lint);
+
+        var n = math.max(1, math.round(f.duration * fps));
+        var gopt = ..table.assign({}, opt);
+        gopt.fps = fps;
+        var gifWriter = ..av.video.gif(path, ctx.dw, ctx.dh, gopt);
+        var fr = vid.frame(ctx.dw, ctx.dh);
+        var ok, err = ..pcall(function() {
+            for(k = 0; n - 1; 1) {
+                drawFrame(ctx, fr, k / fps);
+                gifWriter.write(fr, 1 / fps);
+            }
+        });
+        var info = gifWriter.close();
+        fr.delete();
+        if(!ok) ..error(err, 2);
+        return info;
+    };
+
+    timeline = function(f) {
+        var ctx = getCtx(f, 1);
+        var lines = {};
+        ..table.push(lines, ..string.format("av.film %dx%d %.2fs %dfps 主题 %s%s", f.width, f.height, f.duration, f.fps, tostring(f.themeName), f.bpm ? (" bpm " ++ tostring(f.bpm)) : ""));
+        var descr = function(e) {
+            var s = ..string.format("  %6.2f→%6.2f  %-8s %s", e.at, e.outT, e.enterName : "", describe(e));
+            if(e.styleName && e.kind != "burst" && e.kind != "draw" && e.kind != "image") s = s ++ " [" ++ e.styleName ++ "]";
+            return s;
+        };
+        var audLine = function(a) {
+            return ..string.format("  %6.2f→%6.2f  %-8s %s", a.at, a.done, "", describe(a)) ++ (a.error ? ("（" ++ a.error ++ "）") : "");
+        };
+        for(i = 1; #ctx.scenes; 1) {
+            var s = ctx.scenes[i];
+            ..table.push(lines, ..string.format("场景 %d  %.2f→%.2f  转场 %s  背景 %s", s.index, s.start, s["end"], s.transition, tostring(s.bgKey)));
+            for(k = 1; #s.elements; 1) ..table.push(lines, descr(s.elements[k]));
+            for(k = 1; #f.audioList; 1) {
+                if(f.audioList[k].owner === s) ..table.push(lines, audLine(f.audioList[k]));
+            }
+        }
+        var layerAud = {};
+        for(k = 1; #f.audioList; 1) {
+            if(f.audioList[k].owner === f.layer) ..table.push(layerAud, f.audioList[k]);
+        }
+        if(#f.layer.elements > 0 || #layerAud > 0) {
+            ..table.push(lines, "全片层");
+            for(k = 1; #f.layer.elements; 1) ..table.push(lines, descr(f.layer.elements[k]));
+            for(k = 1; #layerAud; 1) ..table.push(lines, audLine(layerAud[k]));
+        }
+        var sfxStrs = {};
+        for(i = 1; #ctx.events; 1) ..table.push(sfxStrs, ..string.format("%.2f %s", ctx.events[i].t, ctx.events[i].name));
+        ..table.push(lines, "音效 " ++ tostring(#ctx.events) ++ "：" ++ ..string.join(sfxStrs, "，"));
+        return ..string.join(lines, '\n');
+    };
+
+    lint = function(f, ctx) {
+        if(!ctx) ctx = getCtx(f, 1);
+        var arr = ..table.slice(ctx.lint);
+        var ev = ctx.events;
+        var j = 1;
+        var reported = -1;
+        for(i = 1; #ev; 1) {
+            while(ev[i].t - ev[j].t > 0.5) j = j + 1;
+            var cnt = 0;
+            for(k = j; i; 1) {
+                if(!(ev[k].name == "tick" && ..type(ev[k].src) == "table" && ev[k].src.kind == "counter")) {
+                    cnt = cnt + 1;
+                }
+            }
+            if(cnt > 6 && ev[i].t - reported > 1) {
+                ..table.push(arr, { level = "info"; t = ev[j].t; msg = "音效过密（0.5 秒内 " ++ tostring(cnt) ++ " 个）" });
+                reported = ev[i].t;
+            }
+        }
+        ..table.sort(arr, function(b) { return owner.t < b.t; });
+        return arr;
+    };
+}

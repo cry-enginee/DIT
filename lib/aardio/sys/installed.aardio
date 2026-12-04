@@ -1,0 +1,139 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.installed（x86/x64 统一实现）
+
+import win.reg;
+import fsys.time;
+import com;
+
+namespace sys.installed;
+
+::Msi := ..raw.loadDll("msi.dll");
+var apiMsiGetProductInfoW = ::Msi.api("MsiGetProductInfoW", "INT(ustring szProduct, ustring szAttribute, pointer lpValueBuf, INT& pcchValueBuf)");
+
+var parseVersionNumber = function(displayVersion) {
+    if(type(displayVersion) != "string") return null;
+    var major, minor, build = ..string.match(displayVersion, "(\d+)\.(\d+)\.(\d+)\.\d+");
+    if(!major) major, minor, build = ..string.match(displayVersion, "(\d+)\.(\d+)\.(\d+)");
+    if(!major) {
+        major, minor = ..string.match(displayVersion, "(\d+)\.(\d+)");
+        build = 0;
+    }
+    if(!major) return null;
+    return ..raw.convert({
+        WORD build = tonumber(build) : 0;
+        BYTE minor = tonumber(minor) : 0;
+        BYTE major = tonumber(major) : 0;
+    }, { INT n }).n;
+};
+
+var queryRegistryUninstall = function(path, useWow32) {
+    var reg = useWow32 ? ..win.reg(path, true, null, 0x20019/*_KEY_READ*/ | 0x200/*_KEY_WOW64_32KEY*/) : ..win.regReaderWow64(path);
+    if(!reg) return {};
+
+    var list = {};
+    for(k, writeTime in reg.eachKey()) {
+        var r = reg.open(k, true);
+        if(r) {
+            var displayName = r.queryValue("DisplayName");
+            if(displayName && #displayName > 0) {
+                var t = {
+                    id = k;
+                    DisplayName = displayName;
+                    Version = r.queryValue("Version");
+                    DisplayVersion = r.queryValue("DisplayVersion");
+                    InstallDate = r.queryValue("InstallDate");
+                };
+
+                if(!t.InstallDate && writeTime) {
+                    var ft = ..fsys.time(writeTime, "%Y%m%d");
+                    if(ft) t.InstallDate = tostring(ft);
+                }
+
+                if(!t.Version && t.DisplayVersion) {
+                    t.Version = parseVersionNumber(t.DisplayVersion);
+                }
+
+                list[k] = t;
+            }
+            r.close();
+        }
+    }
+
+    reg.close();
+    return list;
+};
+
+programs = function() {
+    var r = {};
+    var hklm64 = queryRegistryUninstall("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false);
+    ..table.assign(r, hklm64);
+
+    var hklm32 = queryRegistryUninstall("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", true);
+    for(k, v in hklm32) {
+        if(!r[k]) r[k] = v;
+    }
+
+    var hkcu = queryRegistryUninstall("HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false);
+    for(k, v in hkcu) {
+        if(!r[k]) r[k] = v;
+    }
+
+    try {
+        var msi = ..com.CreateObject("WindowsInstaller.Installer");
+        if(msi) {
+            var msiProducts = msi.Products;
+            if(msiProducts) {
+                for(index, productCode in ..com.each(msiProducts)) {
+                    if(productCode && !r[productCode]) {
+                        r[productCode] = {
+                            id = productCode;
+                            DisplayName = msi.ProductInfo(productCode, "ProductName");
+                            Version = msi.ProductInfo(productCode, "Version");
+                        };
+                    }
+                    if(productCode && r[productCode]) {
+                        r[productCode].ProductCode = productCode;
+                    }
+                }
+            }
+            ..com.Release(msi);
+        }
+    }
+
+    return r;
+};
+
+find = function(p) {
+    if(!p) return null;
+    var t = programs();
+    for(k, v in t) {
+        if(v && v.DisplayName && ..string.find(v.DisplayName, p)) {
+            if(!v.DisplayVersion && type(v.Version) == "number") {
+                var ver = ..raw.convert({ INT n = v.Version }, { WORD build; BYTE minor; BYTE major });
+                v.DisplayVersion = tostring(ver.major) ++ "." ++ tostring(ver.minor) ++ "." ++ tostring(ver.build);
+            }
+
+            if(v.ProductCode) {
+                if(!v.InstallDate) {
+                    var buf = ..raw.buffer(32);
+                    var rc, sz = apiMsiGetProductInfoW(v.ProductCode, "InstallDate", buf, 16);
+                    if(rc == 0) {
+                        v.InstallDate = ..string.trimRight(..string.fromUtf16(buf, 65001, sz : 8), '\0');
+                    }
+                }
+
+                var locBuf = ..raw.buffer(0x208/*_MAX_PATH_U16*/);
+                var rcLoc, szLoc = apiMsiGetProductInfoW(v.ProductCode, "InstallLocation", locBuf, 0x103);
+                if(rcLoc == 0 && szLoc && szLoc > 0) {
+                    v.InstallLocation = ..string.trimRight(..string.fromUtf16(locBuf, 65001, szLoc), '\0');
+                }
+            } else {
+                v.InstallLocation = ..win.reg.queryWow64("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" ++ v.id, "InstallLocation")
+                    || ..win.reg.query("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" ++ v.id, "InstallLocation")
+                    || ..win.reg.queryWow64("HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" ++ v.id, "InstallLocation");
+            }
+
+            return v;
+        }
+    }
+    return null;
+};

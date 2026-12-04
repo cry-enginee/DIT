@@ -1,0 +1,408 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.mediaFoundation.reader（x86/x64 统一实现）
+
+import sys.mediaFoundation;
+import gdip.bitmap;
+
+namespace sys.mediaFoundation;
+
+var mf = ..sys.mediaFoundation;
+
+var firstVideoStream = 0xFFFFFFFC;
+var firstAudioStream = 0xFFFFFFFD;
+var allStreams = 0xFFFFFFFE;
+var mediaSourceStream = 0xFFFFFFFF;
+
+class reader {
+    ctor(path, options) {
+        if(!mf.available) return null, "当前系统不支持 Media Foundation";
+        options = options : {};
+        this.path = ..io.fullpath(path);
+        if(!..io.exists(this.path)) return null, "文件不存在：" ++ tostring(path);
+        this.$options = options;
+
+        var sr = options.sampleRate;
+        var ch = options.channels;
+        if(sr !== null && !(type(sr) == "number" && sr >= 8000 && sr <= 192000)) {
+            return null, "sampleRate 应为 8000~192000 的数值";
+        }
+        if(ch !== null && ch !== 1 && ch !== 2) {
+            return null, "channels 只能是 1 或 2";
+        }
+
+        var ok, err = mf.startup();
+        if(!ok) return null, err;
+        this.$started = true;
+
+        var sourceReader, srcErr = createSourceReader(this.path, options, true);
+        if(!sourceReader) {
+            release(this);
+            return null, srcErr;
+        }
+        this.$videoReader = sourceReader;
+
+        var info = {};
+        var hrDur, pv = sourceReader.GetPresentationAttribute(mediaSourceStream, mf.guids.MF_PD_DURATION, mf.PROPVARIANT());
+        if(hrDur >= 0 && pv) info.duration = pv.value / 10000000;
+
+        var hrVid, pVid = sourceReader.GetNativeMediaType(firstVideoStream, 0, null);
+        if(hrVid >= 0 && pVid) {
+            var t = mf.wrap(pVid, mf.IMFMediaType);
+            var w, h = mf.getPair(t, "MF_MT_FRAME_SIZE");
+            var num, den = mf.getPair(t, "MF_MT_FRAME_RATE");
+            info.video = {
+                width = w;
+                height = h;
+                frameRate = num ? { num; den } : null;
+                fps = (num && den) ? (num / den) : null;
+                subtype = mf.guidName(mf.getGUID(t, "MF_MT_SUBTYPE"));
+                bitrate = mf.getUINT32(t, "MF_MT_AVG_BITRATE");
+            };
+            mf.release(t);
+        }
+
+        var hrAud, pAud = sourceReader.GetNativeMediaType(firstAudioStream, 0, null);
+        if(hrAud >= 0 && pAud) {
+            var t = mf.wrap(pAud, mf.IMFMediaType);
+            var bytesPerSecond = mf.getUINT32(t, "MF_MT_AUDIO_AVG_BYTES_PER_SECOND");
+            info.audio = {
+                sampleRate = mf.getUINT32(t, "MF_MT_AUDIO_SAMPLES_PER_SECOND");
+                channels = mf.getUINT32(t, "MF_MT_AUDIO_NUM_CHANNELS");
+                bitsPerSample = mf.getUINT32(t, "MF_MT_AUDIO_BITS_PER_SAMPLE");
+                subtype = mf.guidName(mf.getGUID(t, "MF_MT_SUBTYPE"));
+                bitrate = bytesPerSecond ? (bytesPerSecond * 8) : null;
+            };
+            mf.release(t);
+        }
+        this.info = info;
+
+        ..table.gc(this, "close");
+    };
+
+    readFrame = function() {
+        var r = this.$videoReader;
+        if(!r) return null, "读取器已关闭";
+        if(!this.info.video) return null, "没有视频流";
+
+        if(!this.$videoReady) {
+            var ok, err = this.$setupVideo();
+            if(!ok) return null, err;
+        }
+
+        while(true) {
+            var hr, idx, flags, ts, pSample = r.ReadSample(firstVideoStream, 0, 0, 0, 0, null);
+            if(hr < 0) return null, mf.hresultText(hr, "读取视频帧 ");
+            if((flags & 0x20/*MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED*/) != 0) {
+                var ok, err = this.$updateVideoType();
+                if(!ok) {
+                    if(pSample) mf.release(pSample);
+                    return null, err;
+                }
+            }
+            if(pSample) {
+                var sample = mf.wrap(pSample, mf.IMFSample);
+                var t = ts / 10000000;
+                if(this.$skipVideoBefore && t < this.$skipVideoBefore) {
+                    mf.release(sample);
+                    continue;
+                }
+                var ok, err = this.$copyVideoSample(sample);
+                mf.release(sample);
+                if(!ok) return null, err;
+
+                var n = null;
+                var fps = this.info.video.fps;
+                if(fps) n = ..math.round(t * fps);
+                return this.$bitmap, t, n;
+            }
+            if((flags & 3/*ERROR|ENDOFSTREAM*/) != 0) return null;
+        }
+    };
+
+    eachFrame = function() {
+        var selfObj = this;
+        return function() {
+            var bmp, t, n = selfObj.readFrame();
+            if(bmp) return bmp, t, n;
+            if(t) selfObj.lastError = t;
+            return null;
+        };
+    };
+
+    readAudio = function(seconds) {
+        if(!this.$videoReader) return null, "读取器已关闭";
+        if(!this.info.audio) return null, "没有音频流";
+        if(!this.$audioReader) {
+            var ok, err = this.$setupAudio();
+            if(!ok) return null, err;
+        }
+        if(this.$audioEnded) return null;
+
+        var r = this.$audioReader;
+        var blockAlign = this.info.audio.channels * 2;
+        var sr = this.info.audio.sampleRate;
+        var limit = seconds ? (..math.ceil(seconds * sr) * blockAlign) : null;
+        var chunks = {};
+        var total = 0;
+        var startTime = null;
+
+        while(!limit || total < limit) {
+            var hr, idx, flags, ts, pSample = r.ReadSample(firstAudioStream, 0, 0, 0, 0, null);
+            if(hr < 0) return null, mf.hresultText(hr, "读取音频 ");
+            if(pSample) {
+                var sample = mf.wrap(pSample, mf.IMFSample);
+                var hrB, pBuf = sample.ConvertToContiguousBuffer(null);
+                mf.release(sample);
+                if(hrB < 0 || !pBuf) return null, mf.hresultText(hrB, "读取音频缓冲区 ");
+
+                var buf = mf.wrap(pBuf, mf.IMFMediaBuffer);
+                var hrL, pData, maxLen, len = buf.Lock(null, 0, 0);
+                if(hrL >= 0 && len && len > 0 && pData) {
+                    var t = ts / 10000000;
+                    var skip = 0;
+                    if(this.$skipAudioBefore) {
+                        skip = ..math.round((this.$skipAudioBefore - t) * sr) * blockAlign;
+                        if(skip >= len) skip = len;
+                        elseif(skip < 0) skip = 0;
+                        if(skip < len) {
+                            t = t + skip / blockAlign / sr;
+                            this.$skipAudioBefore = null;
+                        }
+                    }
+                    if(skip < len) {
+                        if(startTime === null) startTime = t;
+                        ..table.push(chunks, ..raw.buffer(len - skip, topointer(pData, skip)));
+                        total += (len - skip);
+                    }
+                }
+                if(hrL >= 0) buf.Unlock();
+                mf.release(buf);
+            }
+            if((flags & 3/*ERROR|ENDOFSTREAM*/) != 0) {
+                this.$audioEnded = true;
+                break;
+            }
+        }
+        if(total == 0) return null;
+        return ..raw.join(chunks), startTime;
+    };
+
+    seek = function(seconds) {
+        if(!this.$videoReader) return null, "读取器已关闭";
+        var pos = mf.PROPVARIANT();
+        pos.vt = 0x14/*VT_I8*/;
+        pos.value = ..math.max(0, ..math.round(seconds * 10000000));
+
+        var hr = this.$videoReader.SetCurrentPosition(..win.guid(), pos);
+        if(hr < 0) return null, mf.hresultText(hr, "定位 ");
+
+        var vidInfo = this.info[["video"]];
+        var fps = vidInfo ? vidInfo[["fps"]] : null;
+        this.$skipVideoBefore = null;
+        if(seconds > 0) {
+            var half = fps ? (0.5 / fps) : 0;
+            this.$skipVideoBefore = seconds - half;
+        }
+        if(this.$audioReader) {
+            hr = this.$audioReader.SetCurrentPosition(..win.guid(), pos);
+            if(hr < 0) return null, mf.hresultText(hr, "定位 ");
+            this.$audioEnded = null;
+            this.$skipAudioBefore = (seconds > 0) ? seconds : null;
+        } else {
+            this.$audioSeek = seconds;
+        }
+        return true;
+    };
+
+    close = function() {
+        release(this);
+    };
+
+    $setupVideo = function() {
+        var r = this.$videoReader;
+        r.SetStreamSelection(allStreams, false);
+        r.SetStreamSelection(firstVideoStream, true);
+        var t, err = mf.createMediaType({
+            MF_MT_MAJOR_TYPE = "MFMediaType_Video";
+            MF_MT_SUBTYPE = "MFVideoFormat_RGB32";
+        });
+        if(!t) return null, err;
+        var hr = r.SetCurrentMediaType(firstVideoStream, null, t);
+        mf.release(t);
+        if(hr < 0) return null, mf.hresultText(hr, "设置视频输出格式 RGB32 ");
+
+        var ok, uErr = this.$updateVideoType();
+        if(!ok) return null, uErr;
+        this.$videoReady = true;
+        return true;
+    };
+
+    $updateVideoType = function() {
+        var hr, p = this.$videoReader.GetCurrentMediaType(firstVideoStream, null);
+        if(hr < 0 || !p) return null, mf.hresultText(hr, "获取视频输出格式 ");
+        var t = mf.wrap(p, mf.IMFMediaType);
+        var w, h = mf.getPair(t, "MF_MT_FRAME_SIZE");
+        var stride = mf.getUINT32(t, "MF_MT_DEFAULT_STRIDE");
+        mf.release(t);
+
+        if(stride && stride > 0x7FFFFFFF) stride = stride - 0x100000000;
+        this.$stride = stride : (w * 4);
+        if(!this.$bitmap || this.$bitmap.width != w || this.$bitmap.height != h) {
+            if(this.$bitmap) this.$bitmap.dispose();
+            this.$bitmap = ..gdip.bitmap(w, h, 0xE200B/*PARGB*/);
+        }
+        return true;
+    };
+
+    $copyVideoSample = function(sample) {
+        var hr, pBuf = sample.ConvertToContiguousBuffer(null);
+        if(hr < 0 || !pBuf) return null, mf.hresultText(hr, "读取视频缓冲区 ");
+        var buf = mf.wrap(pBuf, mf.IMFMediaBuffer);
+        var bmp = this.$bitmap;
+        var w = bmp.width;
+        var h = bmp.height;
+
+        var scan0 = null;
+        var pitch = 0;
+        var buf2d = null;
+        var hrQi, p2d = buf.QueryInterface(mf.IMF2DBuffer.IID);
+        if(type(hrQi) == "table" && hrQi[["Lock2D"]]) {
+            buf2d = hrQi;
+            hr, scan0, pitch = buf2d.Lock2D(null, 0);
+        } else {
+            var p, maxLen, len;
+            hr, p, maxLen, len = buf.Lock(null, 0, 0);
+            pitch = this.$stride;
+            if(hr >= 0 && p) {
+                if(pitch < 0) scan0 = topointer(p, (..math.floor(len / -pitch) - 1) * -pitch);
+                else scan0 = p;
+            }
+        }
+        if(hr < 0) {
+            if(buf2d) mf.release(buf2d);
+            mf.release(buf);
+            return null, mf.hresultText(hr, "锁定视频缓冲区 ");
+        }
+
+        var bd = ..gdip.BitmapData();
+        bd.width = w;
+        bd.height = h;
+        bd.stride = pitch;
+        bd.pixelFormat = 0x22009/*32bppRGB*/;
+        bd.scan0 = scan0;
+        var e = ..gdip.BitmapLockBits(bmp.pBitmap, ::RECT(0, 0, w, h), 6/*Write|UserInputBuf*/, 0x22009, bd);
+        if(!e) ..gdip.BitmapUnlockBits(bmp.pBitmap, bd);
+
+        if(buf2d) {
+            buf2d.Unlock2D();
+            mf.release(buf2d);
+        } else {
+            buf.Unlock();
+        }
+        mf.release(buf);
+        if(e) return null, "复制视频帧失败：" ++ (..gdip.errMsg[e] : tostring(e));
+        return true;
+    };
+
+    $setupAudio = function() {
+        var r, err = createSourceReader(this.path, this.$options, false);
+        if(!r) return null, err;
+        r.SetStreamSelection(allStreams, false);
+        r.SetStreamSelection(firstAudioStream, true);
+
+        var desc = {
+            MF_MT_MAJOR_TYPE = "MFMediaType_Audio";
+            MF_MT_SUBTYPE = "MFAudioFormat_PCM";
+            MF_MT_AUDIO_BITS_PER_SAMPLE = 16;
+        };
+        var native = this.info.audio;
+        var sr = this.$options.sampleRate;
+        var ch = this.$options.channels;
+        if(!ch && (native.channels : 0) > 2) ch = 2;
+        if(sr || ch) {
+            sr = sr : native.sampleRate;
+            ch = ch : native.channels;
+            if(!sr || !ch) {
+                mf.release(r);
+                return null, "无法确定音频输出格式";
+            }
+            desc.MF_MT_AUDIO_SAMPLES_PER_SECOND = sr;
+            desc.MF_MT_AUDIO_NUM_CHANNELS = ch;
+            desc.MF_MT_AUDIO_BLOCK_ALIGNMENT = ch * 2;
+            desc.MF_MT_AUDIO_AVG_BYTES_PER_SECOND = sr * ch * 2;
+        }
+
+        var t, tErr = mf.createMediaType(desc);
+        if(!t) {
+            mf.release(r);
+            return null, tErr;
+        }
+        var hr = r.SetCurrentMediaType(firstAudioStream, null, t);
+        mf.release(t);
+        if(hr < 0) {
+            mf.release(r);
+            return null, mf.hresultText(hr, "设置音频输出格式 PCM ");
+        }
+
+        var hrCur, pCur = r.GetCurrentMediaType(firstAudioStream, null);
+        if(hrCur < 0 || !pCur) {
+            mf.release(r);
+            return null, mf.hresultText(hrCur, "获取音频输出格式 ");
+        }
+        var cur = mf.wrap(pCur, mf.IMFMediaType);
+        var audio = this.info.audio;
+        audio.sampleRate = mf.getUINT32(cur, "MF_MT_AUDIO_SAMPLES_PER_SECOND") : audio.sampleRate;
+        audio.channels = mf.getUINT32(cur, "MF_MT_AUDIO_NUM_CHANNELS") : audio.channels;
+        audio.bitsPerSample = 16;
+        mf.release(cur);
+        this.$audioReader = r;
+
+        if(this.$audioSeek) {
+            var s = this.$audioSeek;
+            this.$audioSeek = null;
+            var pos = mf.PROPVARIANT();
+            pos.vt = 0x14/*VT_I8*/;
+            pos.value = ..math.round(s * 10000000);
+            r.SetCurrentPosition(..win.guid(), pos);
+            this.$skipAudioBefore = s;
+        }
+        return true;
+    };
+}
+
+namespace reader {
+    release = function(obj) {
+        if(obj.$closed) return;
+        obj.$closed = true;
+        if(obj.$videoReader) {
+            ..sys.mediaFoundation.release(obj.$videoReader);
+            obj.$videoReader = null;
+        }
+        if(obj.$audioReader) {
+            ..sys.mediaFoundation.release(obj.$audioReader);
+            obj.$audioReader = null;
+        }
+        if(obj.$bitmap) {
+            obj.$bitmap.dispose();
+            obj.$bitmap = null;
+        }
+        if(obj.$started) ..sys.mediaFoundation.shutdown();
+    };
+
+    createSourceReader = function(path, options, forVideo) {
+        var desc = {};
+        if(options.hardware) desc.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = 1;
+        if(forVideo) {
+            if(options.videoProcessing == "basic") {
+                desc.MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = 1;
+            } else {
+                desc.MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING = 1;
+            }
+        }
+        var attrs, err = ..sys.mediaFoundation.createAttributes(desc);
+        if(!attrs) return null, err;
+        var hr, p = ..sys.mediaFoundation.api.MFCreateSourceReaderFromURL(path, attrs, null);
+        ..sys.mediaFoundation.release(attrs);
+        if(hr < 0 || !p) return null, ..sys.mediaFoundation.hresultText(hr, "打开媒体文件 ");
+        return ..sys.mediaFoundation.wrap(p, ..sys.mediaFoundation.IMFSourceReader);
+    };
+}

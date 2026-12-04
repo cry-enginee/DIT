@@ -1,0 +1,243 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.storage（x86/x64 统一实现）
+
+namespace sys.storage;
+
+var INVALID_HANDLE = topointer(-1);
+
+var apiCreateFileW        = null;
+var apiDeviceIoControl    = null;
+var apiCloseHandle        = null;
+var apiGetLogicalDrives   = null;
+var apiGetDriveTypeW      = null;
+
+if(::Kernel32) {
+    apiCreateFileW      = ::Kernel32.api("CreateFileW", "pointer(ustring lpFileName, INT dwDesiredAccess, INT dwShareMode, pointer lpSecurityAttributes, INT dwCreationDisposition, INT dwFlagsAndAttributes, pointer hTemplateFile)");
+    apiDeviceIoControl  = ::Kernel32.api("DeviceIoControl", "bool(pointer hDevice, INT dwIoControlCode, pointer lpInBuffer, INT nInBufferSize, pointer lpOutBuffer, INT nOutBufferSize, INT& lpBytesReturned, pointer lpOverlapped)");
+    apiCloseHandle      = ::Kernel32.api("CloseHandle", "bool(pointer hObject)");
+    apiGetLogicalDrives = ::Kernel32.api("GetLogicalDrives", "INT()");
+    apiGetDriveTypeW    = ::Kernel32.api("GetDriveTypeW", "INT(ustring lpRootPathName)");
+}
+
+var openDevice = function(devicePath) {
+    if(!apiCreateFileW) return null;
+    // access=0 (query metadata without admin rights), FILE_SHARE_READ|FILE_SHARE_WRITE=3, OPEN_EXISTING=3
+    var h = apiCreateFileW(devicePath, 0, 3, null, 3, 0, null);
+    if(!h || h == INVALID_HANDLE) return null;
+    return h;
+};
+
+var normalizeDevicePath = function(devicePath) {
+    if(type(devicePath) == "number") {
+        return ..string.format("\\.\PhysicalDrive%d", devicePath);
+    }
+    if(type(devicePath) != "string") return null;
+    if(..string.startsWith(devicePath, "\Device\", true)) {
+        devicePath = ..string.replace(devicePath, "^\\Device\\", "\\.\");
+    }
+    if(!..string.startsWith(devicePath, "\\.\") && !..string.startsWith(devicePath, "\\?\")) {
+        devicePath = "\\.\" ++ ..string.trimRight(devicePath, "\");
+    }
+    return devicePath;
+};
+
+getLogicalDrives = function(driveType) {
+    var result = {};
+    if(!apiGetLogicalDrives) return result;
+
+    var mask = apiGetLogicalDrives();
+    if(!mask || mask == 0) return result;
+
+    for(i = 0; 25; 1) {
+        if((mask & (1 << i)) != 0) {
+            var letter = ..string.pack('A'# + i) ++ ":";
+            if(driveType === null) {
+                ..table.push(result, letter);
+            } elseif(apiGetDriveTypeW) {
+                var t = apiGetDriveTypeW(letter ++ "\");
+                if(t === driveType) ..table.push(result, letter);
+            }
+        }
+    }
+    return result;
+};
+
+getDeviceNumber = function(devicePath) {
+    if(type(devicePath) != "string") error("请指定设备名或盘符", 2);
+
+    var path = normalizeDevicePath(devicePath);
+    if(!path) return null;
+
+    var h = openDevice(path);
+    if(!h) return null;
+
+    var outBuf = ..raw.buffer(12);
+    var ok, bytesReturned = apiDeviceIoControl(h, 0x002d1080/*IOCTL_STORAGE_GET_DEVICE_NUMBER*/, null, 0, outBuf, 12, 0, null);
+    apiCloseHandle(h);
+
+    if(!ok || bytesReturned < 12) return null;
+
+    return ..raw.convert(outBuf, {
+        int deviceType;
+        INT deviceNumber;
+        INT partitionNumber;
+    });
+};
+
+queryProperty = function(devicePath) {
+    if(devicePath === null) {
+        var ds = {};
+        var drives = getLogicalDrives();
+        for(idx = 1; #drives; 1) {
+            var ld = drives[idx];
+            var inf = getDeviceNumber(ld);
+            if(!inf) continue;
+            if(ds[inf.deviceNumber]) continue;
+            ds[inf.deviceNumber] = 1;
+
+            var p = queryProperty(inf.deviceNumber);
+            if(p && !p.isUsbDevice) return p;
+        }
+
+        for(i = 0; 4; 1) {
+            if(ds[i]) continue;
+            var p = queryProperty(i);
+            if(p && !p.isUsbDevice) return p;
+        }
+
+        return null;
+    }
+
+    var path = normalizeDevicePath(devicePath);
+    if(!path) return null;
+
+    var h = openDevice(path);
+    if(!h) return null;
+
+    var query = {
+        INT propertyId = 0; // StorageDeviceProperty
+        INT queryType = 0;  // PropertyStandardQuery
+        BYTE additionalParameters[1];
+    };
+    var queryBuf = ..raw.buffer(query);
+
+    var headerStruct = {
+        INT version;
+        INT size;
+        BYTE deviceType;
+        BYTE deviceTypeModifier;
+        BYTE removableMedia;
+        BYTE commandQueueing;
+        INT vendorIdOffset;
+        INT productIdOffset;
+        INT productRevisionOffset;
+        INT serialNumberOffset;
+        int busType;
+        INT rawPropertiesLength;
+        BYTE rawDeviceProperties[1];
+    };
+    var headerSize = ..raw.sizeof(headerStruct);
+    var headerBuf = ..raw.buffer(headerSize);
+
+    var ok = apiDeviceIoControl(h, 0x002d1400/*IOCTL_STORAGE_QUERY_PROPERTY*/, queryBuf, #queryBuf, headerBuf, headerSize, 0, null);
+    if(!ok) {
+        apiCloseHandle(h);
+        return null;
+    }
+
+    ..raw.convert(headerBuf, headerStruct);
+    var totalSize = headerStruct.size;
+    if(!totalSize || totalSize < 36) {
+        apiCloseHandle(h);
+        return null;
+    }
+
+    var buffer = ..raw.buffer(totalSize);
+    var ok2 = apiDeviceIoControl(h, 0x002d1400/*IOCTL_STORAGE_QUERY_PROPERTY*/, queryBuf, #queryBuf, buffer, totalSize, 0, null);
+    apiCloseHandle(h);
+
+    if(!ok2) return null;
+
+    var descriptor = {
+        INT version;
+        INT size;
+        BYTE deviceType;
+        BYTE deviceTypeModifier;
+        BYTE removableMedia;
+        BYTE commandQueueing;
+        INT vendorIdOffset;
+        INT productIdOffset;
+        INT productRevisionOffset;
+        INT serialNumberOffset;
+        int busType;
+        INT rawPropertiesLength;
+    };
+    ..raw.convert(buffer, descriptor);
+
+    var rawLen = descriptor.rawPropertiesLength;
+    if(rawLen && rawLen > 0 && 36 + rawLen <= totalSize) {
+        descriptor.rawDeviceProperties = ..raw.slice(buffer, 37, 36 + rawLen);
+    } else {
+        descriptor.rawDeviceProperties = ..raw.buffer(1);
+    }
+
+    var readOffsetStr = function(off) {
+        if(!off || off <= 0 || off >= totalSize) return null;
+        var s = ..raw.str(buffer, false, off);
+        if(s) return ..string.trim(s);
+        return null;
+    };
+
+    descriptor.isUsbDevice = (descriptor.busType == 7/*_BusTypeUsb*/);
+    descriptor.devicePath = path;
+    descriptor.vendorId = readOffsetStr(descriptor.vendorIdOffset);
+    descriptor.productId = readOffsetStr(descriptor.productIdOffset);
+    descriptor.productRevision = readOffsetStr(descriptor.productRevisionOffset);
+    descriptor.serialNumber = readOffsetStr(descriptor.serialNumberOffset);
+
+    if(descriptor.serialNumber && #descriptor.serialNumber == 8) {
+        var swapped = {};
+        for(i = 1; 8; 2) {
+            ..table.push(swapped, descriptor.serialNumber[i + 1], descriptor.serialNumber[i]);
+        }
+        descriptor.serialNumber = ..string.pack(..table.unpack(swapped));
+    }
+
+    return descriptor;
+};
+
+isUsbDevice = function(devicePath) {
+    var p = queryProperty(devicePath);
+    if(!p) return null;
+    return p.isUsbDevice;
+};
+
+getDevices = function(flat, usb) {
+    var ds = {};
+    var drives = getLogicalDrives();
+    for(idx = 1; #drives; 1) {
+        var ld = drives[idx];
+        var inf = getDeviceNumber(ld);
+        if(!inf) continue;
+        if(usb && !isUsbDevice(inf.deviceNumber)) continue;
+
+        if(!ds[inf.deviceNumber]) {
+            ds[inf.deviceNumber] = { ld };
+        } else {
+            ..table.push(ds[inf.deviceNumber], ld);
+        }
+    }
+
+    if(flat) {
+        var r = {};
+        for(k, d in ds) {
+            for(j = 1; #d; 1) ..table.push(r, d[j]);
+        }
+        ..table.sort(r);
+        return r;
+    }
+    return ds;
+};
+
+getUsbDevices = function(flat) {
+    return getDevices(flat, true);
+};

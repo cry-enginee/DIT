@@ -1,0 +1,281 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.util.tray（x86/x64 统一实现）
+
+import win;
+import win.ui;
+
+namespace win.util;
+
+var _type = ..type;
+var _string = ..string;
+var _table = ..table;
+var _tonumber = ..tonumber;
+var _u32 = ::User32;
+
+var apiLoadIconIntW = _u32.api("LoadIconW", "pointer(pointer hInst, pointer lpIconName)");
+var apiLoadImageFileW = _u32.api("LoadImageW", "pointer(pointer hInst, ustring name, INT uType, int cx, int cy, INT fuLoad)");
+var apiCreateIconFromResourceEx = _u32.api("CreateIconFromResourceEx", "pointer(pointer presbits, INT dwResSize, bool fIcon, INT dwVer, int cxDesired, int cyDesired, INT Flags)");
+var apiChangeWindowMessageFilterEx = null;
+try {
+    apiChangeWindowMessageFilterEx = _u32.api("ChangeWindowMessageFilterEx", "bool(addr hwnd, INT msg, INT action, pointer pChangeFilterStruct)");
+} catch(e) {}
+
+// Helper: load HICON from ICO file path or raw ICO binary buffer/string
+var loadIconFromDataOrPath = function(src) {
+    if(!src) return null;
+    var isBuf = (_type(src) == "buffer");
+    if(!isBuf && _type(src) == "string" && #src > 0 && #src <= 0x410 && src[1] != 0 && ..io.exist(src)) {
+        var fp = ..io.fullpath(src);
+        var h = apiLoadImageFileW(null, fp, 1/*_IMAGE_ICON*/, 16, 16, 0x10/*_LR_LOADFROMFILE*/);
+        if(h) return h;
+        src = ..string.loadBuffer(fp);
+        if(!src) return null;
+        isBuf = true;
+    }
+
+    var data = isBuf ? src : ..raw.buffer(src);
+    if(!data || #data < 6) return null;
+
+    var hdr = ..raw.convert(data, {
+        WORD idReserved;
+        WORD idType;
+        WORD idCount;
+    });
+    var count = hdr.idCount;
+    if(count < 1 || #data < 6 + count * 16) return null;
+
+    var bestEntry = null;
+    for(i = 0; count - 1; 1) {
+        var entry = ..raw.convert(data, {
+            BYTE bWidth;
+            BYTE bHeight;
+            BYTE bColorCount;
+            BYTE bReserved;
+            WORD wPlanes;
+            WORD wBitCount;
+            INT dwBytesInRes;
+            INT dwImageOffset;
+        }, 6 + i * 16);
+        var w = entry.bWidth == 0 ? 256 : entry.bWidth;
+        var h = entry.bHeight == 0 ? 256 : entry.bHeight;
+        entry._w = w;
+        entry._h = h;
+        if(!bestEntry) {
+            bestEntry = entry;
+        } elseif(w >= 16 && (bestEntry._w < 16 || (w < bestEntry._w) || (w == bestEntry._w && entry.wBitCount > bestEntry.wBitCount))) {
+            bestEntry = entry;
+        }
+    }
+
+    if(!bestEntry || bestEntry.dwBytesInRes <= 0 || bestEntry.dwImageOffset + bestEntry.dwBytesInRes > #data) {
+        return null;
+    }
+    var pRes = ..raw.toPointer(data, bestEntry.dwImageOffset);
+    return apiCreateIconFromResourceEx(pRes, bestEntry.dwBytesInRes, true, 0x30000, bestEntry._w, bestEntry._h, 0);
+};
+
+var resolveIcon = function(icon) {
+    var owned = null;
+    var hIcon = null;
+    var tv = _type(icon);
+    if(tv == "number") {
+        if(icon >= 0x7F00/*_IDI_APPLICATION*/) {
+            hIcon = apiLoadIconIntW(null, topointer(icon));
+        } else {
+            hIcon = apiLoadIconIntW(.._HINSTANCE, topointer(icon));
+        }
+    } elseif(tv == "string" || tv == "buffer") {
+        owned = loadIconFromDataOrPath(icon);
+        hIcon = owned;
+    } elseif(icon) {
+        hIcon = icon;
+    } else {
+        hIcon = .._HAPPICON;
+        if(!hIcon) {
+            hIcon = apiLoadIconIntW(null, topointer(0x7F00/*_IDI_APPLICATION*/));
+        }
+    }
+    return hIcon, owned;
+};
+
+class tray {
+    ctor(hwnd, icon, tip) {
+        if(tip === null) tip = "";
+        var nd = NOTIFYICONDATA();
+        nd.cbSize = ..raw.sizeof(nd);
+
+        if(_type(hwnd) == "table" && hwnd[["hwnd"]]) {
+            var form = hwnd;
+            var selfTray = this;
+            form.onTaskbarCreated = function() {
+                selfTray.reset();
+            };
+            if(_type(form.destroyHooks) == "table") {
+                _table.push(form.destroyHooks, function() {
+                    selfTray.delete();
+                });
+            } else {
+                var prevDestroy = form.onDestroy;
+                form.onDestroy = function(...) {
+                    selfTray.delete();
+                    if(_type(prevDestroy) == "function") return prevDestroy(...);
+                };
+            }
+            hwnd = form.hwnd;
+
+            if(apiChangeWindowMessageFilterEx && _WM_TASKBAR_CREATED) {
+                apiChangeWindowMessageFilterEx(hwnd, _WM_TASKBAR_CREATED, 1/*_MSGFLT_ALLOW*/, null);
+            }
+            nd.uCallbackMessage = 0xACCF/*_WM_TRAYMESSAGE*/;
+        }
+        nd.hWnd = hwnd : 0;
+
+        var hIcon, owned = resolveIcon(icon);
+        if(owned) this.gcIcon = owned;
+        nd.hIcon = hIcon;
+
+        nd.uFlags = 0x2/*_NIF_ICON*/ | 0x4/*_NIF_TIP*/ | 0x1/*_NIF_MESSAGE*/;
+        nd.szTip = _string.left(tostring(tip), 127);
+
+        Shell_NotifyIcon(0x0/*_NIM_ADD*/, nd);
+        this.$notifyData = nd;
+
+        _table.gc(this, "delete");
+    };
+
+    pop = function(info, title, icon, timeout) {
+        assert(this.$notifyData, "托盘图标对象已关闭");
+        if(title === null) title = "";
+        if(icon === null) icon = 1/*_NIIF_INFO*/;
+        if(timeout === null) timeout = 10;
+        if(_type(icon) != "number") {
+            error("参数@3类型错误!", 2);
+        }
+
+        this.$notifyData.timeout = timeout * 1000;
+        this.$notifyData.szInfoTitle = _string.left(tostring(title), 63);
+        this.$notifyData.szInfo = _string.left(tostring(info : ""), 255);
+        this.$notifyData.uFlags = this.$notifyData.uFlags | 0x10/*_NIF_INFO*/;
+        this.$notifyData.dwInfoFlags = icon;
+
+        return Shell_NotifyIcon(0x1/*_NIM_MODIFY*/, this.$notifyData) != 0;
+    };
+
+    reset = function() {
+        if(!this.$notifyData) return false;
+        Shell_NotifyIcon(0x2/*_NIM_DELETE*/, this.$notifyData);
+        return Shell_NotifyIcon(0x0/*_NIM_ADD*/, this.$notifyData) != 0;
+    };
+
+    setIcon = function(icon, gc) {
+        if(this[["gcIcon"]]) {
+            ::DestroyIcon(this.gcIcon);
+            this[["gcIcon"]] = null;
+        }
+
+        this.icon = icon;
+        if(gc && !this[["gcIcon"]]) {
+            this[["gcIcon"]] = this.icon;
+        }
+    };
+
+    delete = function() {
+        if(!this.$notifyData) return;
+        Shell_NotifyIcon(0x2/*_NIM_DELETE*/, this.$notifyData);
+        if(this.gcIcon) {
+            ::DestroyIcon(this.gcIcon);
+            this.gcIcon = null;
+        }
+        this.$notifyData = null;
+    };
+
+    @_meta;
+}
+
+namespace tray {
+    Shell_NotifyIcon = ::Shell32.api("Shell_NotifyIconW", "int(int dwMessage, struct lpData)");
+
+    // Unified x86/x64 NOTIFYICONDATAW (V2): 936 bytes on x86, 952 bytes on x64
+    class NOTIFYICONDATA {
+        INT cbSize;
+        addr hWnd;
+        INT uID;
+        int uFlags;
+        INT uCallbackMessage;
+        pointer hIcon;
+        WORD szTip[128];
+        INT dwState = 0;
+        INT dwStateMask = 0;
+        WORD szInfo[256];
+        INT timeout;
+        WORD szInfoTitle[64];
+        INT dwInfoFlags;
+    }
+
+    _meta = {
+        _get = function(k) {
+            if(k == "close") return owner.delete;
+            if(!owner[["$notifyData"]]) return null;
+
+            if(k == "message") {
+                return owner.$notifyData.uCallbackMessage;
+            } elseif(k == "tip") {
+                return owner.$notifyData.szTip;
+            } elseif(k == "icon") {
+                return owner.$notifyData.hIcon;
+            }
+            return null;
+        };
+
+        _set = function(k, v) {
+            if(!owner[["$notifyData"]]) {
+                owner[[k]] = v;
+                return;
+            }
+
+            owner.$notifyData.uFlags = owner.$notifyData.uFlags & (~0x10/*_NIF_INFO*/);
+            if(k == "message") {
+                var num = _tonumber(v);
+                assert(num && (num > 0x400/*_WM_USER*/), "回调消息必须是一个大于0x400/*_WM_USER*/的数值");
+                owner.$notifyData.uCallbackMessage = num;
+                if(num) {
+                    owner.$notifyData.uFlags = owner.$notifyData.uFlags | 0x1/*_NIF_MESSAGE*/;
+                } else {
+                    owner.$notifyData.uFlags = owner.$notifyData.uFlags & (~0x1/*_NIF_MESSAGE*/);
+                }
+                Shell_NotifyIcon(0x1/*_NIM_MODIFY*/, owner.$notifyData);
+            } elseif(k == "tip") {
+                owner.$notifyData.szTip = _string.left(tostring(v : ""), 127);
+                owner.$notifyData.uFlags = owner.$notifyData.uFlags | 0x4/*_NIF_TIP*/;
+                Shell_NotifyIcon(0x1/*_NIM_MODIFY*/, owner.$notifyData);
+            } elseif(k == "icon") {
+                var prevGcIcon = owner[["gcIcon"]];
+                owner[["gcIcon"]] = null;
+
+                var hIcon, owned = resolveIcon(v);
+                if((_type(v) == "string" || _type(v) == "buffer") && !owned) {
+                    if(prevGcIcon) ::DestroyIcon(prevGcIcon);
+                    error("图标未指定有效的ico文件路径或数据!", 2);
+                }
+                if(owned) owner[["gcIcon"]] = owned;
+                owner.$notifyData.hIcon = hIcon;
+                owner.$notifyData.uFlags = owner.$notifyData.uFlags | 0x2/*_NIF_ICON*/;
+                Shell_NotifyIcon(0x1/*_NIM_MODIFY*/, owner.$notifyData);
+
+                if(prevGcIcon) {
+                    ::DestroyIcon(prevGcIcon);
+                }
+            } else {
+                owner[[k]] = v;
+            }
+        };
+    };
+
+    _WM_TASKBAR_CREATED = ::RegisterWindowMessage("TaskbarCreated");
+    if(..win && ..win._form && ..win._form._defaultProc && _WM_TASKBAR_CREATED) {
+        ..win._form._defaultProc[_WM_TASKBAR_CREATED] = function(form, hwnd, message, wParam, lParam) {
+            if(form && _type(form.onTaskbarCreated) == "function") {
+                form.onTaskbarCreated(wParam, lParam);
+            }
+        };
+    }
+}

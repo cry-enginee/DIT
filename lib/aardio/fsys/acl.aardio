@@ -1,0 +1,240 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.acl（x86/x64 统一实现）
+
+import process.popen;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+namespace fsys.acl;
+
+var apiGetUserNameW          = ::Advapi32.api("GetUserNameW", "bool(ustring& lpBuffer, INT& pcbBuffer)");
+var apiOpenProcessToken      = ::Advapi32.api("OpenProcessToken", "bool(pointer ProcessHandle, INT DesiredAccess, pointer& TokenHandle)");
+var apiGetTokenInformation   = ::Advapi32.api("GetTokenInformation", "bool(pointer TokenHandle, INT TokenInformationClass, pointer TokenInformation, INT TokenInformationLength, INT& ReturnLength)");
+var apiGetLengthSid          = ::Advapi32.api("GetLengthSid", "INT(pointer pSid)");
+var apiLookupPrivilegeValueW = ::Advapi32.api("LookupPrivilegeValueW", "bool(ustring lpSystemName, ustring lpName, struct& lpLuid)");
+var apiAdjustTokenPrivileges = ::Advapi32.api("AdjustTokenPrivileges", "bool(pointer TokenHandle, bool DisableAllPrivileges, struct NewState, INT BufferLength, pointer PreviousState, pointer ReturnLength)");
+var apiSetNamedSecurityInfoW = ::Advapi32.api("SetNamedSecurityInfoW", "INT(ustring pObjectName, INT ObjectType, INT SecurityInfo, pointer psidOwner, pointer psidGroup, pointer pDacl, pointer pSacl)");
+var apiGetCurrentProcess     = ::Kernel32.api("GetCurrentProcess", "pointer()");
+var apiCloseHandle           = ::Kernel32.api("CloseHandle", "bool(pointer hObject)");
+
+var getUserName = function() {
+    var ok, name, sz = apiGetUserNameW(0x208, 0x104);
+    if(ok && name) return ..string.str(name);
+    return ..string.getenv("USERNAME") : "";
+};
+
+var getCurrentProcessSid = function() {
+    var ok, hToken = apiOpenProcessToken(apiGetCurrentProcess(), 0x0008/*_TOKEN_QUERY*/, null);
+    if(!ok || !hToken) return null;
+
+    var okLen, reqLen = apiGetTokenInformation(hToken, 1/*_TokenUser*/, null, 0, 0);
+    if(!reqLen || reqLen <= 0) {
+        apiCloseHandle(hToken);
+        return null;
+    }
+
+    var buf = ..raw.buffer(reqLen);
+    var okInfo = apiGetTokenInformation(hToken, 1/*_TokenUser*/, buf, reqLen, reqLen);
+    apiCloseHandle(hToken);
+    if(!okInfo) return null;
+
+    var tu = ..raw.convert(buf, { pointer pSid; INT attrs; });
+    if(!tu || !tu.pSid) return null;
+
+    var sidLen = apiGetLengthSid(tu.pSid);
+    if(!sidLen || sidLen <= 0) return null;
+    return ..raw.buffer(sidLen, tu.pSid);
+};
+
+var setPrivilege = function(privName, enable) {
+    var ok, hToken = apiOpenProcessToken(apiGetCurrentProcess(), 0x0020/*_TOKEN_ADJUST_PRIVILEGES*/ | 0x0008/*_TOKEN_QUERY*/, null);
+    if(!ok || !hToken) return false;
+
+    var luid = { INT LowPart; int HighPart; };
+    var okLuid, outLuid = apiLookupPrivilegeValueW(null, privName, luid);
+    if(!okLuid) {
+        apiCloseHandle(hToken);
+        return false;
+    }
+    if(outLuid) luid = outLuid;
+
+    var tp = {
+        INT PrivilegeCount = 1;
+        INT LowPart = luid.LowPart;
+        int HighPart = luid.HighPart;
+        INT Attributes = enable ? 2/*_SE_PRIVILEGE_ENABLED*/ : 0;
+    };
+    var okAdj = apiAdjustTokenPrivileges(hToken, false, tp, ..raw.sizeof(tp), null, null);
+    var lastErr = ::GetLastError ? ::GetLastError() : 0;
+    apiCloseHandle(hToken);
+    return okAdj && (lastErr == 0);
+};
+
+var splitCommandLineArgs = function(...) {
+    var rawArgs = { ... };
+    if(#rawArgs == 0) return {};
+    if(#rawArgs == 1 && ..type(rawArgs[1]) == "table") {
+        var copied = {};
+        for(i = 1; #(rawArgs[1]); 1) ..table.push(copied, rawArgs[1][i]);
+        return copied;
+    }
+    if(#rawArgs == 1 && ..type(rawArgs[1]) == "string") {
+        var s = ..string.trim(rawArgs[1]);
+        if(#s == 0) return {};
+        var res = {};
+        var cur = {};
+        var inQuote = false;
+        var len = #s;
+        for(i = 1; len; 1) {
+            var ch = s[i];
+            if(ch == '"'#) {
+                inQuote = !inQuote;
+            } elseif(!inQuote && (ch == ' '# || ch == '\t'#)) {
+                if(#cur > 0) {
+                    ..table.push(res, ..string.join(cur));
+                    cur = {};
+                }
+            } else {
+                ..table.push(cur, ..string.pack(ch));
+            }
+        }
+        if(#cur > 0) ..table.push(res, ..string.join(cur));
+        return res;
+    }
+    return rawArgs;
+};
+
+takeOwnBySid = function(filePath, sid) {
+    if(!filePath) error("Object name argument required", 2);
+    if(!sid) sid = getCurrentProcessSid();
+    if(!sid) return null, "Failed to resolve current user SID.";
+
+    var objName = ..io.exist(filePath) : ..io.fullpath(filePath);
+    if(!setPrivilege("SeTakeOwnershipPrivilege", true)) {
+        return null, "You must be logged on as Administrator.";
+    }
+
+    var res = apiSetNamedSecurityInfoW(
+        objName,
+        1/*_SE_FILE_OBJECT*/,
+        1/*_OWNER_SECURITY_INFORMATION*/,
+        sid,
+        null,
+        null,
+        null
+    );
+
+    setPrivilege("SeTakeOwnershipPrivilege", false);
+
+    if(res == 5/*_ERROR_ACCESS_DENIED*/) {
+        return null, "The requested operation requires elevation";
+    } elseif(res != 0/*_ERROR_SUCCESS*/) {
+        return null, "Could not set owner.", res;
+    }
+
+    return true;
+};
+
+takeOwn = function(filePath, ...) {
+    var prcs = ..process.popen(null, "takeown", "/f", ..io.fullpath(filePath), ...);
+    if(!prcs) return null, "运行takeown命令失败,注意takeown不支持XP系统";
+
+    var ok, out, err = prcs.waitOne();
+    prcs.close();
+    if(!ok) return false, err;
+    return out || "ok";
+};
+
+cacls = function(filePath, ...) {
+    var prcs;
+    if(!...) {
+        prcs = ..process.popen(null, "cacls", ..io.fullpath(filePath), "/e", "/g", getUserName() ++ ":F");
+    } else {
+        var args = splitCommandLineArgs(...);
+        ..table.unshift(args, "cacls", ..io.fullpath(filePath));
+        prcs = ..process.popen(null, args);
+    }
+    if(!prcs) return null, "运行 cacls 命令失败";
+
+    if(prcs.writeClose) prcs.writeClose("y");
+    else prcs.write("y\r\n");
+
+    var ok, out, err = prcs.waitOne();
+    prcs.close();
+    if(!ok) return false, err;
+    return out || "ok";
+};
+
+ownCacls = function(filePath, ...) {
+    if(takeOwn(filePath) || takeOwnBySid(filePath)) {
+        return cacls(filePath, ...);
+    }
+    return false;
+};
+
+icacls = function(filePath, ...) {
+    var prcs;
+    if(!...) {
+        prcs = ..process.popen(null, "icacls", ..io.fullpath(filePath), "/grant", getUserName() ++ ":(F)");
+    } else {
+        var args = splitCommandLineArgs(...);
+        ..table.unshift(args, "icacls", ..io.fullpath(filePath));
+        prcs = ..process.popen(null, args);
+    }
+    if(!prcs) return null, "运行 icacls 命令失败,注意 icacls 不支持 XP 系统";
+
+    if(prcs.writeClose) prcs.writeClose("y");
+    else prcs.write("y\r\n");
+
+    var ok, out, err = prcs.waitOne();
+    prcs.close();
+    if(!ok || (err && #err > 0)) return false, err;
+    return out || "ok";
+};
+
+ownICacls = function(filePath, ...) {
+    if(takeOwn(filePath)) return icacls(filePath, ...);
+    return false;
+};
+
+save = function(filePath, aclPath) {
+    var prcs = ..process.popen(null, "icacls", ..io.fullpath(filePath), "/save", ..io.fullpath(aclPath));
+    if(!prcs) return false, "运行 icacls 命令失败";
+    var ok, out, err = prcs.waitOne();
+    prcs.close();
+    if(!ok) return false, err;
+    return out || "ok";
+};
+
+restore = function(filePath, aclPath) {
+    var prcs = ..process.popen(null, "icacls", ..io.fullpath(filePath), "/restore", ..io.fullpath(aclPath));
+    if(!prcs) return false, "运行 icacls 命令失败";
+    var ok, out, err = prcs.waitOne();
+    prcs.close();
+    if(!ok) return false, err;
+    return out || "ok";
+};
+
+temp = function(filePath, proc) {
+    var resolved = ..io.exist(filePath);
+    if(!resolved) return proc();
+
+    var tempAclDir = ..io.tmpname();
+    ..io.createDir(tempAclDir);
+    var tempAclPath = ..io.joinpath(tempAclDir, "acl.dat");
+
+    var ok, err = save(resolved, tempAclPath);
+    if(!ok) {
+        ..io.remove(tempAclPath);
+        ..io.remove(tempAclDir);
+        return false, err;
+    }
+
+    var procRet, procErr = proc(resolved);
+
+    var okRestore, errRestore = restore(resolved, tempAclPath);
+    ..io.remove(tempAclPath);
+    ..io.remove(tempAclDir);
+    if(!okRestore) return false, errRestore;
+
+    return procRet, procErr;
+};

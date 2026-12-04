@@ -1,0 +1,200 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.picture（x86/x64 统一实现）
+import com;
+import win;
+import gdi;
+
+namespace com.picture;
+
+::Ole32    := ..raw.loadDll("Ole32.dll");
+::OleAut32 := ..raw.loadDll("OleAut32.dll");
+::User32   := ..raw.loadDll("User32.dll");
+::Gdi32    := ..raw.loadDll("Gdi32.dll");
+
+var apiGlobalAlloc           = ::Kernel32.api("GlobalAlloc", "pointer(INT uFlags, ADDR dwBytes)");
+var apiGlobalLock            = ::Kernel32.api("GlobalLock", "pointer(pointer hMem)");
+var apiGlobalUnlock          = ::Kernel32.api("GlobalUnlock", "bool(pointer hMem)");
+var apiGlobalFree            = ::Kernel32.api("GlobalFree", "pointer(pointer hMem)");
+var apiCreateStreamOnHGlobal = ::Ole32.api("CreateStreamOnHGlobal", "int(pointer hGlobal, bool fDeleteOnRelease, pointer& ppstm)");
+var apiPrintWindow           = ::User32.api("PrintWindow", "bool(addr hwnd, pointer hdcBlt, INT nFlags)");
+var apiGetWindowDC           = ::User32.api("GetWindowDC", "pointer(addr hwnd)");
+var apiReleaseDC             = ::User32.api("ReleaseDC", "int(addr hwnd, pointer hdc)");
+var apiBitBlt                = ::Gdi32.api("BitBlt", "bool(pointer hdcDest, int x, int y, int cx, int cy, pointer hdcSrc, int x1, int y1, INT rop)");
+
+IID_IPicture = '\x80\x09\xF8\x7B\x32\xBF\x1A\x10\x8B\xBB\x00\xAA\x00\x30\x0C\xAB';
+OleLoadPicture = ::OleAut32.api("OleLoadPicture", "int(pointer lpStream, int lSize, int fRunmode, pointer riid, pointer& pic)");
+OleCreatePictureIndirect = ::OleAut32.api("OleCreatePictureIndirect", "int(struct desc, pointer riid, bool fOwn, pointer& obj)");
+
+load = function(strfile) {
+    var bin = "";
+    var len = (strfile !== null) ? #strfile : 0;
+
+    if(!len) return null, "无效参数";
+    elseif(len < 0x410/*_MAX_PATH_U8*/) {
+        if((strfile[1] == 'h'#) && ..string.startsWith(strfile, "http") && ..inet[["http"]]) {
+            if(!self.http) self.http = ..inet.http();
+            bin = self.http.get(strfile);
+        } else {
+            bin = ..string.load(strfile);
+        }
+        if(!bin) bin = strfile;
+    } else {
+        bin = strfile;
+    }
+
+    len = #bin;
+    if(!len) return null, "图像数据为空";
+
+    var hImageMemory = apiGlobalAlloc(0x2/*_GMEM_MOVEABLE*/, len);
+    if(!hImageMemory) return null, ..lasterr();
+    var pImageMemory = apiGlobalLock(hImageMemory);
+    ..raw.copy(pImageMemory, bin, len);
+    apiGlobalUnlock(hImageMemory);
+
+    var re, pIStream = apiCreateStreamOnHGlobal(hImageMemory, true/*GlobalFree*/, null);
+    if(re != 0 || !pIStream) {
+        apiGlobalFree(hImageMemory);
+        return null, ..lasterr(re);
+    }
+
+    var hrPic, pIPicture = OleLoadPicture(pIStream, len, 0, IID_IPicture, null);
+    ..com.Release(pIStream);
+
+    if(hrPic < 0 || !pIPicture) return null, ..lasterr(hrPic);
+    var pic = ..com.GetIPicture(pIPicture);
+    ..com.Release(pIPicture);
+
+    return pic;
+};
+
+loadObject = function(path) {
+    var pic = load(path);
+    if(pic) return ..com.QueryObject(pic);
+};
+
+loadBitmap = function(path) {
+    var p, e = load(path);
+    if(!p) return null, e;
+
+    var h = p.CopyHandle();
+    ..com.Release(p);
+    return h;
+};
+
+fromBitmap = function(hBmp, fOwn = true, picType = 0x1/*_PICTYPE_BITMAP*/) {
+    var picdesc = {
+        INT cbSizeofstruct;
+        INT picType = picType;
+        union desc = {
+            struct bmp = { pointer hbitmap; pointer hpal };
+            struct wmf = { pointer hmeta; int xExt; int yExt };
+            struct icon = { pointer hicon };
+            struct emf = { pointer hemf };
+        };
+    };
+    picdesc.cbSizeofstruct = ..raw.sizeof(picdesc);
+    picdesc.desc.bmp.hbitmap = ..topointer(hBmp);
+
+    var re, pIPicture = OleCreatePictureIndirect(picdesc, IID_IPicture, fOwn ? true : false, null);
+    if(re < 0 || !pIPicture) return null, ..lasterr(re);
+    var pic = ..com.GetIPicture(pIPicture);
+    ..com.Release(pIPicture);
+
+    return pic;
+};
+
+fromIcon = function(hIcon, fOwn = true) {
+    return fromBitmap(hIcon, fOwn, 0x3/*_PICTYPE_ICON*/);
+};
+
+printClient = function(hwnd, x, y, w, h) {
+    return printWindow(hwnd, x, y, w, h, true);
+};
+
+printWindow = function(hwnd, x = 0, y = 0, w, h, clientOnly) {
+    if(hwnd === null) hwnd = ..win.getDesktop();
+    if(..win.isIconic(hwnd) || (!..win.isVisible(hwnd))) {
+        ..win.show(hwnd, 0x4/*_SW_SHOWNOACTIVATE*/);
+    }
+
+    var picture = null;
+    ..gdi.windowBuffer(hwnd,
+        function(hdc, hMemDc, hMemBitmap, width, height) {
+            apiPrintWindow(hwnd, hMemDc, 0);
+
+            if(x || y || w || h || clientOnly) {
+                if(clientOnly) {
+                    var left, top = ..win.getClientPos(hwnd);
+                    x = x + left;
+                    y = y + top;
+                }
+                width = w : (width - x);
+                height = h : (height - y);
+
+                ..gdi.doubleBuffer(hMemDc, width, height,
+                    function(srcDc, dstMemDc, dstBitmap) {
+                        apiBitBlt(dstMemDc, 0, 0, width, height, srcDc, x, y, 0xCC0020/*_SRCCOPY*/ | 0x40000000/*_CAPTUREBLT*/);
+                        picture = fromBitmap(dstBitmap);
+                        return true/*borrowBitmap*/;
+                    }
+                );
+            } else {
+                picture = fromBitmap(hMemBitmap);
+                return true/*borrowBitmap*/;
+            }
+        }
+    );
+    return picture;
+};
+
+snapClient = function(hwnd, x, y, w, h) {
+    return snap(hwnd, x, y, w, h, true);
+};
+
+snap = function(hwnd, x = 0, y = 0, w, h, clientOnly) {
+    var hSrc = ..win.getDesktop();
+    if(!hwnd) hwnd = hSrc;
+
+    if(hSrc !== hwnd) {
+        ..win.showForeground(hwnd);
+        ..thread.delay(10);
+    }
+
+    var hdc = apiGetWindowDC(hSrc);
+    var rc = null;
+
+    if(clientOnly) {
+        rc = ..win.getClientRect(hwnd);
+        ..win.toScreenRect(hwnd, rc);
+    } else {
+        rc = ..win.getRect(hwnd, true);
+    }
+    if(!w) w = rc.right - rc.left - x;
+    if(!h) h = rc.bottom - rc.top - y;
+    x = rc.left + x;
+    y = rc.top + y;
+
+    var picture = null;
+    ..gdi.doubleBuffer(hdc, w, h,
+        function(srcDc, hMemDc, hMemBitmap) {
+            apiBitBlt(hMemDc, 0, 0, w, h, srcDc, x, y, 0xCC0020/*_SRCCOPY*/ | 0x40000000/*_CAPTUREBLT*/);
+            picture = fromBitmap(hMemBitmap);
+            return true/*borrowBitmap*/;
+        }
+    );
+    apiReleaseDC(hSrc, hdc);
+
+    return picture;
+};
+
+self.type = {
+    none = 0;
+    uninitialized = -1;
+    bitmap = 1;
+    metafile = 2;
+    icon = 3;
+    enhmetafile = 4;
+};
+
+is = function(v) {
+    return (..type(v) == "cdata" && ..type.rget(v) == "com.IPicture");
+};

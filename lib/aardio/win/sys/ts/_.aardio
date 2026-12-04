@@ -1,0 +1,182 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ts（x86/x64 统一实现）
+
+import win.reg;
+import process.popen;
+
+::Wtsapi32 := ..raw.loadDll("Wtsapi32.dll");
+::Kernel32 := ..raw.loadDll("Kernel32.dll");
+::User32 := ..raw.loadDll("User32.dll");
+
+namespace win.ts;
+
+var typeOf = ..type;
+var apiWTSQuerySessionInfoW = ::Wtsapi32.api("WTSQuerySessionInformationW", "bool(pointer hServer, int sessionId, int infoClass, pointer& ppBuf, INT& pBytes)");
+var apiWTSFreeMemory = ::Wtsapi32.api("WTSFreeMemory", "void(pointer pMem)");
+var apiWTSEnumerateSessionsW = ::Wtsapi32.api("WTSEnumerateSessionsW", "bool(pointer hServer, INT reserved, INT version, pointer& ppInfo, INT& pCount)");
+var apiWTSDisconnectSession = ::Wtsapi32.api("WTSDisconnectSession", "bool(pointer hServer, int sessionId, bool bWait)");
+var apiWTSConnectSessionW = ::Wtsapi32.api("WTSConnectSessionW", "bool(INT logonId, INT targetLogonId, ustring pPassword, bool bWait)");
+var apiProcessIdToSessionId = ::Kernel32.api("ProcessIdToSessionId", "bool(INT dwProcessId, INT& pSessionId)");
+var apiGetCurrentProcessId = ::Kernel32.api("GetCurrentProcessId", "INT()");
+var apiWTSGetActiveConsoleSessionId = ::Kernel32.api("WTSGetActiveConsoleSessionId", "INT()");
+var apiGetSystemMetrics = ::User32.api("GetSystemMetrics", "int(int nIndex)");
+
+class session {
+    ctor(sessionId = -1/*_LOGONID_CURRENT*/, serverHandle) {
+        this.sessionId = sessionId;
+        this.serverHandle = serverHandle;
+    };
+
+    queryInfo = function(infoClass, info) {
+        var ok, bufPtr, bufBytes = apiWTSQuerySessionInfoW(this.serverHandle, this.sessionId, infoClass, null, 0);
+        if(ok && bufPtr) {
+            var res = null;
+            if(info === 0) {
+                res = ..raw.convert(bufPtr, { INT v = 0 }).v;
+            } elseif(info === "bool") {
+                if(bufBytes == 1) {
+                    res = (..raw.convert(bufPtr, { BYTE v = 0 }).v != 0);
+                } else {
+                    res = (..raw.convert(bufPtr, { INT v = 0 }).v != 0);
+                }
+            } elseif(!info) {
+                res = ..string.fromUtf16(bufPtr, 65001, -1);
+            } else {
+                res = ..raw.convert(bufPtr, info);
+            }
+            apiWTSFreeMemory(bufPtr);
+            return res;
+        }
+        return null;
+    };
+
+    id = function() {
+        return this.queryInfo(4/*WTSSessionId*/, 0);
+    };
+
+    userName = function() {
+        return this.queryInfo(5/*WTSUserName*/);
+    };
+
+    stationName = function() {
+        return this.queryInfo(6/*WTSWinStationName*/);
+    };
+
+    domainName = function() {
+        return this.queryInfo(7/*WTSDomainName*/);
+    };
+
+    clientName = function() {
+        return this.queryInfo(10/*WTSClientName*/);
+    };
+
+    clientDirectory = function() {
+        return this.queryInfo(11/*WTSClientDirectory*/);
+    };
+
+    connectState = function() {
+        var state = this.queryInfo(8/*WTSConnectState*/, 0);
+        if(state !== null) {
+            return ..win.ts.session.connectState[state + 1];
+        }
+        return null;
+    };
+
+    connect = function(targetId, logonPassword, wait) {
+        if(targetId === null) targetId = ..win.ts.session.activeConsoleId();
+        var pwd = (typeOf(logonPassword) == "string") ? logonPassword : "";
+        return apiWTSConnectSessionW(this.sessionId, targetId, pwd, wait ? true : false);
+    };
+
+    disconnect = function(wait) {
+        return apiWTSDisconnectSession(this.serverHandle, this.sessionId, wait ? true : false);
+    };
+
+    isRemote = function() {
+        var r = this.queryInfo(29/*WTSIsRemoteSession*/, "bool");
+        return r ? true : false;
+    };
+}
+
+session.isRemote = function() {
+    return apiGetSystemMetrics(0x1000/*_SM_REMOTESESSION*/) != 0;
+};
+
+session.connect = function(logonId, targetName, logonPassword) {
+    var srcId = logonId !== null ? logonId : session.currentId();
+    var dstName = targetName || "console";
+    var cmd = "tscon.exe " ++ tostring(srcId) ++ " /dest:" ++ tostring(dstName);
+    if(logonPassword && #logonPassword > 0) {
+        cmd = cmd ++ " /password:" ++ tostring(logonPassword);
+    }
+    var prcs = ..process.popen(cmd);
+    if(!prcs) return null;
+    prcs.writeClose();
+    var outStr, errStr, exitCode = prcs.readAll();
+    prcs.close();
+    return outStr, errStr, exitCode;
+};
+
+session.currentId = function() {
+    var ok, sid = apiProcessIdToSessionId(apiGetCurrentProcessId(), 0);
+    return ok ? sid : 0;
+};
+
+session.activeConsoleId = function() {
+    return apiWTSGetActiveConsoleSessionId();
+};
+
+session.connectState = {
+    "active";
+    "connected";
+    "connectQuery";
+    "shadow";
+    "disconnected";
+    "idle";
+    "listen";
+    "reset";
+    "down";
+};
+
+class WTS_SESSION_INFOW {
+    INT sessionId = 0;
+    pointer stationName;
+    int state = 0;
+}
+
+var wtsInfoStride = ..raw.sizeof(WTS_SESSION_INFOW());
+
+session.enum = function(proc, serverHandle) {
+    var ok, infoPtr, count = apiWTSEnumerateSessionsW(serverHandle, 0, 1, null, 0);
+    if(!ok || !infoPtr) return null;
+
+    var ret = {};
+    for(i = 0; count - 1; 1) {
+        var rawItem = ..raw.convert(infoPtr, WTS_SESSION_INFOW(), i * wtsInfoStride);
+        var sName = rawItem.stationName ? ..string.fromUtf16(rawItem.stationName, 65001, -1) : "";
+        ..table.push(ret, {
+            sessionId = rawItem.sessionId;
+            stationName = sName;
+            state = rawItem.state;
+        });
+    }
+    apiWTSFreeMemory(infoPtr);
+
+    if(!proc) return ret;
+
+    for(i = 1; #ret; 1) {
+        var v = ret[i];
+        var stateStr = session.connectState[v.state + 1];
+        v.state = stateStr;
+        var r = proc(v.sessionId, v.stationName, stateStr);
+        if(r !== null) return r;
+    }
+    return null;
+};
+
+suppressWhenMinimized = function(mode) {
+    var reg = ..win.reg("HKEY_CURRENT_USER\Software\Microsoft\Terminal Server Client");
+    if(reg) {
+        reg.setDwValue("RemoteDesktop_SuppressWhenMinimized", mode : 0);
+        reg.close();
+    }
+};

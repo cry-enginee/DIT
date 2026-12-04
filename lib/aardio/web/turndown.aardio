@@ -1,0 +1,477 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.turndown（x86/x64 统一实现）
+import fsys.codepage;
+import string.html;
+import inet.http;
+import web.mshtml;
+
+namespace web;
+
+var escapeMd = function(s) {
+    if(!s || #s == 0) return "";
+    s = ..string.replace(s, "\r\n", '\n');
+    s = ..string.replace(s, "\r", '\n');
+    return s;
+};
+
+var collapseSpaces = function(s) {
+    if(!s || #s == 0) return "";
+    return ..string.replace(s, "[ \t\r\n]+", " ");
+};
+
+var trimLines = function(s) {
+    if(!s) return "";
+    s = ..string.replace(s, "\n{3,}", '\n\n');
+    return ..string.trim(s);
+};
+
+var repeatStr = function(ch, n) {
+    if(!n || n <= 0) return "";
+    return ..string.repeat(n, ch);
+};
+
+var getInnerText;
+getInnerText = function(node) {
+    if(!node) return "";
+    if(..type(node) == "string") return node;
+    if(node.text !== null) return node.text;
+    var out = {};
+    for(i = 1; #node; 1) {
+        ..table.push(out, getInnerText(node[i]));
+    }
+    return ..string.join(out, "");
+};
+
+class turndown {
+    ctor(options) {
+        this.options = {
+            headingStyle = "atx";
+            hr = "* * *";
+            bulletListMarker = "*";
+            codeBlockStyle = "indented";
+            fence = "```";
+            emDelimiter = "_";
+            strongDelimiter = "**";
+            linkStyle = "inlined";
+        };
+
+        if(..type(options) == "table") {
+            ..table.assign(this.options, options);
+        } elseif(..type(options) == "string") {
+            var hs = ..string.match(options, `headingStyle\s*:\s*['"]([^'"]+)['"]`);
+            if(hs) this.options.headingStyle = hs;
+            var cbs = ..string.match(options, `codeBlockStyle\s*:\s*['"]([^'"]+)['"]`);
+            if(cbs) this.options.codeBlockStyle = cbs;
+            var fence = ..string.match(options, `fence\s*:\s*['"]([^'"]+)['"]`);
+            if(fence) this.options.fence = fence;
+        }
+
+        this.removedTags = {};
+        this.keptTags = {};
+        this.rules = {};
+        this.gfmEnabled = false;
+        this.gfmPlugins = {};
+        this.webView = null;
+    };
+
+    remove = function(filter) {
+        if(..type(filter) == "string") {
+            this.removedTags[..string.lower(filter)] = true;
+        } elseif(..type(filter) == "table") {
+            for(i = 1; #filter; 1) {
+                if(..type(filter[i]) == "string") {
+                    this.removedTags[..string.lower(filter[i])] = true;
+                }
+            }
+        }
+        return this;
+    };
+
+    keep = function(filter) {
+        if(..type(filter) == "string") {
+            this.keptTags[..string.lower(filter)] = true;
+        } elseif(..type(filter) == "table") {
+            for(i = 1; #filter; 1) {
+                if(..type(filter[i]) == "string") {
+                    this.keptTags[..string.lower(filter[i])] = true;
+                }
+            }
+        }
+        return this;
+    };
+
+    addRule = function(name, rule) {
+        if(!name) return this;
+        this.rules[name] = rule;
+        return this;
+    };
+
+    use = function(plugin) {
+        if(..type(plugin) == "function") {
+            plugin(this);
+        } elseif(..type(plugin) == "string") {
+            this.gfmPlugins[plugin] = true;
+        } elseif(..type(plugin) == "table") {
+            for(i = 1; #plugin; 1) {
+                this.use(plugin[i]);
+            }
+        }
+        return this;
+    };
+
+    useGfm = function(...) {
+        this.gfmEnabled = true;
+        var keys = { ... };
+        if(#keys == 0) {
+            this.gfmPlugins.tables = true;
+            this.gfmPlugins.strikethrough = true;
+            this.gfmPlugins.taskListItems = true;
+            this.gfmPlugins.highlightedCodeBlock = true;
+        } else {
+            for(i = 1; #keys; 1) {
+                this.gfmPlugins[keys[i]] = true;
+            }
+        }
+        return this;
+    };
+
+    _renderChildren = function(node, ctx) {
+        if(!node) return "";
+        var parts = {};
+        for(i = 1; #node; 1) {
+            var rendered = this._renderNode(node[i], ctx);
+            if(rendered && #rendered > 0) {
+                ..table.push(parts, rendered);
+            }
+        }
+        return ..string.join(parts, "");
+    };
+
+    _renderTable = function(node, ctx) {
+        var rows = {};
+        var collectRows = null;
+        collectRows = function(n) {
+            if(!n || ..type(n) != "table") return;
+            var tag = n.tagName ? ..string.lower(n.tagName) : "";
+            if(tag == "tr") {
+                var cells = {};
+                var isHeader = false;
+                for(i = 1; #n; 1) {
+                    var c = n[i];
+                    if(..type(c) == "table" && c.tagName) {
+                        var ct = ..string.lower(c.tagName);
+                        if(ct == "th" || ct == "td") {
+                            if(ct == "th") isHeader = true;
+                            var txt = ..string.trim(this._renderChildren(c, ctx));
+                            txt = ..string.replace(txt, "\r?\n", " ");
+                            txt = ..string.replace(txt, "\|", "\\|");
+                            ..table.push(cells, txt);
+                        }
+                    }
+                }
+                if(#cells > 0) ..table.push(rows, { cells = cells; isHeader = isHeader });
+                return;
+            }
+            for(i = 1; #n; 1) collectRows(n[i]);
+        };
+        collectRows(node);
+        if(#rows == 0) return "";
+
+        var colCount = 0;
+        for(i = 1; #rows; 1) {
+            if(#rows[i].cells > colCount) colCount = #rows[i].cells;
+        }
+        if(colCount == 0) return "";
+
+        var lines = {};
+        var formatRow = function(cells) {
+            var padded = {};
+            for(c = 1; colCount; 1) {
+                ..table.push(padded, cells[c] : "");
+            }
+            return "| " ++ ..string.join(padded, " | ") ++ " |";
+        };
+
+        ..table.push(lines, formatRow(rows[1].cells));
+        var sep = {};
+        for(c = 1; colCount; 1) ..table.push(sep, "---");
+        ..table.push(lines, "| " ++ ..string.join(sep, " | ") ++ " |");
+        for(r = 2; #rows; 1) {
+            ..table.push(lines, formatRow(rows[r].cells));
+        }
+        return '\n\n' ++ ..string.join(lines, '\n') ++ '\n\n';
+    };
+
+    _renderNode = function(node, ctx) {
+        if(!node) return "";
+        if(..type(node) == "string") {
+            return ctx.inPre ? escapeMd(node) : collapseSpaces(node);
+        }
+        if(..type(node) != "table") return "";
+
+        if(node.text !== null && !node.tagName) {
+            return ctx.inPre ? escapeMd(node.text) : collapseSpaces(node.text);
+        }
+
+        var tag = node.tagName ? ..string.lower(node.tagName) : "";
+        if(tag == "" || tag == "html" || tag == "body" || tag == "document") {
+            return this._renderChildren(node, ctx);
+        }
+
+        if(this.removedTags[tag]) return "";
+
+        // Custom function rules
+        for(rName, rule in this.rules) {
+            if(..type(rule) == "table" && ..type(rule.replacement) == "function") {
+                var matched = false;
+                if(..type(rule.filter) == "string") {
+                    matched = (..string.lower(rule.filter) == tag);
+                } elseif(..type(rule.filter) == "function") {
+                    matched = rule.filter(node, this.options) ? true : false;
+                }
+                if(matched) {
+                    var content = this._renderChildren(node, ctx);
+                    return rule.replacement(content, node, this.options) : "";
+                }
+            }
+        }
+
+        if(tag == "br") return '  \n';
+        if(tag == "hr") return '\n\n' ++ (this.options.hr : "* * *") ++ '\n\n';
+
+        if(..string.match(tag, "^h[1-6]$")) {
+            var level = ..tonumber(..string.slice(tag, 2, 2)) : 1;
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            if(this.options.headingStyle == "setext" && level <= 2) {
+                var ch = (level == 1) ? "=" : "-";
+                return '\n\n' ++ content ++ '\n' ++ repeatStr(ch, #content) ++ '\n\n';
+            }
+            return '\n\n' ++ repeatStr("#", level) ++ " " ++ content ++ '\n\n';
+        }
+
+        if(tag == "p" || tag == "div" || tag == "section" || tag == "article") {
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            return '\n\n' ++ content ++ '\n\n';
+        }
+
+        if(tag == "blockquote") {
+            var content = trimLines(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            var lines = ..string.split(content, '\n');
+            for(i = 1; #lines; 1) {
+                lines[i] = "> " ++ lines[i];
+            }
+            return '\n\n' ++ ..string.join(lines, '\n') ++ '\n\n';
+        }
+
+        if(tag == "pre") {
+            var lang = "";
+            var codeNode = null;
+            for(i = 1; #node; 1) {
+                var ch = node[i];
+                if(..type(ch) == "table" && ch.tagName && ..string.lower(ch.tagName) == "code") {
+                    codeNode = ch;
+                    break;
+                }
+            }
+            var cls = (codeNode && codeNode.class) ? codeNode.class : (node.class : "");
+            if(cls) {
+                lang = ..string.match(cls, "language%-([%w_%-%+]+)") : "";
+            }
+            var rawCode = escapeMd(getInnerText(codeNode : node));
+            rawCode = ..string.trim(rawCode, '\r\n');
+            if(this.options.codeBlockStyle == "fenced" || #lang > 0) {
+                var fence = this.options.fence : "```";
+                return '\n\n' ++ fence ++ lang ++ '\n' ++ rawCode ++ '\n' ++ fence ++ '\n\n';
+            }
+            var lines = ..string.split(rawCode, '\n');
+            for(i = 1; #lines; 1) lines[i] = "    " ++ lines[i];
+            return '\n\n' ++ ..string.join(lines, '\n') ++ '\n\n';
+        }
+
+        if(tag == "code") {
+            var rawCode = getInnerText(node);
+            if(#rawCode == 0) return "";
+            if(..string.indexOf(rawCode, "`")) {
+                return "`` " ++ rawCode ++ " ``";
+            }
+            return "`" ++ rawCode ++ "`";
+        }
+
+        if(tag == "strong" || tag == "b") {
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            var d = this.options.strongDelimiter : "**";
+            return d ++ content ++ d;
+        }
+
+        if(tag == "em" || tag == "i") {
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            var d = this.options.emDelimiter : "_";
+            return d ++ content ++ d;
+        }
+
+        if((tag == "del" || tag == "s" || tag == "strike") && this.gfmEnabled) {
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#content == 0) return "";
+            return "~" ++ content ++ "~";
+        }
+
+        if(tag == "a") {
+            var href = node.href : "";
+            var title = node.title;
+            var content = ..string.trim(this._renderChildren(node, ctx));
+            if(#href == 0) return content;
+            if(#content == 0) content = href;
+            if(title && #title > 0) {
+                return "[" ++ content ++ "](" ++ href ++ ' "' ++ title ++ '")';
+            }
+            return "[" ++ content ++ "](" ++ href ++ ")";
+        }
+
+        if(tag == "img") {
+            var src = node.src : "";
+            var alt = node.alt : "";
+            var title = node.title;
+            if(#src == 0) return "";
+            if(title && #title > 0) {
+                return "![" ++ alt ++ "](" ++ src ++ ' "' ++ title ++ '")';
+            }
+            return "![" ++ alt ++ "](" ++ src ++ ")";
+        }
+
+        if(tag == "ul" || tag == "ol") {
+            var items = {};
+            var idx = ..tonumber(node.start) : 1;
+            var marker = this.options.bulletListMarker : "*";
+            for(i = 1; #node; 1) {
+                var li = node[i];
+                if(..type(li) == "table" && li.tagName && ..string.lower(li.tagName) == "li") {
+                    var itemText = trimLines(this._renderChildren(li, ctx));
+                    var prefix = (tag == "ol") ? (..tostring(idx) ++ ". ") : (marker ++ " ");
+                    idx += 1;
+                    itemText = ..string.replace(itemText, '\n', '\n    ');
+                    ..table.push(items, prefix ++ itemText);
+                }
+            }
+            if(#items == 0) return "";
+            return '\n\n' ++ ..string.join(items, '\n') ++ '\n\n';
+        }
+
+        if(tag == "table") {
+            if(this.gfmEnabled) {
+                return this._renderTable(node, ctx);
+            }
+            return '\n\n' ++ this._renderChildren(node, ctx) ++ '\n\n';
+        }
+
+        if(tag == "head" || tag == "meta" || tag == "link" || tag == "title") {
+            return "";
+        }
+
+        return this._renderChildren(node, ctx);
+    };
+
+    turndown = function(html) {
+        if(!html || #html == 0) return "";
+        if(this.gfmEnabled) {
+            return this.turndownGfm(html);
+        }
+        return this._convertHtml(html);
+    };
+
+    _convertHtml = function(html) {
+        if(!html || #html == 0) return "";
+        var doc = ..string.html(html);
+        if(!doc) return ..string.html.toText(html);
+        var md = this._renderNode(doc, { inPre = false });
+        return trimLines(md);
+    };
+
+    turndownGfm = function(html) {
+        if(!html || #html == 0) return "";
+        html = ..string.replace(html, `\<pre([^\>]*)\>\<code([^\>]*)\>(.+?)\<\/code\>\<\/pre\>`, function(preProp, codeProp, code) {
+            code = ..string.replace(code, "\<[bB][rR][^\>]*\>[\t ]*\r?\n", '\n');
+            code = ..string.replace(code, "\<[bB][rR][^\>]*\>", '\n');
+            code = ..string.replace(code, "\<\/code\>\<code\>", '\n');
+            return "<pre" ++ (preProp : "") ++ "><code" ++ (codeProp : "") ++ ">" ++ code ++ "</code></pre>";
+        });
+        return this._convertHtml(html);
+    };
+
+    turndownFile = function(path) {
+        var str = ..fsys.codepage.load(path);
+        if(str) return this.turndown(str);
+    };
+
+    turndownUrl = function(url, conv) {
+        if(!this.webView) {
+            if(..web[["view"]]) {
+                this.webView = ..web.view();
+            } else {
+                this.webView = ..web.mshtml();
+            }
+        }
+        this.webView.go(url);
+        this.webView.waitDoc();
+        var html = this.webView.html;
+        if(conv) html = conv(html);
+        return this.turndown(html);
+    };
+}
+
+turndown.default = function() {
+    var svc = ..web.turndown({ codeBlockStyle = "fenced" });
+    svc.remove("script");
+    svc.remove("style");
+    svc.remove("noscript");
+    svc.useGfm();
+    return svc;
+};
+
+turndown.httpGet = function(url) {
+    if(..type(url) === "table" && #url > 0) {
+        var first = url[1];
+        var candidate = (..type(first) == "table" && first[["url"]]) ? first[["url"]] : first;
+        if(..type(candidate) == "string" && ..string.find(candidate, "https?\://<www\.>?aardio\.com/zh\-cn/docs/?$") && url[2]) {
+            url = url[2];
+        } else {
+            url = first;
+        }
+    }
+
+    var snippet = null;
+    if(..type(url) == "table" && url[["url"]]) {
+        if(url[["text"]]) {
+            return url[["text"]], "text", url[["url"]];
+        }
+        snippet = url[["snippet"]];
+        url = url[["url"]];
+    }
+
+    if(..type(url) != "string" || #url == 0) return null;
+
+    var docUrl = ..string.match(url, "(https?\://<www\.>?aardio\.com/zh\-cn/docs/\S+)\.<html\.md>|<html>");
+    if(docUrl) {
+        url = docUrl ++ ".html.md";
+        var r, e = ..inet.http.get(url);
+        if(r) return r, null, url;
+        return null, e;
+    }
+
+    var html, err = ..inet.http.get(url);
+    if(html) {
+        var md = null;
+        var ok, res = pcall(function() {
+            var svc = ..web.turndown.default();
+            return svc.turndown(html);
+        });
+        if(ok && res && #res > 0) return res, null, url;
+        return ..string.html.toText(html), "text", url;
+    }
+
+    if(snippet) return snippet, "text", url;
+    return null, err;
+};

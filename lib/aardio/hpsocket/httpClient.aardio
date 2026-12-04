@@ -1,0 +1,228 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.httpClient（零 DLL / 异步 HTTP/1.1 客户端）
+
+import hpsocket;
+
+namespace hpsocket;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _type  = ..type;
+var _slice = ..string.slice;
+var _lower = ..string.lower;
+var _trim  = ..string.trim;
+var _idxOf = ..string.indexOf;
+var _join  = ..string.join;
+var _push  = ..table.push;
+
+var _parseUrl = function(url) {
+    var rest = url;
+    var scheme = "http";
+    var pos = _idxOf(rest, "://");
+    if(pos) {
+        scheme = _lower(_slice(rest, 1, pos - 1));
+        rest = _slice(rest, pos + 3);
+    }
+    var slash = _idxOf(rest, "/");
+    var hostPort = slash ? _slice(rest, 1, slash - 1) : rest;
+    var path = slash ? _slice(rest, slash) : "/";
+    var cp = _idxOf(hostPort, ":");
+    var host = cp ? _slice(hostPort, 1, cp - 1) : hostPort;
+    var port = cp ? (..tonumber(_slice(hostPort, cp + 1)) : 80) : 80;
+    if(host == "localhost") host = "127.0.0.1";
+    return scheme, host, port, path;
+};
+
+var _decodeChunked = function(raw) {
+    var out = {};
+    var pos = 1;
+    var n = #raw;
+    while(pos <= n) {
+        var crlf = _idxOf(raw, '\r\n', pos);
+        if(!crlf) break;
+        var szHex = _trim(_slice(raw, pos, crlf - 1));
+        var semi = _idxOf(szHex, ";");
+        if(semi) szHex = _slice(szHex, 1, semi - 1);
+        var sz = ..tonumber(szHex, 16) : 0;
+        pos = crlf + 2;
+        if(sz <= 0) break;
+        if(pos + sz - 1 > n) break;
+        _push(out, _slice(raw, pos, pos + sz - 1));
+        pos = pos + sz + 2;
+    }
+    return _join(out, "");
+};
+
+class httpClient {
+    ctor(opt) {
+        this.hpConn = null;
+        this.hpHost = "127.0.0.1";
+        this.hpPort = 80;
+        this.hpStatusCode = 0;
+        this.hpStatusText = "";
+        this.hpHeaders = {};
+        this.hpBody = "";
+        this.hpRxBuf = "";
+        this.hpLastErr = "";
+    };
+
+    lasterr = function() { return this.hpLastErr; };
+    getStatusCode = function() { return this.hpStatusCode; };
+    getStatusText = function() { return this.hpStatusText; };
+    getHeader = function(name) { return name ? this.hpHeaders[_lower(name)] : null; };
+    getAllHeaders = function() { return this.hpHeaders; };
+    getBody = function() { return this.hpBody; };
+    isConnected = function() { return this.hpConn !== null; };
+
+    start = function(host, port) {
+        this.stop();
+        var h = host ? ..tostring(host) : "127.0.0.1";
+        if(h == "localhost") h = "127.0.0.1";
+        var p = port ? ..tonumber(port) : 80;
+        var c = _aio.connect(h, p);
+        if(!c) {
+            this.hpLastErr = "connect failed to " ++ h ++ ":" ++ ..tostring(p);
+            return false;
+        }
+        this.hpConn = c;
+        this.hpHost = h;
+        this.hpPort = p;
+        this.hpRxBuf = "";
+        this.hpLastErr = "";
+        return true;
+    };
+
+    stop = function() {
+        if(this.hpConn) {
+            this.hpConn.close();
+            this.hpConn = null;
+        }
+        this.hpRxBuf = "";
+        return true;
+    };
+
+    destroy = function() { return this.stop(); };
+
+    request = function(method, path, headers, body) {
+        if(!this.hpConn) {
+            if(!this.start(this.hpHost, this.hpPort)) return null, this.hpLastErr;
+        }
+        var m = method ? ..string.upper(method) : "GET";
+        var p = (path && #path > 0) ? path : "/";
+        var bodyStr = (body !== null) ? ..tostring(body) : "";
+        var lines = { m ++ " " ++ p ++ " HTTP/1.1" };
+        var hasHost = false;
+        var hasCL = false;
+        var hasConn = false;
+
+        if(_type(headers) == "table") {
+            for(k, v in headers) {
+                var lk = _lower(..tostring(k));
+                if(lk == "host") hasHost = true;
+                elseif(lk == "content-length") hasCL = true;
+                elseif(lk == "connection") hasConn = true;
+                _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+            }
+        }
+        if(!hasHost) _push(lines, "Host: " ++ this.hpHost ++ ":" ++ ..tostring(this.hpPort));
+        if(!hasCL && (#bodyStr > 0 || m == "POST" || m == "PUT" || m == "PATCH")) {
+            _push(lines, "Content-Length: " ++ ..tostring(#bodyStr));
+        }
+        if(!hasConn) _push(lines, "Connection: keep-alive");
+        _push(lines, "");
+        _push(lines, bodyStr);
+
+        var rawReq = _join(lines, '\r\n');
+        var sent = this.hpConn.send(rawReq);
+        if(sent === null || sent < 0) {
+            this.stop();
+            this.hpLastErr = "send failed";
+            return null, this.hpLastErr;
+        }
+
+        // 读取响应头
+        var buf = this.hpRxBuf;
+        var hdrEnd = _idxOf(buf, '\r\n\r\n');
+        while(!hdrEnd) {
+            var more = this.hpConn.recv(4096);
+            if(more === null || #more == 0) {
+                this.stop();
+                this.hpLastErr = "connection closed before headers";
+                return null, this.hpLastErr;
+            }
+            buf = (#buf == 0) ? more : (buf ++ more);
+            hdrEnd = _idxOf(buf, '\r\n\r\n');
+        }
+
+        var hdrBlock = _slice(buf, 1, hdrEnd - 1);
+        buf = (#buf >= hdrEnd + 4) ? _slice(buf, hdrEnd + 4) : "";
+
+        var hlines = ..string.split(hdrBlock, '<\r\n>');
+        var sLine = hlines[1] : "";
+        var codeStr, reason = ..string.match(sLine, "^HTTP/\S+\s+(\d+)\s*(.*)$");
+        this.hpStatusCode = ..tonumber(codeStr : "0") : 0;
+        this.hpStatusText = reason : "";
+        var respHdrs = {};
+        for(i = 2; #hlines; 1) {
+            var ln = hlines[i];
+            var cp = _idxOf(ln, ":");
+            if(cp && cp > 1) {
+                respHdrs[_lower(_trim(_slice(ln, 1, cp - 1)))] = _trim(_slice(ln, cp + 1));
+            }
+        }
+        this.hpHeaders = respHdrs;
+
+        // 读取响应体
+        var te = _lower(respHdrs["transfer-encoding"] : "");
+        var clStr = respHdrs["content-length"];
+        if(_idxOf(te, "chunked") !== null) {
+            while(_idxOf(buf, '0\r\n\r\n') === null) {
+                var more = this.hpConn.recv(4096);
+                if(more === null || #more == 0) break;
+                buf = buf ++ more;
+            }
+            this.hpBody = _decodeChunked(buf);
+            this.hpRxBuf = "";
+        } elseif(clStr !== null) {
+            var cl = ..tonumber(clStr) : 0;
+            while(#buf < cl) {
+                var more = this.hpConn.recv(4096);
+                if(more === null || #more == 0) break;
+                buf = buf ++ more;
+            }
+            this.hpBody = cl > 0 ? _slice(buf, 1, cl) : "";
+            this.hpRxBuf = (#buf > cl) ? _slice(buf, cl + 1) : "";
+        } else {
+            while(true) {
+                var more = this.hpConn.recv(4096);
+                if(more === null || #more == 0) break;
+                buf = buf ++ more;
+            }
+            this.hpBody = buf;
+            this.hpRxBuf = "";
+            this.stop();
+        }
+
+        if(_lower(respHdrs["connection"] : "") == "close") {
+            this.stop();
+        }
+        return this.hpBody, this.hpStatusCode, this.hpHeaders;
+    };
+
+    get = function(path, headers) {
+        return this.request("GET", path, headers, null);
+    };
+
+    post = function(path, body, headers) {
+        return this.request("POST", path, headers, body);
+    };
+}
+
+// 一次性便捷静态方法：hpsocket.httpClient.getUrl("http://127.0.0.1:8080/api")
+httpClient.getUrl = function(url, headers) {
+    var scheme, host, port, path = _parseUrl(url);
+    var cli = ..hpsocket.httpClient();
+    if(!cli.start(host, port)) return null, 0, cli.lasterr();
+    var body, code, hdrs = cli.get(path, headers);
+    cli.stop();
+    return body, code, hdrs;
+};

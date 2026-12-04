@@ -1,0 +1,560 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.xls.builder（x86/x64 统一纯 aardio BIFF8 生成器）
+import fsys.cfb;
+import fsys.openXml.xlsx.address;
+import fsys.openXml.xlsx.styles;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.xls) == "function") ..global.fsys.xls = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.xls); elseif(..type(..global.fsys.xls) != "table" && ..type(..global.fsys.xls) != "class") ..global.fsys.xls = {};
+if(..type(..global.fsys.xls.builder) == "function") ..global.fsys.xls.builder = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.xls.builder); elseif(..type(..global.fsys.xls.builder) != "table" && ..type(..global.fsys.xls.builder) != "class") ..global.fsys.xls.builder = {};
+
+namespace ..fsys.xls.builder;
+
+var cfbMod = ..fsys.cfb;
+var addr = ..fsys.openXml.xlsx.address;
+var st = ..fsys.openXml.xlsx.styles;
+
+var MAX_REC_PAYLOAD = 8224;
+var MAX_XLS_ROW = 65536;
+var MAX_XLS_COL = 256;
+
+// Cell XF indices (after 15 required built-in style XFs 0..14)
+var STYLE_XF = {
+    general  = 15;
+    header   = 16;
+    bold     = 17;
+    date     = 18;
+    datetime = 19;
+    percent  = 20;
+    currency = 21;
+    number   = 22;
+    integer  = 23;
+    wrap     = 24;
+};
+
+var ERR_NAME_TO_CODE = {
+    ["#NULL!"]  = 0x00;
+    ["#DIV/0!"] = 0x07;
+    ["#VALUE!"] = 0x0F;
+    ["#REF!"]   = 0x17;
+    ["#NAME?"]  = 0x1D;
+    ["#NUM!"]   = 0x24;
+    ["#N/A"]    = 0x2A;
+};
+
+var u16 = function(v) {
+    var b = ..raw.buffer(2);
+    b[1] = v & 0xFF;
+    b[2] = (v >>> 8) & 0xFF;
+    return ..tostring(b);
+};
+
+var u32 = function(v) {
+    var b = ..raw.buffer(4);
+    var b0 = ..math.floor(v % 256);
+    var v1 = ..math.floor(v / 256);
+    var b1 = ..math.floor(v1 % 256);
+    var v2 = ..math.floor(v1 / 256);
+    var b2 = ..math.floor(v2 % 256);
+    var b3 = ..math.floor(v2 / 256) % 256;
+    if(b0 < 0) b0 += 256;
+    if(b1 < 0) b1 += 256;
+    if(b2 < 0) b2 += 256;
+    if(b3 < 0) b3 += 256;
+    b[1] = b0; b[2] = b1; b[3] = b2; b[4] = b3;
+    return ..tostring(b);
+};
+
+var packRec = function(recId, payload) {
+    var data = payload : "";
+    return u16(recId) ++ u16(#data) ++ data;
+};
+
+var isPureAscii = function(s) {
+    for(i = 1; #s; 1) {
+        if(s[i] >= 0x80) return false;
+    }
+    return true;
+};
+
+// Encode BIFF8 XLUnicodeString (lenBytes = 1 for BOUNDSHEET/FONT, 2 for FORMAT/SST)
+var encodeBiff8String = function(str, lenBytes) {
+    var s = ..tostring(str : "");
+    var pure = isPureAscii(s);
+    var rawChars, cch, flag;
+    if(pure) {
+        rawChars = s;
+        cch = #s;
+        flag = 0;
+    } else {
+        rawChars = cfbMod.utf8ToUtf16le(s);
+        cch = #rawChars / 2;
+        flag = 1;
+    }
+    if(lenBytes == 1) {
+        if(cch > 255) {
+            cch = 255;
+            rawChars = ..string.left(rawChars, flag == 1 ? 510 : 255);
+        }
+        return ..string.pack(cch, flag) ++ rawChars;
+    }
+    if(cch > 32767) {
+        cch = 32767;
+        rawChars = ..string.left(rawChars, flag == 1 ? 65534 : 32767);
+    }
+    return u16(cch) ++ ..string.pack(flag) ++ rawChars;
+};
+
+var makeBof = function(substreamType) {
+    // BIFF8 (0x0600), build=0x0DBB, year=0x07CC, history=0x0041, lowest=0x0006
+    return packRec(0x0809, u16(0x0600) ++ u16(substreamType) ++ u16(0x0DBB) ++ u16(0x07CC) ++ u32(0x00000041) ++ u32(0x00000006));
+};
+
+var makeFont = function(heightTwips, weight, name) {
+    // grbit=0, icv=0x7FFF (auto), bls=weight (400/700), sss=0, uls=0, bFamily=0, bCharSet=0, reserved=0
+    return packRec(0x0031,
+        u16(heightTwips) ++ u16(0) ++ u16(0x7FFF) ++ u16(weight) ++ u16(0) ++
+        ..string.pack(0, 0, 0, 0) ++ encodeBiff8String(name, 1)
+    );
+};
+
+var makeFormat = function(fmtId, fmtCode) {
+    return packRec(0x041E, u16(fmtId) ++ encodeBiff8String(fmtCode, 2));
+};
+
+// MS-XLS §2.4.353 XF (20 bytes)
+var makeXf = function(fontIdx, fmtId, isStyle, alignH, wrapText, hasBorder, fillColorIdx) {
+    var parent = isStyle ? 0xFFF : 0;
+    var typeProt = (isStyle ? 0x0004 : 0x0001) | (parent << 4);
+    var align = (alignH : 0) | (wrapText ? 0x0008 : 0) | (0x0020); // vertical center/bottom
+    var rot = 0;
+    var usedAttr = 0xFC00;
+    if(isStyle) usedAttr = 0x0000;
+    var border1 = hasBorder ? 0x1111 : 0x0000; // thin left/right/top/bottom
+    var border2 = hasBorder ? 0x0000 : 0x0000;
+    var border3 = hasBorder ? 0x00000000 : 0x00000000;
+    var fill = 0x20C0; // automatic foreground/background
+    if(fillColorIdx) {
+        border3 = 0x04000000; // solid fill pattern (1 << 26)
+        fill = (fillColorIdx & 0x7F) | (0x41 << 7);
+    }
+    return packRec(0x00E0,
+        u16(fontIdx) ++ u16(fmtId) ++ u16(typeProt) ++
+        ..string.pack(align & 0xFF, rot & 0xFF) ++
+        u16(usedAttr) ++ u16(border1) ++ u16(border2) ++ u32(border3) ++ u16(fill)
+    );
+};
+
+var buildSstAndContinue = function(sstList, totalCount) {
+    if(#sstList == 0) return "";
+    var out = {};
+    var curParts = { u32(totalCount), u32(#sstList) };
+    var curLen = 8;
+    var isFirst = true;
+
+    var flushRec = function() {
+        var payload = ..string.join(curParts, "");
+        ..table.push(out, packRec(isFirst ? 0x00FC : 0x003C, payload));
+        isFirst = false;
+        curParts = {};
+        curLen = 0;
+    };
+
+    for(i = 1; #sstList; 1) {
+        var s = sstList[i];
+        var pure = isPureAscii(s);
+        var rawChars = pure ? s : cfbMod.utf8ToUtf16le(s);
+        var bpc = pure ? 1 : 2;
+        var cch = pure ? #rawChars : (#rawChars / 2);
+        if(cch > 32767) {
+            cch = 32767;
+            rawChars = ..string.left(rawChars, cch * bpc);
+        }
+        var flagByte = 1;
+        if(pure) flagByte = 0;
+        var header3 = u16(cch) ++ ..string.pack(flagByte);
+        var needed = 3 + #rawChars;
+
+        if(curLen + needed <= MAX_REC_PAYLOAD) {
+            ..table.push(curParts, header3, rawChars);
+            curLen += needed;
+        } else {
+            // Start string in a fresh CONTINUE record
+            if(curLen > 0) flushRec();
+            if(needed <= MAX_REC_PAYLOAD) {
+                ..table.push(curParts, header3, rawChars);
+                curLen = needed;
+            } else {
+                // Split very long string across multiple CONTINUE records with 1-byte encoding flag
+                var firstCapChars = ..math.floor((MAX_REC_PAYLOAD - 3) / bpc);
+                var firstBytes = firstCapChars * bpc;
+                ..table.push(curParts, header3, ..string.sub(rawChars, 1, firstBytes));
+                curLen = 3 + firstBytes;
+                flushRec();
+                var off = firstBytes + 1;
+                while(off <= #rawChars) {
+                    var chunkChars = ..math.floor((MAX_REC_PAYLOAD - 1) / bpc);
+                    var chunkBytes = chunkChars * bpc;
+                    var endP = off + chunkBytes - 1;
+                    if(endP > #rawChars) endP = #rawChars;
+                    ..table.push(curParts, ..string.pack(flagByte), ..string.sub(rawChars, off, endP));
+                    curLen = 1 + (endP - off + 1);
+                    off = endP + 1;
+                    if(off <= #rawChars) flushRec();
+                }
+            }
+        }
+    }
+    if(curLen > 0) flushRec();
+    return ..string.join(out, "");
+};
+
+var normalizeSheetsInput = function(document) {
+    if(!document) return { { name = "Sheet1"; rows = {}; } };
+    if(..type(document) == "table") {
+        if(document.sheets && #document.sheets > 0) return document.sheets;
+        if(document.rows) return { {
+            name = document.name : "Sheet1";
+            rows = document.rows;
+            cols = document.cols;
+            merges = document.merges || document.mergeCells;
+            freeze = document.freeze;
+            headerStyle = document.headerStyle;
+        } };
+        if(#document > 0) {
+            if(..type(document[1]) == "table" && (document[1].rows !== null || document[1].name !== null)) {
+                return document;
+            }
+            return { { name = "Sheet1"; rows = document; } };
+        }
+    }
+    return { { name = "Sheet1"; rows = {}; } };
+};
+
+var resolveXfIndex = function(styleOpt) {
+    if(styleOpt === null) return STYLE_XF.general;
+    if(..type(styleOpt) == "number") {
+        var n = ..math.floor(styleOpt);
+        if(n >= 15 && n <= 24) return n;
+        if(n >= 0 && n <= 9) return 15 + n;
+        return STYLE_XF.general;
+    }
+    if(..type(styleOpt) == "string") {
+        return STYLE_XF[..string.lower(styleOpt)] : STYLE_XF.general;
+    }
+    return STYLE_XF.general;
+};
+
+var parseIsoDateToSerial = function(s) {
+    var y, mo, d, hh, mm, ss = ..string.match(s, "^(\d{4})\-(\d{1,2})\-(\d{1,2})[\sT](\d{1,2})\:(\d{1,2})\:(\d{1,2})$");
+    if(y) return st.toExcelSerial(tonumber(y), tonumber(mo), tonumber(d), tonumber(hh), tonumber(mm), tonumber(ss), false), STYLE_XF.datetime;
+    y, mo, d = ..string.match(s, "^(\d{4})\-(\d{1,2})\-(\d{1,2})$");
+    if(y) return st.toExcelSerial(tonumber(y), tonumber(mo), tonumber(d), 0, 0, 0, false), STYLE_XF.date;
+    return null;
+};
+
+self.buildBytes = function(document, options) {
+    var sheets = normalizeSheetsInput(document);
+    if(!sheets || #sheets == 0) return null, "document must contain at least one sheet";
+
+    var sstList = {};
+    var sstMap = {};
+    var sstTotal = 0;
+    var totalCells = 0;
+
+    var addSst = function(s) {
+        sstTotal += 1;
+        var existing = sstMap[s];
+        if(existing !== null) return existing;
+        var idx = #sstList;
+        ..table.push(sstList, s);
+        sstMap[s] = idx;
+        return idx;
+    };
+
+    // Pass 1: Build all worksheet substreams and populate global SST
+    var sheetNames = {};
+    var sheetStreams = {};
+    var usedNames = {};
+
+    for(si = 1; #sheets; 1) {
+        var sh = sheets[si];
+        var sName = sh.name ? ..tostring(sh.name) : ("Sheet" ++ ..tostring(si));
+        sName = ..string.replace(sName, "[\:\\/?*\[\]]", "_");
+        if(#sName == 0) sName = "Sheet" ++ ..tostring(si);
+        var baseNm = sName;
+        var dup = 1;
+        while(usedNames[..string.lower(sName)]) {
+            dup += 1;
+            sName = baseNm ++ "_" ++ ..tostring(dup);
+        }
+        usedNames[..string.lower(sName)] = true;
+        ..table.push(sheetNames, sName);
+
+        var rowsInput = sh.rows : {};
+        var headerXf = (sh.headerStyle !== null) ? resolveXfIndex(sh.headerStyle) : null;
+
+        var rowIndices = {};
+        for(rk, rv in rowsInput) {
+            if(..type(rk) == "number" && rk >= 1 && rk <= MAX_XLS_ROW) ..table.push(rowIndices, rk);
+        }
+        ..table.sort(rowIndices);
+
+        var rowRecs = {};
+        var cellRecs = {};
+        var minRow = null;
+        var maxRow = 0;
+        var minCol = null;
+        var maxCol = 0;
+
+        for(ii = 1; #rowIndices; 1) {
+            var rIdx = rowIndices[ii];
+            var rowVal = rowsInput[rIdx];
+            if(..type(rowVal) != "table") continue;
+            var cellsArr = (rowVal.cells && ..type(rowVal.cells) == "table") ? rowVal.cells : rowVal;
+            var defXf = STYLE_XF.general;
+            if(rowVal.style !== null) defXf = resolveXfIndex(rowVal.style);
+            if(rIdx == 1 && headerXf !== null) defXf = headerXf;
+
+            var colIndices = {};
+            for(ck, cv in cellsArr) {
+                if(..type(ck) == "number" && ck >= 1 && ck <= MAX_XLS_COL) ..table.push(colIndices, ck);
+            }
+            ..table.sort(colIndices);
+
+            var rMinC = null;
+            var rMaxC = 0;
+            for(ci = 1; #colIndices; 1) {
+                var cIdx = colIndices[ci];
+                var rawCell = cellsArr[cIdx];
+                if(rawCell === null) continue;
+
+                var val = rawCell;
+                var xfIdx = defXf;
+                var explicitType = null;
+
+                if(..type(rawCell) == "table") {
+                    val = rawCell.value;
+                    explicitType = rawCell.type;
+                    if(rawCell.richText && #rawCell.richText > 0 && val === null) {
+                        var rtParts = {};
+                        for(ri = 1; #rawCell.richText; 1) {
+                            var run = rawCell.richText[ri];
+                            ..table.push(rtParts, ..type(run) == "table" ? ..tostring(run.text : "") : ..tostring(run));
+                        }
+                        val = ..string.join(rtParts, "");
+                    }
+                    if(rawCell.style !== null) xfIdx = resolveXfIndex(rawCell.style);
+                    elseif(rawCell.styleIndex !== null) xfIdx = resolveXfIndex(rawCell.styleIndex);
+                }
+
+                if((explicitType == "date" || explicitType == "datetime") && ..type(val) == "string") {
+                    var serial, autoXf = parseIsoDateToSerial(val);
+                    if(serial !== null) {
+                        val = serial;
+                        if(xfIdx == STYLE_XF.general) xfIdx = (explicitType == "datetime") ? STYLE_XF.datetime : autoXf;
+                        explicitType = "number";
+                    }
+                }
+
+                if(val === null) continue;
+                var r0 = rIdx - 1;
+                var c0 = cIdx - 1;
+                totalCells += 1;
+
+                if(rMinC === null || c0 < rMinC) rMinC = c0;
+                if(c0 + 1 > rMaxC) rMaxC = c0 + 1;
+                if(minRow === null || r0 < minRow) minRow = r0;
+                if(r0 + 1 > maxRow) maxRow = r0 + 1;
+                if(minCol === null || c0 < minCol) minCol = c0;
+                if(c0 + 1 > maxCol) maxCol = c0 + 1;
+
+                if(explicitType == "error") {
+                    var ec = ERR_NAME_TO_CODE[..tostring(val)] : 0x2A;
+                    ..table.push(cellRecs, packRec(0x0205, u16(r0) ++ u16(c0) ++ u16(xfIdx) ++ ..string.pack(ec, 1)));
+                } elseif(..type(val) == "number" && explicitType != "string") {
+                    var dblBytes = ..raw.tostring({ double v = val });
+                    ..table.push(cellRecs, packRec(0x0203, u16(r0) ++ u16(c0) ++ u16(xfIdx) ++ dblBytes));
+                } elseif(..type(val) == "boolean") {
+                    ..table.push(cellRecs, packRec(0x0205, u16(r0) ++ u16(c0) ++ u16(xfIdx) ++ ..string.pack(val ? 1 : 0, 0)));
+                } else {
+                    var sidx = addSst(..tostring(val));
+                    ..table.push(cellRecs, packRec(0x00FD, u16(r0) ++ u16(c0) ++ u16(xfIdx) ++ u32(sidx)));
+                }
+            }
+
+            if(rMinC !== null) {
+                var htTwips = rowVal.height ? ..math.floor(rowVal.height * 20) : 0x00FF;
+                var grbit = 0x0100;
+                if(rowVal.height) grbit = grbit | 0x0040;
+                if(rowVal.hidden) grbit = grbit | 0x0020;
+                ..table.push(rowRecs, packRec(0x0208,
+                    u16(rIdx - 1) ++ u16(rMinC) ++ u16(rMaxC) ++ u16(htTwips) ++ u16(0) ++ u16(0) ++ u16(grbit) ++ u16(defXf)
+                ));
+            }
+        }
+
+        var wsParts = { makeBof(0x0010) };
+
+        // COLINFO records
+        if(sh.cols && #sh.cols > 0) {
+            for(ci = 1; #sh.cols; 1) {
+                var cd = sh.cols[ci];
+                var cMin = ci; var cMax = ci; var w = 12; var hid = 0;
+                if(..type(cd) == "number") w = cd;
+                elseif(..type(cd) == "table") {
+                    cMin = cd.min : ci;
+                    cMax = cd.max : cMin;
+                    w = cd.width : 12;
+                    if(cd.hidden) hid = 1;
+                }
+                if(cMin >= 1 && cMin <= MAX_XLS_COL) {
+                    if(cMax > MAX_XLS_COL) cMax = MAX_XLS_COL;
+                    var dx = ..math.floor(w * 256);
+                    ..table.push(wsParts, packRec(0x007D, u16(cMin - 1) ++ u16(cMax - 1) ++ u16(dx) ++ u16(STYLE_XF.general) ++ u16(hid) ++ u16(0)));
+                }
+            }
+        }
+
+        // DIMENSION
+        var dMinR = minRow !== null ? minRow : 0;
+        var dMinC = minCol !== null ? minCol : 0;
+        ..table.push(wsParts, packRec(0x0200, u32(dMinR) ++ u32(maxRow) ++ u16(dMinC) ++ u16(maxCol) ++ u16(0)));
+
+        for(i = 1; #rowRecs; 1) ..table.push(wsParts, rowRecs[i]);
+        for(i = 1; #cellRecs; 1) ..table.push(wsParts, cellRecs[i]);
+
+        // MERGEDCELLS (chunked max 1027 ranges per BIFF8 record)
+        var merges = sh.merges || sh.mergeCells;
+        if(merges && #merges > 0) {
+            var parsedMerges = {};
+            for(mi = 1; #merges; 1) {
+                var p = addr.parse(merges[mi]);
+                if(p && p.endRow <= MAX_XLS_ROW && p.endCol <= MAX_XLS_COL) ..table.push(parsedMerges, p);
+            }
+            var mPos = 1;
+            while(mPos <= #parsedMerges) {
+                var cnt = #parsedMerges - mPos + 1;
+                if(cnt > 1027) cnt = 1027;
+                var mp = { u16(cnt) };
+                for(k = 0; cnt - 1; 1) {
+                    var pm = parsedMerges[mPos + k];
+                    ..table.push(mp, u16(pm.startRow - 1), u16(pm.endRow - 1), u16(pm.startCol - 1), u16(pm.endCol - 1));
+                }
+                ..table.push(wsParts, packRec(0x00E5, ..string.join(mp, "")));
+                mPos += cnt;
+            }
+        }
+
+        // WINDOW2 + optional PANE (freeze panes)
+        var hasFreeze = (sh.freeze && ((sh.freeze.row : 0) > 0 || (sh.freeze.col : 0) > 0));
+        var w2Flags = 0x00B6; // display gridlines + row/col headers + zeros + default grid color
+        if(si == 1) w2Flags = w2Flags | 0x0600; // selected + active
+        if(hasFreeze) w2Flags = w2Flags | 0x0108; // freeze + freezeNoSplit
+        ..table.push(wsParts, packRec(0x023E,
+            u16(w2Flags) ++ u16(0) ++ u16(0) ++ u16(0x0040) ++ u16(0) ++ u16(0) ++ u16(0) ++ u32(0)
+        ));
+        if(hasFreeze) {
+            var fx = sh.freeze.col : 0;
+            var fy = sh.freeze.row : 0;
+            var pnn = 1;
+            if(fx > 0 && fy > 0) pnn = 0;
+            elseif(fy > 0) pnn = 2;
+            ..table.push(wsParts, packRec(0x0041, u16(fx) ++ u16(fy) ++ u16(fy) ++ u16(fx) ++ u16(pnn)));
+        }
+
+        ..table.push(wsParts, packRec(0x000A, "")); // EOF
+        ..table.push(sheetStreams, ..string.join(wsParts, ""));
+    }
+
+    // Pass 2: Assemble Workbook Globals Substream with exact BOUNDSHEET offsets
+    var preBoundParts = {
+        makeBof(0x0005),
+        packRec(0x0042, u16(1200)), // CODEPAGE UTF-16LE
+        packRec(0x003D, u16(0) ++ u16(0) ++ u16(0x4000) ++ u16(0x2500) ++ u16(0x0038) ++ u16(0) ++ u16(0) ++ u16(1) ++ u16(600)), // WINDOW1
+        packRec(0x0022, u16(0)), // DATEMODE 1900
+        makeFont(220, 400, "Calibri"), // font 0
+        makeFont(220, 400, "Calibri"), // font 1
+        makeFont(220, 400, "Calibri"), // font 2
+        makeFont(220, 400, "Calibri"), // font 3
+        makeFont(220, 700, "Calibri"), // font 5 (Excel skips index 4)
+        makeFormat(164, "yyyy-mm-dd"),
+        makeFormat(165, "yyyy-mm-dd hh:mm:ss"),
+        makeFormat(166, "¥#,##0.00")
+    };
+    // 15 required built-in style XFs (0..14)
+    for(i = 1; 15; 1) ..table.push(preBoundParts, makeXf(0, 0, true, 0, false, false, null));
+    // 10 cell XFs (15..24) matching STYLE_XF
+    ..table.push(preBoundParts, makeXf(0, 0, false, 0, false, false, null));   // 15: general
+    ..table.push(preBoundParts, makeXf(5, 0, false, 2, false, true, 0x2C));   // 16: header (bold, center, border, pale blue)
+    ..table.push(preBoundParts, makeXf(5, 0, false, 0, false, false, null));  // 17: bold
+    ..table.push(preBoundParts, makeXf(0, 164, false, 0, false, false, null));// 18: date
+    ..table.push(preBoundParts, makeXf(0, 165, false, 0, false, false, null));// 19: datetime
+    ..table.push(preBoundParts, makeXf(0, 10, false, 0, false, false, null)); // 20: percent
+    ..table.push(preBoundParts, makeXf(0, 166, false, 0, false, false, null));// 21: currency
+    ..table.push(preBoundParts, makeXf(0, 4, false, 0, false, false, null));  // 22: number
+    ..table.push(preBoundParts, makeXf(0, 3, false, 0, false, false, null));  // 23: integer
+    ..table.push(preBoundParts, makeXf(0, 0, false, 0, true, false, null));   // 24: wrap
+    ..table.push(preBoundParts, packRec(0x0293, u16(0x8000) ++ ..string.pack(0, 0xFF))); // STYLE Normal
+
+    var preBoundBytes = ..string.join(preBoundParts, "");
+    var sstBytes = buildSstAndContinue(sstList, sstTotal);
+    var eofBytes = packRec(0x000A, "");
+
+    // Calculate exact BOUNDSHEET block size so offsets are 100% exact
+    var bsNameEnc = {};
+    var bsTotalLen = 0;
+    for(si = 1; #sheetNames; 1) {
+        var enc = encodeBiff8String(sheetNames[si], 1);
+        bsNameEnc[si] = enc;
+        bsTotalLen += 4 + 4 + 2 + #enc; // header(4) + offset(4) + grbit(2) + name
+    }
+
+    var globalsLen = #preBoundBytes + bsTotalLen + #sstBytes + #eofBytes;
+    var curOff = globalsLen;
+    var bsParts = {};
+    for(si = 1; #sheetNames; 1) {
+        ..table.push(bsParts, packRec(0x0085, u32(curOff) ++ u16(0) ++ bsNameEnc[si]));
+        curOff += #sheetStreams[si];
+    }
+
+    var wbParts = { preBoundBytes, ..string.join(bsParts, ""), sstBytes, eofBytes };
+    for(si = 1; #sheetStreams; 1) ..table.push(wbParts, sheetStreams[si]);
+    var wbBytes = ..string.join(wbParts, "");
+
+    // Pad Workbook stream to >= 4096 bytes so it sits in regular FAT sectors (standard Excel convention)
+    if(#wbBytes < 4096) {
+        wbBytes = wbBytes ++ ..tostring(..raw.buffer(4096 - #wbBytes));
+    }
+
+    var cfbBytes, cerr = cfbMod.build({
+        { name = "Workbook"; data = wbBytes };
+    });
+    if(!cfbBytes) return null, cerr;
+
+    var report = {
+        format = "xls-biff8";
+        sheetCount = #sheets;
+        cellCount = totalCells;
+        sharedStringCount = #sstList;
+        workbookStreamSize = #wbBytes;
+        fileSize = #cfbBytes;
+    };
+    return cfbBytes, null, report;
+};
+
+self.write = function(path, document, options) {
+    if(!path) return null, "output path required";
+    var bytes, berr, report = self.buildBytes(document, options);
+    if(!bytes) return null, berr;
+    var opts = options : {};
+    var stage, serr = ..fsys.openXml.file.stage(path, opts.overwrite === true, opts.protectPaths);
+    if(!stage) return null, serr;
+    if(!..string.save(stage.tempPath, bytes)) {
+        stage.discard();
+        return null, "failed to write xls file";
+    }
+    var outPath, cerr = stage.commit();
+    if(!outPath) return null, cerr;
+    report.path = outPath;
+    return outPath, null, report;
+};

@@ -1,0 +1,690 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.cfb（x86/x64 统一纯 aardio MS-CFB / OLE2 复合文档容器）
+import fsys;
+import fsys.openXml.file;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.cfb) == "function") ..global.fsys.cfb = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.cfb); elseif(..type(..global.fsys.cfb) != "table" && ..type(..global.fsys.cfb) != "class") ..global.fsys.cfb = {};
+
+namespace ..fsys.cfb;
+
+var ENDOFCHAIN = 0xFFFFFFFE;
+var FATSECT    = 0xFFFFFFFD;
+var DIFSECT    = 0xFFFFFFFC;
+var FREESECT   = 0xFFFFFFFF;
+var NOSTREAM   = 0xFFFFFFFF;
+var MAXREGSECT = 0xFFFFFFFA;
+
+var rdU16 = function(s, p) {
+    return s[p] | (s[p + 1] << 8);
+};
+
+var rdU32 = function(s, p) {
+    return s[p] + s[p + 1] * 256.0 + s[p + 2] * 65536.0 + s[p + 3] * 16777216.0;
+};
+
+var wrU16 = function(buf, p, v) {
+    buf[p] = v & 0xFF;
+    buf[p + 1] = (v >>> 8) & 0xFF;
+};
+
+var wrU32 = function(buf, p, v) {
+    // Handle both signed int32 and unsigned double up to 0xFFFFFFFF
+    var b0 = ..math.floor(v % 256);
+    var v1 = ..math.floor(v / 256);
+    var b1 = ..math.floor(v1 % 256);
+    var v2 = ..math.floor(v1 / 256);
+    var b2 = ..math.floor(v2 % 256);
+    var b3 = ..math.floor(v2 / 256) % 256;
+    if(b0 < 0) b0 += 256;
+    if(b1 < 0) b1 += 256;
+    if(b2 < 0) b2 += 256;
+    if(b3 < 0) b3 += 256;
+    buf[p] = b0;
+    buf[p + 1] = b1;
+    buf[p + 2] = b2;
+    buf[p + 3] = b3;
+};
+
+// Pure-aardio UTF-16LE <-> UTF-8 codecs (single-pass raw.buffer direct encoding; zero per-char GC allocations)
+var utf16leToUtf8 = function(bytes, startPos, byteLen) {
+    if(!bytes) return "";
+    var s = startPos : 1;
+    var bl = #bytes - s + 1;
+    if(byteLen !== null) bl = byteLen;
+    if(bl <= 1) return "";
+    var endP = s + bl - 1;
+    if(endP > #bytes) endP = #bytes;
+    // Worst case UTF-16LE -> UTF-8 is 1.5x bytes (BMP 3-byte chars from 2-byte UTF-16)
+    var out = ..raw.buffer(..math.floor((endP - s + 2) * 3 / 2) + 8);
+    var o = 0;
+    var p = s;
+    while(p + 1 <= endP) {
+        var u = bytes[p] | (bytes[p + 1] << 8);
+        p += 2;
+        if(u < 0x80) {
+            o += 1;
+            out[o] = u;
+        } elseif(u < 0x800) {
+            out[o + 1] = 0xC0 | (u >>> 6);
+            out[o + 2] = 0x80 | (u & 0x3F);
+            o += 2;
+        } elseif(u >= 0xD800 && u <= 0xDBFF && p + 1 <= endP) {
+            var lo = bytes[p] | (bytes[p + 1] << 8);
+            if(lo >= 0xDC00 && lo <= 0xDFFF) {
+                p += 2;
+                var cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                out[o + 1] = 0xF0 | (cp >>> 18);
+                out[o + 2] = 0x80 | ((cp >>> 12) & 0x3F);
+                out[o + 3] = 0x80 | ((cp >>> 6) & 0x3F);
+                out[o + 4] = 0x80 | (cp & 0x3F);
+                o += 4;
+            } else {
+                out[o + 1] = 0xE0 | (u >>> 12);
+                out[o + 2] = 0x80 | ((u >>> 6) & 0x3F);
+                out[o + 3] = 0x80 | (u & 0x3F);
+                o += 3;
+            }
+        } else {
+            out[o + 1] = 0xE0 | (u >>> 12);
+            out[o + 2] = 0x80 | ((u >>> 6) & 0x3F);
+            out[o + 3] = 0x80 | (u & 0x3F);
+            o += 3;
+        }
+    }
+    if(o == 0) return "";
+    return ..string.left(..tostring(out), o);
+};
+
+var utf8ToUtf16le = function(str) {
+    if(!str || #str == 0) return "";
+    var s = ..tostring(str);
+    var n = #s;
+    var out = ..raw.buffer(n * 2 + 4);
+    var o = 0;
+    var i = 1;
+    while(i <= n) {
+        var b1 = s[i];
+        var cp;
+        if(b1 < 0x80) {
+            cp = b1;
+            i += 1;
+        } elseif((b1 & 0xE0) == 0xC0 && i + 1 <= n) {
+            cp = ((b1 & 0x1F) << 6) | (s[i + 1] & 0x3F);
+            i += 2;
+        } elseif((b1 & 0xF0) == 0xE0 && i + 2 <= n) {
+            cp = ((b1 & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            i += 3;
+        } elseif((b1 & 0xF8) == 0xF0 && i + 3 <= n) {
+            cp = ((b1 & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+            i += 4;
+        } else {
+            cp = b1;
+            i += 1;
+        }
+        if(cp <= 0xFFFF) {
+            out[o + 1] = cp & 0xFF;
+            out[o + 2] = (cp >>> 8) & 0xFF;
+            o += 2;
+        } else {
+            var v = cp - 0x10000;
+            var hi = 0xD800 + (v >>> 10);
+            var lo = 0xDC00 + (v & 0x3FF);
+            out[o + 1] = hi & 0xFF;
+            out[o + 2] = (hi >>> 8) & 0xFF;
+            out[o + 3] = lo & 0xFF;
+            out[o + 4] = (lo >>> 8) & 0xFF;
+            o += 4;
+        }
+    }
+    if(o == 0) return "";
+    return ..string.left(..tostring(out), o);
+};
+
+self.utf16leToUtf8 = utf16leToUtf8;
+self.utf8ToUtf16le = utf8ToUtf16le;
+
+self.isCfbBytes = function(bytes) {
+    if(!bytes || #bytes < 8) return false;
+    return bytes[1] == 0xD0 && bytes[2] == 0xCF && bytes[3] == 0x11 && bytes[4] == 0xE0
+        && bytes[5] == 0xA1 && bytes[6] == 0xB1 && bytes[7] == 0x1A && bytes[8] == 0xE1;
+};
+
+self.isCfb = function(path) {
+    if(!path) return false;
+    var f = ..io.open(..io.fullpath(..tostring(path)), "rb");
+    if(!f) return false;
+    var hdr = f.read(8);
+    f.close();
+    if(!hdr || #hdr < 8) return false;
+    return hdr[1] == 0xD0 && hdr[2] == 0xCF && hdr[3] == 0x11 && hdr[4] == 0xE0
+        && hdr[5] == 0xA1 && hdr[6] == 0xB1 && hdr[7] == 0x1A && hdr[8] == 0xE1;
+};
+
+var readSectorChain = function(raw, sectorSize, fat, startSect, maxBytes) {
+    var parts = {};
+    var cur = startSect;
+    var visited = {};
+    var totalLen = 0;
+    var rawLen = #raw;
+    var maxSteps = #fat + 4;
+    var steps = 0;
+
+    while(cur !== null && cur <= MAXREGSECT) {
+        if(visited[cur] || steps > maxSteps) break;
+        visited[cur] = true;
+        steps += 1;
+        var off = (cur + 1) * sectorSize + 1;
+        if(off > rawLen) break;
+        var endOff = off + sectorSize - 1;
+        if(endOff > rawLen) endOff = rawLen;
+        var chunk = ..string.sub(raw, off, endOff);
+        ..table.push(parts, chunk);
+        totalLen += #chunk;
+        if(maxBytes !== null && totalLen >= maxBytes) break;
+        cur = fat[cur + 1];
+    }
+
+    var joined = ..string.join(parts, "");
+    if(maxBytes !== null && #joined > maxBytes) return ..string.left(joined, maxBytes);
+    return joined;
+};
+
+var readMiniChain = function(miniStream, miniSectSize, miniFat, startSect, exactBytes) {
+    var parts = {};
+    var cur = startSect;
+    var visited = {};
+    var totalLen = 0;
+    var msLen = #miniStream;
+    var maxSteps = #miniFat + 4;
+    var steps = 0;
+
+    while(cur !== null && cur <= MAXREGSECT) {
+        if(visited[cur] || steps > maxSteps) break;
+        visited[cur] = true;
+        steps += 1;
+        var off = cur * miniSectSize + 1;
+        if(off > msLen) break;
+        var endOff = off + miniSectSize - 1;
+        if(endOff > msLen) endOff = msLen;
+        var chunk = ..string.sub(miniStream, off, endOff);
+        ..table.push(parts, chunk);
+        totalLen += #chunk;
+        if(exactBytes !== null && totalLen >= exactBytes) break;
+        cur = miniFat[cur + 1];
+    }
+
+    var joined = ..string.join(parts, "");
+    if(exactBytes !== null && #joined > exactBytes) return ..string.left(joined, exactBytes);
+    return joined;
+};
+
+var parseCfb = function(raw, path) {
+    if(!raw || #raw < 512 || !self.isCfbBytes(raw)) return null, "not a valid MS-CFB (OLE2) compound file";
+    var majorVer = rdU16(raw, 27);
+    var sectorShift = rdU16(raw, 31);
+    var miniShift = rdU16(raw, 33);
+    if(sectorShift != 9 && sectorShift != 12) return null, "unsupported CFB sector shift: " ++ ..tostring(sectorShift);
+    var sectorSize = 1 << sectorShift;
+    var miniSectorSize = (miniShift >= 4 && miniShift <= 10) ? (1 << miniShift) : 64;
+    var intsPerSector = sectorSize / 4;
+
+    var numFatSects = rdU32(raw, 45);
+    var firstDirSect = rdU32(raw, 49);
+    var miniCutoff = rdU32(raw, 57);
+    var firstMiniFatSect = rdU32(raw, 61);
+    var numMiniFatSects = rdU32(raw, 65);
+    var firstDifatSect = rdU32(raw, 69);
+    var numDifatSects = rdU32(raw, 73);
+
+    // 1. Collect FAT sector numbers from header DIFAT (109) + chained DIFAT sectors
+    var fatSectNums = {};
+    for(i = 0; 108; 1) {
+        var s = rdU32(raw, 77 + i * 4);
+        if(s <= MAXREGSECT) ..table.push(fatSectNums, s);
+    }
+    var curDifat = firstDifatSect;
+    var difatVisited = {};
+    var difatCount = 0;
+    while(curDifat <= MAXREGSECT && difatCount < numDifatSects && !difatVisited[curDifat]) {
+        difatVisited[curDifat] = true;
+        difatCount += 1;
+        var off = (curDifat + 1) * sectorSize + 1;
+        if(off + sectorSize - 1 > #raw) break;
+        for(i = 0; intsPerSector - 2; 1) {
+            var s = rdU32(raw, off + i * 4);
+            if(s <= MAXREGSECT) ..table.push(fatSectNums, s);
+        }
+        curDifat = rdU32(raw, off + (intsPerSector - 1) * 4);
+    }
+
+    // 2. Build FAT array (1-based index = sectorId + 1)
+    var fat = {};
+    var fatLimit = #fatSectNums;
+    if(numFatSects > 0 && fatLimit > numFatSects) fatLimit = numFatSects;
+    for(fi = 1; fatLimit; 1) {
+        var s = fatSectNums[fi];
+        var off = (s + 1) * sectorSize + 1;
+        if(off + sectorSize - 1 > #raw) break;
+        for(j = 0; intsPerSector - 1; 1) {
+            ..table.push(fat, rdU32(raw, off + j * 4));
+        }
+    }
+
+    // 3. Read Directory Stream
+    var dirBytes = readSectorChain(raw, sectorSize, fat, firstDirSect, null);
+    var entryCount = ..math.floor(#dirBytes / 128);
+    var dirEntries = {};
+    var rootEntry = null;
+
+    for(ei = 0; entryCount - 1; 1) {
+        var base = ei * 128 + 1;
+        var objType = dirBytes[base + 66];
+        var nameByteLen = rdU16(dirBytes, base + 64);
+        var name = "";
+        if(nameByteLen >= 2 && nameByteLen <= 64) {
+            name = utf16leToUtf8(dirBytes, base, nameByteLen - 2);
+        }
+        var leftSib = rdU32(dirBytes, base + 68);
+        var rightSib = rdU32(dirBytes, base + 72);
+        var childId = rdU32(dirBytes, base + 76);
+        var startSect = rdU32(dirBytes, base + 116);
+        var sizeLo = rdU32(dirBytes, base + 120);
+        var sizeHi = rdU32(dirBytes, base + 124);
+        var streamSize = (majorVer >= 4) ? (sizeLo + sizeHi * 4294967296.0) : sizeLo;
+
+        var rec = {
+            id = ei;
+            name = name;
+            type = objType; // 1=storage, 2=stream, 5=root
+            leftSib = leftSib;
+            rightSib = rightSib;
+            childId = childId;
+            startSector = startSect;
+            size = streamSize;
+            fullPath = name;
+        };
+        dirEntries[ei + 1] = rec;
+        if(objType == 5 && !rootEntry) rootEntry = rec;
+    }
+
+    if(!rootEntry) return null, "CFB missing Root Entry";
+
+    // Traverse storage tree to build full paths (handling nested storages cleanly)
+    var streams = {};
+    var byPath = {};
+    var byLower = {};
+    var byNameLower = {};
+
+    var walkTree;
+    var visitedIds = {};
+    walkTree = function(entryId, prefix) {
+        if(entryId === null || entryId == NOSTREAM || entryId >= #dirEntries || visitedIds[entryId]) return;
+        visitedIds[entryId] = true;
+        var node = dirEntries[entryId + 1];
+        if(!node || node.type == 0) return;
+        walkTree(node.leftSib, prefix);
+        var fullP = #prefix > 0 ? (prefix ++ "/" ++ node.name) : node.name;
+        node.fullPath = fullP;
+        if(node.type == 2) {
+            ..table.push(streams, node);
+            byPath[fullP] = node;
+            byLower[..string.lower(fullP)] = node;
+            if(byNameLower[..string.lower(node.name)] === null) byNameLower[..string.lower(node.name)] = node;
+        } elseif(node.type == 1) {
+            walkTree(node.childId, fullP);
+        }
+        walkTree(node.rightSib, prefix);
+    };
+    walkTree(rootEntry.childId, "");
+
+    // Fallback scan if tree pointers were broken in legacy writers
+    if(#streams == 0) {
+        for(i = 1; #dirEntries; 1) {
+            var node = dirEntries[i];
+            if(node.type == 2) {
+                ..table.push(streams, node);
+                byPath[node.name] = node;
+                byLower[..string.lower(node.name)] = node;
+                byNameLower[..string.lower(node.name)] = node;
+            }
+        }
+    }
+
+    // 4. Lazy MiniFAT + MiniStream loader
+    var miniFat = null;
+    var miniStream = null;
+    var ensureMini = function() {
+        if(miniFat !== null) return;
+        miniFat = {};
+        if(firstMiniFatSect <= MAXREGSECT && numMiniFatSects > 0) {
+            var mfBytes = readSectorChain(raw, sectorSize, fat, firstMiniFatSect, numMiniFatSects * sectorSize);
+            var cnt = ..math.floor(#mfBytes / 4);
+            for(i = 0; cnt - 1; 1) ..table.push(miniFat, rdU32(mfBytes, i * 4 + 1));
+        }
+        if(rootEntry.startSector <= MAXREGSECT && rootEntry.size > 0) {
+            miniStream = readSectorChain(raw, sectorSize, fat, rootEntry.startSector, rootEntry.size);
+        } else {
+            miniStream = "";
+        }
+    };
+
+    var findStream = function(name) {
+        if(!name) return null;
+        var norm = ..string.replace(..tostring(name), "\\", "/");
+        while(..string.startWith(norm, "/")) norm = ..string.sub(norm, 2);
+        var low = ..string.lower(norm);
+        return byPath[norm] || byLower[low] || byNameLower[low];
+    };
+
+    var closed = false;
+    var obj = {
+        path = path;
+        majorVersion = majorVer;
+        sectorSize = sectorSize;
+    };
+
+    obj.listStreams = function() {
+        var out = {};
+        for(i = 1; #streams; 1) {
+            var s = streams[i];
+            ..table.push(out, {
+                name = s.name;
+                path = s.fullPath;
+                size = s.size;
+                startSector = s.startSector;
+            });
+        }
+        return out;
+    };
+
+    obj.hasStream = function(name) {
+        if(closed) return false;
+        return findStream(name) != null;
+    };
+
+    obj.readStream = function(name) {
+        if(closed) return null, "CFB archive closed";
+        var rec = findStream(name);
+        if(!rec) return null, "CFB stream not found: " ++ ..tostring(name);
+        if(rec.size == 0) return "";
+        if(rec.size < miniCutoff && firstMiniFatSect <= MAXREGSECT) {
+            ensureMini();
+            return readMiniChain(miniStream, miniSectorSize, miniFat, rec.startSector, rec.size);
+        }
+        return readSectorChain(raw, sectorSize, fat, rec.startSector, rec.size);
+    };
+
+    obj.close = function() {
+        closed = true;
+        raw = null;
+        fat = null;
+        miniFat = null;
+        miniStream = null;
+        return true;
+    };
+
+    ..table.gc(obj, "close");
+    return obj;
+};
+
+self.fromString = function(bytes) {
+    if(!bytes) return null, "empty CFB bytes";
+    return parseCfb(..tostring(bytes), null);
+};
+
+self.open = function(path) {
+    if(!path || #..tostring(path) == 0) return null, "CFB path required";
+    var full = ..io.fullpath(..tostring(path));
+    var raw = ..string.load(full);
+    if(raw === null) return null, "unable to read file: " ++ full;
+    return parseCfb(raw, full);
+};
+
+// --- MS-CFB Version 3 (512-byte sector) Binary Container Builder ---
+// Compares two directory entry names per MS-CFB §2.6.4 (shorter length first, then uppercase UTF-16LE)
+var compareCfbNames = function(a, b) {
+    var ua = a.utf16Upper;
+    var ub = b.utf16Upper;
+    if(#ua != #ub) return #ua < #ub;
+    return ua < ub;
+};
+
+var makeDirEntryBytes = function(nameUtf16, objType, color, leftId, rightId, childId, startSect, streamSize) {
+    var b = ..raw.buffer(128);
+    var nLen = #nameUtf16;
+    if(nLen > 62) nLen = 62;
+    for(i = 1; nLen; 1) b[i] = nameUtf16[i];
+    // Null terminator already 0x00, 0x00 in fresh buffer
+    wrU16(b, 65, nLen + 2);
+    b[67] = objType;
+    b[68] = color;
+    wrU32(b, 69, leftId);
+    wrU32(b, 73, rightId);
+    wrU32(b, 77, childId);
+    wrU32(b, 117, startSect);
+    wrU32(b, 121, streamSize);
+    wrU32(b, 125, 0);
+    return ..tostring(b);
+};
+
+var padTo = function(s, align) {
+    var rem = #s % align;
+    if(rem == 0) return s;
+    var pad = ..raw.buffer(align - rem);
+    return s ++ ..tostring(pad);
+};
+
+self.build = function(streamsInput) {
+    if(!streamsInput) return null, "streams required";
+    var list = {};
+    if(#streamsInput > 0) {
+        for(i = 1; #streamsInput; 1) {
+            var it = streamsInput[i];
+            var nm = ..tostring(it.name || it[1]);
+            var dt = it.data !== null ? ..tostring(it.data) : ..tostring(it[2] : "");
+            ..table.push(list, { name = nm; data = dt; utf16 = utf8ToUtf16le(nm); utf16Upper = utf8ToUtf16le(..string.upper(nm)); });
+        }
+    } else {
+        for(k, v in streamsInput) {
+            var nm = ..tostring(k);
+            var dt = v !== null ? ..tostring(v) : "";
+            ..table.push(list, { name = nm; data = dt; utf16 = utf8ToUtf16le(nm); utf16Upper = utf8ToUtf16le(..string.upper(nm)); });
+        }
+    }
+    if(#list == 0) return null, "at least one stream required";
+
+    // Sort directory entries per MS-CFB §2.6.4
+    ..table.sort(list, function(b) { return compareCfbNames(owner, b); });
+
+    var SECT_SIZE = 512;
+    var MINI_SIZE = 64;
+    var MINI_CUTOFF = 4096;
+
+    // Partition small streams (< 4096B) into MiniStream vs regular streams (>= 4096B)
+    var miniChunks = {};
+    var miniFat = {};
+    var nextMiniSect = 0;
+
+    var regChunks = {};
+    var regFat = {};
+    var nextRegSect = 0;
+
+    var allocRegStream = function(data) {
+        if(#data == 0) return ENDOFCHAIN;
+        var startS = nextRegSect;
+        var padded = padTo(data, SECT_SIZE);
+        var nSects = #padded / SECT_SIZE;
+        ..table.push(regChunks, padded);
+        for(i = 0; nSects - 1; 1) {
+            var nxt = (i == nSects - 1) ? ENDOFCHAIN : (nextRegSect + 1);
+            ..table.push(regFat, nxt);
+            nextRegSect += 1;
+        }
+        return startS;
+    };
+
+    var allocMiniStream = function(data) {
+        if(#data == 0) return ENDOFCHAIN;
+        var startM = nextMiniSect;
+        var padded = padTo(data, MINI_SIZE);
+        var nMini = #padded / MINI_SIZE;
+        ..table.push(miniChunks, padded);
+        for(i = 0; nMini - 1; 1) {
+            var nxt = (i == nMini - 1) ? ENDOFCHAIN : (nextMiniSect + 1);
+            ..table.push(miniFat, nxt);
+            nextMiniSect += 1;
+        }
+        return startM;
+    };
+
+    for(i = 1; #list; 1) {
+        var it = list[i];
+        it.size = #it.data;
+        if(it.size == 0) {
+            it.startSect = ENDOFCHAIN;
+        } elseif(it.size < MINI_CUTOFF) {
+            it.startSect = allocMiniStream(it.data);
+        } else {
+            it.startSect = allocRegStream(it.data);
+        }
+    }
+
+    // Allocate MiniStream container & MiniFAT in regular sectors if any mini streams exist
+    var miniStreamAll = ..string.join(miniChunks, "");
+    var rootStartSect = ENDOFCHAIN;
+    var rootSize = #miniStreamAll;
+    var firstMiniFatSect = ENDOFCHAIN;
+    var numMiniFatSects = 0;
+
+    if(rootSize > 0) {
+        rootStartSect = allocRegStream(miniStreamAll);
+        // Serialize MiniFAT
+        var mfInts = #miniFat;
+        var mfPaddedInts = ..math.floor((mfInts + 127) / 128) * 128;
+        if(mfPaddedInts < 128) mfPaddedInts = 128;
+        var mfBuf = ..raw.buffer(mfPaddedInts * 4);
+        for(i = 1; mfPaddedInts; 1) {
+            var val = (i <= mfInts) ? miniFat[i] : FREESECT;
+            wrU32(mfBuf, (i - 1) * 4 + 1, val);
+        }
+        var mfBytes = ..tostring(mfBuf);
+        firstMiniFatSect = allocRegStream(mfBytes);
+        numMiniFatSects = #mfBytes / SECT_SIZE;
+    }
+
+    // Build Directory Entries: ID 0 = Root Entry, ID 1..N = stream entries in balanced BST
+    var buildBst;
+    buildBst = function(lo, hi) {
+        if(lo > hi) return NOSTREAM;
+        var mid = ..math.floor((lo + hi) / 2);
+        list[mid].leftId = buildBst(lo, mid - 1);
+        list[mid].rightId = buildBst(mid + 1, hi);
+        list[mid].color = 1; // black
+        return mid; // entry ID is 1-based (since Root Entry is ID 0)
+    };
+    var rootChildId = buildBst(1, #list);
+
+    var dirParts = {};
+    ..table.push(dirParts, makeDirEntryBytes(utf8ToUtf16le("Root Entry"), 5, 1, NOSTREAM, NOSTREAM, rootChildId, rootStartSect, rootSize));
+    for(i = 1; #list; 1) {
+        var it = list[i];
+        ..table.push(dirParts, makeDirEntryBytes(it.utf16, 2, it.color, it.leftId, it.rightId, NOSTREAM, it.startSect, it.size));
+    }
+    // Pad directory stream to multiple of 4 entries (512 bytes)
+    var emptyEntry = ..tostring(..raw.buffer(128));
+    while((#dirParts % 4) != 0) ..table.push(dirParts, emptyEntry);
+    var dirBytes = ..string.join(dirParts, "");
+    var firstDirSect = allocRegStream(dirBytes);
+
+    // Solve exact FAT + DIFAT sector count (fixed point)
+    var dataSects = nextRegSect;
+    var numFatSects = 1;
+    var numDifatSects = 0;
+    for(iter = 1; 8; 1) {
+        var total = dataSects + numFatSects + numDifatSects;
+        var needFat = ..math.floor((total + 127) / 128);
+        if(needFat < 1) needFat = 1;
+        var needDifat = (needFat > 109) ? ..math.floor(((needFat - 109) + 126) / 127) : 0;
+        if(needFat == numFatSects && needDifat == numDifatSects) break;
+        numFatSects = needFat;
+        numDifatSects = needDifat;
+    }
+
+    // Reserve sector IDs for FAT sectors and DIFAT sectors
+    var fatSectIds = {};
+    for(i = 1; numFatSects; 1) {
+        ..table.push(fatSectIds, nextRegSect);
+        ..table.push(regFat, FATSECT);
+        nextRegSect += 1;
+    }
+    var difatSectIds = {};
+    for(i = 1; numDifatSects; 1) {
+        ..table.push(difatSectIds, nextRegSect);
+        ..table.push(regFat, DIFSECT);
+        nextRegSect += 1;
+    }
+
+    // Serialize FAT sectors
+    var fatBuf = ..raw.buffer(numFatSects * SECT_SIZE);
+    var totalFatSlots = numFatSects * 128;
+    for(i = 1; totalFatSlots; 1) {
+        var val = (i <= #regFat) ? regFat[i] : FREESECT;
+        wrU32(fatBuf, (i - 1) * 4 + 1, val);
+    }
+
+    // Serialize DIFAT overflow sectors (if > 109 FAT sectors)
+    var difatChunks = {};
+    var fatCursor = 110;
+    for(di = 1; numDifatSects; 1) {
+        var dbuf = ..raw.buffer(SECT_SIZE);
+        for(slot = 0; 126; 1) {
+            var v = (fatCursor <= numFatSects) ? fatSectIds[fatCursor] : FREESECT;
+            fatCursor += 1;
+            wrU32(dbuf, slot * 4 + 1, v);
+        }
+        var nextDf = (di < numDifatSects) ? difatSectIds[di + 1] : ENDOFCHAIN;
+        wrU32(dbuf, 127 * 4 + 1, nextDf);
+        ..table.push(difatChunks, ..tostring(dbuf));
+    }
+
+    // Serialize 512-byte CFB Header
+    var hdr = ..raw.buffer(512);
+    hdr[1]=0xD0; hdr[2]=0xCF; hdr[3]=0x11; hdr[4]=0xE0;
+    hdr[5]=0xA1; hdr[6]=0xB1; hdr[7]=0x1A; hdr[8]=0xE1;
+    wrU16(hdr, 25, 0x003E); // MinorVersion
+    wrU16(hdr, 27, 0x0003); // MajorVersion = 3
+    wrU16(hdr, 29, 0xFFFE); // ByteOrder LE
+    wrU16(hdr, 31, 9);      // SectorShift = 512B
+    wrU16(hdr, 33, 6);      // MiniSectorShift = 64B
+    wrU32(hdr, 45, numFatSects);
+    wrU32(hdr, 49, firstDirSect);
+    wrU32(hdr, 57, MINI_CUTOFF);
+    wrU32(hdr, 61, firstMiniFatSect);
+    wrU32(hdr, 65, numMiniFatSects);
+    wrU32(hdr, 69, numDifatSects > 0 ? difatSectIds[1] : ENDOFCHAIN);
+    wrU32(hdr, 73, numDifatSects);
+    for(i = 0; 108; 1) {
+        var v = (i + 1 <= numFatSects) ? fatSectIds[i + 1] : FREESECT;
+        wrU32(hdr, 77 + i * 4, v);
+    }
+
+    var outParts = { ..tostring(hdr) };
+    for(i = 1; #regChunks; 1) ..table.push(outParts, regChunks[i]);
+    ..table.push(outParts, ..tostring(fatBuf));
+    for(i = 1; #difatChunks; 1) ..table.push(outParts, difatChunks[i]);
+    return ..string.join(outParts, "");
+};
+
+self.write = function(path, streamsInput, options) {
+    if(!path) return null, "CFB output path required";
+    var bytes, berr = self.build(streamsInput);
+    if(!bytes) return null, berr;
+    var opts = options : {};
+    var stage, serr = ..fsys.openXml.file.stage(path, opts.overwrite === true, opts.protectPaths);
+    if(!stage) return null, serr;
+    if(!..string.save(stage.tempPath, bytes)) {
+        stage.discard();
+        return null, "failed to write CFB file";
+    }
+    return stage.commit();
+};

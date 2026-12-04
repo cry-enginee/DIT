@@ -1,0 +1,356 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.asar.reader（x86/x64 统一实现）
+import JSON;
+import fsys;
+import fsys.stream;
+
+namespace ..fsys.asar;
+
+var readU32LE = function(s, pos) {
+    return s[pos] + s[pos + 1] * 256.0 + s[pos + 2] * 65536.0 + s[pos + 3] * 16777216.0;
+};
+
+var packU32LE = function(n) {
+    var v = ..math.floor(n : 0);
+    return ..string.pack(
+        v & 0xFF,
+        (v >>> 8) & 0xFF,
+        (v >>> 16) & 0xFF,
+        (v >>> 24) & 0xFF
+    );
+};
+
+class reader {
+    ctor(path) {
+        if(!path) return null, "请指定 asar 文件路径或数据";
+
+        if(..type(path) == "string" && #path < 0x410) {
+            if(..io.exists(path)) {
+                this.file = ..fsys.stream(path, "r+");
+                if(!this.file) this.file = ..fsys.stream(path, "r");
+            } elseif(..io.localpath(path)) {
+                var str = ..string.load(path);
+                if(str) this.file = ..fsys.stream(str);
+            } else {
+                this.file = ..fsys.stream(path);
+            }
+        } else {
+            this.file = ..fsys.stream(path);
+        }
+
+        if(!this.file) return null, "打开文件失败";
+        this.unpackedPath = (..type(path) == "string" && #path < 0x410) ? (path ++ ".unpacked") : "";
+
+        var h = header();
+        var rawHdr = this.file.read(16);
+        if(rawHdr && #rawHdr == 16) {
+            h.headerSize.pickleOjectSize = readU32LE(rawHdr, 1);
+            h.headerSize.size = readU32LE(rawHdr, 5);
+            h.headerJson.pickleOjectSize = readU32LE(rawHdr, 9);
+            h.headerJson.size = readU32LE(rawHdr, 13);
+
+            var jsonSize = h.headerJson.size;
+            if(jsonSize > 0 && jsonSize < 0x10000000) {
+                var json = this.file.read(jsonSize);
+                if(json && #json == jsonSize) {
+                    this.header = h;
+                    this.info = ..JSON.tryParse(json);
+                }
+            }
+        }
+
+        if(!this.info || ..type(this.info) != "table") {
+            this.file.close();
+            return null, "文件格式错误";
+        }
+        this.rawInfo = ..table.clone(this.info);
+
+        this.files = {};
+        var headerSize = h.headerSize.size + 8;
+        var enumInfo;
+        enumInfo = function(info, parent) {
+            if(!info || !info.files) return;
+            for(k, v in info.files) {
+                v.path = (parent && #parent > 0) ? (parent ++ "\" ++ k) : k;
+                ..table.push(this.files, v);
+                if(v.files) {
+                    enumInfo(v, v.path);
+                } elseif(v.offset !== null) {
+                    var offNum = ..tonumber(v.offset, 10) : 0;
+                    v.offset = offNum + headerSize;
+                }
+            }
+        };
+
+        var fsz = this.file.size() : 0;
+        this.totalSize = (fsz > headerSize) ? (fsz - headerSize) : 0;
+        this.headerSize = headerSize;
+        enumInfo(this.info, "");
+
+        ..table.gc(this, "close");
+    };
+
+    _enumInfo = function(proc, info) {
+        if(!info || !info.files) return;
+        for(k, v in info.files) {
+            if(v.files) {
+                this._enumInfo(proc, v);
+                proc(k, v.path);
+            } else {
+                if(v.offset !== null) this.file.seek("set", v.offset);
+                proc(k, v.path, v.offset, v.size, v.executable, v.unpacked);
+            }
+        }
+    };
+
+    enum = function(proc) {
+        return this._enumInfo(proc, this.info);
+    };
+
+    treeData = function() {
+        var result = {};
+        var walk;
+        walk = function(info, td) {
+            if(!info || !info.files) return;
+            for(k, v in info.files) {
+                if(v.files) {
+                    var children = { text = k; path = v.path; unpacked = v.unpacked; };
+                    ..table.push(td, children);
+                    walk(v, children);
+                } else {
+                    ..table.push(td, { text = k; path = v.path; size = v.size; unpacked = v.unpacked; });
+                }
+            }
+        };
+        walk(this.info, result);
+        return result;
+    };
+
+    eachFile = function() {
+        var i = 0;
+        var list = this.files;
+        return function() {
+            i += 1;
+            var v = list[i];
+            if(v) {
+                if(v.offset !== null) this.file.seek("set", v.offset);
+                return v.path, v.size, v.offset, v.executable, v.unpacked;
+            }
+        };
+    };
+
+    find = function(info, path) {
+        if(!info || ..type(path) != "string") return null;
+        var t = ..string.split(path, "\/");
+        var f = info;
+        for(i = 1; #t; 1) {
+            if(!#t[i]) continue;
+            if(!f || !f.files) {
+                if(i == #t) break;
+                return null;
+            }
+            f = f.files[t[i]];
+        }
+        return f;
+    };
+
+    seek = function(path) {
+        var f = this.find(this.info, path);
+        if(f && f.offset !== null) {
+            this.file.seek("set", f.offset);
+            return f.offset, f.size;
+        }
+        return null;
+    };
+
+    replaceText = function(path, data) {
+        if(..type(path) != "string") return null, "请指定相对路径";
+        if(data === null) return null, "请指定要替换的数据,清空请输入空字符串";
+        var normalized = ..string.replace(..tostring(data), "\r\n", '\n');
+        return this.replace(path, normalized);
+    };
+
+    replace = function(path, data) {
+        if(..type(path) != "string") return null, "请指定相对路径";
+        var rawData = (data !== null) ? ..tostring(data) : "";
+        var rawInfo = ..table.clone(this.rawInfo);
+        var f = this.find(rawInfo, path);
+        if(f && f.offset !== null) {
+            var baseOff = ..tonumber(f.offset, 10) : 0;
+            this.file.seek("set", baseOff + this.headerSize);
+            if(#rawData < f.size) {
+                f.size = #rawData;
+            } elseif(#rawData > f.size) {
+                return null, "数据不能超出原来的存储长度,请检查是不是多了回车符等字节";
+            }
+
+            var json = ..JSON.stringify(rawInfo);
+            if(#json > (this.header.headerJson.pickleOjectSize - 4)) {
+                return null, "写入asar文件头错误";
+            }
+
+            if(f.size > 0) {
+                this.file.write(rawData, f.size);
+            }
+            this.header.headerJson.size = #json;
+            this.file.seek("set", 0);
+            var hdrBytes = packU32LE(this.header.headerSize.pickleOjectSize)
+                ++ packU32LE(this.header.headerSize.size)
+                ++ packU32LE(this.header.headerJson.pickleOjectSize)
+                ++ packU32LE(this.header.headerJson.size);
+            this.file.write(hdrBytes);
+            this.file.write(json);
+            this.rawInfo = rawInfo;
+
+            var f2 = this.find(this.info, path);
+            if(f2 && f2.offset !== null) {
+                f2.size = f.size;
+                return true;
+            }
+        }
+        return null, "写入asar文件错误";
+    };
+
+    read = function(...) {
+        return this.file.read(...);
+    };
+
+    readTo = function(...) {
+        return this.file.readTo(...);
+    };
+
+    readFile = function(path) {
+        var offset, size = this.seek(path);
+        if(offset === null) {
+            var f = this.find(this.info, path);
+            if(f && f.unpacked && #this.unpackedPath > 0) {
+                var src = ..io.joinpath(this.unpackedPath, path);
+                if(..io.exists(src)) return ..string.load(src);
+            }
+            return null;
+        }
+        if(size === 0) return "";
+        if(size > 0) return this.file.read(size);
+        return "";
+    };
+
+    eachReadBuffer = function(buf, size) {
+        if(..type(size) == "string") {
+            var _, fileSz = this.seek(size);
+            return this.eachReadBuffer(buf, fileSz);
+        }
+        if(!size || size <= 0) return function() {};
+
+        var remaining = size;
+        var bufSize = #buf;
+        return function() {
+            if(remaining <= 0) return null;
+            var toRead = (bufSize > remaining) ? remaining : bufSize;
+            var readSize = this.file.readBuffer(buf, toRead);
+            if(readSize && readSize > 0) {
+                remaining -= readSize;
+                return readSize;
+            }
+            return null;
+        };
+    };
+
+    eachUnpack = function(extractDir, buf) {
+        if(..type(extractDir) != "string") ..error("必须使用参数@1指定解压目录", 2);
+        if(!buf) buf = ..raw.buffer(0x100000);
+
+        var nextFile = this.eachFile();
+        var pathFile, sizeFile, offsetFile, executable, unpacked;
+
+        var skipNonPacked = function() {
+            while(pathFile && (offsetFile === null)) {
+                var target = ..io.joinpath(extractDir, pathFile);
+                if(unpacked && #this.unpackedPath > 0) {
+                    var src = ..io.joinpath(this.unpackedPath, pathFile);
+                    if(..io.exists(src)) {
+                        var bin = ..string.loadBuffer(src);
+                        if(bin && #bin > 0) {
+                            ..fsys.createParentDir(target);
+                            ..string.save(target, bin);
+                        }
+                    }
+                } elseif(!sizeFile) {
+                    ..io.createDir(target);
+                }
+                pathFile, sizeFile, offsetFile, executable, unpacked = nextFile();
+            }
+        };
+
+        pathFile, sizeFile, offsetFile, executable, unpacked = nextFile();
+        skipNonPacked();
+        if(!pathFile) return function() {};
+
+        var openTarget = function() {
+            var target = ..io.joinpath(extractDir, pathFile);
+            var parentDir = ..io.splitpath(target).dir;
+            if(parentDir && !..io.createDir(parentDir)) {
+                ..error("创建文件目录失败\n" ++ parentDir, 2);
+            }
+            var f = ..io.file(target, "w+b");
+            if(!f) ..error("创建文件失败\n" ++ target, 2);
+            return f;
+        };
+
+        var nextBlock = this.eachReadBuffer(buf, sizeFile);
+        var outfile = openTarget();
+        var totalSize = (this.totalSize && this.totalSize > 0) ? this.totalSize : 1;
+        var totalReadSize = 0;
+
+        var next;
+        next = function() {
+            var readSize = nextBlock();
+            if(readSize) {
+                totalReadSize += readSize;
+                outfile.writeBuffer(buf, readSize);
+                return pathFile, totalReadSize, totalReadSize / totalSize;
+            }
+            if(outfile) {
+                outfile.close();
+                outfile = null;
+            }
+
+            pathFile, sizeFile, offsetFile, executable, unpacked = nextFile();
+            skipNonPacked();
+            if(pathFile) {
+                nextBlock = this.eachReadBuffer(buf, sizeFile);
+                outfile = openTarget();
+                if(sizeFile == 0) {
+                    outfile.close();
+                    outfile = null;
+                    return pathFile, totalReadSize, totalReadSize / totalSize;
+                }
+                return next();
+            }
+            return null;
+        };
+        return next;
+    };
+
+    unpack = function(extractDir) {
+        for(p, sz, prog in this.eachUnpack(extractDir)) {}
+    };
+
+    close = function() {
+        if(this.file) {
+            this.file.close();
+            this.file = null;
+        }
+    };
+}
+
+namespace reader {
+    class header {
+        struct headerSize = {
+            INT pickleOjectSize = 4;
+            INT size = 0;
+        };
+        struct headerJson = {
+            INT pickleOjectSize = 0;
+            INT size = 0;
+        };
+    }
+}

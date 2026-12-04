@@ -1,0 +1,365 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.gcc（x86/x64 统一实现）
+
+import fsys;
+import fsys.lnk;
+import fsys.path;
+import win.path;
+import win.reg;
+import process;
+import process.popen;
+import console;
+
+namespace process;
+
+var apiSetCurrentDirectoryW = ::Kernel32.api("SetCurrentDirectoryW", "bool(ustring lpPathName)");
+
+var splitCmdLine = function(line) {
+    var tokens = {};
+    if(type(line) != "string" || #line == 0) return tokens;
+    var cur = {};
+    var inQuote = false;
+    var n = #line;
+    var i = 1;
+    while(i <= n) {
+        var ch = line[i];
+        if(ch == '"'#) {
+            inQuote = !inQuote;
+        } elseif(!inQuote && (ch == ' '# || ch == '\t'#)) {
+            if(#cur > 0) {
+                ..table.push(tokens, ..string.join(cur));
+                cur = {};
+            }
+        } else {
+            ..table.push(cur, ..string.pack(ch));
+        }
+        i += 1;
+    }
+    if(#cur > 0) ..table.push(tokens, ..string.join(cur));
+    return tokens;
+};
+
+var collectGccArgs = function(param, ...) {
+    var extra = { ... };
+    if(param === null && #extra == 0) return {};
+    if(#extra == 0 && type(param) == "string") {
+        return splitCmdLine(param);
+    }
+    var out = {};
+    var all = { param; ... };
+    var maxIdx = #all;
+    for(k, v in all) {
+        if(type(k) == "number" && k > maxIdx) maxIdx = k;
+    }
+    for(i = 1; maxIdx; 1) {
+        var v = all[i];
+        if(v === null) continue;
+        if(type(v) == "table") {
+            for(j = 1; #v; 1) {
+                if(v[j] !== null) ..table.push(out, tostring(v[j]));
+            }
+        } else {
+            ..table.push(out, tostring(v));
+        }
+    }
+    return out;
+};
+
+var resolveGccTarget = function(basePath, params) {
+    var targetPath = basePath;
+    if(params[1]) {
+        var mapped = ..process.gcc.__exe__[params[1]];
+        if(mapped) {
+            targetPath = ..fsys.path.replaceFile(targetPath, mapped);
+            ..table.shift(params);
+        } elseif(..string.endsWith(params[1], ".exe", true)) {
+            targetPath = ..fsys.path.replaceFile(targetPath, params[1]);
+            ..table.shift(params);
+        }
+    }
+    return targetPath;
+};
+
+class gcc {
+    ctor(workDir) {
+        this.workDir = workDir : "\";
+    };
+
+    exec = function(...) {
+        ..console.open();
+        apiSetCurrentDirectoryW(..io.fullpath(this.workDir ++ "\"));
+
+        var gccPath = check();
+        if(!gccPath) error("未找到可用的 GCC 编译器", 2);
+        var params = collectGccArgs(...);
+        gccPath = resolveGccTarget(gccPath, params);
+
+        var prcs = ..process(gccPath, params, { workDir = this.workDir });
+        if(!prcs) error("不支持该命令行", 2);
+
+        prcs.waitOne();
+        prcs.free();
+        ..console.pause(true);
+    };
+
+    popen = function(...) {
+        apiSetCurrentDirectoryW(..io.fullpath(this.workDir ++ "\"));
+
+        var gccPath = check();
+        if(!gccPath) return null, "未找到可用的 GCC 编译器";
+        var params = collectGccArgs(...);
+        gccPath = resolveGccTarget(gccPath, params);
+
+        var prcs, err = ..process.popen(gccPath, params, { workDir = this.workDir });
+        if(!prcs) return null, err : "不支持该命令行";
+        return prcs;
+    };
+
+    @{
+        _set = function(k, v) {
+            if(type.isString(k) && type.isString(v)) {
+                if(..string.cmp(k, "Makefile") == 0) {
+                    ..string.save(..io.joinpath(owner.workDir, "makefile"), v);
+                    return;
+                }
+                if(..string.match(k, "^\w+$")) {
+                    ..string.save(..io.joinpath(owner.workDir, k ++ ".c"), v);
+                    return;
+                }
+                if(..string.match(k, "^\w+\.\w+$")) {
+                    ..string.save(..io.joinpath(owner.workDir, k), v);
+                    return;
+                }
+            }
+            owner[[k]] = v;
+        };
+    };
+}
+
+namespace gcc {
+    path = null;
+
+    __exe__ = {
+        ["cc"] = "gcc.exe";
+        ["g++"] = "g++.exe";
+        ["gfortran"] = "gfortran.exe";
+        ["make"] = "mingw32-make.exe";
+    };
+
+    var downloadAndExtractMingw = function(url, subdir) {
+        if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+            return null;
+        }
+
+        import inet.httpFile;
+        var tmpDir = ..io.appData("aardio/down~temp~");
+        var outRoot = ..io.appData("aardio");
+        ..io.createDir(tmpDir);
+        ..io.createDir(outRoot);
+
+        var archivePath = ..io.joinpath(tmpDir, subdir ++ ".7z");
+        var dl = ..inet.httpFile(url, archivePath);
+        var ok = dl.download();
+        dl.close();
+        if(!ok) {
+            ..fsys.delete(tmpDir);
+            return null;
+        }
+
+        var extractor = ..win.path.search("7z.exe") || ..win.path.search("tar.exe");
+        if(extractor) {
+            var prcs;
+            if(..string.endsWith(extractor, "7z.exe", true)) {
+                prcs = ..process.popen(extractor, { "x"; archivePath; "-o" ++ outRoot; "-y" });
+            } else {
+                prcs = ..process.popen(extractor, { "-xf"; archivePath; "-C"; outRoot });
+            }
+            if(prcs) {
+                prcs.readAll();
+                prcs.close();
+            }
+        }
+        ..fsys.delete(tmpDir);
+
+        var gccExe = ..io.exists(..io.appData("aardio/" ++ subdir ++ "/bin/gcc.exe"));
+        if(gccExe) {
+            ..win.path.add(..io.appData("aardio/" ++ subdir ++ "/bin"), null, true);
+            ..string.setenv("MINGW_HOME", ..io.appData("aardio/" ++ subdir));
+            return gccExe;
+        }
+        return null;
+    };
+
+    install = function(url) {
+        var existing = ..io.exists(..io.appData("aardio/mingw32/bin/gcc.exe"));
+        if(existing) return existing;
+        if(!url) {
+            url = "https://phoenixnap.dl.sourceforge.net/project/mingw-w64/Toolchains%20targetting%20Win32/Personal%20Builds/mingw-builds/8.1.0/threads-win32/dwarf/i686-8.1.0-release-win32-dwarf-rt_v6-rev0.7z?viasf=1";
+        }
+        return downloadAndExtractMingw(url, "mingw32");
+    };
+
+    install64 = function(url) {
+        var existing = ..io.exists(..io.appData("aardio/mingw64/bin/gcc.exe"));
+        if(existing) return existing;
+        if(!url) {
+            url = "https://phoenixnap.dl.sourceforge.net/project/mingw-w64/Toolchains%20targetting%20Win64/Personal%20Builds/mingw-builds/8.1.0/threads-win32/seh/x86_64-8.1.0-release-win32-seh-rt_v6-rev0.7z?viasf=1";
+        }
+        return downloadAndExtractMingw(url, "mingw64");
+    };
+
+    updatGitShellPath = function() {
+        if(..process[["git"]] && ..process.git[["bash"]] && ..process.git.bash[["getInstallPath"]]) {
+            var gitPath = ..process.git.bash.getInstallPath();
+            if(gitPath) {
+                var binDir = ..io.joinpath(..io.splitpath(gitPath).dir, "/bin/");
+                ..win.path.add(binDir, null, true);
+            }
+        } else {
+            var gitPath = ..win.reg.queryWow64("HKEY_LOCAL_MACHINE\Software\GitForWindows", "InstallPath")
+                || ..win.reg.queryWow64("HKEY_CURRENT_USER\Software\GitForWindows", "InstallPath");
+            if(gitPath) {
+                var binDir = ..io.joinpath(gitPath, "/bin/");
+                ..win.path.add(binDir, null, true);
+            }
+        }
+    };
+
+    var findMingwByArch = function(archFormat, subDir, tdmDirs, extraDirs) {
+        if(self.path && ..process.isExe(self.path) == archFormat) {
+            return self.path;
+        }
+
+        var appGcc = ..io.exists(..io.appData("aardio/" ++ subDir ++ "/bin/gcc.exe"));
+        if(appGcc) {
+            ..win.path.add(..io.appData("aardio/" ++ subDir ++ "/bin"), null, true);
+            ..string.setenv("MINGW_HOME", ..io.appData("aardio/" ++ subDir));
+            self.path = appGcc;
+            return self.path;
+        }
+
+        var mingwLnk = ..fsys.lnk.search({ "mingw" }, "terminal");
+        if(mingwLnk) {
+            var str = ..string.load(mingwLnk);
+            if(str) {
+                var binDir = ..string.match(str, "set\s*PATH\s*=\s*(.+?\\" ++ subDir ++ "\\bin)\;\%PATH\%");
+                if(binDir) {
+                    var cand = ..io.joinpath(binDir, "gcc.exe");
+                    if(..process.isExe(cand) == archFormat) {
+                        ..win.path.add(binDir, null, true);
+                        ..string.setenv("MINGW_HOME", ..fsys.getParentDir(binDir));
+                        self.path = cand;
+                        return self.path;
+                    }
+                }
+            }
+        } else {
+            var tdmLnk = ..fsys.lnk.search({ "tdm-gcc" }, "Modify or Remove MinGW");
+            if(tdmLnk) {
+                var binDir = ..io.joinpath(..fsys.getParentDir(..fsys.getParentDir(tdmLnk)), "bin");
+                var cand = ..io.exists(..io.joinpath(binDir, "gcc.exe"));
+                if(cand && ..process.isExe(cand) == archFormat) {
+                    ..win.path.add(binDir, null, true);
+                    ..string.setenv("MINGW_HOME", ..fsys.getParentDir(binDir));
+                    self.path = cand;
+                    return self.path;
+                }
+            }
+        }
+
+        var inPath = ..win.path.search("gcc.exe");
+        if(inPath && ..io.exists(inPath) && ..process.isExe(inPath) == archFormat) {
+            self.path = inPath;
+            return self.path;
+        }
+
+        for(i = 1; #tdmDirs; 1) {
+            var cand = ..io.exists(tdmDirs[i]);
+            if(cand && ..process.isExe(cand) == archFormat) {
+                ..win.path.add(..io.splitpath(cand).dir, null, true);
+                self.path = cand;
+                return self.path;
+            }
+        }
+
+        if(extraDirs) {
+            for(i = 1; #extraDirs; 1) {
+                var cand = ..io.exists(extraDirs[i]);
+                if(cand && ..process.isExe(cand) == archFormat) {
+                    var binDir = ..io.splitpath(cand).dir;
+                    ..win.path.add(binDir, null, true);
+                    binDir = ..string.trimRight(binDir, "\/");
+                    ..string.setenv("MINGW_HOME", ..io.splitpath(binDir).dir);
+                    self.path = cand;
+                    return self.path;
+                }
+            }
+        }
+
+        return null;
+    };
+
+    check32 = function() {
+        var found = findMingwByArch(
+            "PE32",
+            "mingw32",
+            { "C:\TDM-GCC-32\bin\gcc.exe"; "D:\TDM-GCC-32\bin\gcc.exe"; "E:\TDM-GCC-32\bin\gcc.exe" },
+            { "C:\MinGW\bin\gcc.exe"; "D:\MinGW\bin\gcc.exe"; "E:\MinGW\bin\gcc.exe" }
+        );
+        if(found) return found;
+        self.path = install();
+        return self.path;
+    };
+
+    check64 = function() {
+        var found = findMingwByArch(
+            "PE64",
+            "mingw64",
+            { "C:\TDM-GCC-64\bin\gcc.exe"; "D:\TDM-GCC-64\bin\gcc.exe"; "E:\TDM-GCC-64\bin\gcc.exe" },
+            { "C:\msys64\mingw64\bin\gcc.exe"; "C:\msys64\ucrt64\bin\gcc.exe" }
+        );
+        if(found) return found;
+        self.path = install64();
+        return self.path;
+    };
+
+    check = function() {
+        ..string.setenv("CC", "gcc");
+
+        if(self.path && ..process.isExe(self.path)) {
+            updatGitShellPath();
+            return self.path;
+        }
+
+        if(check32()) {
+            updatGitShellPath();
+            return self.path;
+        }
+
+        if(_WIN_64 && check64()) {
+            updatGitShellPath();
+            return self.path;
+        }
+        return null;
+    };
+
+    get = function(...) {
+        var prcs, err = ..process.gcc().popen(...);
+        if(!prcs) return null, err;
+
+        var out, errOut, exitCode = prcs.readAll();
+        prcs.close();
+
+        if(exitCode) {
+            return null, errOut;
+        }
+        return out;
+    };
+
+    match = function(p, ...) {
+        var out, err = get(...);
+        if(out) {
+            return ..string.match(out, p);
+        }
+        return null, err;
+    };
+}

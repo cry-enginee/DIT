@@ -1,0 +1,450 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.cad.csharp（x86/x64 统一实现）
+import com.cad;
+import fsys;
+import JSON;
+import win.guid;
+import string.xml;
+import process.popen;
+
+namespace com.cad.csharp;
+
+// MSBuild 的 %xx 转义与 XML 实体转义是两层，路径中的分号/$ 不能当项目语法。
+var projectText = function(value) {
+    value = ..string.replace(value, "[%$@;?'*()]", function(ch) {
+        return "%" ++ ..string.hex(ch);
+    });
+    return ..string.xml.escape(value);
+};
+
+var product = function(app) {
+    var progId = app[["ProgId"]];
+    if(!progId) return null, "请传入由 com.cad 创建且带实际 ProgId 的增强实例";
+    if(..string.startsWith(progId, "ZWCAD.Application", true)) return {
+        product = "ZWCAD";
+        progId = progId;
+        runtimeFile = "ZwDatabaseMgd.runtimeconfig.json";
+        frameworkConfig = "zwcad.exe.config";
+        referenceNames = { "ZwDatabaseMgd.dll"; "ZwManaged.dll" };
+    };
+    if(..string.startsWith(progId, "GStarCAD.Application", true)) return {
+        product = "GStarCAD";
+        progId = progId;
+        runtimeFile = "GcDbMgd.runtimeconfig.json";
+        frameworkConfig = "gcad.exe.config";
+        referenceNames = { "GcCoreMgd.dll"; "GcDbMgd.dll"; "GcMgd.dll" };
+    };
+    if(..string.startsWith(progId, "AutoCAD.Application", true)) return {
+        product = "AutoCAD";
+        progId = progId;
+        runtimeFile = "acdbmgd.runtimeconfig.json";
+        frameworkConfig = "acad.exe.config";
+        referenceNames = { "AcCoreMgd.dll"; "AcDbMgd.dll"; "AcMgd.dll" };
+    };
+    return null, "尚未配置此 CAD 的 C# 引用：" ++ progId ++ "；COM/LISP 不受影响";
+};
+
+var runtime = function(dir, version, host) {
+    var path = ..io.joinpath(dir, host.runtimeFile);
+    if(..fsys.isFile(path)) {
+        var data, err = ..JSON.load(path);
+        if(!data) return null, "不能读取 CAD 运行时配置：" ++ path ++ "；" ++ ..tostring(err);
+        var config = data[["runtimeOptions"]];
+        var series = null;
+        var frameworks = ..table.clone(config[["frameworks"]] : {});
+        if(config[["framework"]]) ..table.push(frameworks, config.framework);
+        for(i = 1; #frameworks; 1) {
+            var item = frameworks[i];
+            if(item && item[["name"]] == "Microsoft.NETCore.App") {
+                series = ..string.match(item[["version"]] : "", "^(\d+\.\d+)\.");
+                break;
+            }
+        }
+        if(!series) series = ..string.match(config[["tfm"]] : "", "^net(\d+\.\d+)<-windows[\d.]*>?$");
+        if(!series || ..tonumber(..string.match(series, "^\d+")) < 8) {
+            return null, "CAD runtimeconfig 未声明受支持的 .NET 8+ 运行时：" ++ path;
+        }
+        return {
+            backend = "sdk";
+            series = series;
+            targetFramework = "net" ++ series ++ "-windows";
+            runtimeSource = "runtimeconfig";
+            runtimeConfig = path;
+        };
+    }
+    if(host.product != "AutoCAD") {
+        var cfgPath = ..io.joinpath(dir, host.frameworkConfig);
+        var config = ..string.load(cfgPath);
+        if(config && ..string.match(config, `\<supportedRuntime\s+version="v4\.0"`)) {
+            return {
+                backend = "framework";
+                targetFramework = ".NET Framework";
+                runtimeSource = "exe.config";
+                runtimeConfig = cfgPath;
+            };
+        }
+        return null, "不能确定 " ++ host.product ++ " 的 C# 运行时；未尝试安装SDK，COM/LISP仍可用";
+    }
+    var major, minor = ..string.match(version : "", "^(\d+)\.(\d+)");
+    major, minor = ..tonumber(major), ..tonumber(minor);
+    if(major && major >= 19 && major < 25) {
+        return { backend = "framework"; targetFramework = ".NET Framework"; runtimeSource = "version" };
+    }
+    if(major == 25 && minor == 0) {
+        return { backend = "sdk"; series = "8.0"; targetFramework = "net8.0-windows"; runtimeSource = "version" };
+    }
+    return {
+        backend = "sdk";
+        runtimeSource = "latest-sdk";
+        warning = "未能确定 CAD 运行时，将按最新稳定 SDK 选择目标框架；必须验证目标 CAD 能否加载。";
+    };
+};
+
+resolveRuntime = function(app) {
+    var host, err = product(app);
+    if(!host) return null, err;
+    var target, terr = runtime(..io.fullpath(app.Path), app.Version, host);
+    if(!target) return null, terr;
+    return ..table.assign(target, host);
+};
+
+var references = function(dir, backend, extra, host) {
+    var items = {};
+    var seen = {};
+    var add = function(path, copy) {
+        path = ..io.fullpath(path);
+        if(!..fsys.isFile(path)) return null, "引用 DLL 不存在：" ++ path;
+        var name = ..io.splitpath(path).name;
+        var key = ..string.lower(name);
+        if(seen[key]) {
+            if(..string.cmp(seen[key], path) != 0) return null, "同名引用指向不同 DLL：" ++ name;
+            return true;
+        }
+        seen[key] = path;
+        ..table.push(items, { name = name; path = path; copy = copy });
+        return true;
+    };
+
+    for(i = 1; #host.referenceNames; 1) {
+        var name = host.referenceNames[i];
+        var ok, err = add(..io.joinpath(dir, name), false);
+        if(!ok) return null, err;
+    }
+
+    if(backend == "framework" && host.product == "AutoCAD") {
+        var optionalRefs = { "AcCui.dll"; "AcCustomize.dll" };
+        for(i = 1; #optionalRefs; 1) {
+            var p = ..io.joinpath(dir, optionalRefs[i]);
+            if(..fsys.isFile(p)) add(p, false);
+        }
+    }
+
+    if(extra) {
+        for(i = 1; #extra; 1) {
+            var p = extra[i];
+            if(..type(p) != "string" || !#p) return null, "references 必须是 DLL 路径数组";
+            var ok, err = add(p, true);
+            if(!ok) return null, err;
+        }
+    }
+    return items;
+};
+
+var sdkProject = function(info, items) {
+    var refs = {};
+    for(i = 1; #items; 1) {
+        var item = items[i];
+        ..table.push(refs, ..string.format(
+            `<Reference Include="%s"><HintPath>%s</HintPath><Private>%s</Private></Reference>`,
+            projectText(item.name),
+            projectText(item.path),
+            item.copy ? "true" : "false"
+        ));
+    }
+    var xml = /****
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>%s</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>%s</AssemblyName>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Plugin.cs" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    %s
+  </ItemGroup>
+</Project>
+****/;
+    return ..string.format(xml, info.targetFramework, info.assemblyName, ..string.join(refs, '\r\n    '));
+};
+
+var parseSdkVersionTuple = function(ver) {
+    var ma, mi, pa = ..string.match(ver : "", "^(\d+)\.(\d+)\.(\d+)");
+    if(!ma) return null;
+    return { ..tonumber(ma) : 0; ..tonumber(mi) : 0; ..tonumber(pa) : 0 };
+};
+
+var cmpVersionTuple = function(a, b) {
+    if(a[1] != b[1]) return a[1] - b[1];
+    if(a[2] != b[2]) return a[2] - b[2];
+    return a[3] - b[3];
+};
+
+var findLocalDotnetExe = function() {
+    var candidates = {
+        ..string.getenv("DOTNET_ROOT") ? ..io.joinpath(..string.getenv("DOTNET_ROOT"), "dotnet.exe") : null;
+        ..string.getenv("ProgramFiles") ? ..io.joinpath(..string.getenv("ProgramFiles"), "dotnet", "dotnet.exe") : null;
+        "C:\Program Files\dotnet\dotnet.exe";
+    };
+    for(i = 1; #candidates; 1) {
+        var c = candidates[i];
+        if(c && ..io.exist(c)) return c;
+    }
+    return "dotnet";
+};
+
+var fallbackGetSdk = function(version, options) {
+    var exe = findLocalDotnetExe();
+    var prcs, perr = ..process.popen(exe, { "--list-sdks" });
+    if(!prcs) {
+        return null, "未找到可用的 .NET SDK (dotnet)：" ++ ..tostring(perr), { exe = exe };
+    }
+    var out = prcs.read(-1) : "";
+    prcs.waitOne();
+    prcs.close();
+
+    var sdks = {};
+    for(line in ..string.lines(out)) {
+        var ver, baseDir = ..string.match(line, "^\s*([^\s]+)\s+\[([^\]]+)\]");
+        if(ver && baseDir) {
+            var tuple = parseSdkVersionTuple(ver);
+            if(tuple) {
+                ..table.push(sdks, {
+                    version = ver;
+                    tuple = tuple;
+                    sdkDir = ..io.joinpath(baseDir, ver);
+                });
+            }
+        }
+    }
+
+    if(!#sdks) {
+        return null, "本机未检测到任何已安装的 .NET SDK", { exe = exe; output = out };
+    }
+
+    ..table.sort(sdks, function(b) {
+        return cmpVersionTuple(owner.tuple, b.tuple) > 0;
+    });
+
+    var chosen = null;
+    if(version && version != "latest") {
+        var wantMaj, wantMin = ..string.match(version, "^(\d+)\.(\d+)");
+        wantMaj, wantMin = ..tonumber(wantMaj), ..tonumber(wantMin);
+        for(i = 1; #sdks; 1) {
+            var s = sdks[i];
+            if(s.tuple[1] == wantMaj && s.tuple[2] == wantMin) {
+                chosen = s;
+                break;
+            }
+        }
+        if(!chosen && wantMaj) {
+            for(i = 1; #sdks; 1) {
+                var s = sdks[i];
+                if(s.tuple[1] > wantMaj || (s.tuple[1] == wantMaj && s.tuple[2] >= (wantMin : 0))) {
+                    chosen = s;
+                    break;
+                }
+            }
+        }
+    } else {
+        chosen = sdks[1];
+    }
+
+    if(!chosen) {
+        return null, "未找到满足版本要求的 .NET SDK：" ++ ..tostring(version), { exe = exe; sdks = sdks };
+    }
+
+    var runner = {
+        version = chosen.version;
+        path = exe;
+        sdkDir = chosen.sdkDir;
+        workDir = null;
+    };
+    runner@ = {
+        _call = function(args) {
+            return ..process.popen(owner.path, args, { workDir = owner.workDir });
+        };
+    };
+    return runner;
+};
+
+var getSdk = function(version, options) {
+    var hasMod = false;
+    try {
+        ..global.import("process.dotnet");
+        hasMod = (..process[["dotnet"]] !== null);
+    }
+    if(hasMod) {
+        return ..process.dotnet(version, options);
+    }
+    return fallbackGetSdk(version, options);
+};
+
+var buildFramework = function(source, items, info) {
+    import dotNet;
+    var compiler = ..dotNet.createCompiler("C#");
+    compiler.Reference("System.dll");
+    compiler.Reference("System.Windows.Forms.dll");
+    for(i = 1; #items; 1) {
+        compiler.Reference(items[i].path);
+    }
+    compiler.Source = { source };
+    compiler.Parameters.CompilerOptions = "/optimize";
+    var assembly = compiler.Compile(info.dll);
+    info.output = compiler.getLastError() : "";
+    info.stderr = "";
+    if(!assembly) {
+        info.exitCode = 1;
+        return null, info.output;
+    }
+    info.exitCode = 0;
+    for(i = 1; #items; 1) {
+        var item = items[i];
+        if(item.copy && !..io.copy(item.path, ..io.joinpath(info.directory, "out", ..io.splitpath(item.path).file), true)) {
+            return null, "复制依赖失败：" ++ item.path;
+        }
+    }
+    return true;
+};
+
+var buildSdk = function(source, items, info, dotnet) {
+    info.projectPath = ..io.joinpath(info.directory, "Plugin.csproj");
+    var savedCount = ..string.saveFiles(info.directory, {
+        ["Plugin.cs"] = source;
+        ["Plugin.csproj"] = sdkProject(info, items);
+    });
+    if(savedCount != 2) return null, "写入 C# 源码或项目文件失败：" ++ info.directory;
+    dotnet.workDir = info.directory;
+    var pipe, err = dotnet("build Plugin.csproj -c Release -o out --nologo -v:minimal -p:ImportDirectoryBuildProps=false -p:ImportDirectoryBuildTargets=false");
+    if(!pipe) return null, err;
+    if(pipe[["readAll"]]) {
+        info.output, info.stderr, info.exitCode = pipe.readAll();
+    } else {
+        info.output = pipe.read(-1) : "";
+        info.stderr = "";
+        info.exitCode = pipe.waitOne();
+    }
+    pipe.close();
+    if(info.exitCode !== 0) return null, "C# 编译失败：" ++ (info.output : "") ++ '\r\n' ++ (info.stderr : "");
+    return true;
+};
+
+var compileCore = function(app, source, options, info) {
+    info.phase = "options";
+    if(options === null) options = {};
+    if(..type(options) != "table") return null, "编译选项必须是表";
+    if(options.directory !== null && (..type(options.directory) != "string" || !#options.directory)) return null, "directory 必须是目录路径";
+    if(options.references !== null && ..type(options.references) != "table") return null, "references 必须是 DLL 路径数组";
+    if(options.sdkOptions !== null && ..type(options.sdkOptions) != "table") return null, "sdkOptions 必须是 process.dotnet 的选项表";
+
+    info.phase = "source";
+    if(!..type.isString(source)) return null, "请指定 C# 源码或 .cs 文件路径";
+    if(..type(source) == "buffer") source = ..raw.tostring(source);
+    source = ..string.removeBom(..string.fromUtf16If(source));
+    if(#source < 4096 && !..string.find(source, "[\r\n]") && ..string.endsWith(source, ".cs", true)) {
+        info.inputPath = ..io.fullpath(source);
+        source = ..string.load(info.inputPath);
+        if(!source) return null, "无法读取 C# 源码文件：" ++ info.inputPath;
+        source = ..string.removeBom(..string.fromUtf16If(source));
+    }
+    if(!#..string.trim(source)) return null, "C# 源码不能为空";
+
+    info.phase = "cad";
+    if(!app) return null, "请传入 CAD Application（com.cad 增强实例）";
+    info.cadPath = ..io.fullpath(app.Path);
+    if(!..fsys.isDir(info.cadPath)) return null, "CAD 安装目录不存在：" ++ info.cadPath;
+
+    var okVer, version = call(function() { return app.Version; });
+    if(okVer && ..type(version) == "string") info.cadVersion = version;
+
+    info.phase = "runtime";
+    var host, herr = product(app);
+    if(!host) return null, herr;
+    ..table.assign(info, host);
+
+    var target, terr = runtime(info.cadPath, info.cadVersion, host);
+    if(!target) return null, terr;
+    ..table.assign(info, target);
+
+    info.phase = "references";
+    var items, rerr = references(info.cadPath, info.backend, options.references, host);
+    if(!items) return null, rerr;
+
+    var dotnet = null;
+    if(info.backend == "sdk") {
+        info.phase = "sdk";
+        var serr, detail;
+        if(info.series) {
+            dotnet = getSdk(null, ..table.assign({}, options.sdkOptions, { install = false }));
+            var major, minor = ..string.match(info.series, "^(\d+)\.(\d+)$");
+            var sdkMajor, sdkMinor = ..string.match(dotnet ? (dotnet[["version"]] : "") : "", "^(\d+)\.(\d+)\.");
+            if(!dotnet || !sdkMajor || !sdkMinor || ..tonumber(sdkMajor) < ..tonumber(major)
+                || (..tonumber(sdkMajor) == ..tonumber(major) && ..tonumber(sdkMinor) < ..tonumber(minor))) {
+                dotnet, serr, detail = getSdk(info.series, options.sdkOptions);
+            }
+        } else {
+            dotnet, serr, detail = getSdk("latest", options.sdkOptions);
+            if(dotnet) {
+                info.series = ..string.match(dotnet.version, "^(\d+\.\d+)\.");
+                info.targetFramework = "net" ++ info.series ++ "-windows";
+            }
+        }
+        if(!dotnet) {
+            info.sdkError = detail;
+            return null, serr;
+        }
+        info.sdkVersion = dotnet.version;
+        info.sdkPath = dotnet.path;
+    }
+
+    info.phase = "directory";
+    info.assemblyName = "Cad_" ++ ..win.guid.create().toString("%x");
+    var root = options.directory : ..io.appData("aardio\com.cad\build");
+    info.directory = ..io.joinpath(..io.fullpath(root), info.assemblyName);
+    if(..io.exists(info.directory)) return null, "唯一构建目录已存在：" ++ info.directory;
+    if(!..io.createDir(..io.joinpath(info.directory, "out"))) return null, "不能创建构建目录：" ++ info.directory;
+    info.dll = ..io.joinpath(info.directory, "out", info.assemblyName ++ ".dll");
+    info.sourcePath = ..io.joinpath(info.directory, "Plugin.cs");
+    info.logPath = ..io.joinpath(info.directory, "build.log");
+
+    info.phase = "build";
+    var success, berr;
+    if(dotnet) {
+        success, berr = buildSdk(source, items, info, dotnet);
+    } else {
+        if(!..string.save(info.sourcePath, source)) return null, "不能保存 C# 源码：" ++ info.sourcePath;
+        success, berr = buildFramework(source, items, info);
+    }
+
+    var log = ..string.concat(info.output, '\r\n', info.stderr);
+    if(!..string.save(info.logPath, log)) info.logWarning = "不能保存编译日志";
+    if(!success) return null, berr;
+
+    info.phase = "artifact";
+    if(!..fsys.isFile(info.dll) || !..io.getSize(info.dll)) return null, "构建未生成本次 DLL：" ++ info.dll;
+
+    info.phase = "complete";
+    return info.dll;
+};
+
+compile = function(app, source, options) {
+    var info = {};
+    var started = ..time.tick();
+    var ok, path, err = call(compileCore, null, app, source, options, info);
+    info.elapsedMs = ..time.tick() - started;
+    if(!ok) return null, ..tostring(path), info;
+    return path, err, info;
+};

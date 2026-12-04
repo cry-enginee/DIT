@@ -1,0 +1,573 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.curlParse（x86/x64 统一实现）
+import JSON;
+import inet.url;
+import util.table;
+
+namespace web.rest;
+
+var parseFormField = function(field, formData) {
+    var k, v = ..string.match(field, "^([^=]+)=(.*)$");
+    if(!k) return;
+
+    if(..string.startsWith(v, "@")) {
+        var rawPath = ..string.slice(v, 2);
+        var formField = { type = "file" };
+        var pathEnd = ..string.indexOf(rawPath, ";");
+        if(pathEnd) {
+            formField.path = ..string.slice(rawPath, 1, pathEnd - 1);
+            var options = ..string.slice(rawPath, pathEnd + 1);
+            var mimeType = ..string.match(options, "type=([^;]+)");
+            if(mimeType) formField.mimeType = mimeType;
+            var filename = ..string.match(options, "filename=([^;]+)");
+            if(filename) formField.filename = filename;
+            var headers = ..string.match(options, "headers=([^;]+)");
+            if(headers) formField.headers = headers;
+        } else {
+            formField.path = rawPath;
+        }
+        formData[k] = formField;
+    } elseif(..string.startsWith(v, "<")) {
+        formData[k] = { type = "fileContent"; path = ..string.slice(v, 2) };
+    } else {
+        formData[k] = { type = "value"; value = v };
+    }
+};
+
+var appendData = function(existing, newData) {
+    if(!existing) return newData;
+    return existing ++ "&" ++ newData;
+};
+
+var tokenizeCurl = function(cmd) {
+    cmd = ..string.replace(cmd, `\\\r?\n\s*`, " ");
+    var tokens = {};
+    var i = 1;
+    var len = #cmd;
+
+    while(i <= len) {
+        while(i <= len) {
+            var c = cmd[i];
+            if(c != 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) break;
+            i += 1;
+        }
+        if(i > len) break;
+
+        var c = cmd[i];
+        if(c == 0x24/*'$'*/ && i + 1 <= len && cmd[i + 1] == 0x27/*'\''*/) {
+            i += 2;
+            var content = {};
+            while(i <= len && cmd[i] != 0x27) {
+                if(cmd[i] == 0x5C/*'\\'*/ && i + 1 <= len) {
+                    var nc = cmd[i + 1];
+                    if(nc == 0x6E/*'n'*/) { ..table.push(content, 0x0A); i += 2; }
+                    elseif(nc == 0x72/*'r'*/) { ..table.push(content, 0x0D); i += 2; }
+                    elseif(nc == 0x74/*'t'*/) { ..table.push(content, 0x09); i += 2; }
+                    elseif(nc == 0x5C || nc == 0x27 || nc == 0x22) { ..table.push(content, nc); i += 2; }
+                    elseif(nc == 0x78/*'x'*/ && i + 3 <= len) {
+                        var code = ..tonumber(..string.slice(cmd, i + 2, i + 3), 16);
+                        if(code !== null) ..table.push(content, code);
+                        i += 4;
+                    } else {
+                        ..table.push(content, nc);
+                        i += 2;
+                    }
+                } else {
+                    ..table.push(content, cmd[i]);
+                    i += 1;
+                }
+            }
+            ..table.push(tokens, #content > 0 ? ..string.pack(..table.unpack(content)) : "");
+            if(i <= len) i += 1;
+        } elseif(c == 0x27/*'\''*/) {
+            i += 1;
+            var start = i;
+            while(i <= len && cmd[i] != 0x27) i += 1;
+            ..table.push(tokens, ..string.slice(cmd, start, i - 1));
+            if(i <= len) i += 1;
+        } elseif(c == 0x22/*'"'*/) {
+            i += 1;
+            var content = {};
+            while(i <= len && cmd[i] != 0x22) {
+                if(cmd[i] == 0x5C && i + 1 <= len) {
+                    var nc = cmd[i + 1];
+                    if(nc == 0x22 || nc == 0x5C || nc == 0x24 || nc == 0x60) {
+                        ..table.push(content, nc);
+                        i += 2;
+                    } elseif(nc == 0x0A) {
+                        i += 2;
+                    } else {
+                        ..table.push(content, cmd[i]);
+                        i += 1;
+                    }
+                } else {
+                    ..table.push(content, cmd[i]);
+                    i += 1;
+                }
+            }
+            ..table.push(tokens, #content > 0 ? ..string.pack(..table.unpack(content)) : "");
+            if(i <= len) i += 1;
+        } else {
+            var start = i;
+            while(i <= len) {
+                var ch = cmd[i];
+                if(ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x27 || ch == 0x22) break;
+                i += 1;
+            }
+            if(i > start) ..table.push(tokens, ..string.slice(cmd, start, i - 1));
+        }
+    }
+    return tokens;
+};
+
+var parseCookies = function(cookieStr) {
+    var out = {};
+    var parts = ..string.split(..string.trim(cookieStr : ""), ";");
+    for(i = 1; #parts; 1) {
+        var k, v = ..string.match(..string.trim(parts[i]), "^([^=]+)=(.*)$");
+        if(k) out[..string.trim(k)] = ..string.trim(v : "");
+    }
+    return out;
+};
+
+var parseCurlOption = null;
+parseCurlOption = function(opt, tokens, i, result) {
+    i += 1;
+    if(opt == "-H" || opt == "--header") {
+        if(i <= #tokens) {
+            var k, v = ..string.match(tokens[i], "^([^\:]+)\:\s*(.*)$");
+            if(k) {
+                k = ..string.trim(k);
+                if(..string.cmp(k, "user-agent") == 0) result.userAgent = v;
+                else result.headers[k] = v;
+            }
+            i += 1;
+        }
+    } elseif(opt == "-b" || opt == "--cookie") {
+        if(i <= #tokens) {
+            result.cookieString = tokens[i];
+            result.cookies = parseCookies(tokens[i]);
+            i += 1;
+        }
+    } elseif(opt == "-X" || opt == "--request") {
+        if(i <= #tokens) {
+            result.method = ..string.upper(tokens[i]);
+            i += 1;
+        }
+    } elseif(opt == "-I" || opt == "--head") {
+        result.method = "HEAD";
+    } elseif(opt == "-G" || opt == "--get") {
+        result.method = "GET";
+        result.forceGet = true;
+    } elseif(opt == "-d" || opt == "--data" || opt == "--data-raw") {
+        if(i <= #tokens) {
+            result.data = appendData(result.data, tokens[i]);
+            if(result.method == "GET" && !result.forceGet) result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "--data-binary") {
+        if(i <= #tokens) {
+            var val = tokens[i];
+            if(..string.startsWith(val, "@")) result.dataBinaryFile = ..string.slice(val, 2);
+            else result.data = val;
+            if(result.method == "GET" && !result.forceGet) result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "--data-urlencode") {
+        if(i <= #tokens) {
+            if(!result.dataUrlencode) result.dataUrlencode = {};
+            ..table.push(result.dataUrlencode, tokens[i]);
+            if(result.method == "GET" && !result.forceGet) result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "--json") {
+        if(i <= #tokens) {
+            result.data = tokens[i];
+            result.headers["Content-Type"] = "application/json";
+            result.headers["Accept"] = "application/json";
+            if(result.method == "GET" && !result.forceGet) result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "-F" || opt == "--form") {
+        if(i <= #tokens) {
+            if(!result.formData) result.formData = {};
+            parseFormField(tokens[i], result.formData);
+            if(result.method == "GET") result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "--form-string") {
+        if(i <= #tokens) {
+            if(!result.formData) result.formData = {};
+            var k, v = ..string.match(tokens[i], "^([^=]+)=(.*)$");
+            if(k) result.formData[k] = { type = "string"; value = v };
+            if(result.method == "GET") result.method = "POST";
+            i += 1;
+        }
+    } elseif(opt == "-u" || opt == "--user") {
+        if(i <= #tokens) { result.auth = tokens[i]; i += 1; }
+    } elseif(opt == "-A" || opt == "--user-agent") {
+        if(i <= #tokens) { result.userAgent = tokens[i]; i += 1; }
+    } elseif(opt == "-e" || opt == "--referer") {
+        if(i <= #tokens) { result.headers["Referer"] = tokens[i]; i += 1; }
+    } elseif(opt == "-x" || opt == "--proxy") {
+        if(i <= #tokens) { result.proxy = tokens[i]; i += 1; }
+    } elseif(opt == "--connect-timeout") {
+        if(i <= #tokens) { result.connectTimeout = ..tonumber(tokens[i]); i += 1; }
+    } elseif(opt == "-m" || opt == "--max-time") {
+        if(i <= #tokens) { result.maxTime = ..tonumber(tokens[i]); i += 1; }
+    } elseif(opt == "--url") {
+        if(i <= #tokens) { if(#result.url == 0) result.url = tokens[i]; i += 1; }
+    } elseif(opt == "-T" || opt == "--upload-file") {
+        if(i <= #tokens) {
+            result.uploadFile = tokens[i];
+            if(result.method == "GET") result.method = "PUT";
+            i += 1;
+        }
+    } elseif(opt == "-o" || opt == "--output" || opt == "-c" || opt == "--cookie-jar" || opt == "-U" || opt == "--proxy-user"
+        || opt == "--socks5" || opt == "--socks5-hostname" || opt == "--noproxy" || opt == "-w" || opt == "--write-out"
+        || opt == "--cert" || opt == "-E" || opt == "--key" || opt == "--cacert" || opt == "--resolve" || opt == "-r" || opt == "--range") {
+        if(i <= #tokens) i += 1;
+    } elseif(..string.match(opt, "^-[a-zA-Z0-9#]+$") && #opt > 2) {
+        for(j = 2; #opt; 1) {
+            var shortOpt = "-" ++ ..string.slice(opt, j, j);
+            i = parseCurlOption(shortOpt, tokens, i - 1, result);
+        }
+    }
+    return i;
+};
+
+var parseCurlCommand = function(curlCommand) {
+    if(..type(curlCommand) != "string" || #curlCommand == 0) return null, "输入文本不是有效的 curl 命令";
+
+    var bash = ..string.match(curlCommand, "!\wcurl\.exe!\W.+?(!\wcurl\s+.+)");
+    if(bash) curlCommand = bash;
+
+    var variables = {};
+    curlCommand = ..string.replace(curlCommand, `export\s+(\w+)\s*=\s*"([^"]*)"`, function(k, v) { variables[k] = v; return ""; });
+    curlCommand = ..string.replace(curlCommand, `export\s+(\w+)\s*=\s*'([^']*)'`, function(k, v) { variables[k] = v; return ""; });
+    curlCommand = ..string.replace(curlCommand, `export\s+(\w+)\s*=\s*([^\s\r\n]+)`, function(k, v) { if(!variables[k]) variables[k] = v; return ""; });
+    curlCommand = ..string.replace(curlCommand, `<^|\n>\s*set\s+(\w+)\s*=\s*([^\r\n]+)`, function(prefix, k, v) { variables[k] = ..string.trim(v, `"' `); return prefix; });
+    curlCommand = ..string.replace(curlCommand, `\$\{(\w+)\}`, function(k) { return variables[k] : ("${" ++ k ++ "}"); });
+    curlCommand = ..string.replace(curlCommand, `\$(\w+)`, function(k) { return variables[k] : ("$" ++ k); });
+
+    var result = {
+        url = "";
+        method = "GET";
+        headers = {};
+        cookies = {};
+        cookieString = "";
+        data = null;
+        formData = null;
+        auth = null;
+        proxy = null;
+        userAgent = null;
+        connectTimeout = null;
+        maxTime = null;
+        forceGet = false;
+    };
+
+    var tokens = tokenizeCurl(curlCommand);
+    if(!tokens || #tokens == 0) return null, "无效的 curl 命令";
+
+    var i = 1;
+    while(i <= #tokens) {
+        var token = tokens[i];
+        if(..string.cmp(token, "curl") == 0) {
+            i += 1;
+        } elseif(..string.startsWith(token, "-")) {
+            i = parseCurlOption(token, tokens, i, result);
+        } elseif(..string.find(token, "\://")) {
+            if(#result.url == 0) result.url = token;
+            i += 1;
+        } else {
+            if(#result.url == 0) result.url = token;
+            i += 1;
+        }
+    }
+
+    if(#result.url > 0) {
+        var tUrl = ..inet.url.split(result.url);
+        if(tUrl) result.domain = tUrl.host;
+    }
+    return result;
+};
+
+class curlParse {
+    ctor(curlCommand, setting) {
+        var result, err = parseCurlCommand(curlCommand);
+        if(!result || #result.url == 0) {
+            return null, err : "输入文本不是有效的 curl 命令";
+        }
+
+        var lines = {};
+
+        var quoteStr = function(s) {
+            if(!s) return '""';
+            var es = ..string.escape(s);
+            return es ? ("'" ++ es ++ "'") : ('"' ++ s ++ '"');
+        };
+
+        var tableToSource = function(t, indent, sortKeys) {
+            if(..type(t) != "table") return ..tostring(t);
+            var s = ..util.table.tostring(t, indent || '\t', sortKeys);
+            if(s && indent === true) {
+                s = ..string.replace(s, '\n\}?!', '\n\t');
+            }
+            return s;
+        };
+
+        var isApiBasePath = function(part) {
+            if(..string.match(part, "^v\d+<\.\d+>?$")) return true;
+            var prefixes = {
+                api = 1; openai = 1; anthropic = 1; rest = 1;
+                graphql = 1; beta = 1; google = 1; v1 = 1; svc = 1;
+            };
+            return prefixes[..string.lower(part)] ? true : false;
+        };
+
+        var headers = result.headers || {};
+        var headersLower = {};
+        for(k, v in headers) headersLower[..string.lower(k)] = v;
+
+        var contentType = headersLower["content-type"] : "";
+        var accept = headersLower["accept"] : "";
+        var clientType = "web.rest.client";
+
+        var isJsonRequest = ..string.find(contentType, "json") || (result.data && ..string.match(..string.trim(result.data), "^[\{\[]"));
+        var isFormRequest = ..string.find(contentType, "form-urlencoded") || (result.data && !isJsonRequest && ..string.find(result.data, "="));
+        var isJsonResponse = accept && ..string.find(accept, "json");
+
+        if(isJsonResponse) {
+            clientType = isJsonRequest ? "web.rest.jsonClient" : "web.rest.jsonLiteClient";
+        } elseif(isJsonRequest) {
+            clientType = "web.rest.jsonClient";
+        } elseif(result.formData) {
+            clientType = "web.rest.client";
+        } elseif(isFormRequest) {
+            if(!accept || ..string.find(accept, "json") || ..string.find(accept, "\*/\*")) {
+                clientType = "web.rest.jsonLiteClient";
+            }
+        }
+
+        ..table.push(lines, "import console;");
+        ..table.push(lines, "import " ++ clientType ++ ";");
+        ..table.push(lines, "");
+
+        var initStr = "()";
+        var userAgent = (setting && setting[["userAgent"]]) ? result.userAgent : null;
+        var proxy = result.proxy;
+        if(userAgent || proxy) {
+            initStr = "(" ++ ..string.slice(tableToSource({ userAgent = userAgent; proxy = proxy }, true, { "userAgent" }), 2, -2) ++ ")";
+        }
+
+        ..table.push(lines, "var http = " ++ clientType ++ initStr ++ ";");
+
+        if(result.connectTimeout || result.maxTime) {
+            var t = (result.connectTimeout : result.maxTime) * 1000;
+            ..table.push(lines, "http.setTimeouts(" ++ ..tostring(t) ++ "," ++ ..tostring(t) ++ "," ++ ..tostring(t) ++ ");");
+        }
+
+        var authHeader = headersLower["authorization"];
+        if(result.auth) {
+            var u, p = ..string.match(result.auth, "^([^\:]*)\:(.*)$");
+            if(u) ..table.push(lines, 'http.setAuth("' ++ u ++ '", "' ++ p ++ '");');
+        } elseif(authHeader) {
+            var token = ..string.match(authHeader, "^Bearer\s+(.+)$");
+            if(token) {
+                ..table.push(lines, "http.setAuthToken(" ++ quoteStr(token) ++ ");");
+                headersLower["authorization"] = null;
+            }
+        }
+
+        var referer = headersLower["referer"];
+        if(referer) {
+            ..table.push(lines, "http.referer = " ++ quoteStr(referer));
+            headersLower["referer"] = null;
+        }
+
+        var ignoreHeaders = {
+            ["content-type"] = 1; ["content-length"] = 1; ["host"] = 1; ["connection"] = 1;
+            ["accept"] = 1; ["accept-encoding"] = 1; ["user-agent"] = 1; ["cookie"] = 1;
+        };
+
+        if(setting && setting[["cleanHeaders"]]) {
+            ..table.mixin(ignoreHeaders, {
+                ["cache-control"] = 1; ["pragma"] = 1; ["upgrade-insecure-requests"] = 1; ["dnt"] = 1;
+                ["sec-ch-ua"] = 1; ["sec-ch-ua-mobile"] = 1; ["sec-ch-ua-platform"] = 1;
+                ["sec-fetch-site"] = 1; ["sec-fetch-mode"] = 1; ["sec-fetch-user"] = 1; ["sec-fetch-dest"] = 1;
+                ["accept-language"] = 1; ["priority"] = 1; ["origin"] = 1;
+            });
+        }
+
+        var customHeaders = {};
+        for(k, v in headers) {
+            var kLower = ..string.lower(k);
+            if(!ignoreHeaders[kLower] && headersLower[kLower] && #v > 0) {
+                ..table.push(customHeaders, '    ["' ++ k ++ '"] = ' ++ quoteStr(v));
+            }
+        }
+        if(#customHeaders > 0) {
+            ..table.push(lines, "http.setHeaders({");
+            ..table.push(lines, ..string.join(customHeaders, ';\n'));
+            ..table.push(lines, "});");
+        }
+
+        ..table.push(lines, "");
+
+        var method = ..string.lower(result.method);
+        var urlObj = ..inet.url.split(result.url);
+        var apiBase = "";
+        var apiPath = "";
+        var queryParamsCode = "null";
+        var queryParamsString = null;
+
+        if(!urlObj && result.url) {
+            if(!..string.match(result.url, "^\a+\:") && ..string.find(result.url, "^\a\w*\.\a\w*")) {
+                urlObj = ..inet.url.split("http://" ++ result.url);
+            }
+        }
+
+        if(urlObj) {
+            var cookies = result["cookies"];
+            if(cookies && ..table.count(cookies) > 0) {
+                ..table.push(lines, "http.setCookie(" ++ tableToSource({ domain = urlObj.host; cookies = cookies }, true, { "domain" }) ++ ');\n');
+            }
+            var port = (urlObj.port && urlObj.port != 80 && urlObj.port != 443) ? (":" ++ ..tostring(urlObj.port)) : "";
+            apiBase = ..tostring(urlObj.scheme) ++ "://" ++ ..tostring(urlObj.host) ++ port;
+            apiPath = urlObj.path : "";
+            if(#apiPath > 0 && apiPath[1] == 0x2F/*'/'*/) apiPath = ..string.slice(apiPath, 2);
+
+            if(urlObj.extraInfo && #urlObj.extraInfo > 0) {
+                if(..string.indexOf(urlObj.extraInfo, "=")) {
+                    var qTab = ..inet.url.splitParametersCs(urlObj.extraInfo);
+                    if(qTab && ..table.count(qTab) > 0) {
+                        queryParamsCode = tableToSource(qTab);
+                    } else {
+                        queryParamsString = quoteStr(..string.trimLeft(urlObj.extraInfo, "?"));
+                    }
+                } else {
+                    queryParamsString = quoteStr(..string.trimLeft(urlObj.extraInfo, "?"));
+                }
+            }
+        } else {
+            apiBase = result.url;
+        }
+
+        var pathParts = ..string.split(apiPath, "/");
+        var basePaths = {};
+        var chainPaths = {};
+        var inChain = false;
+        for(i = 1; #pathParts; 1) {
+            var part = pathParts[i];
+            if(!part || #part == 0) continue;
+            if(!inChain && isApiBasePath(part)) {
+                ..table.push(basePaths, part);
+            } else {
+                inChain = true;
+                ..table.push(chainPaths, part);
+            }
+        }
+        if(#basePaths > 0) {
+            apiBase = apiBase ++ "/" ++ ..string.join(basePaths, "/");
+        }
+
+        ..table.push(lines, "// 声明 API");
+        ..table.push(lines, 'var api = http.api("' ++ apiBase ++ '");');
+
+        var payloadCode = "null";
+        var isMultipart = false;
+        if(result.formData) {
+            isMultipart = true;
+            var parts = {};
+            for(k, v in result.formData) {
+                parts[k] = (v.type == "file") ? ("@" ++ v.path) : v.value;
+            }
+            payloadCode = tableToSource(parts);
+        } elseif(result.data) {
+            var dataStr = ..string.trim(result.data);
+            if(#dataStr > 0 && (dataStr[1] == 0x7B/*'{'*/ || dataStr[1] == 0x5B/*'['*/)) {
+                var ok, tab = ..pcall(..JSON.parse, dataStr);
+                if(ok && tab) payloadCode = tableToSource(tab);
+                else payloadCode = quoteStr(result.data);
+            } elseif(..string.find(dataStr, "=") && !..string.find(dataStr, "[\{\}<>]")) {
+                var tab = ..inet.url.splitParametersCs(dataStr);
+                if(tab && ..table.count(tab) > 0) payloadCode = tableToSource(tab);
+                else payloadCode = quoteStr(result.data);
+            } else {
+                payloadCode = quoteStr(result.data);
+            }
+        }
+
+        var requestLine = "";
+        if(isMultipart) {
+            requestLine = "var ret, err = http.sendMultipartForm(" ++ payloadCode ++ ")." ++ method ++ '("' ++ result.url ++ '");';
+        } else {
+            var callChain = "api";
+            for(i = 1; #chainPaths; 1) {
+                var part = chainPaths[i];
+                if(..string.match(part, "^[a-zA-Z_]\w*$")) callChain = callChain ++ "." ++ part;
+                else callChain = callChain ++ '["' ++ part ++ '"]';
+            }
+
+            if(method == "get") {
+                if(payloadCode != "null" && queryParamsCode != "null") {
+                    requestLine = "var ret, err = " ++ callChain ++ ".get( table.mix(" ++ payloadCode ++ "," ++ queryParamsCode ++ ") );";
+                } elseif(payloadCode != "null") {
+                    requestLine = "var ret, err = " ++ callChain ++ ".get(" ++ payloadCode ++ ");";
+                } elseif(queryParamsCode != "null") {
+                    requestLine = "var ret, err = " ++ callChain ++ ".get(" ++ queryParamsCode ++ ");";
+                } elseif(queryParamsString) {
+                    requestLine = "var ret, err = " ++ callChain ++ ".get(" ++ queryParamsString ++ ");";
+                } else {
+                    requestLine = "var ret, err = " ++ callChain ++ ".get();";
+                }
+            } else {
+                if(payloadCode == "null" && queryParamsCode == "null") {
+                    if(queryParamsString) {
+                        requestLine = "var ret, err = " ++ callChain ++ "." ++ method ++ "(null, " ++ queryParamsString ++ ");";
+                    } else {
+                        requestLine = "var ret, err = " ++ callChain ++ "." ++ method ++ "();";
+                    }
+                } elseif(queryParamsCode != "null") {
+                    requestLine = "var ret, err = " ++ callChain ++ "." ++ method ++ "(" ++ payloadCode ++ ", " ++ queryParamsCode ++ ");";
+                } elseif(queryParamsString) {
+                    requestLine = "var ret, err = " ++ callChain ++ "." ++ method ++ "(" ++ payloadCode ++ ", " ++ queryParamsString ++ ");";
+                } else {
+                    requestLine = "var ret, err = " ++ callChain ++ "." ++ method ++ "(" ++ payloadCode ++ ");";
+                }
+            }
+        }
+
+        ..table.push(lines, "");
+        ..table.push(lines, 'console.showLoading("正在发送请求")');
+        ..table.push(lines, requestLine);
+        ..table.push(lines, "");
+        ..table.push(lines, "if(ret){");
+        if(clientType == "web.rest.jsonClient" || clientType == "web.rest.jsonLiteClient") {
+            ..table.push(lines, "    console.dumpJson(ret);");
+        } else {
+            ..table.push(lines, "    console.dump(ret);");
+        }
+        ..table.push(lines, "}");
+        ..table.push(lines, "else {");
+        ..table.push(lines, "    console.error(err);");
+        ..table.push(lines, "}");
+        ..table.push(lines, "console.pause();");
+
+        return ..string.join(lines, '\r\n');
+    };
+}
+
+curlParse.test = function(s) {
+    if(!s || ..type(s) != "string") return s;
+    var lines = ..string.split(s, '\n');
+    for(i = 1; #lines; 1) {
+        var line = ..string.trim(lines[i]);
+        if(#line == 0) continue;
+        if(..string.startsWith(line, "#")) continue;
+        if(..string.match(line, "^export\s+") || ..string.match(line, "^set\s+")) continue;
+        var lower = ..string.lower(line);
+        if(..string.match(lower, "^curl\s+") || ..string.match(lower, "^curl\.exe\s+")) return true;
+        return false;
+    }
+    return false;
+};

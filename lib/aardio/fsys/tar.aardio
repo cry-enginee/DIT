@@ -1,0 +1,227 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.tar（x86/x64 统一实现）
+
+import zlib;
+import fsys;
+import fsys.file;
+import fsys.time;
+
+namespace fsys;
+
+class tar {
+    ctor(tarPath, rootDir) {
+        var tarFile;
+        if(rootDir) {
+            rootDir = ..io.exist(rootDir);
+            if(!rootDir) return null, "错误的根目录路径";
+        }
+
+        if(!(tarPath && ..fsys.createParentDir(tarPath))) {
+            return null, "存储路径错误";
+        }
+
+        var lowerPath = ..string.lower(tarPath);
+        if(..string.endsWith(lowerPath, ".gz") || ..string.endsWith(lowerPath, ".tgz")) {
+            tarFile = ..zlib.gzFile(tarPath, "wb");
+        } else {
+            tarFile = ..fsys.file(tarPath, "w+b");
+        }
+
+        if(!tarFile) return null, "创建tar文件失败";
+
+        var buffer = ..raw.buffer(512);
+        var zeroBuffer = ..raw.buffer(512, 0);
+
+        this.utf8 = true;
+        ..table.gc(this, "close");
+    };
+
+    addFile = function(path) {
+        path = ..io.exist(path);
+        if(!path) error("文件路径错误", 2);
+        if(!rootDir) rootDir = ..fsys.getParentDir(path);
+
+        var name = ..fsys.path.relativeUnder(path, rootDir, false);
+        if(!name) error("文件路径错误", 2);
+        name = ..string.replace(name, "@\", "/");
+
+        var tarHeader = tar_header();
+        var tarName = this.utf8 ? name : ..string.fromto(name, 65001, 0);
+        if(#tarName < 100) {
+            tarHeader.name = tarName;
+            tarHeader.prefix = "";
+        } else {
+            setPrefixPath(tarName, tarHeader);
+        }
+
+        var file = ..fsys.file(path, "rb");
+        if(!file) error("读取文件失败:" ++ path, 2);
+
+        tarHeader.typeflag = '0'#;
+        var size = file.size() : 0;
+        tarHeader.size = ..string.format('%011o\0', size);
+
+        var mtimeVal = 0;
+        var ft = file.getFileTime();
+        if(ft && ft.write) {
+            var sysTm = ..fsys.time(ft.write).toSystemTime();
+            if(sysTm) mtimeVal = tonumber(sysTm) : 0;
+        }
+        if(mtimeVal < 0) mtimeVal = 0;
+        tarHeader.mtime = ..string.format('%011o\0', mtimeVal);
+        tarHeader.mode = '0100777\0';
+
+        tarHeader.chksum = checksum(tarHeader);
+        var hdrBuf = ..raw.buffer(tarHeader);
+        tarFile.writeBuffer(hdrBuf, 512);
+        if(this.onWriteFile) this.onWriteFile(name);
+
+        var readSize = file.readBuffer(buffer, 512);
+        while(readSize && readSize > 0) {
+            if(this.onWriteFileBock) this.onWriteFileBock(name, readSize, size);
+
+            tarFile.writeBuffer(buffer, readSize);
+            if(readSize < 512) {
+                tarFile.writeBuffer(zeroBuffer, 512 - readSize);
+                break;
+            }
+            readSize = file.readBuffer(buffer, 512);
+        }
+
+        file.close();
+    };
+
+    addFolder = function(path) {
+        path = ..io.exist(path);
+        if(!path) error("文件路径错误", 2);
+        if(!rootDir) rootDir = ..fsys.getParentDir(path);
+
+        var name = ..fsys.path.relativeUnder(path, rootDir, false);
+        if(!name) error("文件路径错误", 2);
+        name = ..string.replace(name, "@\", "/");
+        if(#name > 0 && name[#name] != '/'#) name = name ++ "/";
+
+        var tarHeader = tar_header();
+        var tarName = this.utf8 ? name : ..string.fromto(name, 65001, 0);
+        if(#tarName < 100) {
+            tarHeader.name = tarName;
+            tarHeader.prefix = "";
+        } else {
+            setPrefixPath(tarName, tarHeader);
+        }
+
+        tarHeader.typeflag = '5'#;
+        tarHeader.size = ..string.format('%011o\0', 0);
+        tarHeader.mode = '0040777\0';
+
+        var mtimeVal = 0;
+        var file = ..fsys.file(path, 0x80000000, 7, 3, 0x2000000/*_FILE_FLAG_BACKUP_SEMANTICS*/);
+        if(file) {
+            var ft = file.getFileTime();
+            if(ft && ft.write) {
+                var sysTm = ..fsys.time(ft.write).toSystemTime();
+                if(sysTm) mtimeVal = tonumber(sysTm) : 0;
+            }
+            file.close();
+        }
+        if(mtimeVal < 0) mtimeVal = 0;
+        tarHeader.mtime = ..string.format('%011o\0', mtimeVal);
+
+        tarHeader.chksum = checksum(tarHeader);
+        var hdrBuf = ..raw.buffer(tarHeader);
+        tarFile.writeBuffer(hdrBuf, 512);
+        if(this.onWriteDir) this.onWriteDir(name);
+    };
+
+    pack = function(path, pattern, selfName = true) {
+        if(!rootDir) {
+            if(selfName) {
+                rootDir = ..fsys.getParentDir(path);
+                this.addFolder(path);
+            } else {
+                rootDir = path;
+            }
+        }
+
+        ..fsys.enum(path, pattern, function(dir, filename, fullpath, findData) {
+            if(filename) this.addFile(fullpath);
+            else this.addFolder(fullpath);
+        });
+    };
+
+    close = function() {
+        if(tarFile) {
+            var pos = tarFile.seek();
+            if(pos && pos > 0) {
+                tarFile.writeBuffer(zeroBuffer, 512);
+                tarFile.writeBuffer(zeroBuffer, 512);
+            }
+            tarFile.close();
+            tarFile = null;
+        }
+    };
+}
+
+namespace tar {
+    setPrefixPath = function(path, tarHeader) {
+        var len = #path;
+        if(len <= 100) {
+            tarHeader.name = path;
+            tarHeader.prefix = "";
+            return true;
+        }
+
+        var bestIdx = null;
+        var minDiff = len;
+        for(i = 1; len; 1) {
+            if(path[i] == '/'#) {
+                var prefixLen = i - 1;
+                var nameLen = len - i;
+                if(prefixLen <= 155 && nameLen <= 100 && prefixLen > 0 && nameLen > 0) {
+                    var diff = ..math.abs(prefixLen - nameLen);
+                    if(diff < minDiff) {
+                        minDiff = diff;
+                        bestIdx = i;
+                    }
+                }
+            }
+        }
+
+        if(bestIdx) {
+            tarHeader.prefix = ..string.left(path, bestIdx - 1);
+            tarHeader.name = ..string.slice(path, bestIdx + 1);
+            return true;
+        }
+
+        return false;
+    };
+
+    class tar_header {
+        byte name[100];
+        byte mode[8];
+        byte uid[8] = '0000000\0';
+        byte gid[8] = '0000000\0';
+        byte size[12];
+        byte mtime[12];
+        byte chksum[8];
+        byte typeflag;
+        byte linkname[100];
+        byte magic[8] = 'ustar\000';
+        byte uname[32];
+        byte gname[32];
+        byte devmajor[8];
+        byte devminor[8];
+        byte prefix[155];
+        byte data[12];
+    }
+
+    checksum = function(tarHeader) {
+        tarHeader.chksum = "        ";
+        var rawBuf = ..raw.buffer(tarHeader);
+        var sum = 0;
+        var n = #rawBuf;
+        for(i = 1; n; 1) {
+            sum = sum + rawBuf[i];
+        }
+        return ..string.format('%06o\0 ', sum);
+    };
+}

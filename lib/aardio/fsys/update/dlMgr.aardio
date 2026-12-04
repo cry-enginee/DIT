@@ -1,0 +1,336 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.update.dlMgr（x86/x64 统一实现）
+import JSON;
+import thread.command;
+import fsys.version;
+import process.mutex;
+import process;
+import fsys;
+
+namespace fsys.update;
+
+class dlMgr {
+    ctor(updateUrl, saveDir, appVersion, appDir) {
+        if(!appDir) appDir = ..io._exedir;
+        appDir = ..io.fullpath(appDir);
+
+        this = ..thread.command();
+        this.onConfirmDownload = function(isUpdated) {
+            return isUpdated;
+        };
+
+        this[["prepareUpdate"]] = function(downloadDelayMillisecond) {
+            ..thread.invoke(function(hCmd, fnGetUpdateFiles, urlArg, dirArg, verArg, appDirArg, delayMs, headers) {
+                if(delayMs) ..sleep(delayMs);
+
+                import thread.command;
+                import process.mutex;
+
+                var mutex = ..process.mutex("AARDIOUPDATE:" ++ ..tostring(dirArg));
+                if(!mutex) {
+                    ..thread.command.send(hCmd, "onError", "创建互斥体遇到错误");
+                    return;
+                }
+
+                if(mutex.conflict) {
+                    mutex.close();
+                    ..thread.command.send(hCmd, "onError", "更新进程冲突");
+                    return;
+                }
+
+                var ok, err, filename;
+                if(..type(urlArg) == "table") {
+                    for(k, url in urlArg) {
+                        ok, err, filename = fnGetUpdateFiles(hCmd, url, dirArg, verArg, appDirArg, headers);
+                        if(ok) break;
+                    }
+                } else {
+                    ok, err, filename = fnGetUpdateFiles(hCmd, urlArg, dirArg, verArg, appDirArg, headers);
+                }
+
+                mutex.close();
+
+                if(!ok) {
+                    ..thread.command.send(hCmd, "onError", err, filename);
+                } elseif(err) {
+                    ..thread.command.send(hCmd, "onEnd", ..table.unpackArgs(err));
+                }
+            }, this._form.hwnd, getUpdateFiles, updateUrl, saveDir, appVersion, appDir, downloadDelayMillisecond, this.httpHeaders);
+        };
+
+        this[["create"]] = this[["prepareUpdate"]];
+
+        this[["startUpdate"]] = function(downloadDelayMillisecond) {
+            var curVersion = appVersion;
+            if(curVersion) curVersion = ..fsys.version(curVersion);
+            if(!(curVersion ? curVersion.valid())) {
+                var vi = ..fsys.version.getInfo(..io._exepath);
+                if(vi) curVersion = vi[["productVersion"]];
+            }
+            if(!(curVersion ? curVersion.valid())) {
+                if(this.onError) this.onError("未指定本地应用程序版本号");
+                return false;
+            }
+
+            var mutex = ..process.mutex("AARDIOUPDATE:" ++ ..tostring(saveDir));
+            if(!mutex) return false;
+            if(mutex.conflict) {
+                mutex.close();
+                return false;
+            }
+
+            var updateInfo = ..string.load(..io.joinpath(saveDir, "update-info"));
+            if(updateInfo) {
+                updateInfo = ..JSON.tryParse(updateInfo);
+                if(updateInfo) {
+                    var latestVersion = updateInfo.version ? ..fsys.version(updateInfo.version) : null;
+                    if(latestVersion && latestVersion.valid() && (curVersion < latestVersion)) {
+                        if(updateInfo.appDir && ..fsys.path.cmp(updateInfo.appDir, appDir) === 0) {
+                            var updater = ..io.joinpath(saveDir, "files", updateInfo.updater);
+                            if(..io.exists(updater)) {
+                                var prcs, err = ..process(updater, {
+                                    "/update";
+                                    "/src"; ..io.fullpath(saveDir);
+                                    "/dst"; ..io.fullpath(appDir);
+                                    "/main"; ..io.fullpath(updateInfo.main);
+                                    "/oldmain"; ..io._exepath;
+                                }, { creationFlag = 0x8/*_DETACHED_PROCESS*/; waitInputTimeout = 0 });
+
+                                if(prcs) {
+                                    prcs.free();
+                                    mutex.close();
+                                    return true;
+                                } elseif(err) {
+                                    if(this.onError) this.onError(err, updater);
+                                    mutex.close();
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            mutex.close();
+            this.prepareUpdate(downloadDelayMillisecond);
+            return false;
+        };
+    };
+}
+
+namespace dlMgr {
+    getUpdateFiles = function(hCmd, updateUrl, saveDir, appVersion, appDir, httpHeaders) {
+        import inet.url;
+        import inet.http;
+        import inet.httpFile;
+        import fsys.version;
+        import thread.command;
+        import sevenZip.lzma;
+        import JSON;
+
+        var send = ..thread.command.send;
+        var sendIdle = ..thread.command.sendIdle;
+
+        if(!updateUrl || !..inet.url.is(updateUrl, 0x0/*_URLIS_URL*/)) {
+            return null, "更新URL格式错误", updateUrl;
+        }
+
+        if(appVersion) appVersion = ..fsys.version(appVersion);
+        if(!(appVersion ? appVersion.valid())) {
+            var vi = ..fsys.version.getInfo(..io._exepath);
+            if(vi) appVersion = vi[["productVersion"]];
+        }
+        if(!(appVersion ? appVersion.valid())) return null, "未指定本地应用程序版本号";
+
+        saveDir = saveDir ? ..fsys.createDir(saveDir) : null;
+        if(!saveDir) return null, "创建升级文件下载目录失败";
+
+        var saveFilesDir = ..io.joinpath(saveDir, "files");
+        ..fsys.createDir(saveFilesDir);
+
+        var uagent = ..string.format("Mozilla/5.0 (Windows %d.%d.%d) App/%s",
+            _WIN_VER_MAJOR : 0, _WIN_VER_MINOR : 0, _WIN_VER_BUILD : 0, ..tostring(appVersion));
+
+        var http = ..inet.http(uagent);
+        http.disableCache();
+        var json = http.get(updateUrl, httpHeaders);
+        http.close();
+
+        if(!json) return null, "网络连接失败", updateUrl;
+        var updateInfo = ..JSON.tryParse(json);
+        if(!updateInfo) return null, "网络连接失败", updateUrl;
+
+        if(!updateInfo.url) {
+            updateInfo.url = ..inet.url.joinpath(updateUrl, "./");
+        }
+        if(!(updateInfo.version && updateInfo.url && updateInfo.format)) {
+            return null, "服务器返回数据格式错误", updateUrl;
+        }
+
+        var latestVersion = ..fsys.version(updateInfo.version);
+        if(!(latestVersion ? latestVersion.valid())) {
+            return null, "服务器返回错误的版本号", updateUrl;
+        }
+
+        if(!send(hCmd, "onConfirmDownload", appVersion < latestVersion, ..tostring(appVersion), ..tostring(latestVersion), updateInfo.description)) {
+            return true;
+        }
+
+        var http2 = ..inet.http();
+        http2.flags = 0x4000000/*_INTERNET_FLAG_DONT_CACHE*/ | 0x100/*_INTERNET_FLAG_PRAGMA_NOCACHE*/ | 0x80000000/*_INTERNET_FLAG_RELOAD*/;
+
+        var checksumLzmaPath = ..io.joinpath(saveDir, "checksum.lzma");
+        var file = ..io.file(checksumLzmaPath, "w+b");
+        if(!file) {
+            http2.close();
+            return null, "无法创建校验文件", checksumLzmaPath;
+        }
+        http2.onReceive = function(str, size, contentLength) {
+            file.write(str);
+        };
+
+        var chksumUrl = ..inet.url.append(updateInfo.url, "checksum.lzma");
+        if(!http2.get(chksumUrl, httpHeaders)) {
+            http2.close();
+            file.close();
+            return null, "下载校验文件失败", chksumUrl;
+        }
+        http2.close();
+        file.close();
+
+        var checksumPath = ..io.joinpath(saveDir, "checksum");
+        if(!..sevenZip.lzma.decodeFile(checksumLzmaPath, checksumPath)) {
+            return null, "解压校验文件失败", checksumLzmaPath;
+        }
+        ..fsys.delete(checksumLzmaPath);
+
+        var totalFiles = 0;
+        for(line in ..io.lines(checksumPath)) totalFiles += 1;
+
+        send(hCmd, "onChecksumBegin", totalFiles);
+        var totalSize = 0;
+        var totalUncompressedSize = 0;
+        var updateFiles = {};
+        var count = 0;
+
+        var fileFolder = ..io.file(..io.joinpath(saveDir, "folders"), "w+b");
+        for(line in ..io.lines(checksumPath)) {
+            var crc32, uncompressedSize, size, relPath = ..string.match(line, "(.+?)\|(.+?)\|(.+?)\|(.+)");
+            if(!relPath) continue;
+            crc32 = ..tonumber(crc32);
+            size = ..tonumber(size);
+            var localPath = ..io.joinpath(appDir, relPath);
+
+            count += 1;
+            if(sendIdle(1000, hCmd, "onChecksum", count, totalFiles) === false) {
+                fileFolder.close();
+                return true;
+            }
+            if(!(crc32 || size)) {
+                fileFolder.write(relPath, '\r\n');
+                continue;
+            }
+
+            var f = ..io.file(localPath, "rbS");
+            if(f) {
+                uncompressedSize = ..tonumber(uncompressedSize);
+                if(f.size(1) == uncompressedSize) {
+                    if((..string.crc32(f.read(-1)) == crc32) || !uncompressedSize) {
+                        f.close();
+                        ..fsys.delete(..io.joinpath(saveFilesDir, relPath));
+                        continue;
+                    }
+                }
+                f.close();
+            }
+
+            totalSize += (size : 0);
+            totalUncompressedSize += (..tonumber(uncompressedSize) : 0);
+            ..table.push(updateFiles, relPath);
+        }
+
+        fileFolder.close();
+        if(send(hCmd, "onChecksum", totalFiles, totalFiles) === false) return true;
+
+        var downloadSize = 0;
+        send(hCmd, "onDownloadBegin", totalSize, #updateFiles);
+        var timeTick = ..time.tick;
+
+        for(i = 1; #updateFiles; 1) {
+            var relPath = updateFiles[i];
+            var localPath = ..io.joinpath(saveFilesDir, relPath ++ updateInfo.format);
+            var downloadUrl = ..inet.url.append(updateInfo.url, "files", ..string.hex(relPath, "%", "!.-_~*()\/") ++ updateInfo.format);
+            var remoteFile = ..inet.httpFile(downloadUrl, localPath);
+
+            remoteFile.onReceiveBegin = function(statusCode, contentLength, fileSize) {
+                if(statusCode == 206) downloadSize += fileSize;
+                send(hCmd, "onDownloadFile", relPath, contentLength, fileSize);
+            };
+
+            var tickIdle = 0;
+            var sizePs = 0;
+            remoteFile.onReceive = function(str, sz, contentLength) {
+                downloadSize += sz;
+                sizePs += sz;
+                var tick = timeTick();
+                if(tick - tickIdle > 1000) {
+                    if(send(hCmd, "onDownloadReceive", sizePs, downloadSize, i) === false) return true;
+                    sizePs = 0;
+                    tickIdle = tick;
+                }
+            };
+
+            var ok, err = remoteFile.download(httpHeaders);
+            if(!ok) {
+                remoteFile.close();
+                return null, ..string.concat("下载更新文件遇到错误", err), relPath;
+            } else {
+                if(!downloadSize) downloadSize = remoteFile.contentLength : 0;
+                send(hCmd, "onDownloadReceive", 0, downloadSize, i);
+            }
+            remoteFile.close();
+        }
+
+        if(!updateInfo.updater) updateInfo.updater = ..io._exefile;
+        var updater = ..io.joinpath(saveDir, "files", updateInfo.updater);
+        var mainPath = updateInfo.main ? ..io.joinpath(appDir, updateInfo.main) : ..io._exepath;
+
+        if(!#updateFiles) {
+            send(hCmd, "onEnd", ..io.fullpath(updater), ..io.fullpath(saveDir), ..io.fullpath(appDir), ..io.fullpath(mainPath), 0);
+            return true;
+        }
+
+        send(hCmd, "onUnCompressBegin", #updateFiles);
+        for(i = 1; #updateFiles; 1) {
+            var relPath = updateFiles[i];
+            var localPath = ..io.joinpath(saveDir, "files", relPath);
+            var ok, err = ..sevenZip.lzma.decodeFile(localPath ++ updateInfo.format, localPath);
+            if(!ok) return null, ..string.concat("解压更新文件遇到错误 ", err), relPath;
+            if(send(hCmd, "onUnCompress", i, relPath) === false) return true;
+        }
+
+        var listFile = ..io.file(..io.joinpath(saveDir, "update-files"), "w+b");
+        for(i = 1; #updateFiles; 1) listFile.write(updateFiles[i], '\r\n');
+        listFile.close();
+
+        if(!..io.exists(updater)) {
+            ..fsys.copy(..io.joinpath(appDir, updateInfo.updater), updater);
+            if(!..io.exists(updater)) return null, "未找到更新程序", updateInfo.updater;
+        }
+
+        var infoPath = ..io.joinpath(saveDir, "update-info");
+        updateInfo.updateStatus = "pending";
+        updateInfo.appDir = ..io.fullpath(appDir);
+        updateInfo.main = ..io.fullpath(mainPath);
+        updateInfo.updateFileCount = #updateFiles;
+
+        ..string.save(infoPath, ..JSON.stringify(updateInfo));
+
+        return true, {
+            ..io.fullpath(updater);
+            ..io.fullpath(saveDir);
+            updateInfo.appDir;
+            updateInfo.main;
+            updateInfo.updateFileCount;
+        };
+    };
+}

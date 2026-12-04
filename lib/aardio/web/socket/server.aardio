@@ -1,0 +1,516 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.socket.server（x86/x64 统一实现）
+import crypt;
+import base64;
+import wsock.tcp.asyncHttpServer;
+
+namespace ..web.socket;
+
+class server {
+    ctor() {
+        this.heartbeatInterval = 1800;
+        this.heartbeatData = "";
+        this.heartbeatType = 9;
+
+        this.httpServer = ..wsock.tcp.asyncHttpServer();
+        this.httpServer.keepAliveTimeout = -1;
+        this._form = this.httpServer._form;
+
+        this.httpServer.onRead = function(hSocket, err) {
+            var client = this.httpServer.client(hSocket);
+            if(!client) return;
+
+            if(err) {
+                if(this.onError) this.onError(hSocket, ..wsock.err.lasterr(err));
+                client.shutdown();
+                return;
+            }
+
+            if(client.webSocketUpgraded) {
+                this.onWebSocketRead(client);
+            } else {
+                this.httpServer.onHttpRead(client);
+            }
+        };
+
+        this.httpServer.onUpgradeProtocol = function(client, request, response) {
+            if(request.headers["sec-websocket-version"] != "13") {
+                return response.errorStatus(400);
+            }
+
+            var upgradeHdr = request.headers["upgrade"];
+            if(!upgradeHdr || ..string.lower(upgradeHdr) != "websocket") {
+                return response.errorStatus(400);
+            }
+
+            var secKey = request.headers["sec-websocket-key"];
+            if(!secKey) return response.errorStatus(400);
+
+            var protocol = request.headers["sec-websocket-protocol"];
+            if(protocol) {
+                response.headers["Sec-WebSocket-Protocol"] = protocol;
+            }
+            if(this.onUpgradeToWebsocket) {
+                this.onUpgradeToWebsocket(
+                    client.hSocket,
+                    request,
+                    response,
+                    protocol,
+                    request.headers.origin
+                );
+                if(response.closed) return;
+            }
+
+            response.keepAlive = true;
+            response.headers["Upgrade"] = "websocket";
+            response.headers["Connection"] = "Upgrade";
+            response.headers["Sec-WebSocket-Accept"] = getSecAccept(secKey);
+            response.headers["Content-Length"] = "0";
+            response.status = "101 Switching Protocols";
+            response.close(true);
+
+            client.webSocketUpgraded = true;
+            client.cacheFragment = {};
+            client.wsReadyState = 1;
+            client.dontClearKeepAliveTimeout = true;
+
+            if(this.onOpen) this.onOpen(client.hSocket);
+        };
+
+        this.httpServer.onClose = function(hSocket, err) {
+            var client = this.httpServer.client(hSocket);
+
+            if(client) {
+                if(!client.webSocketUpgraded) return;
+                client.wsReadyState = 3;
+
+                if(this.onClose) {
+                    if(err) {
+                        this.onClose(hSocket, {
+                            code = 1006;
+                            reason = ..wsock.err.lasterr(err);
+                        });
+                    } else {
+                        this.onClose(hSocket, {
+                            code = client.webSocketCloseCode : 1000;
+                            reason = client.webSocketCloseReason;
+                        });
+                    }
+                }
+
+                client.webSocketCloseCode = null;
+                client.webSocketCloseReason = null;
+                client.close();
+            } else {
+                if(err) {
+                    if(this.onError) this.onError(hSocket, ..wsock.err.lasterr(err));
+                }
+            }
+        };
+
+        this.httpServer._beforeHttpServerStop = function() {
+            if(this.httpServer.heartbeatTimerId) {
+                this.httpServer._form.clearInterval(this.httpServer.heartbeatTimerId);
+                this.httpServer.heartbeatTimerId = null;
+            }
+
+            if(this.beforeStop) {
+                this.beforeStop();
+            }
+
+            if(this._beforeStop) {
+                this._beforeStop();
+            }
+        };
+
+        this.httpServer._onClientClosed = function(hSocket) {
+            if(this._onClientClosed) this._onClientClosed(hSocket);
+            if(this.onClientClosed) this.onClientClosed(hSocket);
+        };
+    };
+
+    client = function(hSocket) {
+        return this.httpServer.client(hSocket);
+    };
+
+    close = function(hSocket, code, reason) {
+        var client = this.httpServer.client(hSocket);
+
+        if(client) {
+            if((client.wsReadyState != 3) && (client.wsReadyState != 2)) {
+                if(code && reason) {
+                    var rStr = tostring(reason);
+                    var closeBuf = ..raw.buffer(2 + #rStr);
+                    closeBuf[1] = (code >> 8) & 0xFF;
+                    closeBuf[2] = code & 0xFF;
+                    if(#rStr > 0) ..raw.append(closeBuf, rStr, 2);
+                    this.sendData(hSocket, closeBuf, 8);
+                } elseif(code) {
+                    var closeBuf = ..raw.buffer(2);
+                    closeBuf[1] = (code >> 8) & 0xFF;
+                    closeBuf[2] = code & 0xFF;
+                    this.sendData(hSocket, closeBuf, 8);
+                } else {
+                    this.sendData(hSocket, "", 8);
+                }
+
+                client.wsReadyState = 2;
+                client.shutdown();
+            }
+        }
+    };
+
+    isClosed = function(hSocket) {
+        var c = this.httpServer.client(hSocket);
+        if(!c) return true;
+        if(c.hSocket === null) return true;
+        if(c.wsReadyState == 3) return true;
+        if(c.readyState == 3) return true;
+        return false;
+    };
+
+    isConnected = function(hSocket) {
+        var c = this.httpServer.client(hSocket);
+        if(!c) return false;
+        if(c.hSocket === null) return false;
+        return c.wsReadyState == 1;
+    };
+
+    _beginTranslateMessage = function(hSocket, msg) {
+        if(!this._translateMessage || (!this._translateMessage(hSocket, msg))) {
+            if(this.onMessage) {
+                this.onMessage(hSocket, msg);
+            }
+        }
+    };
+
+    onWebSocketRead = function(client) {
+        var msg = this._beginRecvMessage(client);
+        if(!msg) {
+            return;
+        }
+
+        // Control frames (opcode bit 3 set)
+        if((msg.type & 0x08) != 0) {
+            if(msg.type == 8) { // Close
+                if(msg.data && #msg.data >= 2) {
+                    client.webSocketCloseCode = ((msg.data[1] & 0xFF) << 8) | (msg.data[2] & 0xFF);
+                    if(#msg.data > 2) {
+                        client.webSocketCloseReason = ..raw.tostring(msg.data, 3, #msg.data);
+                    } else {
+                        client.webSocketCloseReason = "";
+                    }
+                } else {
+                    client.webSocketCloseCode = 1005;
+                    client.webSocketCloseReason = null;
+                }
+                client.shutdown();
+            } elseif(msg.type == 9) { // Ping -> respond with Pong
+                this.sendData(client.hSocket, msg.data : "", 10);
+            } elseif(msg.type == 10) { // Pong
+                // Keep-alive acknowledged
+            }
+            return;
+        }
+
+        if(msg.fin) {
+            if(msg.type != 0) {
+                if(msg.type == 1 && msg.data && #msg.data > 0) {
+                    msg.data = ..raw.tostring(msg.data);
+                }
+                this._beginTranslateMessage(client.hSocket, msg);
+            } else {
+                if(this.onFragment) {
+                    this.onFragment(client.hSocket, msg);
+                } else {
+                    var cacheFragment = client.cacheFragment;
+                    if(type(cacheFragment) != "table" || type(cacheFragment.data) != "table") return;
+
+                    ..table.push(cacheFragment.data, msg.data);
+                    cacheFragment.length = (cacheFragment.length : 0) + #(msg.data);
+
+                    cacheFragment.data = ..raw.join(cacheFragment.data);
+                    if(cacheFragment.type == 1) {
+                        cacheFragment.data = ..raw.tostring(cacheFragment.data);
+                    }
+
+                    client.cacheFragment = {};
+                    this._beginTranslateMessage(client.hSocket, cacheFragment);
+                }
+            }
+        } else {
+            if(msg.type != 0) {
+                if(this.onFragment) {
+                    this.onFragment(client.hSocket, msg);
+                } else {
+                    client.cacheFragment = msg;
+                    client.cacheFragment.data = { msg.data };
+                    client.cacheFragment.length = #(msg.data);
+                }
+            } else {
+                if(this.onFragment) {
+                    this.onFragment(client.hSocket, msg);
+                } else {
+                    if(type(client.cacheFragment) != "table" || type(client.cacheFragment.data) != "table") return;
+                    ..table.push(client.cacheFragment.data, msg.data);
+                    client.cacheFragment.length = (client.cacheFragment.length : 0) + #(msg.data);
+                }
+            }
+        }
+    };
+
+    send = function(hSocket, data) {
+        var t = type(data);
+
+        if(t == "string") {
+            return this.sendData(hSocket, data, 1);
+        }
+        if(t == "buffer") {
+            return this.sendData(hSocket, data, 2);
+        }
+        if(t == "table" && data[["_struct"]]) {
+            return this.sendData(hSocket, ..raw.buffer(data), 2);
+        }
+        return false;
+    };
+
+    publish = function(data) {
+        var cs = this.httpServer.clients;
+        var sent = false;
+        for(h, c in cs) {
+            if(c.wsReadyState == 1) {
+                if(this.send(h, data)) sent = true;
+            }
+        }
+        return sent;
+    };
+
+    clientCount = function() {
+        var r = 0;
+        var cs = this.httpServer.clients;
+        for(h, c in cs) {
+            if(c.wsReadyState) r += 1;
+        }
+        return r;
+    };
+
+    sendData = function(hSocket, data, opcode = 1, fin = 1, rsv1 = 0, rsv2 = 0, rsv3 = 0) {
+        var client = this.httpServer.client(hSocket);
+        if(!client) {
+            return false;
+        }
+
+        if(client.wsReadyState != 1) {
+            if(this.onError) this.onError(hSocket, 'Failed to execute "send/sendData"');
+            return false;
+        }
+
+        if(data === null) data = "";
+        if(type(data) == "table" && data[["_struct"]]) {
+            data = ..raw.buffer(data);
+        }
+
+        var len = #data;
+        var buf = ..raw.buffer(len + 14);
+        buf[1] = ((fin & 1) << 7) | ((rsv1 & 1) << 6) | ((rsv2 & 1) << 5) | ((rsv3 & 1) << 4) | (opcode & 0x0F);
+
+        var w = 2;
+        if(len <= 125) {
+            buf[2] = len;
+        } elseif(len < 65536) {
+            buf[2] = 126;
+            buf[3] = (len >> 8) & 0xFF;
+            buf[4] = len & 0xFF;
+            w = 4;
+        } else {
+            buf[2] = 127;
+            var hi = ..math.floor(len / 4294967296);
+            var lo = len % 4294967296;
+            buf[3] = (hi >> 24) & 0xFF;
+            buf[4] = (hi >> 16) & 0xFF;
+            buf[5] = (hi >> 8) & 0xFF;
+            buf[6] = hi & 0xFF;
+            buf[7] = (lo >> 24) & 0xFF;
+            buf[8] = (lo >> 16) & 0xFF;
+            buf[9] = (lo >> 8) & 0xFF;
+            buf[10] = lo & 0xFF;
+            w = 10;
+        }
+
+        if(len > 0) {
+            ..raw.append(buf, data, w);
+        }
+        if(!client.writeBuffer(buf, w + len)) {
+            if(this.onError) this.onError(hSocket, ..wsock.err.lasterr());
+            client.shutdown();
+            return false;
+        }
+        return true;
+    };
+
+    _endRecvMessage4 = function(client) {
+        var len = client.wsRecvMessage.dataSize;
+
+        if(len && len > 0) {
+            var buf = ..raw.buffer(len);
+            if(!client.readBuffer(buf)) {
+                return;
+            }
+
+            var maskKey = client.wsRecvMessage.maskKey;
+            if(maskKey) {
+                for(i = 1; len; 1) {
+                    var mi = i % 4;
+                    if(mi == 0) mi = 4;
+                    buf[i] = buf[i] ^ maskKey[mi];
+                }
+            }
+            client.wsRecvMessage.data = buf;
+        } else {
+            client.wsRecvMessage.data = "";
+        }
+
+        var msg = client.wsRecvMessage;
+        client.wsRecvMessage = null;
+        return msg;
+    };
+
+    _recvMessageMaskKey3 = function(client) {
+        var msg = client.wsRecvMessage;
+
+        if(msg.maskKey) {
+            return this._endRecvMessage4(client);
+        }
+
+        if(msg.mask != 0) {
+            msg.maskKey = client.read(4);
+            if(!msg.maskKey) return;
+        }
+
+        return this._endRecvMessage4(client);
+    };
+
+    _recvMessageDataSize2 = function(client) {
+        var msg = client.wsRecvMessage;
+
+        if(msg.dataSize !== null) {
+            return this._recvMessageMaskKey3(client);
+        }
+
+        var len = msg.len;
+        if(len == 126) {
+            var ext = client.read(2);
+            if(!ext) return;
+            msg.dataSize = ((ext[1] & 0xFF) << 8) | (ext[2] & 0xFF);
+        } elseif(len == 127) {
+            var ext = client.read(8);
+            if(!ext) return;
+            var hi = (((ext[1] & 0xFF) << 24) | ((ext[2] & 0xFF) << 16) | ((ext[3] & 0xFF) << 8) | (ext[4] & 0xFF)) >>> 0;
+            var lo = (((ext[5] & 0xFF) << 24) | ((ext[6] & 0xFF) << 16) | ((ext[7] & 0xFF) << 8) | (ext[8] & 0xFF)) >>> 0;
+            msg.dataSize = hi * 4294967296 + lo;
+        } else {
+            msg.dataSize = len;
+        }
+
+        return this._recvMessageMaskKey3(client);
+    };
+
+    _beginRecvMessage = function(client) {
+        if(client.wsRecvMessage) {
+            return this._recvMessageDataSize2(client);
+        }
+
+        var h = client.read(2);
+        if(!h) {
+            return;
+        }
+
+        var h1, h2 = h[1], h[2];
+        client.wsRecvMessage = {
+            type = h1 & 0x0F;
+            fin = (h1 >> 7) & 1;
+            rsv1 = (h1 >> 6) & 1;
+            rsv2 = (h1 >> 5) & 1;
+            rsv3 = (h1 >> 4) & 1;
+            mask = (h2 >> 7) & 1;
+            len = h2 & 0x7F;
+        };
+
+        return this._recvMessageDataSize2(client);
+    };
+
+    getUrl = function(path, netIp) {
+        var ip, port = this.httpServer.getLocalIp();
+        if(!(ip && port)) return;
+        if(ip == "0.0.0.0") {
+            ip = netIp ? ..wsock.tcp.client.getLocalIp() : "localhost";
+        }
+
+        var url = ..string.format("ws://%s:%d", ip, port);
+        if(path) {
+            path = ..string.replace(path, "\\", "/");
+            if(path[1] == '/'#) path = ..string.right(path, -2);
+            url = url ++ "/" ++ path;
+        }
+        return url;
+    };
+
+    getLocalPort = function() {
+        return this.httpServer.getLocalPort();
+    };
+
+    getLocalIp = function() {
+        return this.httpServer.getLocalIp();
+    };
+
+    getRemoteIp = function(hSocket) {
+        return this.httpServer.getRemoteIp(hSocket);
+    };
+
+    start = function(ip, port, backlog) {
+        if(this.httpServer.start(ip, port, backlog)) {
+            if(this.heartbeatInterval > 0) {
+                var d, t = this.heartbeatData, this.heartbeatType;
+                if(this.httpServer.heartbeatTimerId) {
+                    this.httpServer._form.clearInterval(this.httpServer.heartbeatTimerId);
+                }
+                this.httpServer.heartbeatTimerId = this.httpServer._form.setInterval(
+                    function(hwnd, msg, id, tick) {
+                        var now = tonumber(..time());
+                        for(hSocket, client in this.httpServer.clients) {
+                            if(!client.webSocketUpgraded) continue;
+
+                            if(client.lastActiveTime && (now - client.lastActiveTime > this.heartbeatInterval)) {
+                                if(!this.sendData(hSocket, d, t)) {
+                                    if(this.onError) this.onError(hSocket, "Heartbeat failed");
+                                    client.shutdown();
+                                }
+                            }
+                        }
+                    },
+                    this.heartbeatInterval * 1000
+                );
+            }
+            return true;
+        }
+        return null;
+    };
+
+    stop = function() {
+        return this.httpServer.stop();
+    };
+}
+
+namespace server {
+    sha1 = function(data) {
+        var raw = ..crypt.sha1(data : "", false, false);
+        return ..base64.encode(raw, 0);
+    };
+
+    getSecAccept = function(data) {
+        return sha1(..string.trim(tostring(data : "")) ++ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    };
+
+    getSecKey = function() {
+        return ..base64.encode(..string.random(16), 0);
+    };
+}

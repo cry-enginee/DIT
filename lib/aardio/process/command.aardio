@@ -1,0 +1,312 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.command（x86/x64 统一实现）
+
+import win.ui;
+import thread.table;
+import process.mutex;
+
+namespace process;
+
+class command {
+    ctor(winform, changeMsgFilter) {
+        if(!winform) {
+            winform = ..win.form({});
+            winform.messageOnly();
+        }
+        this._form = winform;
+        this._commands = {};
+
+        if(winform.onCopyData) {
+            error("目标窗口已指定 onCopyData 事件，不能创建进程命令管理器!", 2);
+        }
+
+        if(changeMsgFilter && ChangeWindowMessageFilterEx) {
+            ChangeWindowMessageFilterEx(this._form.hwnd, 0x4A/*_WM_COPYDATA*/, 1/*_MSGFLT_ALLOW*/, null);
+        }
+
+        winform.onCopyData = function(args, argsType) {
+            if(type(args) != "table") return;
+
+            var method = this._commands[args[1]];
+            if(type(method) == "function") {
+                var _, argc = ..table.range(args);
+                var ret = ..invoke(method, this._commands, ..table.unpack(args, 2, argc));
+                if(ret !== null) return pushReturnValue(ret);
+            }
+        };
+
+        ..table.gc(this, function() {
+            for(name in this._commands) {
+                this[name] = null;
+            }
+        });
+    };
+
+    @_meta;
+}
+
+namespace command {
+    ChangeWindowMessageFilterEx = ::User32.api("ChangeWindowMessageFilterEx", "bool(addr hwnd, INT msg, INT flag, pointer chgFilter)");
+
+    var apiCreateFileMappingW = ::Kernel32.api("CreateFileMappingW", "pointer(pointer hFile, pointer lpAttr, INT flProtect, INT dwMaxHigh, INT dwMaxLow, ustring lpName)");
+    var apiMapViewOfFile = ::Kernel32.api("MapViewOfFile", "pointer(pointer hFileMappingObject, INT dwDesiredAccess, INT dwFileOffsetHigh, INT dwFileOffsetLow, ADDR dwNumberOfBytesToMap)");
+    var apiUnmapViewOfFile = ::Kernel32.api("UnmapViewOfFile", "bool(pointer lpBaseAddress)");
+
+    var createSharedMap = function(mapName, size) {
+        if(!size || size < 4096) size = 0x100000;
+        var cleanName = ..string.replace(mapName, "^(<<Global\\>|<Local\\>|<Session\\[^\\]+\\>>?)(.*)", function(prefix, rest) {
+            return (prefix : "") ++ ..string.replaceLiteral(rest, "\", "/");
+        });
+
+        var hMap = apiCreateFileMappingW(_INVALID_HANDLE_VALUE, null, 4/*_PAGE_READWRITE*/, 0, size, cleanName);
+        if(!hMap) return null;
+
+        var viewPtr = apiMapViewOfFile(hMap, 0xF001F/*_FILE_MAP_ALL_ACCESS*/, 0, 0, size);
+        if(!viewPtr) {
+            ..raw.closeHandle(hMap);
+            return null;
+        }
+
+        var obj = {
+            handle = hMap;
+            view = viewPtr;
+            size = size;
+            pos = 0;
+
+            seek = function(mode, offset) {
+                if(!offset) offset = 0;
+                if(mode == "set" || mode === null) {
+                    owner.pos = offset;
+                } elseif(mode == "cur") {
+                    owner.pos = owner.pos + offset;
+                } elseif(mode == "end") {
+                    owner.pos = owner.size + offset;
+                }
+                if(owner.pos < 0) owner.pos = 0;
+                if(owner.pos > owner.size) owner.pos = owner.size;
+                return owner.pos;
+            };
+
+            readTable = function() {
+                if(!owner.view) return null;
+                var hdr = { INT len = 0 };
+                ..raw.convert(topointer(owner.view, owner.pos), hdr);
+                if(!hdr.len || hdr.len <= 0 || (owner.pos + 4 + hdr.len) > owner.size) {
+                    return null;
+                }
+                var rawStr = ..raw.tostring(topointer(owner.view, owner.pos + 4), 1, hdr.len);
+                owner.pos = owner.pos + 4 + hdr.len;
+                if(!rawStr || #rawStr == 0) return null;
+                var tbl;
+                try {
+                    tbl = ..eval(rawStr);
+                }
+                if(type(tbl) == "table") return tbl;
+                return null;
+            };
+
+            writeTable = function(tbl) {
+                if(!owner.view) return false;
+                var str = ..table.tostring(tbl);
+                var len = #str;
+                if((owner.pos + 4 + len) > owner.size) {
+                    return false;
+                }
+                var hdr = ..raw.buffer({ INT len = len });
+                ..raw.copy(topointer(owner.view, owner.pos), hdr, 4);
+                if(len > 0) {
+                    ..raw.copy(topointer(owner.view, owner.pos + 4), str, len);
+                }
+                owner.pos = owner.pos + 4 + len;
+                return true;
+            };
+
+            close = function() {
+                if(owner.view) {
+                    apiUnmapViewOfFile(owner.view);
+                    owner.view = null;
+                }
+                if(owner.handle) {
+                    ..raw.closeHandle(owner.handle);
+                    owner.handle = null;
+                }
+            };
+        };
+
+        ..table.gc(obj, "close");
+        return obj;
+    };
+
+    var mutex, mmap, groupName;
+
+    var joinTest = function(name, size) {
+        if(!name || #name == 0) name = "{DE3F8932-2466-44EA-BA3B-851245C74DE3}";
+
+        if(groupName) {
+            if(groupName != name) {
+                error("该线程已加入其他进程群组:" ++ groupName ++ '\n不能再加入群组:' ++ name, 2);
+            }
+            return true;
+        }
+
+        mutex = ..process.mutex(name ++ ".mutex");
+        mmap = createSharedMap(name ++ ".commands", size);
+
+        if(mutex && mmap) {
+            groupName = name;
+            return true;
+        }
+        return false;
+    };
+
+    joined = function() {
+        return !!groupName;
+    };
+
+    join = function(name, size = 0x100000) {
+        for(i = 1; 5; 1) {
+            if(joinTest(name, size)) {
+                return true;
+            }
+            ..sleep(200);
+        }
+
+        var dbg = {
+            mutex = !!mutex;
+            mmap = !!mmap;
+            groupName = groupName;
+            name = name;
+        };
+        var err = ..lasterr();
+        error(..string.concat("注册进程群组时遇到错误", '\r\n', err, " ->", ..table.tostring(dbg)), 2);
+    };
+
+    pushReturnValue = function(v) {
+        if(!mutex || !mutex.waitOne()) return;
+
+        mmap.seek("set");
+        var commandTable = mmap.readTable() : {};
+        if(!commandTable[-1]) commandTable[-1] = {};
+        var ret = ..table.push(commandTable[-1], v);
+        mmap.seek("set");
+        mmap.writeTable(commandTable);
+        mutex.release();
+        return ret;
+    };
+
+    getReturnValue = function(idx) {
+        if(!mutex || !mutex.waitOne()) return;
+
+        mmap.seek("set");
+        var commandTable = mmap.readTable() : {};
+        var ret;
+        if(commandTable[-1]) {
+            if(commandTable[-1][idx] !== null) {
+                ret = ..table.remove(commandTable[-1], idx);
+            }
+            mmap.seek("set");
+            mmap.writeTable(commandTable);
+        } else {
+            mmap.seek("set");
+        }
+
+        mutex.release();
+        return ret;
+    };
+
+    _meta = {
+        _set = function(k, v) {
+            if(!mutex) error("进程必须调用 process.command.join() 函数初始化", 2);
+            if(k == -1) error("命令名不能设置为保留值 -1", 2);
+
+            if(!mutex.waitOne()) return;
+            mmap.seek("set");
+            var commandTable = mmap.readTable() : {};
+            if(!commandTable[k]) commandTable[k] = {};
+            commandTable[k][owner._form.hwnd] = v ? true : null;
+            mmap.seek("set");
+            mmap.writeTable(commandTable);
+            owner._commands[k] = v;
+            mutex.release();
+        };
+    };
+
+    sendPid = function(pidDst, method, ...) {
+        if(!mutex) error("进程必须调用 process.command.join() 函数初始化", 2);
+        var subscribe;
+
+        if(!mutex.waitOne()) return;
+        mmap.seek("set");
+        var commandTable = mmap.readTable() : {};
+        subscribe = commandTable[[method]];
+        mmap.seek("set");
+        mutex.release();
+
+        if(!subscribe) return;
+        var sendTable = { method; ... };
+        for(hwnd in subscribe) {
+            var tid, pid = ..win.getThreadProcessId(hwnd);
+            if(pid != pidDst) continue;
+            var ret = ..win.sendCopyData(hwnd, sendTable);
+            if(ret) return getReturnValue(ret);
+        }
+        return;
+    };
+
+    send = function(hwnd, method, ...) {
+        if(!mutex) error("进程必须调用 process.command.join() 函数初始化", 2);
+
+        var t = type(hwnd);
+        if(t == "string") {
+            var realName = hwnd;
+            var sendTable = { realName; method; ... };
+
+            var subscribe;
+            if(!mutex.waitOne()) return;
+            mmap.seek("set");
+            var commandTable = mmap.readTable() : {};
+            subscribe = commandTable[[realName]];
+            mmap.seek("set");
+            mutex.release();
+
+            if(!subscribe) return;
+            for(targetHwnd in subscribe) {
+                var ret = ..win.sendCopyData(targetHwnd, sendTable);
+                if(ret) return getReturnValue(ret);
+            }
+            return;
+        } elseif(t == "number") {
+            var sendTable = { method; ... };
+            var ret = ..win.sendCopyData(hwnd, sendTable);
+            if(ret) return getReturnValue(ret);
+        }
+    };
+
+    post = function(...) {
+        ..thread.invoke(
+            function(grp, ...) {
+                import process.command;
+                process.command.join(grp);
+                process.command.send(...);
+            }, groupName, ...
+        );
+    };
+
+    self.invoke = function(...) {
+        return ..thread.invokeAndWait(
+            function(grp, ...) {
+                import process.command;
+                process.command.join(grp);
+                return process.command.send(...);
+            }, groupName, ...
+        );
+    };
+
+    self@ = {
+        _get = function(k) {
+            self[[k]] = function(...) {
+                return owner.send(k, ...);
+            };
+            return self[[k]];
+        };
+    };
+}

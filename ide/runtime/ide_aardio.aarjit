@@ -1,0 +1,3618 @@
+// studio/runtime/ide_aardio.aarjit
+// Self-hosted DIT Studio IDE Runtime (aardio-jit — Unified VM + Tier B x64 Loop JIT)
+// Interoperates directly with studio/runtime/ide_core.lua via the shared RtProject table.
+
+shared.aau = shared.aau || {};
+var aau = shared.aau;
+
+aau.ping = function(n){
+	return n * 2;
+}
+
+// Anti-hallucination static linter for AI-generated aardio code.
+// Catches the top AI mistakes (0-based indexing, `new Class`, `__index` Lua metamethods,
+// 2-arg `table.insert`, and raw double-quoted `\n` escapes).
+aau.lint = function(code, lang){
+	var warnings = {};
+	if(!code) return { ok = true; count = 0; warnings = warnings };
+	if(lang && lang != "aardio" && lang != "aardio-jit" && lang != "aarjit" && lang != "aardio-spec"){
+		return { ok = true; count = 0; warnings = warnings };
+	}
+
+	var lines = string.split(code, '\n');
+	var nlines = #lines;
+	var in_dsg = false;
+
+	for(i = 1; nlines; 1){
+		var raw = lines[i];
+		if(string.indexOf(raw, "/*DSG{{*/")){
+			if(!string.indexOf(raw, "/*}}*/")) in_dsg = true;
+			continue;
+		}
+		if(in_dsg){
+			if(string.indexOf(raw, "/*}}*/")) in_dsg = false;
+			continue;
+		}
+		var trimmed = string.trim(raw);
+		if(trimmed == "" || string.startsWith(trimmed, "//")) continue;
+
+		// 1. `new ClassName(` hallucination
+		var new_pos = string.indexOf(trimmed, "new ");
+		if(new_pos){
+			var prev_ok = (new_pos == 1);
+			if(!prev_ok){
+				var pb = trimmed[new_pos - 1];
+				prev_ok = !((pb >= 48 && pb <= 57) || (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || pb == 95);
+			}
+			if(prev_ok){
+				var after_new = string.trim(string.slice(trimmed, new_pos + 4));
+				if(string.indexOf(after_new, "(")){
+					table.push(warnings, {
+						line = i;
+						rule = "aau-no-new";
+						severity = "warning";
+						message = "aardio instantiates classes without `new`: write `MyClass(args)` instead of `new MyClass(args)`."
+					});
+				}
+			}
+		}
+
+		// 2. 0-based index `[0]`
+		if(string.indexOf(trimmed, "[0]")){
+			table.push(warnings, {
+				line = i;
+				rule = "aau-1based-index";
+				severity = "warning";
+				message = "aardio arrays are 1-based; `[0]` is usually a 0-based indexing mistake (use `[1]`)."
+			});
+		}
+
+		// 3. Lua double-underscore metamethod names in aardio
+		if(string.indexOf(trimmed, "__index") || string.indexOf(trimmed, "__newindex") || string.indexOf(trimmed, "__tostring")){
+			table.push(warnings, {
+				line = i;
+				rule = "aau-single-underscore-meta";
+				severity = "warning";
+				message = "aardio metamethods use a single underscore (`_get`, `_set`, `_tostring`, `_add`, `_call`)."
+			});
+		}
+
+		// 4. Double-quoted string containing literal \r, \n, or \t (scans ALL double-quoted literals on line)
+		var qpos = 1;
+		while(qpos <= #trimmed){
+			var q1 = string.indexOf(trimmed, '"', qpos);
+			if(!q1) break;
+			var q2 = string.indexOf(trimmed, '"', q1 + 1);
+			if(!q2 || q2 <= q1) break;
+			var inner = string.slice(trimmed, q1 + 1, q2 - 1);
+			if(string.indexOf(inner, "\\n") || string.indexOf(inner, "\\r") || string.indexOf(inner, "\\t")){
+				table.push(warnings, {
+					line = i;
+					rule = "aau-raw-double-quote";
+					severity = "warning";
+					message = "Double-quoted strings in aardio do NOT interpret escapes (\\r\\n\\t become literal chars)! Use single quotes '\\r\\n'."
+				});
+				break;
+			}
+			qpos = q2 + 1;
+		}
+
+		// 4b. Single-variable `for(x in string.split(...))` pitfall (string.split returns an array table, not iterator!)
+		if(string.indexOf(trimmed, "for(") && string.indexOf(trimmed, " in string.split(")){
+			var fp = string.indexOf(trimmed, "for(");
+			var inp = string.indexOf(trimmed, " in string.split(", fp);
+			if(inp && !string.indexOf(string.slice(trimmed, fp, inp), ",")){
+				table.push(warnings, {
+					line = i;
+					rule = "aau-for-table-2vars";
+					severity = "warning";
+					message = "`string.split` returns an array table (not iterator); iterate with 2 vars `for(i, v in arr)` or count with `#arr`."
+				});
+			}
+		}
+
+		// 5. 2-argument table.insert(t, v) pitfall
+		var ipos = string.indexOf(trimmed, "table.insert(");
+		if(ipos){
+			var iclose = string.indexOf(trimmed, ")", ipos + 13);
+			if(iclose && iclose > ipos + 13){
+				var ins = string.slice(trimmed, ipos + 13, iclose - 1);
+				var parts = string.split(ins, ",");
+				if(#parts == 2){
+					table.push(warnings, {
+						line = i;
+						rule = "aau-table-insert-pos1";
+						severity = "warning";
+						message = "`table.insert(t, v)` inserts at index 1 in aardio! Use `table.push(t, v)` to append to the end."
+					});
+				}
+			}
+		}
+	}
+
+	return {
+		ok = (#warnings == 0);
+		count = #warnings;
+		warnings = warnings;
+		engine = "aardio-jit"
+	};
+}
+
+// Fast source scanner (numerical loop eligible for Tier B x64 Loop JIT)
+aau.token_stats = function(code){
+	var t0 = time.tick();
+	var s = code || "";
+	var n = #s;
+	var lines = 1;
+	var opens = 0;
+	var closes = 0;
+	var quotes = 0;
+	var nonws = 0;
+
+	for(i = 1; n; 1){
+		var b = s[i];
+		if(b == 10){
+			lines = lines + 1;
+		} elseif(b == 123){
+			opens = opens + 1;
+			nonws = nonws + 1;
+		} elseif(b == 125){
+			closes = closes + 1;
+			nonws = nonws + 1;
+		} elseif(b == 34){
+			quotes = quotes + 1;
+			nonws = nonws + 1;
+		} elseif(b > 32){
+			nonws = nonws + 1;
+		}
+	}
+
+	return {
+		bytes = n;
+		lines = lines;
+		nonws = nonws;
+		braceDelta = opens - closes;
+		quoteCount = quotes;
+		elapsedMs = time.tick() - t0;
+		engine = "aardio-jit"
+	};
+}
+
+// Geometry & overlap auditor for DSG forms (takes parsed DSG table)
+aau.dsg_audit = function(dsg){
+	var issues = {};
+	if(!dsg || !dsg.ok){
+		return { ok = false; issues = { { message = "No DSG section found" } } };
+	}
+	var fw = tonumber(dsg.form.right) || 480;
+	var fh = tonumber(dsg.form.bottom) || 320;
+	var ctrls = dsg.controls || {};
+	var n = #ctrls;
+
+	for(i = 1; n; 1){
+		var c = ctrls[i];
+		var p = c.props || {};
+		var l = tonumber(p.left) || 0;
+		var t = tonumber(p.top) || 0;
+		var r = tonumber(p.right) || (l + 80);
+		var b = tonumber(p.bottom) || (t + 26);
+		if(l < 0 || t < 0 || r > fw || b > fh){
+			table.push(issues, {
+				control = c.name;
+				rule = "dsg-out-of-bounds";
+				message = c.name ++ " extends outside form bounds (" ++ fw ++ "x" ++ fh ++ ")"
+			});
+		}
+		for(j = i + 1; n; 1){
+			var c2 = ctrls[j];
+			var p2 = c2.props || {};
+			var l2 = tonumber(p2.left) || 0;
+			var t2 = tonumber(p2.top) || 0;
+			var r2 = tonumber(p2.right) || (l2 + 80);
+			var b2 = tonumber(p2.bottom) || (t2 + 26);
+			if(l < r2 && r > l2 && t < b2 && b > t2){
+				if(c.cls != "groupbox" && c2.cls != "groupbox"){
+					table.push(issues, {
+						control = c.name;
+						rule = "dsg-overlap";
+						message = c.name ++ " overlaps with " ++ c2.name
+					});
+				}
+			}
+		}
+	}
+
+	return {
+		ok = (#issues == 0);
+		formWidth = fw;
+		formHeight = fh;
+		controlCount = n;
+		issues = issues;
+		engine = "aardio-jit"
+	};
+}
+
+// Deterministic anti-hallucination auto-fixer for aardio / aardio-jit code.
+// Preserves /*DSG{{*/ ... /*}}*/ blocks byte-for-byte and composes Lua 5.5 diff hunks!
+aau.autofix = function(code, lang){
+	var src = code || "";
+	if(lang && lang != "aardio" && lang != "aardio-jit" && lang != "aarjit" && lang != "aardio-spec"){
+		return { ok = true; changed = false; fixed = src; fixCount = 0; fixes = {}; engine = "aardio-jit" };
+	}
+
+	var has_crlf = (string.indexOf(src, '\r\n') != null);
+	var eol = has_crlf ? '\r\n' : '\n';
+	var had_nl = (#src > 0 && src[#src] == 10);
+	var clean = string.replace(src, '\r\n', '\n');
+	var lines = string.split(clean, '\n');
+	var nlines = #lines;
+	if(had_nl && nlines > 0 && lines[nlines] == ""){
+		table.pop(lines);
+		nlines = #lines;
+	}
+
+	var out = {};
+	var fixes = {};
+	var in_dsg = false;
+
+	for(i = 1; nlines; 1){
+		var ln = lines[i];
+		if(string.indexOf(ln, "/*DSG{{*/")){
+			if(!string.indexOf(ln, "/*}}*/")) in_dsg = true;
+			table.push(out, ln);
+			continue;
+		}
+		if(in_dsg){
+			table.push(out, ln);
+			if(string.indexOf(ln, "/*}}*/")) in_dsg = false;
+			continue;
+		}
+
+		var cur = ln;
+		var trimmed = string.trim(cur);
+		if(trimmed != "" && !string.startsWith(trimmed, "//")){
+			// 1. Remove hallucinated `new ClassName(` -> `ClassName(`
+			var np = string.indexOf(cur, "new ");
+			if(np){
+				var prev_ok = (np == 1);
+				if(!prev_ok){
+					var pb = cur[np - 1];
+					prev_ok = !((pb >= 48 && pb <= 57) || (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || pb == 95);
+				}
+				if(prev_ok){
+					var after_n = string.slice(cur, np + 4);
+					if(string.indexOf(after_n, "(")){
+						cur = (np > 1 ? string.slice(cur, 1, np - 1) : "") ++ after_n;
+						table.push(fixes, { line = i; rule = "aau-no-new"; desc = "Removed invalid `new` keyword" });
+					}
+				}
+			}
+
+			// 2. Replace Lua double-underscore metamethod names
+			if(string.indexOf(cur, "__index")){
+				cur = string.replace(cur, "__index", "_get");
+				table.push(fixes, { line = i; rule = "aau-single-underscore-meta"; desc = "Replaced `__index` with `_get`" });
+			}
+			if(string.indexOf(cur, "__newindex")){
+				cur = string.replace(cur, "__newindex", "_set");
+				table.push(fixes, { line = i; rule = "aau-single-underscore-meta"; desc = "Replaced `__newindex` with `_set`" });
+			}
+			if(string.indexOf(cur, "__tostring")){
+				cur = string.replace(cur, "__tostring", "_tostring");
+				table.push(fixes, { line = i; rule = "aau-single-underscore-meta"; desc = "Replaced `__tostring` with `_tostring`" });
+			}
+
+			// 3. Replace 2-argument table.insert(t, v) -> table.push(t, v)
+			var ipos = string.indexOf(cur, "table.insert(");
+			if(ipos){
+				var iclose = string.indexOf(cur, ")", ipos + 13);
+				if(iclose && iclose > ipos + 13){
+					var ins = string.slice(cur, ipos + 13, iclose - 1);
+					var parts = string.split(ins, ",");
+					if(#parts == 2){
+						cur = (ipos > 1 ? string.slice(cur, 1, ipos - 1) : "") ++ "table.push(" ++ string.slice(cur, ipos + 13);
+						table.push(fixes, { line = i; rule = "aau-table-insert-pos1"; desc = "Replaced 2-arg `table.insert` with `table.push`" });
+					}
+				}
+			}
+		}
+
+		table.push(out, cur);
+	}
+
+	var fixed = string.join(out, eol);
+	if(had_nl && #out > 0) fixed = fixed ++ eol;
+	var hunks = null;
+	if(shared.ide && shared.ide.hunks){
+		hunks = shared.ide.hunks(src, fixed);
+	}
+	return {
+		ok = true;
+		changed = (fixed != src);
+		fixed = fixed;
+		fixCount = #fixes;
+		fixes = fixes;
+		hunks = hunks;
+		engine = "aardio-jit + Lua 5.5"
+	};
+}
+
+// Cross-language composition: aardio-jit invokes Lua 5.5 formatter + runs aardio-jit linter!
+aau.analyze_and_format = function(code, lang){
+	var lint = aau.lint(code, lang);
+	var stats = aau.token_stats(code);
+	var fmt = null;
+	if(shared.ide && shared.ide.format){
+		fmt = shared.ide.format(code, lang);
+	}
+	return {
+		lint = lint;
+		stats = stats;
+		format = fmt;
+		engines = "aardio-jit + Lua 5.5"
+	};
+}
+
+// UTF-8 <-> UTF-16LE buffer helpers for Unicode Win32 (*W) APIs
+var toWideBuf = function(s){
+	var w = string.toUtf16(tostring(s || ""));
+	return raw.buffer(#w + 4, w);
+}
+
+var readWideZ = function(buf, byteOff1, maxBytes){
+	var s = tostring(buf);
+	var total = #s;
+	var stop = byteOff1 + maxBytes - 1;
+	if(stop > total) stop = total;
+	var endByte = stop;
+	var p = byteOff1;
+	while(p + 1 <= stop){
+		if(s[p] == 0 && s[p + 1] == 0){
+			endByte = p - 1;
+			break;
+		}
+		p = p + 2;
+	}
+	if(endByte < byteOff1) return "";
+	return string.fromUtf16(string.slice(s, byteOff1, endByte)) || "";
+}
+
+var _nonceSeq = 0;
+var genNonceHex = function(){
+	_nonceSeq = _nonceSeq + 1;
+	if(crypto && crypto.randomBytes){
+		var rb = crypto.randomBytes(12);
+		if(rb && #rb == 12){
+			var hex = "0123456789abcdef";
+			var parts = {};
+			for(i = 1; 12; 1){
+				var b = rb[i];
+				var hi = math.floor(b / 16) + 1;
+				var lo = (b % 16) + 1;
+				table.push(parts, string.slice(hex, hi, hi) ++ string.slice(hex, lo, lo));
+			}
+			return string.join(parts, "");
+		}
+	}
+	return tostring(time.tick()) ++ "_" ++ tostring(_nonceSeq);
+}
+
+// Resolve per-user system temp directory (%TEMP%\dit-studio\) using Unicode GetTempPathW
+var getTempDir = function(){
+	var k32 = raw.loadDll("kernel32.dll");
+	var getTmpW = k32.api("GetTempPathW", "INT(INT len, pointer buf)");
+	var wbuf = raw.buffer(1024);
+	var n = getTmpW(510, wbuf);
+	var base = (n > 0 && n < 510) ? (string.fromUtf16(string.slice(tostring(wbuf), 1, n * 2)) || "") : "";
+	if(#base > 0){
+		var dir = base ++ "dit-studio\\";
+		io.createDir(dir);
+		if(io.exist(dir)) return dir;
+		return base;
+	}
+	return "";
+}
+
+// Little-endian raw.buffer readers & writers (1-based byte offset) for x64 & x86 FFI interop
+var bufReadU32 = function(b, off1){
+	return b[off1] + b[off1 + 1] * 256 + b[off1 + 2] * 65536 + b[off1 + 3] * 16777216;
+}
+var bufReadPtr = function(b, off1, is64){
+	var lo = bufReadU32(b, off1);
+	if(!is64) return lo;
+	var hi = bufReadU32(b, off1 + 4);
+	return lo + hi * 4294967296;
+}
+var bufWriteU32 = function(b, off1, v){
+	var n = tonumber(v) || 0;
+	b[off1] = n & 255;
+	b[off1 + 1] = (n >> 8) & 255;
+	b[off1 + 2] = (n >> 16) & 255;
+	b[off1 + 3] = (n >> 24) & 255;
+}
+var bufWritePtr = function(b, off1, v, is64){
+	var n = tonumber(v) || 0;
+	var lo = n % 4294967296;
+	bufWriteU32(b, off1, lo);
+	if(is64){
+		var hi = math.floor(n / 4294967296);
+		bufWriteU32(b, off1 + 4, hi);
+	}
+}
+
+var normalizeDir = function(p){
+	if(!p) return "";
+	var s = string.trim(string.replace(tostring(p), "/", "\\"));
+	while(#s > 3 && string.endsWith(s, "\\")){
+		s = string.slice(s, 1, #s - 1);
+	}
+	return s;
+}
+
+var pathParent = function(p){
+	if(!p || #p == 0) return "";
+	var s = p;
+	while(#s > 1 && (string.endsWith(s, "\\") || string.endsWith(s, "/"))){
+		s = string.slice(s, 1, #s - 1);
+	}
+	var last = 0;
+	for(i = #s; 1; -1){
+		var b = s[i];
+		if(b == 92 || b == 47){ last = i; break; }
+	}
+	return last > 1 ? string.slice(s, 1, last - 1) : "";
+}
+
+var pathBaseName = function(p){
+	var s = normalizeDir(p);
+	if(#s == 0) return "project";
+	var last = 0;
+	for(i = #s; 1; -1){
+		if(s[i] == 92 || s[i] == 47){ last = i; break; }
+	}
+	return (last > 0 && last < #s) ? string.slice(s, last + 1) : s;
+}
+
+var _winReservedNames = {
+	con = true; prn = true; aux = true; nul = true;
+	com1 = true; com2 = true; com3 = true; com4 = true; com5 = true;
+	com6 = true; com7 = true; com8 = true; com9 = true;
+	lpt1 = true; lpt2 = true; lpt3 = true; lpt4 = true; lpt5 = true;
+	lpt6 = true; lpt7 = true; lpt8 = true; lpt9 = true;
+};
+
+var isSafeRelPath = function(rel){
+	if(!rel || #rel == 0 || #rel > 512) return false;
+	if(string.startsWith(rel, "/") || string.startsWith(rel, '\\')) return false;
+	for(i = 1; #rel; 1){
+		var b = rel[i];
+		// Reject control chars (including NUL, CR, LF), quotes, wildcards, redirection, colon
+		if(b < 32 || b == 34 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 124){
+			return false;
+		}
+	}
+	var norm = string.replace(rel, "\\", "/");
+	var segs = string.split(norm, "/");
+	for(i = 1; #segs; 1){
+		var seg = segs[i];
+		if(#seg == 0 || seg == "." || seg == "..") return false;
+		if(string.endsWith(seg, " ") || string.endsWith(seg, ".")) return false;
+		var lo = string.lower(seg);
+		var dot = string.indexOf(lo, ".");
+		var stem = dot ? string.slice(lo, 1, dot - 1) : lo;
+		if(_winReservedNames[stem]) return false;
+	}
+	return true;
+}
+
+var canonicalPathLo = function(p){
+	var s = normalizeDir(p);
+	if(#s == 0) return "";
+	var full = io.fullpath(s) || s;
+	return string.lower(normalizeDir(full));
+}
+
+var isPathUnderRoot = function(fullPath, rootPath){
+	var loFull = canonicalPathLo(fullPath);
+	var loRoot = canonicalPathLo(rootPath);
+	if(#loFull == 0 || #loRoot == 0) return false;
+	if(loFull == loRoot) return true;
+	if(string.endsWith(loRoot, '\\')) return string.startsWith(loFull, loRoot);
+	return string.startsWith(loFull, loRoot ++ '\\');
+}
+
+shared.ide = shared.ide || {};
+shared.ide.approved_roots = shared.ide.approved_roots || {};
+shared.ide.approved_save_paths = shared.ide.approved_save_paths || {};
+
+var approveRootDir = function(dirPath){
+	var k = canonicalPathLo(dirPath);
+	if(#k > 0) shared.ide.approved_roots[k] = true;
+}
+
+var isApprovedRootDir = function(dirPath){
+	var k = canonicalPathLo(dirPath);
+	if(#k == 0) return false;
+	if(shared.ide.approved_roots[k]) return true;
+	// Also permit subdirectories inside any explicitly approved root
+	for(rk, v in shared.ide.approved_roots){
+		if(v && isPathUnderRoot(k, rk)) return true;
+	}
+	return false;
+}
+
+var resolveSafeUnderRoot = function(root, rel){
+	if(!isApprovedRootDir(root)) return null, "未授权的项目目录";
+	if(!isSafeRelPath(rel)) return null, "非法项目文件路径";
+	var fullRoot = normalizeDir(io.fullpath(root) || root);
+	var cand = fullRoot ++ "\\" ++ string.replace(rel, "/", "\\");
+	var full = io.fullpath(cand) || cand;
+	if(!isPathUnderRoot(full, fullRoot)) return null, "路径越界";
+	return full, null;
+}
+
+var approveSavePath = function(p){
+	var k = canonicalPathLo(p);
+	if(#k > 0) shared.ide.approved_save_paths[k] = true;
+}
+
+var isApprovedSavePath = function(p){
+	var k = canonicalPathLo(p);
+	if(#k == 0) return false;
+	if(shared.ide.approved_save_paths[k]) return true;
+	for(rk, v in shared.ide.approved_roots){
+		if(v && isPathUnderRoot(k, rk)) return true;
+	}
+	return false;
+}
+
+var _validLangs = {
+	aardio = true; ["aardio-jit"] = true; aarjit = true;
+	lua = true; lua54 = true; teal = true; starlark = true; js = true; php = true;
+};
+var isValidLang = function(l){
+	return l && _validLangs[l] ? true : false;
+}
+
+var _validTargets = {
+	auto = true; ["win-x64"] = true; ["win-x64-jit"] = true; ["win-x86"] = true;
+	["linux-x64"] = true; ["linux-x64-jit"] = true; ["linux-arm64"] = true;
+};
+var isValidTarget = function(t){
+	return t && _validTargets[string.lower(t)] ? true : false;
+}
+
+var sanitizeAppName = function(rawName){
+	var s = string.trim(tostring(rawName || ""));
+	var out = {};
+	for(i = 1; #s; 1){
+		if(#out >= 64) break;
+		var b = s[i];
+		if((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95){
+			table.push(out, string.char(b));
+		} elseif(b == 32){
+			table.push(out, "_");
+		}
+	}
+	var res = string.join(out, "");
+	if(#res == 0 || res == "." || res == "..") return "dit_app";
+	return res;
+}
+
+var escapeTomlStr = function(s){
+	var v = tostring(s || "");
+	v = string.replace(v, "\\", "\\\\");
+	v = string.replace(v, '"', '\\"');
+	v = string.replace(v, '\r', "");
+	v = string.replace(v, '\n', "");
+	return v;
+}
+
+var winQuoteArg = function(arg){
+	var s = tostring(arg || "");
+	if(#s == 0) return '""';
+	var need = false;
+	for(i = 1; #s; 1){
+		var b = s[i];
+		if(b == 32 || b == 9 || b == 34){ need = true; break; }
+	}
+	if(!need) return s;
+	var out = { '"' };
+	var bs = 0;
+	for(i = 1; #s; 1){
+		var b = s[i];
+		if(b == 92){
+			bs = bs + 1;
+		} elseif(b == 34){
+			for(k = 1; bs * 2 + 1; 1) table.push(out, "\\");
+			table.push(out, '"');
+			bs = 0;
+		} else {
+			for(k = 1; bs; 1) table.push(out, "\\");
+			bs = 0;
+			table.push(out, string.char(b));
+		}
+	}
+	for(k = 1; bs * 2; 1) table.push(out, "\\");
+	table.push(out, '"');
+	return string.join(out, "");
+}
+
+var buildWinCmdLine = function(exe, args){
+	var parts = { winQuoteArg(exe) };
+	if(args){
+		for(i = 1; #args; 1){
+			table.push(parts, winQuoteArg(args[i]));
+		}
+	}
+	return string.join(parts, " ");
+}
+
+shared.ide = shared.ide || {};
+shared.ide.gui_tasks = shared.ide.gui_tasks || {};
+var __guiSeq = 0;
+
+// Cached Win32 process & window management APIs (x64 & x86 safe via raw.buffer layouts)
+var _procApi = null;
+var getProcApi = function(){
+	if(_procApi) return _procApi;
+	var is64 = (raw.sizeof("addr") == 8);
+	var k32 = raw.loadDll("kernel32.dll");
+	var psapi = raw.loadDll("psapi.dll");
+	var u32 = raw.loadDll("user32.dll");
+	_procApi = {
+		is64 = is64;
+		createProcessW = k32.api(
+			"CreateProcessW",
+			"bool(pointer app, pointer cmd, pointer pa, pointer ta, bool inherit, INT flags, pointer env, pointer cwd, pointer si, pointer pi)"
+		);
+		createProcessA = k32.api(
+			"CreateProcessA",
+			"bool(pointer app, pointer cmd, pointer pa, pointer ta, bool inherit, INT flags, pointer env, pointer cwd, pointer si, pointer pi)"
+		);
+		getExitCode = k32.api("GetExitCodeProcess", "bool(addr h, pointer code)");
+		terminate = k32.api("TerminateProcess", "bool(addr h, INT code)");
+		closeHandle = k32.api("CloseHandle", "bool(addr h)");
+		getMemInfo = psapi ? psapi.api("GetProcessMemoryInfo", "bool(addr h, pointer pmc, INT cb)") : null;
+		getTopWindow = u32.api("GetTopWindow", "addr(addr h)");
+		getWindow = u32.api("GetWindow", "addr(addr h, INT cmd)");
+		getWinPid = u32.api("GetWindowThreadProcessId", "INT(addr h, pointer pid)");
+		isVisible = u32.api("IsWindowVisible", "bool(addr h)");
+		isIconic = u32.api("IsIconic", "bool(addr h)");
+		getTextLen = u32.api("GetWindowTextLengthA", "int(addr h)");
+		showWindow = u32.api("ShowWindow", "bool(addr h, int cmd)");
+		setForeground = u32.api("SetForegroundWindow", "bool(addr h)");
+		bringToTop = u32.api("BringWindowToTop", "bool(addr h)");
+		setWindowPos = u32.api("SetWindowPos", "bool(addr h, addr insertAfter, int x, int y, int cx, int cy, INT flags)");
+		getWindowLong = u32.api("GetWindowLongA", "int(addr h, int idx)");
+	};
+	return _procApi;
+}
+
+// Find the primary top-level Win32 window belonging to `targetPid` (zero callbacks, x64+x86 safe)
+var findMainHwndByPid = function(api, targetPid){
+	if(!targetPid) return 0;
+	var pidBuf = raw.buffer(4);
+	var h = api.getTopWindow(0);
+	var fallback = 0;
+	var steps = 0;
+	while(h && steps < 4096){
+		steps = steps + 1;
+		api.getWinPid(h, pidBuf);
+		if(bufReadU32(pidBuf, 1) == targetPid){
+			var ownerH = api.getWindow(h, 4/*GW_OWNER*/);
+			if(!ownerH){
+				if(api.isVisible(h) && api.getTextLen(h) > 0) return h;
+				if(!fallback && api.isVisible(h)) fallback = h;
+				if(!fallback) fallback = h;
+			}
+		}
+		h = api.getWindow(h, 2/*GW_HWNDNEXT*/);
+	}
+	return fallback;
+}
+
+var isHwndTopmost = function(api, hwnd){
+	if(!hwnd) return false;
+	var ex = api.getWindowLong(hwnd, -20/*GWL_EXSTYLE*/);
+	return ((ex & 8/*WS_EX_TOPMOST*/) != 0);
+}
+
+// Spawn a managed detached DIT process:
+//   - launchMode == "console": CREATE_NEW_CONSOLE (0x00000010) -> real interactive black console window
+//     (Scenario 1: pure console like ColorConsole.aardio, Scenario 3: console first -> WinUI).
+//   - launchMode == "gui" (default): DETACHED_PROCESS (0x00000008) -> ZERO console on startup,
+//     so pure WinUI has zero black box (Scenario 2) AND WinUI can still dynamically pop a real
+//     console later via console.open()/io.open() -> AllocConsole() (Scenario 4)!
+// Keep STARTUPINFOA.dwFlags = 0 so the child process's first ShowWindow displays normally!
+// Returns (ok, pid, hProcess); caller owns hProcess for live monitoring and termination.
+var spawnManagedProcess = function(cmdLine, workDir, launchMode){
+	var api = getProcApi();
+	var is64 = api.is64;
+	// STARTUPINFOA: x64=104B, x86=68B; only cb set (dwFlags=0 so GUI ShowWindow is NOT forced SW_HIDE!)
+	var siSize = is64 ? 104 : 68;
+	var si = raw.buffer(siSize, string.char(siSize, 0, 0, 0));
+	// PROCESS_INFORMATION: x64=24B (hProc@1, hThr@9, pid@17), x86=16B (hProc@1, hThr@5, pid@9)
+	var pi = raw.buffer(is64 ? 24 : 16);
+	var cmdW = string.toUtf16(cmdLine);
+	var cmdBuf = raw.buffer(#cmdW + 4, cmdW);
+	var cwdBuf = null;
+	if(workDir && #workDir > 0 && io.exist(workDir)){
+		var cwdW = string.toUtf16(workDir);
+		cwdBuf = raw.buffer(#cwdW + 4, cwdW);
+	}
+	var cflags = (launchMode == "console") ? 0x00000010/*CREATE_NEW_CONSOLE*/ : 0x00000008/*DETACHED_PROCESS*/;
+	var ok = api.createProcessW(null, cmdBuf, null, null, false, cflags, null, cwdBuf, si, pi);
+	if(ok){
+		var hProc = bufReadPtr(pi, 1, is64);
+		var hThr = bufReadPtr(pi, is64 ? 9 : 5, is64);
+		var pid = bufReadU32(pi, is64 ? 17 : 9);
+		if(hThr) api.closeHandle(hThr);
+		return true, pid, hProc;
+	}
+	return false, 0, 0;
+}
+
+var queryProcRss = function(api, hProc){
+	if(!api.getMemInfo || !hProc) return 0;
+	var is64 = api.is64;
+	// PROCESS_MEMORY_COUNTERS: x64=72B (WorkingSetSize@16), x86=40B (WorkingSetSize@12)
+	var pmcSz = is64 ? 72 : 40;
+	var pmc = raw.buffer(pmcSz, string.char(pmcSz, 0, 0, 0));
+	if(!api.getMemInfo(hProc, pmc, pmcSz)) return 0;
+	return bufReadPtr(pmc, is64 ? 17 : 13, is64);
+}
+
+var queryProcExit = function(api, hProc){
+	if(!hProc) return false, 0;
+	var ecBuf = raw.buffer(4);
+	if(!api.getExitCode(hProc, ecBuf)) return false, 0;
+	var code = bufReadU32(ecBuf, 1);
+	return (code == 259/*STILL_ACTIVE*/), code;
+}
+
+var isProcAlive = function(api, hProc){
+	var alive = queryProcExit(api, hProc);
+	return alive;
+}
+
+var _fsCrudApi = null;
+var getFsCrudApi = function(){
+	if(_fsCrudApi) return _fsCrudApi;
+	var k32 = raw.loadDll("kernel32.dll");
+	_fsCrudApi = {
+		moveFileExW = k32.api("MoveFileExW", "bool(pointer src, pointer dst, INT flags)");
+		deleteFileW = k32.api("DeleteFileW", "bool(pointer path)");
+		removeDirW = k32.api("RemoveDirectoryW", "bool(pointer path)");
+		getAttrsW = k32.api("GetFileAttributesW", "INT(pointer path)");
+		getAttrExW = k32.api("GetFileAttributesExW", "bool(pointer path, INT infoLevel, pointer out)");
+		createPipe = k32.api("CreatePipe", "bool(pointer hRead, pointer hWrite, pointer sa, INT sz)");
+		setHandleInfo = k32.api("SetHandleInformation", "bool(addr h, INT mask, INT flags)");
+		peekPipe = k32.api("PeekNamedPipe", "bool(addr h, pointer buf, INT sz, pointer read, pointer avail, pointer left)");
+		readFile = k32.api("ReadFile", "bool(addr h, pointer buf, INT n, pointer read, pointer ov)");
+		writeFile = k32.api("WriteFile", "bool(addr h, pointer buf, INT n, pointer written, pointer ov)");
+		waitSingle = k32.api("WaitForSingleObject", "INT(addr h, INT ms)");
+		sleep = k32.api("Sleep", "void(INT ms)");
+	};
+	return _fsCrudApi;
+}
+
+// Hidden-Window Unicode Win32 Pipe Command Runner (Zero cmd.exe / zero console flash)
+var runHiddenCapture = function(cmdLine, workDir, timeoutMs){
+	var procApi = getProcApi();
+	var ioApi = getFsCrudApi();
+	var is64 = procApi.is64;
+	var maxMs = tonumber(timeoutMs) || 30000;
+
+	var saSize = is64 ? 24 : 12;
+	var sa = raw.buffer(saSize);
+	bufWriteU32(sa, 1, saSize);
+	bufWriteU32(sa, is64 ? 17 : 9, 1);
+
+	var ptrSz = is64 ? 8 : 4;
+	var hReadBuf = raw.buffer(ptrSz);
+	var hWriteBuf = raw.buffer(ptrSz);
+	if(!ioApi.createPipe(hReadBuf, hWriteBuf, sa, 0)){
+		return false, -1, "CreatePipe failed", 0;
+	}
+	var hRead = bufReadPtr(hReadBuf, 1, is64);
+	var hWrite = bufReadPtr(hWriteBuf, 1, is64);
+	ioApi.setHandleInfo(hRead, 1/*HANDLE_FLAG_INHERIT*/, 0);
+
+	var siSize = is64 ? 104 : 68;
+	var si = raw.buffer(siSize);
+	bufWriteU32(si, 1, siSize);
+	bufWriteU32(si, is64 ? 61 : 45, 0x100);
+	bufWritePtr(si, is64 ? 81 : 57, 0, is64);
+	bufWritePtr(si, is64 ? 89 : 61, hWrite, is64);
+	bufWritePtr(si, is64 ? 97 : 65, hWrite, is64);
+
+	var pi = raw.buffer(is64 ? 24 : 16);
+	var cmdBuf = toWideBuf(cmdLine);
+	var cwdBuf = (workDir && #workDir > 0 && io.exist(workDir)) ? toWideBuf(workDir) : null;
+
+	var t0 = time.tick();
+	var ok = procApi.createProcessW(null, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, cwdBuf, si, pi);
+	procApi.closeHandle(hWrite);
+	if(!ok){
+		procApi.closeHandle(hRead);
+		return false, -1, "CreateProcessW failed", 0;
+	}
+
+	var hProc = bufReadPtr(pi, 1, is64);
+	var hThr = bufReadPtr(pi, is64 ? 9 : 5, is64);
+	if(hThr) procApi.closeHandle(hThr);
+
+	var chunks = {};
+	var totalBytes = 0;
+	var chunkBuf = raw.buffer(8192);
+	var nReadBuf = raw.buffer(4);
+	var availBuf = raw.buffer(4);
+	var timedOut = false;
+
+	while(true){
+		var hasData = false;
+		if(ioApi.peekPipe(hRead, null, 0, null, availBuf, null)){
+			var avail = bufReadU32(availBuf, 1);
+			if(avail > 0){
+				var toRead = avail > 8192 ? 8192 : avail;
+				if(ioApi.readFile(hRead, chunkBuf, toRead, nReadBuf, null)){
+					var nr = bufReadU32(nReadBuf, 1);
+					if(nr > 0){
+						if(totalBytes < 524288){
+							table.push(chunks, string.slice(tostring(chunkBuf), 1, nr));
+						}
+						totalBytes = totalBytes + nr;
+						hasData = true;
+					}
+				}
+			}
+		}
+		if(!hasData){
+			var alive = queryProcExit(procApi, hProc);
+			if(!alive){
+				while(ioApi.peekPipe(hRead, null, 0, null, availBuf, null) && bufReadU32(availBuf, 1) > 0){
+					var av2 = bufReadU32(availBuf, 1);
+					var tr2 = av2 > 8192 ? 8192 : av2;
+					if(!ioApi.readFile(hRead, chunkBuf, tr2, nReadBuf, null)) break;
+					var nr2 = bufReadU32(nReadBuf, 1);
+					if(nr2 <= 0) break;
+					if(totalBytes < 524288) table.push(chunks, string.slice(tostring(chunkBuf), 1, nr2));
+					totalBytes = totalBytes + nr2;
+				}
+				break;
+			}
+			if(time.tick() - t0 > maxMs){
+				procApi.terminate(hProc, 124);
+				timedOut = true;
+				break;
+			}
+			ioApi.sleep(10);
+		}
+	}
+
+	var _, exitCode = queryProcExit(procApi, hProc);
+	procApi.closeHandle(hProc);
+	procApi.closeHandle(hRead);
+	var elapsedMs = time.tick() - t0;
+	var outText = string.join(chunks, "");
+	if(timedOut) outText = outText ++ '\n[Command timed out]';
+	return !timedOut, exitCode, outText, elapsedMs;
+}
+
+var runProcessArgs = function(exe, args, workDir, timeoutMs){
+	return runHiddenCapture(buildWinCmdLine(exe, args), workDir, timeoutMs);
+}
+
+// Locate the active `dit` executable reliably from ANY working directory via GetModuleFileNameW
+var findDitExe = function(){
+	var k32 = raw.loadDll("kernel32.dll");
+	var getModW = k32.api("GetModuleFileNameW", "INT(addr hMod, pointer buf, INT len)");
+	var wbuf = raw.buffer(1024);
+	var n = getModW(0, wbuf, 510);
+	if(n > 0 && n < 510){
+		var selfExe = string.fromUtf16(string.slice(tostring(wbuf), 1, n * 2)) || "";
+		if(#selfExe > 0 && io.exist(selfExe)) return selfExe;
+	}
+	var cands = {
+		"bin\\dit.exe";
+		"bin\\dit-win-x64-jit.exe";
+		"..\\bin\\dit.exe";
+		"..\\bin\\dit-win-x64-jit.exe";
+		"runtime\\distribuild\\bin\\dit.exe";
+		"runtime\\build\\dit-win-x64-jit.exe";
+		"runtime\\build\\dit-win-x64.exe";
+		"runtime\\build\\dit-win-x86.exe";
+		"dit.exe";
+		"dit-win-x64-jit.exe";
+		"dit-win-x64.exe";
+		"dit-win-x86.exe"
+	};
+	for(i = 1; #cands; 1){
+		if(io.exist(cands[i])) return io.fullpath(cands[i]);
+	}
+	return null;
+}
+
+var cleanupTaskFiles = function(t){
+	if(!t) return;
+	if(t.tempFiles){
+		for(j = 1; #t.tempFiles; 1){
+			var tf = t.tempFiles[j];
+			if(tf && io.exist(tf)) io.remove(tf);
+		}
+	} elseif(t.isTemp && t.scriptPath && io.exist(t.scriptPath)){
+		io.remove(t.scriptPath);
+	}
+}
+
+// Launch a real interactive Win32 GUI aardio script in a managed detached DIT process
+// with CREATE_NO_WINDOW so win.loopMessage() pops up ONLY the pure Win32 GUI window,
+// while optionally preloading sibling project scripts (e.g. Lua 5.5 / JS / aardio-jit)
+// into the SAME RtProject VM via `dit.runFile(...)` so `shared` is 100% zero-copy shared!
+aau.launch_gui = function(req){
+	var code = req && req.code;
+	var reqPath = req && req.path;
+	var projId = (req && req.projectId) || "";
+	var rootDir = (req && req.rootDir) || "";
+	var preloads = (req && req.preloads) || null;
+	var launchMode = (req && req.launchMode == "console") ? "console" : "gui";
+	var useDiskFile = (req && req.useDiskFile) ? true : false;
+	var dryRun = (req && req.dryRun) ? true : false;
+	var exe = findDitExe();
+	if(!exe){
+		return { ok = false; error = "Cannot locate dit executable for GUI launch" };
+	}
+
+	var tmpDir = getTempDir();
+	var tempFiles = {};
+	var preHeader = "";
+	var preloadedNames = {};
+	var tag = genNonceHex();
+
+	if(preloads && #preloads > 0){
+		for(i = 1; #preloads; 1){
+			var pl = preloads[i];
+			if(!pl || !pl.code || #pl.code == 0) continue;
+			__guiSeq = __guiSeq + 1;
+			var plLang = pl.lang || "lua";
+			if(!isValidLang(plLang)){
+				cleanupTaskFiles({ tempFiles = tempFiles });
+				return { ok = false; error = "Unsupported preload language: " ++ tostring(plLang) };
+			}
+			var ext = ".lua";
+			if(plLang == "aardio") ext = ".aardio";
+			elseif(plLang == "aardio-jit" || plLang == "aarjit") ext = ".aarjit";
+			elseif(plLang == "js") ext = ".js";
+			elseif(plLang == "teal") ext = ".tl";
+			elseif(plLang == "php") ext = ".php";
+			elseif(plLang == "starlark") ext = ".star";
+			var plPath = tmpDir ++ "dit_pre_" ++ tag ++ "_" ++ tostring(__guiSeq) ++ ext;
+			var pf = io.open(plPath, "wb");
+			if(pf){
+				pf.write(pl.code);
+				pf.close();
+				var fullPl = io.fullpath(plPath) || plPath;
+				if(string.indexOf(fullPl, '"') || string.indexOf(fullPl, '\n') || string.indexOf(fullPl, '\r')){
+					cleanupTaskFiles({ tempFiles = tempFiles });
+					return { ok = false; error = "Unsafe preload path" };
+				}
+				table.push(tempFiles, fullPl);
+				table.push(preloadedNames, pl.path || ("preload_" ++ tostring(i) ++ ext));
+				preHeader = preHeader ++ 'dit.runFile("' ++ fullPl ++ '", "' ++ plLang ++ '");\n';
+			}
+		}
+	}
+
+	var scriptPath = null;
+	var isTemp = false;
+	if(useDiskFile && #preHeader == 0 && reqPath && #reqPath > 0){
+		if(#rootDir > 0){
+			var safeDisk = resolveSafeUnderRoot(rootDir, reqPath);
+			if(safeDisk && io.exist(safeDisk)){
+				scriptPath = safeDisk;
+			}
+		}
+	}
+	if(!scriptPath && code && #code > 0){
+		__guiSeq = __guiSeq + 1;
+		// Always stage transient GUI/Console run scripts in %TEMP%\dit-studio\ (never pollute project CWD!)
+		scriptPath = tmpDir ++ "dit_gui_" ++ tag ++ "_" ++ tostring(__guiSeq) ++ ".aardio";
+		isTemp = true;
+		var f = io.open(scriptPath, "wb");
+		if(!f){
+			cleanupTaskFiles({ tempFiles = tempFiles });
+			return { ok = false; error = "Failed to write script file: " ++ scriptPath };
+		}
+		if(#preHeader > 0) f.write(preHeader);
+		f.write(code);
+		f.close();
+	} elseif(!scriptPath && reqPath && #rootDir > 0){
+		var safeDisk = resolveSafeUnderRoot(rootDir, reqPath);
+		if(safeDisk && io.exist(safeDisk)){
+			scriptPath = safeDisk;
+		}
+	}
+	if(!scriptPath){
+		scriptPath = tmpDir ++ "dit_gui_empty.aardio";
+	}
+
+	var fullScript = io.fullpath(scriptPath) || scriptPath;
+	if(string.indexOf(fullScript, '"') || string.indexOf(fullScript, '\n') || string.indexOf(fullScript, '\r')){
+		cleanupTaskFiles({ tempFiles = tempFiles });
+		return { ok = false; error = "Invalid script path" };
+	}
+	if(isTemp) table.push(tempFiles, fullScript);
+
+	if(dryRun){
+		cleanupTaskFiles({ tempFiles = tempFiles });
+		return {
+			ok = true;
+			dryRun = true;
+			launchMode = launchMode;
+			exe = exe;
+			script = fullScript;
+			preloaded = preloadedNames;
+			engine = "aardio-jit"
+		};
+	}
+
+	var cmd = buildWinCmdLine(exe, { "run"; fullScript });
+	var runCwd = (#rootDir > 0 && isApprovedRootDir(rootDir)) ? rootDir : "";
+	if((!runCwd || #runCwd == 0) && !isTemp){
+		runCwd = pathParent(fullScript);
+	}
+	var ok, pid, hProc = spawnManagedProcess(cmd, runCwd, launchMode);
+	if(!ok){
+		cleanupTaskFiles({ tempFiles = tempFiles });
+		return { ok = false; launched = false; error = "CreateProcessW failed for: " ++ exe };
+	}
+
+	shared.ide = shared.ide || {};
+	shared.ide.gui_tasks = shared.ide.gui_tasks || {};
+	table.push(shared.ide.gui_tasks, {
+		pid = pid;
+		hProcess = hProc;
+		projectId = projId;
+		path = reqPath || "win_demo.aardio";
+		scriptPath = fullScript;
+		isTemp = isTemp;
+		tempFiles = tempFiles;
+		preloaded = preloadedNames;
+		startedMs = time.tick();
+	});
+
+	return {
+		ok = true;
+		launched = true;
+		pid = pid;
+		projectId = projId;
+		exe = exe;
+		script = fullScript;
+		preloaded = preloadedNames;
+		engine = "aardio-jit"
+	};
+}
+
+// Query live managed Win32 GUI child processes (reaps exited handles & temp files automatically)
+aau.gui_status = function(req){
+	shared.ide = shared.ide || {};
+	var list = shared.ide.gui_tasks || {};
+	var api = getProcApi();
+	var now = time.tick();
+	var keep = {};
+	var out = {};
+	var exited = {};
+	var totalRss = 0;
+
+	for(i = 1; #list; 1){
+		var t = list[i];
+		if(t){
+			var alive, exitCode = queryProcExit(api, t.hProcess);
+			if(alive){
+				var rss = queryProcRss(api, t.hProcess);
+				var hwnd = findMainHwndByPid(api, t.pid);
+				var topmost = isHwndTopmost(api, hwnd);
+				totalRss = totalRss + rss;
+				table.push(keep, t);
+				table.push(out, {
+					pid = t.pid;
+					hwnd = hwnd;
+					topmost = topmost;
+					projectId = t.projectId || "";
+					path = t.path || "main.aardio";
+					preloaded = t.preloaded || {};
+					rssBytes = rss;
+					uptimeMs = (now >= t.startedMs) ? (now - t.startedMs) : 0;
+				});
+			} else {
+				var upMs = (now >= t.startedMs) ? (now - t.startedMs) : 0;
+				table.push(exited, {
+					pid = t.pid;
+					projectId = t.projectId || "";
+					path = t.path || "main.aardio";
+					exitCode = exitCode;
+					uptimeMs = upMs;
+				});
+				if(t.hProcess) api.closeHandle(t.hProcess);
+				cleanupTaskFiles(t);
+			}
+		}
+	}
+	shared.ide.gui_tasks = keep;
+	return {
+		ok = true;
+		count = #out;
+		totalRssBytes = totalRss;
+		tasks = out;
+		exited = exited;
+		engine = "aardio-jit"
+	};
+}
+
+// Terminate one managed GUI child process (by pid), all for a projectId, or all (pid="*" / all=true)
+aau.gui_kill = function(req){
+	shared.ide = shared.ide || {};
+	var list = shared.ide.gui_tasks || {};
+	var api = getProcApi();
+	var targetPid = (req && req.pid) || null;
+	var targetProj = (req && req.projectId) || null;
+	var killAll = (targetPid == "*") || (req && req.all == true);
+	var keep = {};
+	var killed = 0;
+
+	for(i = 1; #list; 1){
+		var t = list[i];
+		if(!t) continue;
+		var match = killAll
+			|| (targetPid != null && tonumber(targetPid) == t.pid)
+			|| (targetProj != null && t.projectId == targetProj);
+		if(match){
+			if(t.hProcess){
+				if(isProcAlive(api, t.hProcess)){
+					api.terminate(t.hProcess, 0);
+					killed = killed + 1;
+				}
+				api.closeHandle(t.hProcess);
+			}
+			cleanupTaskFiles(t);
+		} else {
+			if(isProcAlive(api, t.hProcess)){
+				table.push(keep, t);
+			} else {
+				if(t.hProcess) api.closeHandle(t.hProcess);
+				cleanupTaskFiles(t);
+			}
+		}
+	}
+	shared.ide.gui_tasks = keep;
+	return {
+		ok = true;
+		killed = killed;
+		remaining = #keep;
+		engine = "aardio-jit"
+	};
+}
+
+// Show / bring-to-front OR toggle topmost (WS_EX_TOPMOST) for a managed Win32 GUI window
+aau.gui_window = function(req){
+	var targetPid = req && tonumber(req.pid);
+	var op = (req && req.op) || "show";
+	if(!targetPid){
+		return { ok = false; error = "missing pid" };
+	}
+	var api = getProcApi();
+	var hwnd = findMainHwndByPid(api, targetPid);
+	if(!hwnd){
+		return { ok = false; error = "window not found for PID " ++ tostring(targetPid) };
+	}
+	var SWP_NOSIZE_NOMOVE_SHOW = 0x0043; // SWP_NOSIZE(1) | SWP_NOMOVE(2) | SWP_SHOWWINDOW(0x40)
+	if(op == "topmost"){
+		var curTop = isHwndTopmost(api, hwnd);
+		var wantTop = (req && req.topmost != null) ? (req.topmost ? true : false) : (!curTop);
+		if(api.isIconic(hwnd)) api.showWindow(hwnd, 9/*SW_RESTORE*/);
+		api.setWindowPos(hwnd, wantTop ? -1/*HWND_TOPMOST*/ : -2/*HWND_NOTOPMOST*/, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_SHOW);
+		if(wantTop){
+			api.bringToTop(hwnd);
+			api.setForeground(hwnd);
+		}
+		return {
+			ok = true;
+			pid = targetPid;
+			hwnd = hwnd;
+			op = "topmost";
+			topmost = isHwndTopmost(api, hwnd);
+			engine = "aardio-jit"
+		};
+	}
+	// op == "show": restore if minimized and bring cleanly to foreground (preserving topmost flag)
+	var wasTop = isHwndTopmost(api, hwnd);
+	if(api.isIconic(hwnd)){
+		api.showWindow(hwnd, 9/*SW_RESTORE*/);
+	} else {
+		api.showWindow(hwnd, 5/*SW_SHOW*/);
+	}
+	if(!wasTop){
+		// Brief topmost pulse reliably raises window above WebView2 IDE without leaving it pinned
+		api.setWindowPos(hwnd, -1/*HWND_TOPMOST*/, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_SHOW);
+		api.setWindowPos(hwnd, -2/*HWND_NOTOPMOST*/, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_SHOW);
+	} else {
+		api.setWindowPos(hwnd, -1/*HWND_TOPMOST*/, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_SHOW);
+	}
+	api.bringToTop(hwnd);
+	api.setForeground(hwnd);
+	return {
+		ok = true;
+		pid = targetPid;
+		hwnd = hwnd;
+		op = "show";
+		topmost = isHwndTopmost(api, hwnd);
+		engine = "aardio-jit"
+	};
+}
+
+var hasControlOrQuote = function(s){
+	if(!s) return false;
+	for(i = 1; #s; 1){
+		var b = s[i];
+		if(b < 32 || b == 34 || b == 127) return true;
+	}
+	return false;
+}
+
+var isBlockedLlmHost = function(url, allowLocal){
+	var rest = string.startsWith(url, "https://") ? string.slice(url, 9) : string.slice(url, 8);
+	var slash = string.indexOf(rest, "/");
+	var qm = string.indexOf(rest, "?");
+	var endPos = #rest;
+	if(slash && slash - 1 < endPos) endPos = slash - 1;
+	if(qm && qm - 1 < endPos) endPos = qm - 1;
+	var auth = string.slice(rest, 1, endPos);
+	var at = string.indexOf(auth, "@");
+	if(at) auth = string.slice(auth, at + 1);
+	var host = auth;
+	if(string.startsWith(host, "[")){
+		var rb = string.indexOf(host, "]");
+		host = rb ? string.slice(host, 1, rb) : host;
+	} else {
+		var col = string.indexOf(host, ":");
+		if(col) host = string.slice(host, 1, col - 1);
+	}
+	var lo = string.lower(string.trim(host));
+	if(#lo == 0) return true;
+	// Always block cloud metadata endpoints
+	if(lo == "169.254.169.254" || lo == "169.254.170.2" || lo == "metadata.google.internal" || lo == "metadata.goog" || lo == "[fd00:ec2::254]"){
+		return true;
+	}
+	if(allowLocal) return false;
+	if(lo == "localhost" || lo == "0.0.0.0" || lo == "[::]" || lo == "[::1]" || string.endsWith(lo, ".localhost")){
+		return true;
+	}
+	if(string.startsWith(lo, "127.") || string.startsWith(lo, "10.") || string.startsWith(lo, "169.254.") || string.startsWith(lo, "192.168.") || string.startsWith(lo, "0.")){
+		return true;
+	}
+	if(string.startsWith(lo, "172.")){
+		var p2 = string.split(lo, ".");
+		var oct2 = tonumber(p2[2]) || 0;
+		if(oct2 >= 16 && oct2 <= 31) return true;
+	}
+	return false;
+}
+
+// Zero-C CORS-free HTTP JSON forwarder for LLM provider APIs (used as automatic fallback
+// when browser fetch hits provider CORS restrictions). Never logs or persists API keys.
+aau.llm_proxy = function(req){
+	var url = req && req.url;
+	if(!url || (!string.startsWith(url, "https://") && !string.startsWith(url, "http://"))){
+		return { ok = false; status = 0; error = "Invalid LLM endpoint URL" };
+	}
+	var method = string.upper(string.trim((req && req.method) || "POST"));
+	if(method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE"){
+		return { ok = false; status = 0; error = "Unsupported HTTP method" };
+	}
+	var apiKey = (req && req.apiKey) || "";
+	var body = (req && req.body) || "";
+	var allowLocal = (req && req.allowLocal) ? true : false;
+	if(hasControlOrQuote(url) || hasControlOrQuote(apiKey)){
+		return { ok = false; status = 0; error = "Illegal characters in URL or API key" };
+	}
+	if(isBlockedLlmHost(url, allowLocal)){
+		return { ok = false; status = 0; error = "Blocked private/metadata LLM endpoint URL" };
+	}
+
+	// Prefer native WinHTTP (zero temp files, zero subprocesses, full TLS verification)
+	var okWhttp, whttpResp = pcall(function(){
+		import inet.whttp;
+		var http = inet.whttp();
+		http.setTimeouts(15000, 15000, 90000, 90000);
+		var hdrs = { ["Content-Type"] = "application/json" };
+		if(#apiKey > 0) hdrs["Authorization"] = "Bearer " ++ apiKey;
+		var data = (method == "POST" || method == "PUT" || method == "PATCH") ? body : null;
+		var resp = http.down(url, data, null, hdrs, method);
+		var st = http.statusCode || 0;
+		http.close();
+		return { ok = (st >= 200 && st < 300); status = st; body = resp || ""; engine = "aardio-jit + winhttp" };
+	});
+	if(okWhttp && whttpResp && type(whttpResp) == "table" && whttpResp.status > 0){
+		return whttpResp;
+	}
+
+	// Hardened fallback: direct CreateProcessW curl.exe (zero cmd.exe, --proto restricted, CSPRNG temp files)
+	if(string.indexOf(url, "\\") || string.indexOf(apiKey, "\\")){
+		return { ok = false; status = 0; error = "Illegal backslash in URL or API key" };
+	}
+	var tmpDir = getTempDir();
+	var tag = genNonceHex();
+	var cfgPath = tmpDir ++ "dit_llm_cfg_" ++ tag ++ ".tmp";
+	var bodyPath = tmpDir ++ "dit_llm_body_" ++ tag ++ ".tmp";
+
+	var cfg = 'url = "' ++ url ++ '"\nrequest = "' ++ method ++ '"\nheader = "Content-Type: application/json"\n';
+	if(#apiKey > 0){
+		cfg = cfg ++ 'header = "Authorization: Bearer ' ++ apiKey ++ '"\n';
+	}
+	if((method == "POST" || method == "PUT" || method == "PATCH") && #body > 0){
+		var bf = io.open(bodyPath, "wb");
+		if(!bf) return { ok = false; status = 0; error = "Failed to stage request body" };
+		bf.write(body);
+		bf.close();
+		cfg = cfg ++ 'data-binary = "@' ++ escapeTomlStr(bodyPath) ++ '"\n';
+	}
+
+	var cf = io.open(cfgPath, "wb");
+	if(!cf){
+		if(io.exist(bodyPath)) io.remove(bodyPath);
+		return { ok = false; status = 0; error = "Failed to stage curl config" };
+	}
+	cf.write(cfg);
+	cf.close();
+
+	var _, _, rawOut = runProcessArgs("curl.exe", {
+		"-sS"; "--max-time"; "90";
+		"--proto"; "=http,https"; "--proto-redir"; "=http,https";
+		"-w"; "\\n__DIT_HTTP_STATUS__:%{http_code}";
+		"-K"; cfgPath
+	}, null, 95000);
+	if(io.exist(cfgPath)) io.remove(cfgPath);
+	if(io.exist(bodyPath)) io.remove(bodyPath);
+
+	var marker = "__DIT_HTTP_STATUS__:";
+	var mpos = string.indexOf(rawOut, marker);
+	var status = 0;
+	var respBody = rawOut;
+	if(mpos){
+		var codeStr = string.trim(string.slice(rawOut, mpos + #marker));
+		status = tonumber(codeStr) || 0;
+		respBody = mpos > 1 ? string.trim(string.slice(rawOut, 1, mpos - 1)) : "";
+	}
+	return {
+		ok = (status >= 200 && status < 300);
+		status = status;
+		body = respBody;
+		engine = "aardio-jit"
+	};
+}
+
+// Non-invasive Win32 UI Semantic Tree Inspector & Deterministic Control Driver
+// Injects `win.ui.agent` into a temporary copy of user's win.form script under %TEMP%\dit-studio\,
+// runs it silently in an isolated `dit` subprocess (no flashing windows, zero CWD pollution).
+aau.ui_agent_run = function(req){
+	var code = req && req.code;
+	if(!code || #code == 0){
+		return { ok = false; error = "missing code" };
+	}
+	var stepsJson = (req && req.stepsJson) || "[]";
+	var exe = findDitExe();
+	if(!exe){
+		return { ok = false; error = "Cannot locate dit executable for win.ui.agent" };
+	}
+
+	var formVar = "winform";
+	if(!string.indexOf(code, "winform") && string.indexOf(code, "mainForm")){
+		formVar = "mainForm";
+	}
+
+	var tmpDir = getTempDir();
+	var tag = genNonceHex();
+	var scriptPath = tmpDir ++ "dit_ui_agent_" ++ tag ++ ".aardio";
+	var stepsPath = tmpDir ++ "dit_ui_agent_steps_" ++ tag ++ ".json";
+
+	var sf = io.open(stepsPath, "wb");
+	if(!sf) return { ok = false; error = "Failed to write steps file" };
+	sf.write(stepsJson);
+	sf.close();
+
+	var fullSteps = io.fullpath(stepsPath) || stepsPath;
+	if(string.indexOf(fullSteps, '"')){
+		if(io.exist(stepsPath)) io.remove(stepsPath);
+		return { ok = false; error = "Unsafe temp path" };
+	}
+
+	// Silence visible show() so automated inspection never steals focus or flashes
+	var patched = code;
+	var showPat = formVar ++ ".show()";
+	var sp = string.indexOf(patched, showPat);
+	if(sp){
+		patched = (sp > 1 ? string.slice(patched, 1, sp - 1) : "") ++ formVar ++ ".show(false)" ++ string.slice(patched, sp + #showPat);
+	}
+
+	var hook = '\nimport win.ui.agent;\nimport JSON;\n'
+		++ 'var __dit_ag = win.ui.agent.attach(' ++ formVar ++ ', "main", { interceptMsgbox = true });\n'
+		++ 'var __dit_steps = JSON.tryParse(string.load("' ++ fullSteps ++ '") : "[]") : {};\n'
+		++ 'var __dit_rep = __dit_ag.runSteps(__dit_steps);\n'
+		++ '__dit_ag.dispose();\n'
+		++ formVar ++ '.close();\n'
+		++ 'io.print("__DIT_UI_AGENT_JSON__:" ++ JSON.stringify(__dit_rep));\n';
+
+	var lp = string.indexOf(patched, "win.loopMessage()");
+	if(lp){
+		var tailStart = lp + #"win.loopMessage()";
+		if(tailStart <= #patched && string.slice(patched, tailStart, tailStart) == ";"){
+			tailStart = tailStart + 1;
+		}
+		patched = (lp > 1 ? string.slice(patched, 1, lp - 1) : "") ++ hook ++ (tailStart <= #patched ? string.slice(patched, tailStart) : "");
+	} else {
+		patched = patched ++ hook;
+	}
+
+	var cf = io.open(scriptPath, "wb");
+	if(!cf){
+		if(io.exist(stepsPath)) io.remove(stepsPath);
+		return { ok = false; error = "Failed to write instrumented UI script" };
+	}
+	cf.write(patched);
+	cf.close();
+
+	var fullScript = io.fullpath(scriptPath) || scriptPath;
+	var _, _, rawOut, elapsedMs = runProcessArgs(exe, { "run"; fullScript }, null, 20000);
+	var lines = string.split(string.replace(rawOut || "", '\r\n', '\n'), '\n');
+
+	if(io.exist(scriptPath)) io.remove(scriptPath);
+	if(io.exist(stepsPath)) io.remove(stepsPath);
+
+	var marker = "__DIT_UI_AGENT_JSON__:";
+	var reportJson = null;
+	for(i = #lines; 1; -1){
+		var ln = lines[i];
+		var pos = string.indexOf(ln, marker);
+		if(pos){
+			reportJson = string.slice(ln, pos + #marker);
+			break;
+		}
+	}
+	if(!reportJson){
+		return {
+			ok = false;
+			elapsedMs = elapsedMs;
+			error = "win.ui.agent did not produce report";
+			output = string.join(lines, '\n');
+			engine = "aardio-jit"
+		};
+	}
+	return {
+		ok = true;
+		elapsedMs = elapsedMs;
+		reportJson = reportJson;
+		engine = "aardio-jit + win.ui.agent"
+	};
+}
+
+// ============================================================
+// Standard Library (`stdlib_*`) & Test Cases (`tests_*`) Explorer / Runner
+// Pure aardio-jit Win32 FindFirstFileA scanner (0 subprocesses, ~2ms, zero C bloat)
+// ============================================================
+
+var _fsApi = null;
+var getFsApi = function(){
+	if(_fsApi) return _fsApi;
+	var k32 = raw.loadDll("kernel32.dll");
+	_fsApi = {
+		findFirstW = k32.api("FindFirstFileW", "addr(pointer pat, pointer fd)");
+		findNextW = k32.api("FindNextFileW", "bool(addr h, pointer fd)");
+		findClose = k32.api("FindClose", "bool(addr h)");
+	};
+	return _fsApi;
+}
+
+var isInvalidFindHandle = function(h){
+	return !h || h == -1 || h == 0xFFFFFFFF || h > 0x7FFFFFFFFFFFF000;
+}
+
+// WIN32_FIND_DATAW (592 bytes): dwFileAttributes@1, nFileSizeHigh@29, nFileSizeLow@33, cFileName[260]@45
+var findDataAttr = function(fd){
+	return bufReadU32(fd, 1);
+}
+var findDataSize = function(fd){
+	var hi = bufReadU32(fd, 29);
+	var lo = bufReadU32(fd, 33);
+	return hi * 4294967296 + lo;
+}
+var findDataName = function(fd){
+	return readWideZ(fd, 45, 520);
+}
+
+var findDistRoot = function(){
+	var exe = findDitExe();
+	if(exe){
+		var d1 = pathParent(exe);
+		var d2 = pathParent(d1);
+		var d3 = pathParent(d2);
+		var cands = { d2; d3; d1 };
+		for(i = 1; #cands; 1){
+			var d = cands[i];
+			if(d && #d > 0 && io.exist(d ++ "\\lib")) return d;
+		}
+	}
+	var fallbacks = { "."; ".."; "..\\.."; "runtime\\distribuild" };
+	for(i = 1; #fallbacks; 1){
+		if(io.exist(fallbacks[i] ++ "\\lib")) return io.fullpath(fallbacks[i]);
+	}
+	return io.fullpath(".");
+}
+
+var inferScriptLang = function(name){
+	var lo = string.lower(name || "");
+	if(string.endsWith(lo, ".aardio") || string.endsWith(lo, ".aau")) return "aardio";
+	if(string.endsWith(lo, ".aarjit") || string.endsWith(lo, ".aaspec")) return "aardio-jit";
+	if(string.endsWith(lo, ".lua54")) return "lua54";
+	if(string.endsWith(lo, ".lua")) return "lua";
+	if(string.endsWith(lo, ".tl")) return "teal";
+	if(string.endsWith(lo, ".star") || string.endsWith(lo, ".bzl")) return "starlark";
+	if(string.endsWith(lo, ".js") || string.endsWith(lo, ".mjs")) return "js";
+	if(string.endsWith(lo, ".php") || string.endsWith(lo, ".phtml")) return "php";
+	return null;
+}
+
+var scanScriptTree;
+scanScriptTree = function(baseDir, relPrefix, depth, maxDepth, skipDir, queryLo, out, limit){
+	if(depth > maxDepth || #out >= limit) return;
+	if(!io.exist(baseDir)) return;
+	var api = getFsApi();
+	var fd = raw.buffer(592);
+	var h = api.findFirstW(toWideBuf(baseDir ++ "\\*"), fd);
+	if(isInvalidFindHandle(h)) return;
+	var subDirs = {};
+	while(true){
+		var attr = findDataAttr(fd);
+		var isDir = ((attr & 16) != 0);
+		var isReparse = ((attr & 0x400) != 0);
+		var name = findDataName(fd);
+		if(#name > 0 && name != "." && name != ".."){
+			if(isDir){
+				if(!isReparse && (!skipDir || string.lower(name) != skipDir)){
+					table.push(subDirs, name);
+				}
+			} else {
+				var lang = inferScriptLang(name);
+				if(lang){
+					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+					var okMatch = (!queryLo || #queryLo == 0) || (string.indexOf(string.lower(rel), queryLo) != null);
+					if(okMatch && #out < limit){
+						var sz = findDataSize(fd);
+						table.push(out, {
+							name = name;
+							relPath = rel;
+							fullPath = baseDir ++ "\\" ++ name;
+							lang = lang;
+							size = sz;
+						});
+					}
+				}
+			}
+		}
+		if(!api.findNextW(h, fd)) break;
+	}
+	api.findClose(h);
+	for(i = 1; #subDirs; 1){
+		if(#out >= limit) break;
+		var dn = subDirs[i];
+		var nextRel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ dn) : dn;
+		scanScriptTree(baseDir ++ "\\" ++ dn, nextRel, depth + 1, maxDepth, null, queryLo, out, limit);
+	}
+}
+
+var relToModuleName = function(rel, stripPrefix){
+	var s = rel;
+	if(stripPrefix && string.startsWith(s, stripPrefix)){
+		s = string.slice(s, #stripPrefix + 1);
+	}
+	if(string.endsWith(s, "/_.aardio")){
+		s = string.slice(s, 1, #s - 9);
+	} elseif(string.endsWith(s, ".aardio")){
+		s = string.slice(s, 1, #s - 7);
+	} elseif(string.endsWith(s, ".aarjit") || string.endsWith(s, ".aaspec")){
+		s = string.slice(s, 1, #s - 7);
+	} elseif(string.endsWith(s, ".lua")){
+		s = string.slice(s, 1, #s - 4);
+	} elseif(string.endsWith(s, ".php")){
+		return s;
+	} elseif(string.endsWith(s, ".tl")){
+		s = string.slice(s, 1, #s - 3);
+	} elseif(string.endsWith(s, ".js")){
+		s = string.slice(s, 1, #s - 3);
+	}
+	return string.replace(s, "/", ".");
+}
+
+// Declarative stdlib mount table loader (<baseDir>/<pkg>/_mounts.aardio), shared with runtime & bundler
+var stdlibMountCache = {};
+var getPkgMounts = function(baseDir, pkg){
+	if(!baseDir || !pkg || #pkg == 0) return null;
+	var ck = baseDir ++ "|" ++ pkg;
+	var hit = stdlibMountCache[ck];
+	if(hit !== null) return hit ? hit : null;
+	var mpath = baseDir ++ "\\" ++ pkg ++ "\\_mounts.aardio";
+	if(!io.exist(mpath)){
+		stdlibMountCache[ck] = false;
+		return null;
+	}
+	var fn = loadcode(mpath);
+	if(!fn){
+		stdlibMountCache[ck] = false;
+		return null;
+	}
+	var ok, tbl = call(fn);
+	if(!ok || type(tbl) != type.table){
+		stdlibMountCache[ck] = false;
+		return null;
+	}
+	var fwd = {};
+	var rev = {};
+	for(k, v in tbl){
+		if(type(k) == type.string && type(v) == type.string && #k > 0 && #v > 0){
+			fwd[k] = v;
+			rev[v] = k;
+		}
+	}
+	var entry = { fwd = fwd; rev = rev };
+	stdlibMountCache[ck] = entry;
+	return entry;
+}
+
+var unmapMountedMod = function(baseDir, modName){
+	if(!baseDir || !modName || #modName == 0) return modName;
+	var dot = string.indexOf(modName, ".");
+	var pkg = dot ? string.slice(modName, 1, dot - 1) : modName;
+	var m = getPkgMounts(baseDir, pkg);
+	if(!m) return modName;
+	if(m.rev[modName]) return m.rev[modName];
+	var bestLen = 0;
+	var bestMapped = null;
+	for(phys, virt in m.rev){
+		if(#phys > bestLen && string.startsWith(modName, phys ++ ".")){
+			bestLen = #phys;
+			bestMapped = virt ++ string.slice(modName, #phys + 1);
+		}
+	}
+	return bestMapped || modName;
+}
+
+var resolveMountedRel = function(baseDir, rel){
+	if(!baseDir || !rel || #rel == 0) return null, null;
+	var modName = relToModuleName(rel, "");
+	var dot = string.indexOf(modName, ".");
+	var pkg = dot ? string.slice(modName, 1, dot - 1) : modName;
+	var targetMod = modName;
+	var m = getPkgMounts(baseDir, pkg);
+	if(m){
+		if(m.fwd[modName]){
+			targetMod = m.fwd[modName];
+		} else {
+			var bestLen = 0;
+			var bestTarget = null;
+			for(virt, phys in m.fwd){
+				if(#virt > bestLen && string.startsWith(modName, virt ++ ".")){
+					bestLen = #virt;
+					bestTarget = phys ++ string.slice(modName, #virt + 1);
+				}
+			}
+			if(bestTarget) targetMod = bestTarget;
+		}
+	}
+	var relBase = string.replace(targetMod, "\.", "/");
+	var cands = { relBase ++ ".aardio"; relBase ++ "/_.aardio"; relBase ++ ".aarjit" };
+	for(i = 1; #cands; 1){
+		var candRel = cands[i];
+		var candFull = io.fullpath(baseDir ++ "\\" ++ string.replace(candRel, "/", "\\"));
+		if(candFull && isPathUnderRoot(candFull, baseDir) && io.exist(candFull)){
+			return candFull, candRel;
+		}
+	}
+	return null, null;
+}
+
+var resolveStdlibBase = function(root, grp){
+	if(grp == "lua"){
+		return root ++ "\\lib\\lua", "lib/lua";
+	}
+	if(grp == "php"){
+		return root ++ "\\lib\\php", "lib/php";
+	}
+	if(grp == "js"){
+		return root ++ "\\lib\\js", "lib/js";
+	}
+	if(grp == "teal"){
+		return root ++ "\\lib\\teal", "lib/teal";
+	}
+	if(grp == "starlark"){
+		return root ++ "\\lib\\starlark", "lib/starlark";
+	}
+	if(grp == "dit-core"){
+		if(io.exist(root ++ "\\ide\\runtime")) return root ++ "\\ide", "ide";
+		if(io.exist(root ++ "\\studio\\runtime")) return root ++ "\\studio", "studio";
+		return root ++ "\\ide", "ide";
+	}
+	if(io.exist(root ++ "\\lib\\aardio\\builtin\\_.aardio")){
+		return root ++ "\\lib\\aardio", "lib/aardio";
+	}
+	return root ++ "\\lib", "lib";
+}
+
+var isAllowedCoreFile = function(name){
+	var lo = string.lower(name || "");
+	if(inferScriptLang(lo)) return true;
+	if(string.endsWith(lo, ".html") || string.endsWith(lo, ".css") || string.endsWith(lo, ".c") || string.endsWith(lo, ".h")) return true;
+	return false;
+}
+
+// Fast 1-level directory listing (dirs first, then files) for lazy-loading stdlib tree
+var listDirOneLevel = function(dirPath, relPrefix, grp, isRoot, baseDir){
+	var dirs = {};
+	var files = {};
+	if(!io.exist(dirPath)) return dirs, files;
+	var api = getFsApi();
+	var fd = raw.buffer(592);
+	var h = api.findFirstW(toWideBuf(dirPath ++ "\\*"), fd);
+	if(isInvalidFindHandle(h)) return dirs, files;
+	while(true){
+		var attr = findDataAttr(fd);
+		var isDir = ((attr & 16) != 0);
+		var name = findDataName(fd);
+		if(#name > 0 && name != "." && name != ".."){
+			var lo = string.lower(name);
+			if(isDir){
+				var skip = false;
+				if(grp == "aardio" && isRoot && (lo == "lua" || lo == "php" || lo == "js" || lo == "teal" || lo == "starlark" || lo == "aardio" || lo == "lib" || lo == "lib-x64")) skip = true;
+				if(grp == "dit-core" && isRoot && (lo != "runtime" && lo != "web" && lo != "host")) skip = true;
+				if(!skip){
+					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+					table.push(dirs, {
+						name = name;
+						relPath = rel;
+						isDir = true;
+						group = grp;
+					});
+				}
+			} else {
+				var okFile = (grp == "dit-core") ? isAllowedCoreFile(name) : (inferScriptLang(name) != null);
+				if(okFile){
+					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+					var sz = findDataSize(fd);
+					var lang = inferScriptLang(name) || "js";
+					var modName = (grp == "dit-core") ? rel : relToModuleName(rel, "");
+					if(grp == "aardio") modName = unmapMountedMod(baseDir, modName);
+					table.push(files, {
+						name = name;
+						relPath = rel;
+						moduleName = modName;
+						isDir = false;
+						group = grp;
+						lang = lang;
+						size = sz;
+					});
+				}
+			}
+		}
+		if(!api.findNextW(h, fd)) break;
+	}
+	api.findClose(h);
+	return dirs, files;
+}
+
+// Language-grouped lazy-loading Standard Library directory tree (`group`: "aardio" | "lua" | "dit-core")
+// When `query` is empty: returns ONLY immediate children of `dir` (gradual lazy expansion).
+// When `query` is non-empty: searches recursively within that language group.
+aau.stdlib_tree = function(req){
+	var root = findDistRoot();
+	var grp = (req && req.group) || "aardio";
+	var dirRel = string.trim((req && req.dir) || "");
+	var queryLo = string.lower(string.trim((req && req.query) || ""));
+	if(#dirRel > 0 && !isSafeRelPath(dirRel)){
+		return { ok = false; error = "Invalid directory path" };
+	}
+	var baseDir, baseTag = resolveStdlibBase(root, grp);
+	if(!io.exist(baseDir)){
+		return { ok = true; mode = "tree"; group = grp; dir = dirRel; baseTag = baseTag; count = 0; items = {}; engine = "aardio-jit" };
+	}
+
+	if(#queryLo > 0){
+		var rawItems = {};
+		var skipTop = (grp == "aardio") ? "lib-x64" : null;
+		// For aardio, scan without path-only filter so mounted logical names (e.g. "win.reg") also match
+		if(grp == "aardio"){
+			scanScriptTree(baseDir, "", 0, 5, skipTop, "", rawItems, 2000);
+		} else {
+			scanScriptTree(baseDir, "", 0, 5, skipTop, queryLo, rawItems, 200);
+		}
+		var matches = {};
+		for(i = 1; #rawItems; 1){
+			if(#matches >= 200) break;
+			var it = rawItems[i];
+			if(grp == "aardio" && (string.startsWith(it.relPath, "lua/") || string.startsWith(it.relPath, "php/") || string.startsWith(it.relPath, "js/") || string.startsWith(it.relPath, "teal/") || string.startsWith(it.relPath, "starlark/") || string.startsWith(it.relPath, "lib/") || string.startsWith(it.relPath, "lib-x64/"))) continue;
+			if(grp == "dit-core" && !string.startsWith(it.relPath, "runtime/") && !string.startsWith(it.relPath, "web/") && !string.startsWith(it.relPath, "host/")) continue;
+			var modName = (grp == "dit-core") ? it.relPath : relToModuleName(it.relPath, "");
+			if(grp == "aardio"){
+				modName = unmapMountedMod(baseDir, modName);
+				var relLo = string.lower(it.relPath);
+				var modLo = string.lower(modName);
+				if(string.indexOf(relLo, queryLo) == null && string.indexOf(modLo, queryLo) == null) continue;
+			}
+			table.push(matches, {
+				name = it.name;
+				relPath = it.relPath;
+				moduleName = modName;
+				isDir = false;
+				group = grp;
+				lang = it.lang;
+				size = it.size;
+			});
+		}
+		return {
+			ok = true;
+			mode = "search";
+			group = grp;
+			dir = "";
+			baseTag = baseTag;
+			count = #matches;
+			items = matches;
+			engine = "aardio-jit"
+		};
+	}
+
+	var targetDir = (#dirRel > 0) ? (baseDir ++ "\\" ++ string.replace(dirRel, "/", "\\")) : baseDir;
+	var dirs, files = listDirOneLevel(targetDir, dirRel, grp, #dirRel == 0, baseDir);
+	var items = {};
+	for(i = 1; #dirs; 1) table.push(items, dirs[i]);
+	for(i = 1; #files; 1) table.push(items, files[i]);
+
+	return {
+		ok = true;
+		mode = "tree";
+		group = grp;
+		dir = dirRel;
+		baseTag = baseTag;
+		count = #items;
+		items = items;
+		engine = "aardio-jit"
+	};
+}
+
+// Keep backward-compatible flat list helper (`stdlib_list`) delegating to `stdlib_tree`
+aau.stdlib_list = function(req){
+	return aau.stdlib_tree(req);
+}
+
+// Read a standard library or DIT core source file safely inside its language root
+aau.stdlib_read = function(req){
+	var rel = req && req.relPath;
+	var grp = (req && req.group) || "aardio";
+	if(grp != "aardio" && grp != "lua" && grp != "php" && grp != "js" && grp != "teal" && grp != "starlark" && grp != "dit-core"){
+		return { ok = false; error = "Invalid standard library group" };
+	}
+	if(!isSafeRelPath(rel)){
+		return { ok = false; error = "Invalid standard library path" };
+	}
+	if(grp == "dit-core"){
+		if(!string.startsWith(rel, "runtime/") && !string.startsWith(rel, "web/") && !string.startsWith(rel, "host/")){
+			return { ok = false; error = "Path outside allowed DIT core directories" };
+		}
+		if(!isAllowedCoreFile(rel)){
+			return { ok = false; error = "Disallowed file type in DIT core" };
+		}
+	} elseif(!inferScriptLang(rel)){
+		return { ok = false; error = "Disallowed library file extension" };
+	}
+	var root = findDistRoot();
+	var baseDir, baseTag = resolveStdlibBase(root, grp);
+	var actualRel = rel;
+	var full = io.fullpath(baseDir ++ "\\" ++ string.replace(rel, "/", "\\"));
+	if((!full || !isPathUnderRoot(full, baseDir) || !io.exist(full)) && grp == "aardio"){
+		var mFull, mRel = resolveMountedRel(baseDir, rel);
+		if(mFull){
+			full = mFull;
+			actualRel = mRel;
+		}
+	}
+	if(!full || !isPathUnderRoot(full, baseDir) || !io.exist(full)){
+		return { ok = false; error = "Library file not found: " ++ rel };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "Failed to open library file: " ++ rel };
+	var content = f.read(-1) || "";
+	f.close();
+	var modName = (grp == "dit-core") ? actualRel : relToModuleName(actualRel, "");
+	if(grp == "aardio") modName = unmapMountedMod(baseDir, modName);
+	return {
+		ok = true;
+		group = grp;
+		baseTag = baseTag;
+		relPath = actualRel;
+		fullPath = full;
+		moduleName = modName;
+		lang = inferScriptLang(actualRel) || "js";
+		content = content;
+		engine = "aardio-jit"
+	};
+}
+
+// List curated examples & runnable test cases across <root>/example/ and <root>/tests/
+aau.tests_list = function(req){
+	var root = findDistRoot();
+	var grpFilter = (req && req.group) || "all";
+	var queryLo = string.lower(string.trim((req && req.query) || ""));
+	var limit = (req && req.limit) ? tonumber(req.limit) : 300;
+	if(!limit || limit < 10) limit = 300;
+	var rawItems = {};
+
+	if(io.exist(root ++ "\\example")){
+		// Skip huge external official mirrors (example/aardio/lib, example/lua/official) if running in repo root
+		scanScriptTree(root ++ "\\example", "example", 0, 2, "lib", queryLo, rawItems, limit);
+	}
+	if(io.exist(root ++ "\\tests")){
+		scanScriptTree(root ++ "\\tests", "tests", 0, 2, null, queryLo, rawItems, limit);
+	}
+
+	var items = {};
+	for(i = 1; #rawItems; 1){
+		var it = rawItems[i];
+		var rel = it.relPath;
+		var grp = "tests";
+		if(string.startsWith(rel, "example/")){
+			var rest = string.slice(rel, 9);
+			var sl = string.indexOf(rest, "/");
+			grp = sl ? string.slice(rest, 1, sl - 1) : "example";
+		}
+		if(grpFilter != "all" && grp != grpFilter) continue;
+
+		// Quick peek to detect interactive Win32 GUI scripts (`win.loopMessage`)
+		var isGui = false;
+		var pf = io.open(it.fullPath, "rb");
+		if(pf){
+			var head = pf.read(4096) || "";
+			pf.close();
+			if(string.indexOf(head, "win.loopMessage(")) isGui = true;
+		}
+		table.push(items, {
+			relPath = rel;
+			name = it.name;
+			group = grp;
+			lang = it.lang;
+			isGui = isGui;
+			size = it.size;
+		});
+	}
+
+	return {
+		ok = true;
+		root = root;
+		count = #items;
+		items = items;
+		engine = "aardio-jit"
+	};
+}
+
+// Read a test case / example script safely inside <root>/example/ or <root>/tests/
+aau.tests_read = function(req){
+	var rel = req && req.relPath;
+	if(!isSafeRelPath(rel) || (!string.startsWith(rel, "example/") && !string.startsWith(rel, "tests/"))){
+		return { ok = false; error = "Invalid test case path" };
+	}
+	var root = findDistRoot();
+	var full = root ++ "\\" ++ string.replace(rel, "/", "\\");
+	if(!io.exist(full)){
+		return { ok = false; error = "Test file not found: " ++ rel };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "Failed to open test file: " ++ rel };
+	var content = f.read(-1) || "";
+	f.close();
+	var isGui = (string.indexOf(content, "win.loopMessage(") != null);
+	return {
+		ok = true;
+		relPath = rel;
+		fullPath = io.fullpath(full) || full;
+		lang = inferScriptLang(rel) || "aardio";
+		isGui = isGui;
+		content = content;
+		engine = "aardio-jit"
+	};
+}
+
+// Execute a non-GUI test case in an isolated headless dit subprocess (zero black window!)
+// and capture exact stdout/stderr, exit code, and elapsed milliseconds.
+aau.tests_run = function(req){
+	var rel = req && req.relPath;
+	if(!isSafeRelPath(rel) || (!string.startsWith(rel, "example/") && !string.startsWith(rel, "tests/"))){
+		return { ok = false; error = "Invalid test case path" };
+	}
+	var exe = findDitExe();
+	if(!exe) return { ok = false; error = "Cannot locate dit executable" };
+	var root = findDistRoot();
+	var full = io.fullpath(root ++ "\\" ++ string.replace(rel, "/", "\\"));
+	if(!full || !isPathUnderRoot(full, root) || !io.exist(full)){
+		return { ok = false; error = "Test file not found: " ++ rel };
+	}
+	var lang = (req && req.lang) || inferScriptLang(rel) || "aardio";
+	if(!isValidLang(lang)){
+		return { ok = false; error = "Unsupported language: " ++ tostring(lang) };
+	}
+	var okRun, exitCode, output, elapsedMs = runProcessArgs(exe, { "run"; full; "--lang"; lang }, root, 60000);
+	return {
+		ok = (okRun && exitCode == 0);
+		exitCode = exitCode;
+		elapsedMs = elapsedMs;
+		relPath = rel;
+		lang = lang;
+		output = output;
+		engine = "aardio-jit"
+	};
+}
+
+// Fast single-level directory helper for dynamic plugin & skill discovery (zero subprocesses)
+aau.fs_list_subdirs = function(dirPath){
+	var out = {};
+	if(!dirPath || !io.exist(dirPath)) return out;
+	var api = getFsApi();
+	var fd = raw.buffer(592);
+	var h = api.findFirstW(toWideBuf(dirPath ++ "\\*"), fd);
+	if(isInvalidFindHandle(h)) return out;
+	while(true){
+		var attr = findDataAttr(fd);
+		if((attr & 16) != 0){
+			var name = findDataName(fd);
+			if(#name > 0 && name != "." && name != ".."){
+				table.push(out, name);
+			}
+		}
+		if(!api.findNextW(h, fd)) break;
+	}
+	api.findClose(h);
+	return out;
+}
+
+aau.find_dist_root = function(){
+	return findDistRoot();
+}
+
+// Native Windows Unicode folder picker dialog (zero subprocesses, x64 + x86 safe)
+aau.pick_folder = function(req){
+	var ole32 = raw.loadDll("ole32.dll");
+	var shell32 = raw.loadDll("shell32.dll");
+	var u32 = raw.loadDll("user32.dll");
+	var k32 = raw.loadDll("kernel32.dll");
+	if(!ole32 || !shell32) return { ok = false; error = "shell32/ole32 unavailable" };
+
+	var coInit = ole32.api("CoInitializeEx", "int(pointer rsv, INT flags)");
+	var coFree = ole32.api("CoTaskMemFree", "void(addr p)");
+	var browseW = shell32.api("SHBrowseForFolderW", "addr(pointer bi)");
+	var getPathW = shell32.api("SHGetPathFromIDListW", "bool(addr pidl, pointer outBuf)");
+	var getFg = u32.api("GetForegroundWindow", "addr()");
+	var w2u = k32.api("WideCharToMultiByte", "int(INT cp, INT fl, pointer w, int wl, pointer u, int ul, pointer d, pointer used)");
+
+	coInit(null, 2/*COINIT_APARTMENTTHREADED*/);
+	var is64 = (raw.sizeof("addr") == 8);
+	var bi = raw.buffer(is64 ? 64 : 32);
+	var fg = getFg();
+	if(fg){
+		bi[1] = fg & 255;
+		bi[2] = (fg >> 8) & 255;
+		bi[3] = (fg >> 16) & 255;
+		bi[4] = (fg >> 24) & 255;
+		if(is64){
+			var hi = math.floor(fg / 4294967296);
+			bi[5] = hi & 255;
+			bi[6] = (hi >> 8) & 255;
+			bi[7] = (hi >> 16) & 255;
+			bi[8] = (hi >> 24) & 255;
+		}
+	}
+	// ulFlags = BIF_RETURNONLYFSDIRS (0x01) | BIF_NEWDIALOGSTYLE (0x40) = 0x41
+	bi[is64 ? 33 : 17] = 0x41;
+
+	var pidl = browseW(bi);
+	if(!pidl){
+		return { ok = false; cancelled = true; path = "" };
+	}
+	var wbuf = raw.buffer(2048);
+	var okPath = getPathW(pidl, wbuf);
+	coFree(pidl);
+	if(!okPath){
+		return { ok = false; error = "Cannot resolve selected folder path" };
+	}
+	var ubuf = raw.buffer(2048);
+	var ulen = w2u(65001/*CP_UTF8*/, 0, wbuf, -1, ubuf, 2048, null, null);
+	if(ulen <= 1){
+		return { ok = false; error = "Empty folder path" };
+	}
+	var folderPath = string.slice(tostring(ubuf), 1, ulen - 1);
+	approveRootDir(folderPath);
+	return { ok = true; path = folderPath };
+}
+
+// Native Windows Open File Dialog via pure aardio (e.g. picking .ico for project properties)
+aau.pick_file = function(req){
+	var comdlg = raw.loadDll("comdlg32.dll");
+	var u32 = raw.loadDll("user32.dll");
+	var k32 = raw.loadDll("kernel32.dll");
+	if(!comdlg) return { ok = false; error = "comdlg32.dll unavailable" };
+	var getOpenW = comdlg.api("GetOpenFileNameW", "bool(pointer ofn)");
+	var getFg = u32.api("GetForegroundWindow", "addr()");
+	var u2w = k32.api("MultiByteToWideChar", "int(INT cp, INT fl, string s, int sl, pointer w, int wl)");
+	var w2u = k32.api("WideCharToMultiByte", "int(INT cp, INT fl, pointer w, int wl, pointer u, int ul, pointer d, pointer used)");
+
+	var is64 = (raw.sizeof("addr") == 8);
+	var fileBuf = raw.buffer(1040);
+	var kind = string.lower(string.trim((req && req.filter) || "ico"));
+	var fltStr = (kind == "ico")
+		? 'Windows Icon (*.ico)\0*.ico\0All Files (*.*)\0*.*\0\0'
+		: 'All Files (*.*)\0*.*\0\0';
+	var fltBuf = raw.buffer(512);
+	u2w(65001, 0, fltStr, #fltStr, fltBuf, 255);
+
+	var initDir = string.trim((req && req.initialDir) || "");
+	var initBuf = null;
+	if(#initDir > 0){
+		initBuf = raw.buffer(1040);
+		u2w(65001, 0, initDir, -1, initBuf, 518);
+	}
+
+	var ofnSz = is64 ? 136 : 76;
+	var ofn = raw.buffer(ofnSz);
+	bufWriteU32(ofn, 1, ofnSz);
+	bufWritePtr(ofn, is64 ? 9 : 5, getFg(), is64);
+	bufWritePtr(ofn, is64 ? 25 : 13, tonumber(raw.toPointer(fltBuf)), is64);
+	bufWriteU32(ofn, is64 ? 45 : 25, 1);
+	bufWritePtr(ofn, is64 ? 49 : 29, tonumber(raw.toPointer(fileBuf)), is64);
+	bufWriteU32(ofn, is64 ? 57 : 33, 518);
+	if(initBuf){
+		// OPENFILENAMEW.lpstrInitialDir: offset 80 (1-based 81) on x64, offset 44 (1-based 45) on x86
+		bufWritePtr(ofn, is64 ? 81 : 45, tonumber(raw.toPointer(initBuf)), is64);
+	}
+	// OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x800) | OFN_NOCHANGEDIR (0x8) = 0x1808
+	bufWriteU32(ofn, is64 ? 97 : 53, 0x1808);
+
+	var okDlg = getOpenW(ofn);
+	if(!okDlg) return { ok = false; cancelled = true; engine = "aardio-jit" };
+	var ubuf = raw.buffer(2048);
+	var ulen = w2u(65001, 0, fileBuf, -1, ubuf, 2048, null, null);
+	if(ulen <= 1) return { ok = false; cancelled = true; engine = "aardio-jit" };
+	var chosen = string.slice(tostring(ubuf), 1, ulen - 1);
+	approveSavePath(chosen);
+	return { ok = true; path = chosen; engine = "aardio-jit" };
+}
+
+// ============================================================
+// Pure-aardio Project Directory Lifecycle & Scoped Filesystem
+// (Zero C bloat: all folder creation, dit.toml, and file I/O run in DIT's own aardio VM!)
+// ============================================================
+
+var mkdirP = function(dirPath){
+	var s = normalizeDir(dirPath);
+	if(#s == 0) return false;
+	if(io.exist(s)) return true;
+	var parent = pathParent(s);
+	if(#parent > 0 && parent != s && !io.exist(parent)){
+		mkdirP(parent);
+	}
+	io.createDir(s);
+	return io.exist(s) != null;
+}
+
+var parseSimpleToml = function(txt){
+	var out = {};
+	if(!txt) return out;
+	var lines = string.split(string.replace(txt, '\r\n', '\n'), '\n');
+	var sec = "";
+	for(i = 1; #lines; 1){
+		var ln = string.trim(lines[i]);
+		if(#ln == 0 || string.startsWith(ln, "#")) continue;
+		if(string.startsWith(ln, "[") && string.endsWith(ln, "]")){
+			sec = string.trim(string.slice(ln, 2, #ln - 1));
+			continue;
+		}
+		var eq = string.indexOf(ln, "=");
+		if(!eq) continue;
+		var k = string.trim(string.slice(ln, 1, eq - 1));
+		var v = string.trim(string.slice(ln, eq + 1));
+		if(#v >= 2 && ((string.startsWith(v, '"') && string.endsWith(v, '"')) || (string.startsWith(v, "'") && string.endsWith(v, "'")))){
+			v = string.slice(v, 2, #v - 1);
+		}
+		if(sec == "" || sec == "project"){
+			out[k] = v;
+		} elseif(sec == "runtime"){
+			if(k == "mode") out.mode = v;
+			elseif(k == "jit") out.jit = (v == "true" || v == "1");
+		} elseif(sec == "build"){
+			if(k == "icon") out.icon = v;
+			elseif(k == "mode" || k == "publish_mode") out.publishMode = v;
+		}
+	}
+	return out;
+}
+
+aau.project_default_base = function(req){
+	var root = findDistRoot();
+	return {
+		ok = true;
+		defaultBase = root ++ "\\projects";
+		distRoot = root;
+		engine = "aardio-jit"
+	};
+}
+
+// Create a real directory-backed DIT project on disk (dit.toml + starter files)
+aau.project_create = function(req){
+	var rawDir = normalizeDir(req && (req.dir || req.rootDir));
+	var name = string.trim((req && req.name) || "");
+	var lang = (req && req.lang) || "aardio";
+	if(!isValidLang(lang)) lang = "aardio";
+	var entry = (req && req.entry) || "";
+	var files = (req && req.files) || {};
+	if(#rawDir <= 3){
+		return { ok = false; error = "请指定有效的项目目录" };
+	}
+	if(#name == 0) name = pathBaseName(rawDir);
+	if(!mkdirP(rawDir)){
+		return { ok = false; error = "无法创建项目目录: " ++ rawDir };
+	}
+	var fullRoot = io.fullpath(rawDir) || rawDir;
+	approveRootDir(fullRoot);
+
+	if(#entry == 0 || !isSafeRelPath(entry)){
+		if(lang == "lua" || lang == "lua54") entry = "main.lua";
+		elseif(lang == "aardio-jit" || lang == "aarjit") entry = "main.aarjit";
+		elseif(lang == "teal") entry = "main.tl";
+		elseif(lang == "starlark") entry = "main.star";
+		elseif(lang == "js") entry = "main.js";
+		elseif(lang == "php") entry = "main.php";
+		else entry = "main.aardio";
+	}
+
+	var mode = string.trim((req && req.mode) || "shared");
+	if(mode != "isolated") mode = "shared";
+	var tomlPath = fullRoot ++ "\\dit.toml";
+	var tomlText = '[project]\nname = "' ++ escapeTomlStr(name) ++ '"\nversion = "0.1.0"\nlang = "' ++ escapeTomlStr(lang) ++ '"\nentry = "' ++ escapeTomlStr(entry) ++ '"\n\n[runtime]\nmode = "' ++ mode ++ '"\njit = false\n\n[build]\nicon = ""\npublish_mode = "single"\n';
+	var tf = io.open(tomlPath, "wb");
+	if(!tf) return { ok = false; error = "无法写入 dit.toml: " ++ tomlPath };
+	tf.write(tomlText);
+	tf.close();
+
+	var created = {};
+	for(i = 1; #files; 1){
+		var it = files[i];
+		if(!it || !it.path) continue;
+		var target = resolveSafeUnderRoot(fullRoot, it.path);
+		if(!target) continue;
+		var pdir = pathParent(target);
+		if(#pdir > 0 && !io.exist(pdir)) mkdirP(pdir);
+		var ff = io.open(target, "wb");
+		if(ff){
+			ff.write(it.code || "");
+			ff.close();
+			table.push(created, it.path);
+		}
+	}
+
+	return {
+		ok = true;
+		format = "dit.toml";
+		name = name;
+		rootDir = fullRoot;
+		configPath = tomlPath;
+		lang = lang;
+		entry = entry;
+		createdFiles = created;
+		engine = "aardio-jit"
+	};
+}
+
+// Open any existing directory as a DIT project (reads dit.toml / default.aproj if present)
+aau.project_open = function(req){
+	var rawDir = normalizeDir(req && (req.dir || req.rootDir));
+	if(#rawDir == 0 || !io.exist(rawDir)){
+		return { ok = false; error = "目录不存在: " ++ rawDir };
+	}
+	var fullRoot = io.fullpath(rawDir) || rawDir;
+	approveRootDir(fullRoot);
+	var name = pathBaseName(fullRoot);
+	var lang = "aardio";
+	var entry = "";
+	var mode = "shared";
+	var icon = "";
+	var publishMode = "single";
+	var fmt = "folder";
+	var hasCfg = false;
+
+	var tomlPath = fullRoot ++ "\\dit.toml";
+	if(io.exist(tomlPath)){
+		var f = io.open(tomlPath, "rb");
+		if(f){
+			var txt = f.read(-1) || "";
+			f.close();
+			var cfg = parseSimpleToml(txt);
+			if(cfg.name && #cfg.name > 0) name = cfg.name;
+			if(cfg.lang && isValidLang(cfg.lang)) lang = cfg.lang;
+			if(cfg.entry && #cfg.entry > 0 && isSafeRelPath(cfg.entry)) entry = cfg.entry;
+			if(cfg.mode == "isolated" || cfg.mode == "shared") mode = cfg.mode;
+			if(cfg.icon && #cfg.icon > 0) icon = cfg.icon;
+			if(cfg.publishMode == "multi" || cfg.publishMode == "single") publishMode = cfg.publishMode;
+			fmt = "dit.toml";
+			hasCfg = true;
+		}
+	} elseif(io.exist(fullRoot ++ "\\default.aproj")){
+		fmt = "aproj";
+		lang = "aardio";
+		entry = "main.aardio";
+		hasCfg = true;
+	}
+
+	if(#entry > 0 && !io.exist(fullRoot ++ "\\" ++ string.replace(entry, "/", "\\"))){
+		entry = "";
+	}
+	return {
+		ok = true;
+		format = fmt;
+		hasConfig = hasCfg;
+		name = name;
+		rootDir = fullRoot;
+		lang = lang;
+		entry = entry;
+		mode = mode;
+		icon = icon;
+		publishMode = publishMode;
+		engine = "aardio-jit"
+	};
+}
+
+// Read project properties from dit.toml
+aau.project_get_props = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)){
+		return { ok = false; error = "请先打开一个项目目录" };
+	}
+	var op = aau.project_open({ dir = root });
+	if(!op || !op.ok) return op;
+	return {
+		ok = true;
+		rootDir = op.rootDir;
+		name = op.name;
+		lang = op.lang;
+		entry = op.entry;
+		mode = op.mode || "shared";
+		icon = op.icon || "";
+		publishMode = op.publishMode || "single";
+		engine = "aardio-jit"
+	};
+}
+
+// Save project properties (name, lang, entry, runtime mode, icon, publish_mode) to dit.toml
+aau.project_save_props = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)){
+		return { ok = false; error = "请先打开一个项目目录" };
+	}
+	var fullRoot = io.fullpath(root) || root;
+	var name = string.trim((req && req.name) || pathBaseName(fullRoot));
+	var lang = string.trim((req && req.lang) || "aardio");
+	if(!isValidLang(lang)) lang = "aardio";
+	var entry = string.trim((req && req.entry) || "main.aardio");
+	if(!isSafeRelPath(entry)) return { ok = false; error = "无效的入口文件路径" };
+	var mode = string.trim((req && req.mode) || "shared");
+	if(mode != "isolated") mode = "shared";
+	var icon = string.trim((req && req.icon) || "");
+	var pubMode = string.trim((req && req.publishMode) || "single");
+	if(pubMode != "multi") pubMode = "single";
+
+	// Convert icon inside project directory to clean relative path for portability
+	if(#icon > 0){
+		var normIcon = string.replace(icon, "/", "\\");
+		var normRootLo = string.lower(fullRoot) ++ "\\";
+		if(string.startsWith(string.lower(normIcon), normRootLo)){
+			icon = string.replace(string.slice(normIcon, #normRootLo + 1), "\\", "/");
+		} else {
+			icon = string.replace(normIcon, "\\", "/");
+		}
+	}
+
+	var tomlPath = fullRoot ++ "\\dit.toml";
+	var tomlText = '[project]\nname = "' ++ escapeTomlStr(name) ++ '"\nversion = "0.1.0"\nlang = "' ++ escapeTomlStr(lang) ++ '"\nentry = "' ++ escapeTomlStr(entry) ++ '"\n\n[runtime]\nmode = "' ++ mode ++ '"\njit = false\n\n[build]\nicon = "' ++ escapeTomlStr(icon) ++ '"\npublish_mode = "' ++ pubMode ++ '"\n';
+	var f = io.open(tomlPath, "wb");
+	if(!f) return { ok = false; error = "无法保存 dit.toml" };
+	f.write(tomlText);
+	f.close();
+	return {
+		ok = true;
+		rootDir = fullRoot;
+		name = name;
+		lang = lang;
+		entry = entry;
+		mode = mode;
+		icon = icon;
+		publishMode = pubMode;
+		engine = "aardio-jit"
+	};
+}
+
+// List directory entries strictly inside an approved user project's rootDir (Unicode FindFirstFileW)
+aau.project_fs_list = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.rel) || "");
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)){
+		return { ok = false; error = "项目目录未授权或不存在"; entries = {} };
+	}
+	var target = root;
+	if(#rel > 0){
+		var resolved, rerr = resolveSafeUnderRoot(root, rel);
+		if(!resolved) return { ok = false; error = rerr || "非法路径"; entries = {} };
+		target = resolved;
+	}
+	if(!io.exist(target)){
+		return { ok = false; error = "目录不存在"; entries = {} };
+	}
+	var api = getFsApi();
+	var fd = raw.buffer(592);
+	var h = api.findFirstW(toWideBuf(target ++ "\\*"), fd);
+	if(isInvalidFindHandle(h)){
+		return { ok = true; path = rel; entries = {}; engine = "aardio-jit" };
+	}
+	var dirs = {};
+	var files = {};
+	while(true){
+		var attr = findDataAttr(fd);
+		var isDir = ((attr & 16) != 0);
+		var name = findDataName(fd);
+		if(#name > 0 && name != "." && name != ".." && name != ".git" && name != "node_modules"){
+			if(isDir){
+				table.push(dirs, { name = name; isDir = true; size = 0 });
+			} else {
+				table.push(files, { name = name; isDir = false; size = findDataSize(fd) });
+			}
+		}
+		if(!api.findNextW(h, fd)) break;
+	}
+	api.findClose(h);
+	var entries = {};
+	for(i = 1; #dirs; 1) table.push(entries, dirs[i]);
+	for(i = 1; #files; 1) table.push(entries, files[i]);
+	return { ok = true; path = rel; rootDir = root; entries = entries; engine = "aardio-jit" };
+}
+
+aau.project_fs_read = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = (req && req.rel) || "";
+	var full, rerr = resolveSafeUnderRoot(root, rel);
+	if(!full){
+		return { ok = false; error = rerr || "非法项目文件路径" };
+	}
+	if(!io.exist(full)){
+		return { ok = false; error = "文件不存在: " ++ rel };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "无法打开文件: " ++ rel };
+	var content = f.read(-1) || "";
+	f.close();
+	return { ok = true; path = rel; fullPath = full; content = content; engine = "aardio-jit" };
+}
+
+aau.project_fs_write = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = (req && req.rel) || "";
+	var content = (req && req.content) || "";
+	var full, rerr = resolveSafeUnderRoot(root, rel);
+	if(!full){
+		return { ok = false; error = rerr || "非法项目文件路径" };
+	}
+	var pdir = pathParent(full);
+	if(#pdir > 0 && !io.exist(pdir)) mkdirP(pdir);
+	var f = io.open(full, "wb");
+	if(!f) return { ok = false; error = "无法写入文件: " ++ rel };
+	f.write(content);
+	f.close();
+	return { ok = true; path = rel; fullPath = full; engine = "aardio-jit" };
+}
+
+// Pure-aardio DITPK01 / DITDIR01 standalone & project bundler
+// Supports:
+//   - Project mode (rootDir set) OR Standalone single-file mode (no project required; works on disk OR unsaved memory code!)
+//   - Single-file EXE (DITPK01) or Multi-file dir (DITDIR01)
+//   - Bytecode payload (default, `--bytecode`) or Source payload (`--source`), with automatic minimal lib tree-shaking
+aau.project_build = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var entry = string.trim((req && req.entry) || "");
+	var fullPathReq = string.trim((req && req.fullPath) || "");
+	var codeReq = (req && req.code != null) ? tostring(req.code) : null;
+	var outDirReq = normalizeDir(req && req.outDir);
+	var lang = string.trim((req && req.lang) || "");
+	var target = string.trim((req && req.target) || "auto");
+	var appName = string.trim((req && req.name) || "");
+	var subsys = string.trim((req && req.subsystem) || "auto");
+	var pubMode = string.trim((req && req.publishMode) || "");
+	var payloadFmt = string.trim((req && req.payloadFormat) || "bytecode");
+	if(payloadFmt != "source") payloadFmt = "bytecode";
+	var iconReq = (req && req.icon != null) ? string.trim(tostring(req.icon)) : null;
+
+	var exe = findDitExe();
+	if(!exe) return { ok = false; error = "无法定位 dit 可执行文件" };
+
+	if(#lang > 0 && !isValidLang(lang)){
+		return { ok = false; error = "不支持的语言标识: " ++ lang };
+	}
+	if(#target > 0 && !isValidTarget(target)){
+		return { ok = false; error = "不支持的目标平台: " ++ target };
+	}
+
+	var hasProj = (#root > 0 && io.exist(root) != null);
+	if(hasProj && !isApprovedRootDir(root)){
+		return { ok = false; error = "未授权的项目目录" };
+	}
+	if(#outDirReq > 0 && !isApprovedRootDir(outDirReq)){
+		return { ok = false; error = "未授权的输出目录" };
+	}
+
+	var fullEntry = "";
+	var tempStageFile = "";
+
+	if(#fullPathReq > 0 && io.exist(fullPathReq)){
+		if(!isApprovedSavePath(fullPathReq)){
+			return { ok = false; error = "未授权的入口文件路径" };
+		}
+		fullEntry = io.fullpath(fullPathReq) || fullPathReq;
+	} elseif(hasProj && isSafeRelPath(entry)){
+		var resolved = resolveSafeUnderRoot(root, entry);
+		if(resolved && io.exist(resolved)) fullEntry = resolved;
+	}
+
+	// Standalone unsaved / scratch single-file packaging: stage in %TEMP%\dit-studio\ automatically!
+	if(#fullEntry == 0){
+		if(codeReq != null && #codeReq > 0){
+			var tmpDir = getTempDir();
+			var bn = (#entry > 0) ? pathBaseName(entry) : "app.aardio";
+			if(!isSafeRelPath(bn)) bn = "app.aardio";
+			if(!string.indexOf(bn, ".")) bn = bn ++ ".aardio";
+			tempStageFile = tmpDir ++ "dit_build_" ++ genNonceHex() ++ "_" ++ bn;
+			var sf = io.open(tempStageFile, "wb");
+			if(!sf) return { ok = false; error = "无法写入临时打包文件: " ++ tempStageFile };
+			sf.write(codeReq);
+			sf.close();
+			fullEntry = io.fullpath(tempStageFile) || tempStageFile;
+		} else {
+			return { ok = false; error = "入口文件不存在且无可打包代码: " ++ entry };
+		}
+	}
+
+	// Load defaults (icon, publishMode) from dit.toml when building inside a project
+	var pcfg = hasProj ? aau.project_get_props({ rootDir = root }) : null;
+	if(#pubMode == 0) pubMode = (pcfg && pcfg.publishMode) || "single";
+	if(pubMode != "multi") pubMode = "single";
+	var iconVal = (iconReq != null) ? iconReq : ((pcfg && pcfg.icon) || "");
+	var fullIcon = "";
+	if(#iconVal > 0){
+		if(hasControlOrQuote(iconVal)){
+			if(#tempStageFile > 0) io.remove(tempStageFile);
+			return { ok = false; error = "图标路径含非法字符" };
+		}
+		var candIcon = iconVal;
+		if(hasProj && !string.indexOf(candIcon, ":") && !string.startsWith(candIcon, "\\") && !string.startsWith(candIcon, "/")){
+			candIcon = resolveSafeUnderRoot(root, candIcon);
+			if(!candIcon){
+				if(#tempStageFile > 0) io.remove(tempStageFile);
+				return { ok = false; error = "指定的图标路径非法: " ++ iconVal };
+			}
+		}
+		if(io.exist(candIcon)){
+			fullIcon = io.fullpath(candIcon) || candIcon;
+		} else {
+			if(#tempStageFile > 0) io.remove(tempStageFile);
+			return { ok = false; error = "指定的图标文件不存在: " ++ iconVal };
+		}
+	}
+
+	if(#appName == 0){
+		if(hasProj && pcfg && pcfg.name && #pcfg.name > 0){
+			appName = pcfg.name;
+		} else {
+			var bn = pathBaseName(#entry > 0 ? entry : fullEntry);
+			var dot = string.lastIndexOf(bn, ".");
+			appName = (dot && dot > 1) ? string.slice(bn, 1, dot - 1) : bn;
+			if(#appName == 0) appName = "dit_app";
+		}
+	}
+	var safeApp = sanitizeAppName(appName);
+	var isLinux = string.startsWith(string.lower(target), "linux");
+
+	var distDir = outDirReq;
+	if(#distDir == 0){
+		if(hasProj){
+			distDir = root ++ "\\dist";
+		} elseif(#tempStageFile == 0){
+			distDir = pathParent(fullEntry) ++ "\\dist";
+		} else {
+			var up = string.getenv ? (string.getenv("USERPROFILE") || "") : "";
+			distDir = (#up > 0 && io.exist(up ++ "\\Desktop")) ? (up ++ "\\Desktop\\dit-dist") : (getTempDir() ++ "dist");
+		}
+	}
+	mkdirP(distDir);
+	var outTarget = (pubMode == "multi") ? (distDir ++ "\\" ++ safeApp) : (distDir ++ "\\" ++ safeApp ++ (isLinux ? "" : ".exe"));
+	var outFile = (pubMode == "multi") ? (outTarget ++ "\\" ++ safeApp ++ (isLinux ? "" : ".exe")) : outTarget;
+
+	var args = { "build"; fullEntry };
+	if(#lang > 0){ table.push(args, "--lang"); table.push(args, lang); }
+	if(#target > 0){ table.push(args, "--target"); table.push(args, target); }
+	if(subsys == "gui") table.push(args, "--gui");
+	elseif(subsys == "console") table.push(args, "--console");
+	if(pubMode == "multi"){ table.push(args, "--mode"); table.push(args, "multi"); }
+	if(payloadFmt == "source") table.push(args, "--source");
+	else table.push(args, "--bytecode");
+	if(!isLinux && #fullIcon > 0){ table.push(args, "--icon"); table.push(args, fullIcon); }
+
+	var preloadCount = 0;
+	if(hasProj && req && type(req.preloads) == "table"){
+		for(i = 1; #req.preloads; 1){
+			var pr = string.trim(tostring(req.preloads[i] || ""));
+			var pfull = resolveSafeUnderRoot(root, pr);
+			if(pfull && io.exist(pfull)){
+				table.push(args, "--preload");
+				table.push(args, pfull);
+				preloadCount = preloadCount + 1;
+			}
+		}
+	}
+	var assetCount = 0;
+	if(hasProj && req && type(req.assets) == "table"){
+		for(i = 1; #req.assets; 1){
+			var ar = string.trim(tostring(req.assets[i] || ""));
+			var afull = resolveSafeUnderRoot(root, ar);
+			if(afull && io.exist(afull)){
+				table.push(args, "--asset");
+				table.push(args, afull);
+				assetCount = assetCount + 1;
+			}
+		}
+	}
+
+	table.push(args, "--name");
+	table.push(args, safeApp);
+	table.push(args, "-o");
+	table.push(args, outTarget);
+	table.push(args, "--json");
+
+	var okRun, exitCode, outText, elapsedMs = runProcessArgs(exe, args, hasProj ? root : null, 120000);
+	if(#tempStageFile > 0) io.remove(tempStageFile);
+	var ok = (okRun && exitCode == 0 && io.exist(outFile) != null);
+	if(ok) approveSavePath(outFile);
+	var libCount = 0;
+	var compiledCount = 0;
+	var fileCount = 0;
+	var subsysOut = subsys;
+	var parsed = null;
+	if(#outText > 0){
+		var pok, pv = call(function(){ import JSON; return JSON.parse(outText); });
+		if(pok && type(pv) == "table") parsed = pv;
+	}
+	if(parsed){
+		libCount = tonumber(parsed.libCount) || 0;
+		compiledCount = tonumber(parsed.compiledCount) || 0;
+		fileCount = tonumber(parsed.fileCount) || 0;
+		if(parsed.subsystem) subsysOut = tostring(parsed.subsystem);
+	}
+	var totalBytes = 0;
+	if(ok){
+		var f = io.open(outFile, "rb");
+		if(f){
+			var d = f.read(-1) || "";
+			totalBytes = #d;
+			f.close();
+		}
+	}
+	return {
+		ok = ok;
+		exitCode = exitCode;
+		elapsedMs = elapsedMs;
+		target = target;
+		publishMode = pubMode;
+		payloadFormat = payloadFmt;
+		subsystem = subsysOut;
+		icon = iconVal;
+		entry = entry;
+		lang = lang;
+		standalone = !hasProj;
+		preloadCount = preloadCount;
+		assetCount = assetCount;
+		libCount = libCount;
+		compiledCount = compiledCount;
+		fileCount = fileCount;
+		outDir = (pubMode == "multi") ? (io.fullpath(outTarget) || outTarget) : "";
+		outPath = io.fullpath(outFile) || outFile;
+		totalBytes = totalBytes;
+		output = outText;
+		error = ok ? null : ((parsed && parsed.error) ? tostring(parsed.error) : (#outText > 0 ? outText : "dit build failed"));
+		engine = "aardio-jit"
+	};
+}
+
+// Pure-aardio DITPK01 standalone EXE bundle inspector (`dit build --inspect <exe>`)
+aau.project_inspect_exe = function(req){
+	var rawPath = string.trim((req && req.path) || "");
+	var root = normalizeDir(req && req.rootDir);
+	if(#rawPath == 0 && #root > 0 && isApprovedRootDir(root)){
+		var appName = sanitizeAppName(pathBaseName(root));
+		var cand = root ++ "\\dist\\" ++ appName ++ ".exe";
+		if(io.exist(cand)) rawPath = cand;
+	}
+	if(#rawPath == 0) return { ok = false; error = "请先指定或打包一个 .exe 文件路径" };
+	if(hasControlOrQuote(rawPath)) return { ok = false; error = "路径含非法字符" };
+	var full = io.fullpath(rawPath) || rawPath;
+	if(!isApprovedSavePath(full)) return { ok = false; error = "目标路径不在已授权项目目录内" };
+	if(!io.exist(full)) return { ok = false; error = "目标可执行文件不存在: " ++ full };
+	var exe = findDitExe();
+	if(!exe) return { ok = false; error = "无法定位 dit 可执行文件" };
+
+	var okRun, exitCode, outText = runProcessArgs(exe, { "build"; "--inspect"; full }, (#root > 0 && isApprovedRootDir(root)) ? root : null, 30000);
+	return {
+		ok = (okRun && exitCode == 0);
+		exitCode = exitCode;
+		path = full;
+		output = outText;
+		error = (okRun && exitCode == 0) ? null : (#outText > 0 ? outText : "inspect failed");
+		engine = "aardio-jit"
+	};
+}
+
+// ============================================================
+// Persistent IDE History & Local File Snapshots (100% pure aardio)
+// Stored under %LOCALAPPDATA%\dit-studio\history\ so history survives
+// across IDE restarts regardless of ephemeral `dit serve --port 0` ports!
+// ============================================================
+
+var _historyDir = null;
+var getHistoryDir = function(){
+	if(_historyDir && io.exist(_historyDir)) return _historyDir;
+	var base = (string.getenv && (string.getenv("LOCALAPPDATA") || string.getenv("USERPROFILE"))) || "";
+	var dir = (#base > 0) ? (base ++ "\dit-studio\history") : (getTempDir() ++ "history");
+	mkdirP(dir);
+	mkdirP(dir ++ "\snapshots");
+	_historyDir = dir;
+	return dir;
+}
+
+var isSafeHistKey = function(s){
+	if(!s || #s == 0 || #s > 80) return false;
+	for(i = 1; #s; 1){
+		var b = s[i];
+		var ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45;
+		if(!ok) return false;
+	}
+	return true;
+}
+
+aau.history_read_json = function(req){
+	var name = (req && req.name) || "state";
+	if(!isSafeHistKey(name)) return { ok = false; error = "invalid history store name" };
+	var dir = getHistoryDir();
+	var full = dir ++ "\" ++ name ++ ".json";
+	if(!io.exist(full)){
+		return { ok = true; exists = false; dir = dir; json = ""; engine = "aardio-jit" };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "cannot read history file" };
+	var data = f.read(-1) || "";
+	f.close();
+	return { ok = true; exists = true; dir = dir; json = data; engine = "aardio-jit" };
+}
+
+aau.history_write_json = function(req){
+	var name = (req && req.name) || "state";
+	var data = (req && req.json) || "{}";
+	if(!isSafeHistKey(name)) return { ok = false; error = "invalid history store name" };
+	var dir = getHistoryDir();
+	var full = dir ++ "\" ++ name ++ ".json";
+	var f = io.open(full, "wb");
+	if(!f) return { ok = false; error = "cannot write history file" };
+	f.write(data);
+	f.close();
+	return { ok = true; dir = dir; bytes = #data; engine = "aardio-jit" };
+}
+
+aau.history_snapshot_save = function(req){
+	var id = (req && req.id) || "";
+	var content = (req && req.content) || "";
+	if(!isSafeHistKey(id)) return { ok = false; error = "invalid snapshot id" };
+	var dir = getHistoryDir();
+	var full = dir ++ "\snapshots\" ++ id ++ ".snap";
+	var f = io.open(full, "wb");
+	if(!f) return { ok = false; error = "cannot write snapshot" };
+	f.write(content);
+	f.close();
+	return { ok = true; id = id; bytes = #content; engine = "aardio-jit" };
+}
+
+aau.history_snapshot_read = function(req){
+	var id = (req && req.id) || "";
+	if(!isSafeHistKey(id)) return { ok = false; error = "invalid snapshot id" };
+	var dir = getHistoryDir();
+	var full = dir ++ "\snapshots\" ++ id ++ ".snap";
+	if(!io.exist(full)) return { ok = false; error = "snapshot not found" };
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "cannot read snapshot" };
+	var data = f.read(-1) || "";
+	f.close();
+	return { ok = true; id = id; content = data; bytes = #data; engine = "aardio-jit" };
+}
+
+aau.history_snapshot_delete = function(req){
+	var id = (req && req.id) || "";
+	if(!isSafeHistKey(id)) return { ok = false; error = "invalid snapshot id" };
+	var dir = getHistoryDir();
+	var full = dir ++ "\snapshots\" ++ id ++ ".snap";
+	if(io.exist(full)) io.remove(full);
+	return { ok = true; id = id; engine = "aardio-jit" };
+}
+
+// ============================================================
+// Persistent IDE Settings (%LOCALAPPDATA%\dit-studio\settings.json)
+// Survives ephemeral `dit serve --port 0` random ports!
+// ============================================================
+
+var getStudioDataDir = function(){
+	var hdir = getHistoryDir();
+	var parent = pathParent(hdir);
+	if(#parent > 0 && io.exist(parent)) return parent;
+	return hdir;
+}
+
+aau.settings_read = function(req){
+	var dir = getStudioDataDir();
+	var full = dir ++ "\settings.json";
+	if(!io.exist(full)){
+		return { ok = true; exists = false; dir = dir; json = ""; engine = "aardio-jit" };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "cannot read settings.json" };
+	var data = f.read(-1) || "";
+	f.close();
+	return { ok = true; exists = true; dir = dir; json = data; engine = "aardio-jit" };
+}
+
+aau.settings_write = function(req){
+	var data = (req && req.json) || "{}";
+	var dir = getStudioDataDir();
+	var full = dir ++ "\settings.json";
+	var f = io.open(full, "wb");
+	if(!f) return { ok = false; error = "cannot write settings.json" };
+	f.write(data);
+	f.close();
+	return { ok = true; dir = dir; bytes = #data; engine = "aardio-jit" };
+}
+
+// ============================================================
+// Full Project Explorer CRUD, File Watcher Stat, Quick Open & Global Search
+// ============================================================
+
+var deleteTreeRecursive = function(target){
+	var api = getFsCrudApi();
+	var wTarget = toWideBuf(target);
+	var attr = api.getAttrsW(wTarget);
+	if(attr == 4294967295) return true; // INVALID_FILE_ATTRIBUTES -> already gone
+	// Never recurse into NTFS junctions or directory symlinks (FILE_ATTRIBUTE_REPARSE_POINT = 0x400)
+	if((attr & 0x400) != 0){
+		if((attr & 16) != 0) return api.removeDirW(wTarget) ? true : false;
+		return api.deleteFileW(wTarget) ? true : false;
+	}
+	if((attr & 16) == 0){
+		return api.deleteFileW(wTarget) ? true : false;
+	}
+	var fsApi = getFsApi();
+	var fd = raw.buffer(592);
+	var h = fsApi.findFirstW(toWideBuf(target ++ "\*"), fd);
+	if(!isInvalidFindHandle(h)){
+		while(true){
+			var a = findDataAttr(fd);
+			var name = findDataName(fd);
+			if(#name > 0 && name != "." && name != ".."){
+				var child = target ++ "\" ++ name;
+				if((a & 0x400) != 0){
+					if((a & 16) != 0) api.removeDirW(toWideBuf(child));
+					else api.deleteFileW(toWideBuf(child));
+				} elseif((a & 16) != 0){
+					deleteTreeRecursive(child);
+				} else {
+					api.deleteFileW(toWideBuf(child));
+				}
+			}
+			if(!fsApi.findNextW(h, fd)) break;
+		}
+		fsApi.findClose(h);
+	}
+	return api.removeDirW(wTarget) ? true : false;
+}
+
+aau.project_fs_mkdir = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.rel) || "");
+	var full, rerr = resolveSafeUnderRoot(root, rel);
+	if(!full) return { ok = false; error = rerr || "非法文件夹路径" };
+	if(!mkdirP(full)) return { ok = false; error = "无法创建文件夹: " ++ rel };
+	return { ok = true; path = rel; fullPath = full; engine = "aardio-jit" };
+}
+
+aau.project_fs_rename = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var oldRel = string.trim((req && req.oldRel) || "");
+	var newRel = string.trim((req && req.newRel) || "");
+	var src, err1 = resolveSafeUnderRoot(root, oldRel);
+	var dst, err2 = resolveSafeUnderRoot(root, newRel);
+	if(!src || !dst){
+		return { ok = false; error = err1 || err2 || "非法重命名路径" };
+	}
+	if(!io.exist(src)) return { ok = false; error = "源路径不存在: " ++ oldRel };
+	if(io.exist(dst)) return { ok = false; error = "目标路径已存在: " ++ newRel };
+	var pdir = pathParent(dst);
+	if(#pdir > 0 && !io.exist(pdir)) mkdirP(pdir);
+	var ok = getFsCrudApi().moveFileExW(toWideBuf(src), toWideBuf(dst), 0);
+	if(!ok) return { ok = false; error = "重命名失败（可能文件被占用）" };
+	return { ok = true; oldRel = oldRel; newRel = newRel; engine = "aardio-jit" };
+}
+
+aau.project_fs_delete = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.rel) || "");
+	var target, rerr = resolveSafeUnderRoot(root, rel);
+	if(!target) return { ok = false; error = rerr || "禁止删除根目录或非法路径" };
+	if(!io.exist(target)) return { ok = false; error = "路径不存在: " ++ rel };
+	var ok = deleteTreeRecursive(target);
+	if(!ok) return { ok = false; error = "删除失败（文件可能正在使用）: " ++ rel };
+	return { ok = true; path = rel; engine = "aardio-jit" };
+}
+
+aau.project_fs_reveal = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.rel) || "");
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)) return { ok = false; error = "项目目录未授权或不存在" };
+	var full = io.fullpath(root) || root;
+	if(#rel > 0){
+		var resolved, rerr = resolveSafeUnderRoot(root, rel);
+		if(!resolved) return { ok = false; error = rerr || "非法路径" };
+		full = resolved;
+	}
+	if(hasControlOrQuote(full)) return { ok = false; error = "路径含非法字符" };
+	var cmd = (#rel > 0) ? ('explorer.exe /select,"' ++ full ++ '"') : ('explorer.exe "' ++ full ++ '"');
+	var ok, _, hProc = spawnManagedProcess(cmd, root, "gui");
+	if(ok && hProc) getProcApi().closeHandle(hProc);
+	return { ok = ok ? true : false; fullPath = full; engine = "aardio-jit" };
+}
+
+aau.project_fs_stat = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.rel) || "");
+	var full = resolveSafeUnderRoot(root, rel);
+	if(!full) return { ok = false; exists = false };
+	var info = raw.buffer(36);
+	var ok = getFsCrudApi().getAttrExW(toWideBuf(full), 0/*GetFileExInfoStandard*/, info);
+	if(!ok) return { ok = true; exists = false; path = rel; engine = "aardio-jit" };
+	var ftLo = bufReadU32(info, 21);
+	var ftHi = bufReadU32(info, 25);
+	var szHi = bufReadU32(info, 29);
+	var szLo = bufReadU32(info, 33);
+	var sz = szHi * 4294967296 + szLo;
+	var key = tostring(ftHi) ++ ":" ++ tostring(ftLo) ++ ":" ++ tostring(sz);
+	return { ok = true; exists = true; path = rel; size = sz; mtimeKey = key; engine = "aardio-jit" };
+}
+
+var isSearchSkipDir = function(name){
+	return name == "." || name == ".." || name == ".git" || name == "node_modules" ||
+		name == ".obj" || name == "dist" || name == "runtime" || name == "__pycache__";
+}
+
+var isTextExt = function(name){
+	var lo = string.lower(name || "");
+	var exts = {
+		".aardio"; ".aarjit"; ".lua"; ".lua54"; ".tl"; ".star"; ".bzl";
+		".js"; ".mjs"; ".ts"; ".jsx"; ".tsx"; ".php"; ".phtml";
+		".json"; ".toml"; ".md"; ".txt"; ".html"; ".htm"; ".css";
+		".c"; ".h"; ".py"; ".sh"; ".cmd"; ".bat"; ".xml"; ".yaml"; ".yml"; ".ini"; ".aproj"
+	};
+	for(i = 1; #exts; 1){
+		if(string.endsWith(lo, exts[i])) return true;
+	}
+	return false;
+}
+
+var collectProjectFilesRec = function(baseDir, relPrefix, outList, maxCount, depth){
+	if(#outList >= maxCount || depth > 8) return;
+	var fsApi = getFsApi();
+	var fd = raw.buffer(592);
+	var dir = (#relPrefix > 0) ? (baseDir ++ "\" ++ string.replace(relPrefix, "/", "\")) : baseDir;
+	var h = fsApi.findFirstW(toWideBuf(dir ++ "\*"), fd);
+	if(isInvalidFindHandle(h)) return;
+	var subDirs = {};
+	while(true){
+		var attr = findDataAttr(fd);
+		var isDir = ((attr & 16) != 0);
+		var isReparse = ((attr & 0x400) != 0);
+		var name = findDataName(fd);
+		if(#name > 0 && !isSearchSkipDir(name)){
+			var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+			if(isDir){
+				if(!isReparse) table.push(subDirs, rel);
+			} else {
+				var sz = findDataSize(fd);
+				if(#outList < maxCount){
+					table.push(outList, { path = rel; name = name; size = sz });
+				}
+			}
+		}
+		if(!fsApi.findNextW(h, fd)) break;
+	}
+	fsApi.findClose(h);
+	for(i = 1; #subDirs; 1){
+		if(#outList >= maxCount) break;
+		collectProjectFilesRec(baseDir, subDirs[i], outList, maxCount, depth + 1);
+	}
+}
+
+aau.project_fs_all_files = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var limit = tonumber(req && req.limit) || 500;
+	if(limit > 1500) limit = 1500;
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)) return { ok = false; error = "项目目录未授权或不存在"; files = {} };
+	var out = {};
+	collectProjectFilesRec(root, "", out, limit, 0);
+	return { ok = true; rootDir = root; count = #out; files = out; engine = "aardio-jit" };
+}
+
+aau.project_search = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var query = (req && req.query) || "";
+	var caseSens = (req && req.caseSensitive) ? true : false;
+	var maxRes = tonumber(req && req.maxResults) || 120;
+	if(maxRes > 400) maxRes = 400;
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)) return { ok = false; error = "项目目录未授权或不存在"; matches = {} };
+	if(#query == 0) return { ok = true; matches = {}; scanned = 0; engine = "aardio-jit" };
+
+	var needle = caseSens ? query : string.lower(query);
+	var files = {};
+	collectProjectFilesRec(root, "", files, 600, 0);
+	var matches = {};
+	var scanned = 0;
+
+	for(fi = 1; #files; 1){
+		if(#matches >= maxRes) break;
+		var it = files[fi];
+		if(it.size > 524288 || !isTextExt(it.name)) continue;
+		var full = root ++ "\" ++ string.replace(it.path, "/", "\");
+		var f = io.open(full, "rb");
+		if(!f) continue;
+		var txt = f.read(-1) || "";
+		f.close();
+		scanned = scanned + 1;
+		var hayAll = caseSens ? txt : string.lower(txt);
+		if(!string.indexOf(hayAll, needle)) continue;
+
+		var lines = string.split(string.replace(txt, '\r\n', '\n'), '\n');
+		for(li = 1; #lines; 1){
+			var ln = lines[li];
+			var hay = caseSens ? ln : string.lower(ln);
+			var col = string.indexOf(hay, needle);
+			if(col){
+				var preview = string.trim(ln);
+				if(#preview > 140) preview = string.slice(preview, 1, 140) ++ "...";
+				table.push(matches, {
+					path = it.path;
+					line = li;
+					col = col;
+					preview = preview;
+				});
+				if(#matches >= maxRes) break;
+			}
+		}
+	}
+	return { ok = true; query = query; scanned = scanned; count = #matches; matches = matches; engine = "aardio-jit" };
+}
+
+// ============================================================
+// Integrated Shell Terminal (CMD / PowerShell, Stateful CWD)
+// ============================================================
+
+aau.terminal_exec = function(req){
+	var command = string.trim((req && req.command) || "");
+	var shell = string.lower((req && req.shell) || "cmd");
+	var cwd = normalizeDir((req && req.cwd) || "");
+	if(#cwd == 0 || !io.exist(cwd)) cwd = io.fullpath(".") || ".";
+	if(#command == 0) return { ok = true; output = ""; exitCode = 0; cwd = cwd; elapsedMs = 0; engine = "aardio-jit" };
+
+	var cmdLine = "";
+	if(shell == "powershell" || shell == "pwsh"){
+		var psCmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " ++ command ++ '; Write-Output ("__DIT_CWD__:" + (Get-Location).Path)';
+		var escPs = string.replace(psCmd, '"', '\"');
+		cmdLine = 'powershell.exe -NoProfile -NonInteractive -Command "' ++ escPs ++ '"';
+	} else {
+		cmdLine = 'cmd.exe /d /v:on /c "chcp 65001>nul & ' ++ command ++ ' & set __DIT_E=!errorlevel! & echo __DIT_CWD__:!CD! & exit /b !__DIT_E!"';
+	}
+
+	var ok, exitCode, outText, elapsedMs = runHiddenCapture(cmdLine, cwd, 30000);
+	var newCwd = cwd;
+	var lines = string.split(string.replace(outText, '\r\n', '\n'), '\n');
+	var clean = {};
+	for(i = 1; #lines; 1){
+		var ln = lines[i];
+		if(string.startsWith(ln, "__DIT_CWD__:")){
+			var c = string.trim(string.slice(ln, 13));
+			if(#c > 0 && io.exist(c)) newCwd = c;
+		} else {
+			table.push(clean, ln);
+		}
+	}
+	return {
+		ok = ok;
+		exitCode = exitCode;
+		output = string.join(clean, '\n');
+		cwd = newCwd;
+		elapsedMs = elapsedMs;
+		shell = shell;
+		engine = "aardio-jit"
+	};
+}
+
+// ============================================================
+// Git Source Control (Pure aardio invoking system `git` silently)
+// ============================================================
+
+var _gitExeCache = null;
+var findGitExe = function(){
+	if(_gitExeCache != null) return _gitExeCache;
+	var cands = {
+		"C:\Program Files\Git\cmd\git.exe";
+		"C:\Program Files\Git\bin\git.exe";
+		"C:\Program Files (x86)\Git\cmd\git.exe";
+		"D:\Program Files\Git\cmd\git.exe";
+	};
+	for(i = 1; #cands; 1){
+		if(io.exist(cands[i])){
+			_gitExeCache = cands[i];
+			return _gitExeCache;
+		}
+	}
+	var ok, rc, out = runHiddenCapture('cmd.exe /d /c "where git 2>nul"', null, 5000);
+	if(ok && rc == 0){
+		var first = string.trim(string.split(string.replace(out, '\r\n', '\n'), '\n')[1] || "");
+		if(#first > 0 && io.exist(first)){
+			_gitExeCache = first;
+			return _gitExeCache;
+		}
+	}
+	_gitExeCache = "";
+	return "";
+}
+
+var runGitArgs = function(args, root, timeoutMs){
+	var exe = findGitExe();
+	if(#exe == 0){
+		return false, -1, "未检测到 git.exe（请安装 Git for Windows 或加入 PATH）";
+	}
+	return runProcessArgs(exe, args, root, timeoutMs || 10000);
+}
+
+var isSafeGitBranch = function(b){
+	if(!b || #b == 0 || #b > 128) return false;
+	if(string.startsWith(b, "-") || string.indexOf(b, "..") || string.endsWith(b, "/") || string.endsWith(b, ".")) return false;
+	for(i = 1; #b; 1){
+		var c = b[i];
+		var ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95;
+		if(!ok) return false;
+	}
+	return true;
+}
+
+aau.git_status = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)) return { ok = false; isRepo = false; error = "未打开项目目录" };
+	var ok, rc, out = runGitArgs({ "status"; "--porcelain=v1"; "-b" }, root, 10000);
+	if(!ok || rc != 0){
+		return { ok = true; isRepo = false; gitInstalled = (#findGitExe() > 0); branch = ""; files = {}; message = string.trim(out); engine = "aardio-jit" };
+	}
+	var lines = string.split(string.replace(out, '\r\n', '\n'), '\n');
+	var branch = "HEAD";
+	var files = {};
+	for(i = 1; #lines; 1){
+		var ln = lines[i];
+		if(#ln == 0) continue;
+		if(string.startsWith(ln, "## ")){
+			var b = string.slice(ln, 4);
+			var dots = string.indexOf(b, "...");
+			branch = dots ? string.slice(b, 1, dots - 1) : string.trim(b);
+			continue;
+		}
+		if(#ln >= 4){
+			var x = string.slice(ln, 1, 1);
+			var y = string.slice(ln, 2, 2);
+			var p = string.trim(string.slice(ln, 4));
+			var arrow = string.indexOf(p, " -> ");
+			if(arrow) p = string.slice(p, arrow + 4);
+			if(#p >= 2 && string.startsWith(p, '"') && string.endsWith(p, '"')){
+				p = string.slice(p, 2, #p - 1);
+			}
+			var untracked = (x == "?" && y == "?");
+			var staged = (!untracked && x != " ");
+			var unstaged = (untracked || y != " ");
+			table.push(files, {
+				path = p;
+				xy = x ++ y;
+				staged = staged;
+				unstaged = unstaged;
+				untracked = untracked;
+			});
+		}
+	}
+	return { ok = true; isRepo = true; branch = branch; files = files; count = #files; engine = "aardio-jit" };
+}
+
+aau.git_diff = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var rel = string.trim((req && req.path) || "");
+	var full, rerr = resolveSafeUnderRoot(root, rel);
+	if(!full) return { ok = false; error = rerr || "非法路径" };
+	var _, rc, headText = runGitArgs({ "show"; "HEAD:" ++ rel }, root, 10000);
+	if(rc != 0) headText = "";
+	var workText = "";
+	if(io.exist(full)){
+		var f = io.open(full, "rb");
+		if(f){ workText = f.read(-1) || ""; f.close(); }
+	}
+	return { ok = true; path = rel; headText = headText; workText = workText; engine = "aardio-jit" };
+}
+
+aau.git_action = function(req){
+	var root = normalizeDir(req && req.rootDir);
+	var op = string.trim((req && req.op) || "");
+	var rel = string.trim((req && req.path) || "");
+	var msg = string.trim((req && req.message) || "");
+	var branch = string.trim((req && req.branch) || "");
+	if(#root == 0 || !io.exist(root) || !isApprovedRootDir(root)) return { ok = false; error = "未打开项目目录" };
+
+	if(op == "stage"){
+		if(!isSafeRelPath(rel)) return { ok = false; error = "非法路径" };
+		var _, rc, out = runGitArgs({ "add"; "--"; rel }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "unstage"){
+		if(!isSafeRelPath(rel)) return { ok = false; error = "非法路径" };
+		var _, rc, out = runGitArgs({ "reset"; "HEAD"; "--"; rel }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "stage_all"){
+		var _, rc, out = runGitArgs({ "add"; "-A" }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "discard"){
+		if(!isSafeRelPath(rel)) return { ok = false; error = "非法路径" };
+		var _, rc, out = runGitArgs({ "checkout"; "--"; rel }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "commit"){
+		if(#msg == 0) return { ok = false; error = "提交说明不能为空" };
+		var tmpMsg = getTempDir() ++ "dit_commit_msg_" ++ genNonceHex() ++ ".txt";
+		var f = io.open(tmpMsg, "wb");
+		if(!f) return { ok = false; error = "无法创建临时提交说明文件" };
+		f.write(msg);
+		f.close();
+		var _, rc, out = runGitArgs({ "commit"; "-F"; tmpMsg }, root, 15000);
+		if(io.exist(tmpMsg)) io.remove(tmpMsg);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "branches"){
+		var _, rc, out = runGitArgs({ "branch"; "--format=%(refname:short)" }, root, 10000);
+		var list = {};
+		if(rc == 0){
+			var lines = string.split(string.replace(out, '\r\n', '\n'), '\n');
+			for(i = 1; #lines; 1){
+				var b = string.trim(lines[i]);
+				if(#b > 0) table.push(list, b);
+			}
+		}
+		return { ok = (rc == 0); branches = list; engine = "aardio-jit" };
+	} elseif(op == "checkout"){
+		if(!isSafeGitBranch(branch)){
+			return { ok = false; error = "无效分支名" };
+		}
+		var _, rc, out = runGitArgs({ "checkout"; branch }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	} elseif(op == "init"){
+		var _, rc, out = runGitArgs({ "init" }, root, 10000);
+		return { ok = (rc == 0); output = out; error = (rc == 0 ? null : out); engine = "aardio-jit" };
+	}
+	return { ok = false; error = "未知 git 操作: " ++ op };
+}
+
+// ============================================================
+// Visual DAP Breakpoint Debugger Bridge (Pure aardio <-> `dit dap` pipes!)
+// ============================================================
+
+shared.ide = shared.ide || {};
+var _dap = null;
+
+var dapClose = function(){
+	if(!_dap) return;
+	var procApi = getProcApi();
+	if(_dap.hProc){
+		var alive = queryProcExit(procApi, _dap.hProc);
+		if(alive) procApi.terminate(_dap.hProc, 0);
+		procApi.closeHandle(_dap.hProc);
+	}
+	if(_dap.hInW) procApi.closeHandle(_dap.hInW);
+	if(_dap.hOutR) procApi.closeHandle(_dap.hOutR);
+	_dap = null;
+}
+
+var dapWriteFrame = function(jsonBody){
+	if(!_dap || !_dap.hInW) return false;
+	var frame = "Content-Length: " ++ tostring(#jsonBody) ++ '\r\n\r\n' ++ jsonBody;
+	var buf = raw.buffer(#frame, frame);
+	var written = raw.buffer(4);
+	return getFsCrudApi().writeFile(_dap.hInW, buf, #frame, written, null) ? true : false;
+}
+
+var dapPumpRaw = function(){
+	if(!_dap || !_dap.hOutR) return {};
+	var ioApi = getFsCrudApi();
+	var availBuf = raw.buffer(4);
+	var nReadBuf = raw.buffer(4);
+	var chunkBuf = raw.buffer(8192);
+	while(ioApi.peekPipe(_dap.hOutR, null, 0, null, availBuf, null)){
+		var av = bufReadU32(availBuf, 1);
+		if(av <= 0) break;
+		var tr = av > 8192 ? 8192 : av;
+		if(!ioApi.readFile(_dap.hOutR, chunkBuf, tr, nReadBuf, null)) break;
+		var nr = bufReadU32(nReadBuf, 1);
+		if(nr <= 0) break;
+		_dap.rxBuf = _dap.rxBuf ++ string.slice(tostring(chunkBuf), 1, nr);
+	}
+	var msgs = {};
+	while(true){
+		var sep = string.indexOf(_dap.rxBuf, '\r\n\r\n');
+		if(!sep) break;
+		var hdr = string.slice(_dap.rxBuf, 1, sep - 1);
+		var clPos = string.indexOf(string.lower(hdr), "content-length:");
+		if(!clPos){
+			_dap.rxBuf = string.slice(_dap.rxBuf, sep + 4);
+			continue;
+		}
+		var clStr = string.trim(string.slice(hdr, clPos + 15));
+		var nl = string.indexOf(clStr, '\n');
+		if(nl) clStr = string.trim(string.slice(clStr, 1, nl - 1));
+		var cl = tonumber(clStr);
+		if(cl == null || cl < 0 || cl > 16777216){
+			_dap.rxBuf = "";
+			break;
+		}
+		var bodyStart = sep + 4;
+		if(#_dap.rxBuf < bodyStart + cl - 1) break;
+		var body = (cl > 0) ? string.slice(_dap.rxBuf, bodyStart, bodyStart + cl - 1) : "";
+		_dap.rxBuf = (#_dap.rxBuf >= bodyStart + cl) ? string.slice(_dap.rxBuf, bodyStart + cl) : "";
+		table.push(msgs, body);
+	}
+	return msgs;
+}
+
+aau.dap_start = function(req){
+	dapClose();
+	var exe = findDitExe();
+	if(!exe) return { ok = false; error = "无法定位 dit 可执行文件" };
+	var root = normalizeDir((req && req.rootDir) || "");
+	var program = string.trim((req && req.program) || "");
+	if(#program == 0) return { ok = false; error = "缺少调试入口文件" };
+	var fullProg = "";
+	if(#root > 0){
+		var resolved, rerr = resolveSafeUnderRoot(root, program);
+		if(!resolved) return { ok = false; error = rerr || "未授权的调试文件路径" };
+		fullProg = resolved;
+	} else {
+		fullProg = io.fullpath(program) || program;
+		if(!isApprovedSavePath(fullProg)) return { ok = false; error = "未授权的调试文件路径" };
+	}
+	if(!io.exist(fullProg)) return { ok = false; error = "调试文件不存在（请先保存）: " ++ program };
+
+	var procApi = getProcApi();
+	var ioApi = getFsCrudApi();
+	var is64 = procApi.is64;
+	var ptrSz = is64 ? 8 : 4;
+	var saSize = is64 ? 24 : 12;
+	var sa = raw.buffer(saSize);
+	bufWriteU32(sa, 1, saSize);
+	bufWriteU32(sa, is64 ? 17 : 9, 1);
+
+	var inR = raw.buffer(ptrSz);
+	var inW = raw.buffer(ptrSz);
+	var outR = raw.buffer(ptrSz);
+	var outW = raw.buffer(ptrSz);
+	if(!ioApi.createPipe(inR, inW, sa, 0) || !ioApi.createPipe(outR, outW, sa, 0)){
+		return { ok = false; error = "CreatePipe failed for DAP" };
+	}
+	var hInR = bufReadPtr(inR, 1, is64);
+	var hInW = bufReadPtr(inW, 1, is64);
+	var hOutR = bufReadPtr(outR, 1, is64);
+	var hOutW = bufReadPtr(outW, 1, is64);
+	ioApi.setHandleInfo(hInW, 1, 0);
+	ioApi.setHandleInfo(hOutR, 1, 0);
+
+	var siSize = is64 ? 104 : 68;
+	var si = raw.buffer(siSize);
+	bufWriteU32(si, 1, siSize);
+	bufWriteU32(si, is64 ? 61 : 45, 0x100);
+	bufWritePtr(si, is64 ? 81 : 57, hInR, is64);
+	bufWritePtr(si, is64 ? 89 : 61, hOutW, is64);
+	bufWritePtr(si, is64 ? 97 : 65, hOutW, is64);
+
+	var pi = raw.buffer(is64 ? 24 : 16);
+	var cmdLine = buildWinCmdLine(exe, { "dap" });
+	var cmdBuf = toWideBuf(cmdLine);
+	var cwdBuf = (#root > 0 && io.exist(root)) ? toWideBuf(root) : null;
+	var ok = procApi.createProcessW(null, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, cwdBuf, si, pi);
+	procApi.closeHandle(hInR);
+	procApi.closeHandle(hOutW);
+	if(!ok){
+		procApi.closeHandle(hInW);
+		procApi.closeHandle(hOutR);
+		return { ok = false; error = "无法启动 dit dap 进程" };
+	}
+	var hProc = bufReadPtr(pi, 1, is64);
+	var hThr = bufReadPtr(pi, is64 ? 9 : 5, is64);
+	var pid = bufReadU32(pi, is64 ? 17 : 9);
+	if(hThr) procApi.closeHandle(hThr);
+
+	_dap = {
+		hProc = hProc;
+		hInW = hInW;
+		hOutR = hOutR;
+		pid = pid;
+		seq = 0;
+		program = fullProg;
+		rxBuf = "";
+	};
+	return { ok = true; pid = pid; program = fullProg; engine = "aardio-jit" };
+}
+
+aau.dap_cmd = function(req){
+	if(!_dap) return { ok = false; alive = false; error = "无活动调试会话"; messages = {} };
+	var payload = (req && req.json) || "";
+	var waitMs = tonumber(req && req.waitMs) || 350;
+	if(#payload > 0){
+		if(!dapWriteFrame(payload)){
+			dapClose();
+			return { ok = false; alive = false; error = "写入 DAP 管道失败"; messages = {} };
+		}
+	}
+	var ioApi = getFsCrudApi();
+	var procApi = getProcApi();
+	var all = {};
+	var t0 = time.tick();
+	while(true){
+		var batch = dapPumpRaw();
+		for(i = 1; #batch; 1) table.push(all, batch[i]);
+		if(#all > 0 && (time.tick() - t0 >= 40)) break;
+		if(time.tick() - t0 >= waitMs) break;
+		if(!queryProcExit(procApi, _dap.hProc)) break;
+		ioApi.sleep(10);
+	}
+	var alive = queryProcExit(procApi, _dap.hProc);
+	if(!alive){
+		var tail = dapPumpRaw();
+		for(i = 1; #tail; 1) table.push(all, tail[i]);
+		dapClose();
+	}
+	return { ok = true; alive = alive; messages = all; engine = "aardio-jit" };
+}
+
+aau.dap_poll = function(req){
+	if(!_dap) return { ok = true; alive = false; messages = {}; engine = "aardio-jit" };
+	var procApi = getProcApi();
+	var msgs = dapPumpRaw();
+	var alive = queryProcExit(procApi, _dap.hProc);
+	if(!alive){
+		var tail = dapPumpRaw();
+		for(i = 1; #tail; 1) table.push(msgs, tail[i]);
+		dapClose();
+	}
+	return { ok = true; alive = alive; messages = msgs; engine = "aardio-jit" };
+}
+
+aau.dap_stop = function(req){
+	if(_dap){
+		dapWriteFrame('{"seq":99999,"type":"request","command":"disconnect","arguments":{"terminateDebuggee":true}}');
+		getFsCrudApi().sleep(30);
+	}
+	dapClose();
+	return { ok = true; alive = false; engine = "aardio-jit" };
+}
+
+// ============================================================
+// Native Save-As Dialog & Standalone Scratch File Saver (Pure aardio)
+// ============================================================
+
+aau.scratch_save_as = function(req){
+	var content = (req && req.content) || "";
+	var fullPath = string.trim((req && req.fullPath) || "");
+	var suggested = string.trim((req && req.suggestedName) || "New1.aardio");
+
+	if(#fullPath == 0){
+		var comdlg = raw.loadDll("comdlg32.dll");
+		var u32 = raw.loadDll("user32.dll");
+		var k32 = raw.loadDll("kernel32.dll");
+		if(!comdlg) return { ok = false; error = "comdlg32.dll unavailable" };
+		var getSaveW = comdlg.api("GetSaveFileNameW", "bool(pointer ofn)");
+		var getFg = u32.api("GetForegroundWindow", "addr()");
+		var u2w = k32.api("MultiByteToWideChar", "int(INT cp, INT fl, string s, int sl, pointer w, int wl)");
+		var w2u = k32.api("WideCharToMultiByte", "int(INT cp, INT fl, pointer w, int wl, pointer u, int ul, pointer d, pointer used)");
+
+		var is64 = (raw.sizeof("addr") == 8);
+		var fileBuf = raw.buffer(1040);
+		if(#suggested > 0){
+			u2w(65001/*CP_UTF8*/, 0, suggested, -1, fileBuf, 518);
+		}
+		// Filter: "DIT Scripts\0*.aardio;*.aarjit;*.lua;*.tl;*.star;*.js;*.php\0All Files\0*.*\0\0"
+		var fltStr = 'DIT Scripts\0*.aardio;*.aarjit;*.lua;*.lua54;*.tl;*.star;*.js;*.php\0All Files (*.*)\0*.*\0\0';
+		var fltBuf = raw.buffer(512);
+		u2w(65001, 0, fltStr, #fltStr, fltBuf, 255);
+
+		var ofnSz = is64 ? 136 : 76;
+		var ofn = raw.buffer(ofnSz);
+		bufWriteU32(ofn, 1, ofnSz);
+		bufWritePtr(ofn, is64 ? 9 : 5, getFg(), is64);
+		bufWritePtr(ofn, is64 ? 25 : 13, tonumber(raw.toPointer(fltBuf)), is64);
+		bufWriteU32(ofn, is64 ? 45 : 25, 1);
+		bufWritePtr(ofn, is64 ? 49 : 29, tonumber(raw.toPointer(fileBuf)), is64);
+		bufWriteU32(ofn, is64 ? 57 : 33, 518);
+		// OFN_OVERWRITEPROMPT (0x2) | OFN_NOCHANGEDIR (0x8) | OFN_PATHMUSTEXIST (0x800) = 0x80A
+		bufWriteU32(ofn, is64 ? 97 : 53, 0x80A);
+
+		var okDlg = getSaveW(ofn);
+		if(!okDlg) return { ok = false; cancelled = true; engine = "aardio-jit" };
+		var ubuf = raw.buffer(2048);
+		var ulen = w2u(65001, 0, fileBuf, -1, ubuf, 2048, null, null);
+		if(ulen <= 1) return { ok = false; cancelled = true; engine = "aardio-jit" };
+		fullPath = string.slice(tostring(ubuf), 1, ulen - 1);
+		approveSavePath(fullPath);
+	} else {
+		if(hasControlOrQuote(fullPath) || !isApprovedSavePath(fullPath)){
+			return { ok = false; error = "未授权的保存路径（请先通过另存为对话框选择位置）" };
+		}
+	}
+
+	var pdir = pathParent(fullPath);
+	if(#pdir > 0 && !io.exist(pdir)) mkdirP(pdir);
+	var f = io.open(fullPath, "wb");
+	if(!f) return { ok = false; error = "无法保存文件: " ++ fullPath };
+	f.write(content);
+	f.close();
+	var norm = io.fullpath(fullPath) || fullPath;
+	return {
+		ok = true;
+		fullPath = norm;
+		dir = pathParent(norm);
+		name = pathBaseName(norm);
+		bytes = #content;
+		engine = "aardio-jit"
+	};
+}
+
+// Auto-bootstrap DSH-style dynamic Agent Plugin Runtime (`ide_agents.lua`) in the same RtProject VM
+{
+	var root = findDistRoot();
+	var agCands = {
+		root ++ "\\ide\\runtime\\ide_agents.lua";
+		root ++ "\\studio\\runtime\\ide_agents.lua";
+		"studio\\runtime\\ide_agents.lua";
+		"ide\\runtime\\ide_agents.lua";
+	};
+	for(i = 1; #agCands; 1){
+		if(io.exist(agCands[i])){
+			dit.runFile(agCands[i], "lua");
+			break;
+		}
+	}
+}
+
+return "ide_aardio.aarjit loaded";

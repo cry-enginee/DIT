@@ -1,0 +1,386 @@
+// studio/runtime/studio_host.aardio
+// Pure aardio native desktop host for DIT Studio (Win32 WebView2 + macOS WKWebView).
+// Spawns `dit serve`, embeds DIT Studio inside a real native WebView window (no Chrome!),
+// and cleanly shuts down `dit serve` when the window is closed (zero orphan processes).
+
+import win.ui;
+import web.view;
+
+var isWin = (_OS == "windows" || ::User32 !== null);
+var is64  = (raw.sizeof("pointer") == 8);
+
+var randBin = crypto.randomBytes(24);
+var tokParts = {};
+for(i = 1; #randBin; 1){
+	table.push(tokParts, string.format("%02x", randBin[i]));
+}
+var tok = string.join(tokParts, "");
+
+var quoteWinArg = function(s){
+	s = tostring(s || "");
+	s = string.replace(s, '[\r\n\0]+', "");
+	if(string.indexOf(s, '"')) s = string.replace(s, '"', '\\"');
+	return '"' ++ s ++ '"';
+};
+
+var quotePosixArg = function(s){
+	s = tostring(s || "");
+	s = string.replace(s, '[\r\n\0]+', "");
+	return "'" ++ string.replace(s, "'", "'\\''") ++ "'";
+};
+
+// Platform-specific child process, pipe, icon & HTTP probe helpers
+var spawnServePipe, readPipeLine, closeServePipe, httpGetSilent;
+var applyWinIcon, cleanupWinIcon, focusNativeWindow;
+
+if(isWin){
+	var k32 = raw.loadDll("kernel32.dll");
+	var u32 = raw.loadDll("user32.dll");
+	var wininet = raw.loadDll("wininet.dll");
+
+	var apiGetModuleHandleW   = k32.api("GetModuleHandleW", "addr(ustring name)");
+	var apiCreatePipe         = k32.api("CreatePipe", "bool(addr& hRead, addr& hWrite, pointer lpAttr, INT nSize)");
+	var apiSetHandleInfo      = k32.api("SetHandleInformation", "bool(addr hObj, INT dwMask, INT dwFlags)");
+	var apiCreateProcessW     = k32.api("CreateProcessW", "bool(ustring app, pointer cmdLine, pointer pAttr, pointer tAttr, bool inherit, INT flags, pointer env, ustring cwd, pointer si, pointer pi)");
+	var apiReadFile           = k32.api("ReadFile", "bool(addr hFile, pointer buf, INT toRead, INT& read, pointer ov)");
+	var apiCloseHandle        = k32.api("CloseHandle", "bool(addr h)");
+	var apiTerminateProcess   = k32.api("TerminateProcess", "bool(addr hProc, INT code)");
+
+	var apiLoadImageW         = u32.api("LoadImageW", "addr(addr hInst, addr name, INT type, int cx, int cy, INT flags)");
+	var apiDestroyIcon        = u32.api("DestroyIcon", "bool(addr hIcon)");
+	var apiSendMessageW       = u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+	var apiShowWindow         = u32.api("ShowWindow", "bool(addr hwnd, int nCmd)");
+	var apiSetForegroundWnd   = u32.api("SetForegroundWindow", "bool(addr hwnd)");
+
+	var apiInternetOpenW      = wininet.api("InternetOpenW", "addr(ustring agent, INT accessType, ustring proxy, ustring bypass, INT flags)");
+	var apiInternetOpenUrlW   = wininet.api("InternetOpenUrlW", "addr(addr hInet, ustring url, ustring headers, INT hLen, INT flags, ADDR ctx)");
+	var apiInternetCloseHdl   = wininet.api("InternetCloseHandle", "bool(addr h)");
+
+	var bufWriteU32 = function(buf, off1, v){
+		v = tonumber(v) || 0;
+		buf[off1]     = v & 0xFF;
+		buf[off1 + 1] = (v >> 8) & 0xFF;
+		buf[off1 + 2] = (v >> 16) & 0xFF;
+		buf[off1 + 3] = (v >> 24) & 0xFF;
+	};
+	var bufWritePtr = function(buf, off1, ptr){
+		var v = tonumber(ptr) || 0;
+		bufWriteU32(buf, off1, v % 4294967296);
+		if(is64){
+			bufWriteU32(buf, off1 + 4, math.floor(v / 4294967296));
+		}
+	};
+	var bufReadPtr = function(buf, off1){
+		var lo = buf[off1] + buf[off1 + 1] * 256 + buf[off1 + 2] * 65536 + buf[off1 + 3] * 16777216;
+		if(!is64) return lo;
+		var hi = buf[off1 + 4] + buf[off1 + 5] * 256 + buf[off1 + 6] * 65536 + buf[off1 + 7] * 16777216;
+		return lo + hi * 4294967296;
+	};
+
+	spawnServePipe = function(exePath, webDir, wsDir){
+		var cmdLine = quoteWinArg(exePath) ++ " serve --port 0 --token " ++ tok
+			++ " --static " ++ quoteWinArg(webDir)
+			++ " --workspace " ++ quoteWinArg(wsDir);
+		var sa = raw.buffer(is64 ? 24 : 12);
+		bufWriteU32(sa, 1, #sa);
+		bufWriteU32(sa, is64 ? 17 : 9, 1); // bInheritHandle = TRUE
+		var ok, hRead, hWrite = apiCreatePipe(0, 0, sa, 0);
+		if(!ok || !hRead || !hWrite) return null, null;
+		apiSetHandleInfo(hRead, 1/*HANDLE_FLAG_INHERIT*/, 0);
+
+		var si = raw.buffer(is64 ? 104 : 68);
+		bufWriteU32(si, 1, #si);
+		bufWriteU32(si, is64 ? 61 : 45, 0x00000101); // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW (wShowWindow=0)
+		bufWritePtr(si, is64 ? 89 : 61, hWrite);
+		bufWritePtr(si, is64 ? 97 : 65, hWrite);
+
+		var pi = raw.buffer(is64 ? 24 : 16);
+		var cmdW = string.toUtf16(cmdLine) ++ '\0\0';
+		var cmdBuf = raw.buffer(#cmdW, cmdW);
+		var created = apiCreateProcessW(exePath, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, null, si, pi);
+		apiCloseHandle(hWrite);
+		if(!created){
+			apiCloseHandle(hRead);
+			return null, null;
+		}
+		var hProc = bufReadPtr(pi, 1);
+		var hThread = bufReadPtr(pi, is64 ? 9 : 5);
+		if(hThread) apiCloseHandle(hThread);
+		return hRead, hProc;
+	};
+
+	readPipeLine = function(hRead){
+		var chBuf = raw.buffer(1);
+		var out = {};
+		while(#out < 16384){
+			var ok, nr = apiReadFile(hRead, chBuf, 1, 0, null);
+			if(!ok || nr <= 0) break;
+			var b = chBuf[1];
+			if(b == 10) break;
+			if(b != 13) table.push(out, string.pack(b));
+		}
+		if(#out == 0) return null;
+		return string.join(out, "");
+	};
+
+	closeServePipe = function(hRead, hProc, forceKill){
+		if(hRead) apiCloseHandle(hRead);
+		if(hProc){
+			if(forceKill) apiTerminateProcess(hProc, 1);
+			apiCloseHandle(hProc);
+		}
+	};
+
+	httpGetSilent = function(u){
+		var hNet = apiInternetOpenW("DIT-Studio/2.0", 1, null, null, 0);
+		if(!hNet) return false;
+		var hReq = apiInternetOpenUrlW(hNet, u, null, 0, 0x84000000, 0);
+		if(hReq) apiInternetCloseHdl(hReq);
+		apiInternetCloseHdl(hNet);
+		return !!hReq;
+	};
+
+	var hIcoBig = 0;
+	var hIcoSm = 0;
+	applyWinIcon = function(hwnd){
+		var hMod = apiGetModuleHandleW(null);
+		if(hMod){
+			hIcoBig = apiLoadImageW(hMod, 1, 1, 32, 32, 0);
+			hIcoSm = apiLoadImageW(hMod, 1, 1, 16, 16, 0);
+			if(hIcoBig) apiSendMessageW(hwnd, 0x0080, 1, hIcoBig);
+			if(hIcoSm) apiSendMessageW(hwnd, 0x0080, 0, hIcoSm);
+		}
+	};
+	cleanupWinIcon = function(){
+		if(hIcoBig){ apiDestroyIcon(hIcoBig); hIcoBig = 0; }
+		if(hIcoSm){ apiDestroyIcon(hIcoSm); hIcoSm = 0; }
+	};
+	focusNativeWindow = function(hwnd){
+		apiShowWindow(hwnd, 5/*SW_SHOW*/);
+		apiSetForegroundWnd(hwnd);
+	};
+} else {
+	// macOS / POSIX pure-source process pipe & HTTP shutdown
+	spawnServePipe = function(exePath, webDir, wsDir){
+		var cmdLine = quotePosixArg(exePath) ++ " serve --port 0 --token " ++ tok
+			++ " --static " ++ quotePosixArg(webDir)
+			++ " --workspace " ++ quotePosixArg(wsDir) ++ " 2>&1";
+		var fp = io.popen(cmdLine, "r");
+		if(!fp) return null, null;
+		return fp, fp;
+	};
+
+	readPipeLine = function(fp){
+		if(!fp) return null;
+		return fp.read("*l");
+	};
+
+	closeServePipe = function(fp, proc, forceKill){
+		if(fp){
+			try { fp.close(); } catch(e) {}
+		}
+	};
+
+	httpGetSilent = function(u){
+		var fp = io.popen("curl -sS --max-time 2 " ++ quotePosixArg(u) ++ " >/dev/null 2>&1", "r");
+		if(!fp) return false;
+		try { fp.close(); } catch(e) {}
+		return true;
+	};
+
+	applyWinIcon = function(hwnd){};
+	cleanupWinIcon = function(){};
+	focusNativeWindow = function(hwnd){
+		win.setFocus(hwnd);
+	};
+}
+
+var exeDir = (io._exedir && #io._exedir > 0) ? io._exedir : "";
+
+var findExe = function(){
+	// Prefer the currently running DIT engine itself so `dit serve` always matches
+	// the host binary version and works regardless of current working directory.
+	if(io._exepath && #io._exepath > 0 && io.exist(io._exepath)){
+		var loExe = string.lower(io._exepath);
+		if(!string.endsWith(loExe, "launcher.exe")){
+			return io.fullpath(io._exepath);
+		}
+	}
+	var cands = isWin ? {
+		"bin\dit-win-x64-jit.exe";
+		"bin\dit.exe";
+		"bin\dit-win-x64.exe";
+		"..\bin\dit-win-x64-jit.exe";
+		"..\bin\dit.exe";
+		"..\bin\dit-win-x64.exe";
+		"runtime\distribuild\bin\dit-win-x64-jit.exe";
+		"runtime\distribuild\bin\dit.exe";
+		"runtime\build\dit-win-x64-jit.exe";
+		"runtime\build\dit-win-x64.exe";
+		"runtime\build\dit-win-x86.exe";
+		"dit-win-x64-jit.exe";
+		"dit.exe";
+		"dit-win-x64.exe";
+		"dit-win-x86.exe";
+	} : {
+		"bin/dit-macos-arm64-gui";
+		"bin/dit-macos-x64-gui";
+		"bin/dit-macos-arm64-headless";
+		"bin/dit-macos-x64-headless";
+		"bin/dit";
+		"../bin/dit-macos-arm64-gui";
+		"../bin/dit-macos-x64-gui";
+		"../bin/dit";
+		"runtime/build/dit-macos-arm64-gui";
+		"runtime/build/dit-macos-x64-gui";
+		"runtime/build/dit-macos-arm64-headless";
+		"runtime/build/dit-macos-x64-headless";
+		"./dit";
+	};
+	for(i = 1; #cands; 1){
+		if(io.exist(cands[i])) return io.fullpath(cands[i]);
+	}
+	return null;
+};
+
+var findWebDir = function(){
+	var cands = {
+		"ide/web";
+		"web";
+		"../web";
+		"studio/web";
+		"../studio/web";
+		"runtime/distribuild/ide/web";
+	};
+	if(#exeDir > 0){
+		table.push(cands, io.joinpath(exeDir, "../ide/web"));
+		table.push(cands, io.joinpath(exeDir, "../../studio/web"));
+		table.push(cands, io.joinpath(exeDir, "../studio/web"));
+		table.push(cands, io.joinpath(exeDir, "../distribuild/ide/web"));
+	}
+	for(i = 1; #cands; 1){
+		if(io.exist(io.joinpath(cands[i], "index.html"))) return io.fullpath(cands[i]);
+	}
+	return null;
+};
+
+var findWorkspace = function(){
+	var wsEnv = string.getenv("DIT_STUDIO_WORKSPACE");
+	if(wsEnv && #wsEnv > 0 && io.exist(wsEnv)) return io.fullpath(wsEnv);
+	if(io.exist("example")) return io.fullpath("example");
+	if(io.exist("../example")) return io.fullpath("../example");
+	if(#exeDir > 0){
+		var ex1 = io.joinpath(exeDir, "../example");
+		if(io.exist(ex1)) return io.fullpath(ex1);
+		var ex2 = io.joinpath(exeDir, "../../example");
+		if(io.exist(ex2)) return io.fullpath(ex2);
+	}
+	return io.fullpath(".");
+};
+
+var exe = findExe();
+if(!exe){
+	io.print("studio_host.aardio: cannot locate dit executable");
+	return 1;
+}
+var webDir = findWebDir();
+if(!webDir){
+	io.print("studio_host.aardio: cannot locate ide/web directory");
+	return 1;
+}
+var wsDir = findWorkspace();
+
+var hlEnv = string.getenv("DIT_STUDIO_HEADLESS");
+var headless = (hlEnv && #hlEnv > 0 && hlEnv != "0");
+var autoCloseMs = tonumber(string.getenv("DIT_STUDIO_AUTOCLOSE_MS")) : 0;
+
+var hPipeRead, hServeProc = spawnServePipe(exe, webDir, wsDir);
+if(!hPipeRead){
+	io.print("studio_host.aardio: failed to spawn dit serve");
+	return 1;
+}
+
+var readyLine = readPipeLine(hPipeRead);
+if(!readyLine || !string.startsWith(readyLine, "DIT_SERVE_READY ")){
+	io.print("studio_host.aardio: unexpected serve output: " ++ tostring(readyLine));
+	closeServePipe(hPipeRead, hServeProc, true);
+	return 1;
+}
+
+var pIdx = string.indexOf(readyLine, '"port":');
+var port = 0;
+if(pIdx){
+	var k = pIdx + 7;
+	var rn = #readyLine;
+	while(k <= rn){
+		var b = readyLine[k];
+		if(b < 48 || b > 57) break;
+		port = port * 10 + (b - 48);
+		k = k + 1;
+	}
+}
+if(port <= 0){
+	io.print("studio_host.aardio: invalid bound port");
+	closeServePipe(hPipeRead, hServeProc, true);
+	return 1;
+}
+
+var baseUrl = "http://127.0.0.1:" ++ port;
+var url = baseUrl ++ "/?token=" ++ tok;
+var shutdownUrl = baseUrl ++ "/shutdown?token=" ++ tok;
+
+var stopped = false;
+var stopServe = function(){
+	if(stopped) return;
+	stopped = true;
+	httpGetSilent(shutdownUrl);
+	closeServePipe(hPipeRead, hServeProc, false);
+	hPipeRead = null;
+	hServeProc = null;
+};
+
+if(headless){
+	httpGetSilent(baseUrl ++ "/health");
+	stopServe();
+	io.print("DIT_AARDIO_NATIVE_HOST_OK port=" ++ port ++ " url=" ++ baseUrl);
+	return 0;
+}
+
+// Create native desktop host window with embedded WebView (Win32 WebView2 / macOS WKWebView)
+var winform = win.form(
+	text = "DIT Studio — AI-Native Multi-Language IDE";
+	right = 1360;
+	bottom = 860;
+	bgcolor = 0x1D1714;
+);
+winform.center();
+applyWinIcon(winform.hwnd);
+
+var wb = web.view(winform);
+if(!wb || !wb.valid){
+	io.print("studio_host.aardio: native WebView runtime unavailable, cannot embed IDE window");
+	winform.close();
+	stopServe();
+	return 1;
+}
+
+winform.onDestroy = function(){
+	wb.close();
+	cleanupWinIcon();
+	stopServe();
+};
+
+winform.show(true);
+focusNativeWindow(winform.hwnd);
+wb.go(url);
+
+if(autoCloseMs > 0){
+	winform.setTimeout(function(){
+		io.print("DIT_NATIVE_WEBVIEW_OK port=" ++ port ++ " valid=" ++ tostring(wb.valid));
+		winform.close();
+	}, autoCloseMs);
+}
+
+win.loopMessage();
+stopServe();
+return 0;

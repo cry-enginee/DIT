@@ -1,0 +1,88 @@
+// DIT hpsocket 示例 06：零依赖 HTTP/1.1 + RFC 6455 WebSocket 服务端与异步客户端
+import hpsocket.httpServer;
+import hpsocket.httpClient;
+import JSON;
+
+// 1. 先校验 RFC 6455 标准测试向量
+assert(hpsocket.httpServer.wsAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+    "RFC 6455 Sec-WebSocket-Accept mismatch");
+
+var srv = hpsocket.httpServer();
+
+srv.onRequest = function(hp, cid, req) {
+    if(req.path == "/api/ping") {
+        hp.sendJson(cid, { ok = true; method = req.method; backend = hpsocket.backend(); query = req.query });
+    } elseif(req.path == "/api/echo" && req.method == "POST") {
+        hp.sendResponse(cid, "ECHO:" ++ req.body, { ["X-Echo-Len"] = #req.body }, 200);
+    } else {
+        hp.sendResponse(cid, "Not Found: " ++ req.path, null, 404);
+    }
+};
+
+srv.onWsMessage = function(hp, cid, data, opCode) {
+    hp.sendWsMessage(cid, "WS-ECHO:" ++ data, opCode);
+};
+
+hpsocket.run(function() {
+    assert(srv.start("127.0.0.1", 0));
+    var ip, port = srv.getListenAddress();
+    print("[HTTP] listening:", srv.getUrl("/api/ping"), "ws:", srv.getWsUrl("/ws"));
+
+    hpsocket.spawn(function() {
+        // A. HTTP Keep-Alive 连续 GET + POST + 404
+        var cli = hpsocket.httpClient();
+        assert(cli.start("127.0.0.1", port));
+
+        var b1, c1 = cli.get("/api/ping?hello=dit");
+        assert(c1 == 200, "GET /api/ping failed: " ++ tostring(c1));
+        var j1 = JSON.parse(b1);
+        assert(j1.ok == true && j1.query == "hello=dit");
+        print("[HTTP GET]", c1, b1);
+
+        var b2, c2 = cli.post("/api/echo", "payload-12345", { ["Content-Type"] = "text/plain" });
+        assert(c2 == 200 && b2 == "ECHO:payload-12345");
+        assert(cli.getHeader("x-echo-len") == "13");
+        print("[HTTP POST]", c2, b2);
+
+        var b3, c3 = cli.get("/missing");
+        assert(c3 == 404);
+        cli.stop();
+
+        // B. RFC 6455 WebSocket 握手与掩码帧往返验证
+        var wsConn = aio.connect("127.0.0.1", port);
+        assert(wsConn, "ws connect failed");
+        var hsReq = 'GET /ws HTTP/1.1\r\n'
+            ++ 'Host: 127.0.0.1:' ++ port ++ '\r\n'
+            ++ 'Upgrade: websocket\r\n'
+            ++ 'Connection: Upgrade\r\n'
+            ++ 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+            ++ 'Sec-WebSocket-Version: 13\r\n\r\n';
+        wsConn.send(hsReq);
+        var hsResp = wsConn.recv(4096);
+        assert(string.indexOf(hsResp, "101 Switching Protocols") !== null);
+        assert(string.indexOf(hsResp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") !== null);
+
+        // 发送客户端掩码文本帧 "hello-ws" (mask = 0x12,0x34,0x56,0x78)
+        var msg = "hello-ws";
+        var mask = { 0x12; 0x34; 0x56; 0x78 };
+        var mbytes = {};
+        for(i = 1; #msg; 1) {
+            var r = ((i - 1) & 3) + 1;
+            table.push(mbytes, string.pack(msg[i] ^ mask[r]));
+        }
+        var frame = string.pack(0x81, 0x80 | #msg, mask[1], mask[2], mask[3], mask[4]) ++ string.join(mbytes, "");
+        wsConn.send(frame);
+
+        var wsReply = wsConn.recv(4096);
+        assert(wsReply && wsReply[1] == 0x81);
+        var rlen = wsReply[2] & 0x7F;
+        var rtxt = string.slice(wsReply, 3, 2 + rlen);
+        assert(rtxt == "WS-ECHO:hello-ws", "ws echo mismatch: " ++ tostring(rtxt));
+        print("[WS RECV]", rtxt);
+
+        wsConn.close();
+        srv.stop();
+    });
+});
+
+print("[PASS] 06_http_websocket_server OK!");

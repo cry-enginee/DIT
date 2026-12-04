@@ -1,0 +1,246 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.job.limitKill（x86/x64 统一实现）
+
+if(type(process) != "class") {
+    import process;
+}
+
+namespace process.job;
+
+var apiGetLastError = ::Kernel32.api("GetLastError", "INT()");
+var apiOpenProcess = ::Kernel32.api("OpenProcess", "pointer(INT access, bool inherit, INT pid)");
+var apiCloseHandle = ::Kernel32.api("CloseHandle", "bool(pointer h)");
+var apiTerminateProcess = ::Kernel32.api("TerminateProcess", "bool(pointer hProcess, INT exitCode)");
+var apiWaitForSingleObject = ::Kernel32.api("WaitForSingleObject", "INT(pointer h, INT ms)");
+var apiResumeThread = ::Kernel32.api("ResumeThread", "INT(pointer hThread)");
+var apiCreateJobObjectW = ::Kernel32.api("CreateJobObjectW", "pointer(pointer lpAttr, ustring lpName)");
+var apiSetInformationJobObject = ::Kernel32.api("SetInformationJobObject", "bool(pointer hJob, int cls, struct info, INT size)");
+var apiQueryInformationJobObject = ::Kernel32.api("QueryInformationJobObject", "bool(pointer hJob, int cls, pointer info, INT size, pointer retLen)");
+var apiIsProcessInJob = ::Kernel32.api("IsProcessInJob", "bool(pointer hProcess, pointer hJob, bool& result)");
+var apiAssignProcessToJobObject = ::Kernel32.api("AssignProcessToJobObject", "bool(pointer hJob, pointer hProcess)");
+var apiTerminateJobObject = ::Kernel32.api("TerminateJobObject", "bool(pointer hJob, INT exitCode)");
+
+var systemError = function(apiName, code) {
+    if(code === null) code = apiGetLastError();
+    return null, apiName ++ "：" ++ ..lasterr(code), code;
+};
+
+var validTimeout = function(ms) {
+    return type(ms) == "number" && ms >= 0 && ms <= 0x7FFFFFFF && ms == ..math.floor(ms);
+};
+
+var pointerBytes = ..raw.sizeof({ pointer value });
+
+var processHandle = function(p, access) {
+    var tp = type(p);
+    if(tp == "number") {
+        var h = apiOpenProcess(access, false, p);
+        if(!h) return systemError("OpenProcess");
+        return h, true;
+    }
+    if(tp == "pointer") return p, false;
+    if(tp == "table") {
+        if(p[["process"]]) p = p.process;
+        if(p[["handle"]]) return p.handle, false;
+    }
+    return null, "需要有效的进程 ID、进程句柄、process 或 process.popen 对象", 87;
+};
+
+var rollbackStart = function(target, message, code) {
+    var p = target[["process"]] : target;
+    apiTerminateProcess(p.handle, 1);
+    var status = apiWaitForSingleObject(p.handle, 2000);
+    if(status == 0) {
+        if(target[["process"]]) target.close();
+        else target.free();
+        return null, message, code;
+    }
+    var cleanupCode = status;
+    if(status == 0xFFFFFFFF) cleanupCode = apiGetLastError();
+    return null, message ++ "；新进程清理未完成，第 4 返回值须由调用方继续清理", cleanupCode, target;
+};
+
+var bindAndResume = function(job, target) {
+    var p = target[["process"]] : target;
+    var ok, err, code = job.assignProcess(p);
+    if(!ok) return rollbackStart(target, err, code);
+    var previous = apiResumeThread(p.thandle);
+    if(previous != 1) {
+        var errCode = 87;
+        if(previous == 0xFFFFFFFF) errCode = apiGetLastError();
+        return rollbackStart(target, "ResumeThread：未能解除唯一的创建挂起", errCode);
+    }
+    return target;
+};
+
+var limitKillJob;
+limitKillJob = class {
+    ctor(limitFlags) {
+        if(limitFlags !== null && (type(limitFlags) != "number" || limitFlags != ..math.floor(limitFlags) || limitFlags < -2147483648 || limitFlags > 0xFFFFFFFF)) {
+            return null, "limitFlags 必须为 32 位整数", 87;
+        }
+        this.handle = apiCreateJobObjectW(null, null);
+        if(!this.handle) return systemError("CreateJobObject");
+
+        var limitInfo = {
+            struct BasicLimitInformation = {
+                LONG PerProcessUserTimeLimit;
+                LONG PerJobUserTimeLimit;
+                INT LimitFlags = 0x2000/*JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE*/ | (limitFlags : 0);
+                ADDR MinimumWorkingSetSize;
+                ADDR MaximumWorkingSetSize;
+                INT ActiveProcessLimit;
+                ADDR Affinity;
+                INT PriorityClass;
+                INT SchedulingClass;
+            };
+            struct IoInfo = {
+                LONG ReadOperationCount;
+                LONG WriteOperationCount;
+                LONG OtherOperationCount;
+                LONG ReadTransferCount;
+                LONG WriteTransferCount;
+                LONG OtherTransferCount;
+            };
+            ADDR ProcessMemoryLimit;
+            ADDR JobMemoryLimit;
+            ADDR PeakProcessMemoryUsed;
+            ADDR PeakJobMemoryUsed;
+        };
+
+        if(!apiSetInformationJobObject(this.handle, 9/*JobObjectExtendedLimitInformation*/, limitInfo, ..raw.sizeof(limitInfo))) {
+            var code = apiGetLastError();
+            apiCloseHandle(this.handle);
+            this.handle = null;
+            return systemError("SetInformationJobObject", code);
+        }
+        ..table.gc(this, "close");
+    };
+
+    isIn = function(p) {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        var h, owned, code = processHandle(p, 0x400/*PROCESS_QUERY_INFORMATION*/);
+        if(!h) return null, owned, code;
+        var ok, inJob = apiIsProcessInJob(h, this.handle, false);
+        var lastCode = apiGetLastError();
+        if(owned) apiCloseHandle(h);
+        if(!ok) return systemError("IsProcessInJob", lastCode);
+        return !!inJob;
+    };
+
+    assignProcess = function(p) {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        var h, owned, code = processHandle(p, 0x101/*PROCESS_SET_QUOTA | PROCESS_TERMINATE*/);
+        if(!h) return null, owned, code;
+        var ok = apiAssignProcessToJobObject(this.handle, h);
+        var lastCode = apiGetLastError();
+        if(owned) apiCloseHandle(h);
+        if(!ok) return systemError("AssignProcessToJobObject", lastCode);
+        return true;
+    };
+
+    stats = function() {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        var info = ..raw.buffer(48);
+        if(!apiQueryInformationJobObject(this.handle, 1/*JobObjectBasicAccountingInformation*/, info, #info, null)) {
+            return systemError("QueryInformationJobObject(accounting)");
+        }
+        var counts = ..raw.convert(info, { INT total; INT active; INT terminated }, 36);
+        return { total = counts.total; active = counts.active; terminated = counts.terminated };
+    };
+
+    list = function() {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        var capacity = 16;
+        for(attempt = 1; 13; 1) {
+            var info = ..raw.buffer(8 + capacity * pointerBytes);
+            var ok = apiQueryInformationJobObject(this.handle, 3/*JobObjectBasicProcessIdList*/, info, #info, null);
+            var code = apiGetLastError();
+            var header = ..raw.convert(info, { INT assigned; INT count });
+            if(ok && header.count <= capacity && header.count == header.assigned) {
+                var pids = {};
+                for(i = 1; header.count; 1) {
+                    var item = ..raw.convert(info, { INT pid }, 8 + (i - 1) * pointerBytes);
+                    ..table.push(pids, item.pid);
+                }
+                return pids;
+            }
+            if(!ok && code != 234/*ERROR_MORE_DATA*/) {
+                return systemError("QueryInformationJobObject(PIDs)", code);
+            }
+            capacity = ..math.max(capacity * 2, header.assigned);
+            if(capacity > 65536) break;
+        }
+        return null, "Job PID 快照持续变化或超过 65536 项；不影响 terminate/dispose", 234;
+    };
+
+    start = function(exe, args, startInfo) {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        if(type(exe) != "string" || #exe == 0) return null, "start 需要非空程序路径或命令行", 87;
+        var info = ..table.assign({}, startInfo);
+        info.suspended = true;
+        info.waitInputTimeout = 0;
+        var p, err, code = ..process(exe, args, info);
+        if(!p) return null, err, code;
+        return bindAndResume(this, p);
+    };
+
+    popen = function(exe, args, startInfo) {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        if(type(exe) != "string" || #exe == 0) return null, "popen 需要非空程序路径或命令行", 87;
+        import process.popen;
+        var info = ..table.assign({}, startInfo);
+        info.suspended = true;
+        info.waitInputTimeout = 0;
+        var p, err, code = ..process.popen(exe, args, info);
+        if(!p) return null, err, code;
+        return bindAndResume(this, p);
+    };
+
+    terminate = function(exitCode = 1) {
+        if(!this.handle) return systemError("Job 已关闭", 6);
+        if(!apiTerminateJobObject(this.handle, exitCode)) return systemError("TerminateJobObject");
+        return true;
+    };
+
+    wait = function(timeout = 2000) {
+        if(!validTimeout(timeout)) return null, "timeout 必须为 0..2147483647 的整数毫秒数", 87;
+        var started = ..time.tick();
+        while(true) {
+            var st, err, code = this.stats();
+            if(!st) return null, err, code;
+            if(st.active == 0) return true;
+            var remaining = timeout - (..time.tick() - started);
+            if(remaining <= 0) return null, "等待 Job 成员归零超时", 258;
+            ..sleep(..math.min(20, remaining));
+        }
+    };
+
+    close = function() {
+        if(!this.handle) return true;
+        if(!apiCloseHandle(this.handle)) return systemError("CloseHandle(job)");
+        this.handle = null;
+        return true;
+    };
+
+    dispose = function(timeout = 2000, exitCode = 1) {
+        if(!this.handle) return true;
+        if(!validTimeout(timeout)) return null, "timeout 必须为 0..2147483647 的整数毫秒数", 87;
+        var started = ..time.tick();
+        var ok, err, code = this.terminate(exitCode);
+        if(!ok) return null, err, code;
+        ok, err, code = this.wait(..math.max(0, timeout - (..time.tick() - started)));
+        if(!ok) return null, err, code;
+        return this.close();
+    };
+
+    @{
+        _topointer = function() {
+            return owner.handle;
+        };
+        _call = function(limitFlags) {
+            return limitKillJob(limitFlags);
+        };
+    };
+}
+
+limitKill = limitKillJob();

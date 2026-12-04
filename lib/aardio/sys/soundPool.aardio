@@ -1,0 +1,499 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.soundPool（x86/x64 统一实现）
+
+import win.guid;
+
+namespace sys;
+
+var maxRatio = 4;
+
+var apiLoadLibraryW = ::Kernel32.api("LoadLibraryW", "pointer(ustring lpLibFileName)");
+var apiGlobalAlloc = ::Kernel32.api("GlobalAlloc", "pointer(INT uFlags, ADDR dwBytes)");
+var apiGlobalFree = ::Kernel32.api("GlobalFree", "pointer(pointer hMem)");
+
+var xaudio2Dll = null;
+var loadXAudio2 = function() {
+    if(xaudio2Dll === null) {
+        xaudio2Dll = false;
+        var candidates = { "xaudio2_9.dll"; "xaudio2_8.dll" };
+        for(i = 1; #candidates; 1) {
+            var name = candidates[i];
+            if(apiLoadLibraryW(name)) {
+                try {
+                    xaudio2Dll = ..raw.loadDll(name);
+                }
+                if(xaudio2Dll) break;
+            }
+        }
+    }
+    return xaudio2Dll;
+};
+
+var wrapXAudio2 = function(pXa) {
+    return {
+        ptr = pXa;
+        Release = ..raw.vtableFn(pXa, 2, "INT()");
+        CreateSourceVoice = ..raw.vtableFn(
+            pXa, 5,
+            "int(pointer& ppVoice, struct format, INT flags, float maxRatio, pointer callback, pointer sends, pointer effects)"
+        );
+        CreateMasteringVoice = ..raw.vtableFn(
+            pXa, 7,
+            "int(pointer& ppVoice, INT channels, INT rate, INT flags, pointer deviceId, pointer effects, int category)"
+        );
+    };
+};
+
+var wrapMasterVoice = function(pVoice) {
+    return {
+        ptr = pVoice;
+        SetVolume = ..raw.vtableFn(pVoice, 12, "int(float volume, INT op)");
+        GetVolume = ..raw.vtableFn(pVoice, 13, "void(float& volume)");
+        DestroyVoice = ..raw.vtableFn(pVoice, 18, "void()");
+    };
+};
+
+var wrapSourceVoice = function(pVoice) {
+    return {
+        ptr = pVoice;
+        SetVolume = ..raw.vtableFn(pVoice, 12, "int(float volume, INT op)");
+        GetVolume = ..raw.vtableFn(pVoice, 13, "void(float& volume)");
+        DestroyVoice = ..raw.vtableFn(pVoice, 18, "void()");
+        Start = ..raw.vtableFn(pVoice, 19, "int(INT flags, INT op)");
+        Stop = ..raw.vtableFn(pVoice, 20, "int(INT flags, INT op)");
+        SubmitSourceBuffer = ..raw.vtableFn(pVoice, 21, "int(struct buffer, pointer wma)");
+        FlushSourceBuffers = ..raw.vtableFn(pVoice, 22, "int()");
+        Discontinuity = ..raw.vtableFn(pVoice, 23, "int()");
+        ExitLoop = ..raw.vtableFn(pVoice, 24, "int(INT op)");
+        GetState = ..raw.vtableFn(pVoice, 25, "void(struct& state, INT flags)");
+        SetFrequencyRatio = ..raw.vtableFn(pVoice, 26, "int(float ratio, INT op)");
+        GetFrequencyRatio = ..raw.vtableFn(pVoice, 27, "void(float& ratio)");
+        SetSourceSampleRate = ..raw.vtableFn(pVoice, 28, "int(INT rate)");
+    };
+};
+
+class soundPool {
+    ctor(options) {
+        this.maxVoices = (type(options) == "table" && options[["maxVoices"]]) ? options[["maxVoices"]] : 32;
+        this.$sounds = {};
+        this.$voices = {};
+        this.$memory = {};
+        this.$seq = 0;
+        ..table.gc(this, "close");
+
+        var dll = loadXAudio2();
+        if(!dll) {
+            this.lastError = "系统没有 XAudio2（需要 Windows 8 或更新版本），音效池为静音模式";
+            return this;
+        }
+
+        var fnCreate = dll.api("XAudio2Create", "int(pointer& pp, INT flags, INT processor)");
+        var hr, px = fnCreate(null, 0, 1/*XAUDIO2_DEFAULT_PROCESSOR*/);
+        if(hr != 0 || !px) {
+            this.lastError = ..string.format("XAudio2Create 失败（0x%08X），音效池为静音模式", hr & 0xFFFFFFFF);
+            return this;
+        }
+        this.$xa = wrapXAudio2(px);
+
+        var hr2, pMaster = this.$xa.CreateMasteringVoice(null, 0, 0, 0, null, null, 6/*AudioCategory_GameEffects*/);
+        if(hr2 != 0 || !pMaster) {
+            this.$xa.Release();
+            this.$xa = null;
+            this.lastError = ..string.format("没有可用的音频输出设备（0x%08X），音效池为静音模式", hr2 & 0xFFFFFFFF);
+            return this;
+        }
+        this.$master = wrapMasterVoice(pMaster);
+        this.available = true;
+    };
+
+    add = function(name, source, volume) {
+        if(name === null) error("参数 @1 必须指定声音名称", 2);
+        var snd, err = loadSound(source);
+        if(!snd) return null, err;
+
+        var bytes = #snd.data;
+        if(!bytes || bytes <= 0) return null, "声音数据为空";
+
+        var pcm = apiGlobalAlloc(0/*GMEM_FIXED*/, bytes);
+        if(!pcm) return null, "内存不足";
+        ..raw.copy(pcm, snd.data, bytes);
+        ..table.push(this.$memory, pcm);
+        snd.data = null;
+
+        snd.volume = volume;
+        if(snd.volume === null) snd.volume = 1;
+        snd.key = tostring(snd.format.tag) ++ "/" ++ tostring(snd.format.channels) ++ "/" ++ tostring(snd.format.rate) ++ "/" ++ tostring(snd.format.bits);
+        snd.duration = bytes / snd.format.bytesPerSec;
+        snd.buffer = {
+            INT flags = 0x40/*XAUDIO2_END_OF_STREAM*/;
+            INT bytes = bytes;
+            pointer data = pcm;
+            INT playBegin = 0;
+            INT playLength = 0;
+            INT loopBegin = 0;
+            INT loopLength = 0;
+            INT loopCount = 0;
+            pointer context;
+            _struct_aligned = 1;
+        };
+
+        var old = this.$sounds[name];
+        if(old) this.stop(name);
+        this.$sounds[name] = snd;
+        return snd.duration;
+    };
+
+    has = function(name) {
+        return !!this.$sounds[name];
+    };
+
+    duration = function(name) {
+        var snd = this.$sounds[name];
+        if(snd) return snd.duration;
+        return null;
+    };
+
+    play = function(name, volume, pitch) {
+        return this.$start(name, volume, pitch, false);
+    };
+
+    loop = function(name, volume, pitch) {
+        return this.$start(name, volume, pitch, true);
+    };
+
+    isPlaying = function(target) {
+        for(key, list in this.$voices) {
+            for(i = 1; #list; 1) {
+                var voice = list[i];
+                if(voice.id && (target === null || voice.id === target || voice.name === target) && queryQueued(voice.iface) > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    stop = function(target) {
+        for(key, list in this.$voices) {
+            for(i = 1; #list; 1) {
+                var voice = list[i];
+                if(voice.id && (target === null || voice.id === target || voice.name === target)) {
+                    voice.iface.Stop(0, 0);
+                    voice.iface.FlushSourceBuffers();
+                    voice.id = null;
+                    voice.name = null;
+                    voice.loop = null;
+                }
+            }
+        }
+    };
+
+    setVolume = function(volume) {
+        this.volume = volume;
+        if(this.$master) return 0 == this.$master.SetVolume(volume, 0);
+        return false;
+    };
+
+    close = function() {
+        if(this.$xa) {
+            for(key, list in this.$voices) {
+                for(i = 1; #list; 1) {
+                    list[i].iface.DestroyVoice();
+                }
+            }
+            this.$voices = {};
+            if(this.$master) {
+                this.$master.DestroyVoice();
+                this.$master = null;
+            }
+            this.$xa.Release();
+            this.$xa = null;
+            this.available = null;
+        }
+
+        for(i = 1; #this.$memory; 1) {
+            apiGlobalFree(this.$memory[i]);
+        }
+        this.$memory = {};
+        this.$sounds = {};
+    };
+
+    $start = function(name, volume, pitch, isLoop) {
+        var snd = this.$sounds[name];
+        if(!snd) return null, "未添加的声音：" ++ tostring(name);
+        if(!this.$xa) return null, this.lastError : "音效池已关闭";
+
+        var voice, err = this.$acquire(snd);
+        if(!voice) return null, err;
+
+        if(volume === null) volume = 1;
+        if(pitch === null) pitch = 1;
+        if(pitch < 0.01) pitch = 0.01;
+        if(pitch > maxRatio) pitch = maxRatio;
+
+        var v = voice.iface;
+        v.SetVolume(volume * snd.volume, 0);
+        v.SetFrequencyRatio(pitch, 0);
+        snd.buffer.loopCount = isLoop ? 255/*XAUDIO2_LOOP_INFINITE*/ : 0;
+        var hr = v.SubmitSourceBuffer(snd.buffer, null);
+        if(hr != 0) return null, ..string.format("SubmitSourceBuffer 失败（0x%08X）", hr & 0xFFFFFFFF);
+        v.Start(0, 0);
+
+        this.$seq = this.$seq + 1;
+        voice.id = this.$seq;
+        voice.name = name;
+        voice.loop = isLoop;
+        voice.started = ..time.tick();
+        return voice.id;
+    };
+
+    $acquire = function(snd) {
+        var list = this.$voices[snd.key];
+        if(!list) {
+            list = {};
+            this.$voices[snd.key] = list;
+        }
+
+        for(i = 1; #list; 1) {
+            var voice = list[i];
+            if(!voice.loop && queryQueued(voice.iface) == 0) return voice;
+        }
+
+        if(#list < this.maxVoices) {
+            var hr, pv = this.$xa.CreateSourceVoice(null, snd.format, 0, maxRatio, null, null, null);
+            if(hr != 0 || !pv) return null, ..string.format("CreateSourceVoice 失败（0x%08X）", hr & 0xFFFFFFFF);
+            var voice = { iface = wrapSourceVoice(pv) };
+            ..table.push(list, voice);
+            return voice;
+        }
+
+        var oldest = null;
+        for(i = 1; #list; 1) {
+            var voice = list[i];
+            if(!voice.loop && (!oldest || voice.started < oldest.started)) oldest = voice;
+        }
+        if(!oldest) return null, "声音通道已全部用于循环播放";
+        oldest.iface.Stop(0, 0);
+        oldest.iface.FlushSourceBuffers();
+        return oldest;
+    };
+}
+
+namespace soundPool {
+    queryQueued = function(iface) {
+        var st = {
+            pointer context;
+            INT queued = 0;
+            LONG64 played = 0;
+            _struct_aligned = 1;
+        };
+        iface.GetState(st, 0x100/*XAUDIO2_VOICE_NOSAMPLESPLAYED*/);
+        return st.queued;
+    };
+
+    makeFormat = function(tag, channels, rate, bits) {
+        var block = ..math.floor(channels * bits / 8);
+        return {
+            WORD tag = tag;
+            WORD channels = channels;
+            INT rate = rate;
+            INT bytesPerSec = rate * block;
+            WORD block = block;
+            WORD bits = bits;
+            WORD extra = 0;
+            _struct_aligned = 1;
+        };
+    };
+
+    parseWav = function(data) {
+        if(!type.isString(data) || #data < 12 || ..string.left(data, 4) != "RIFF" || ..string.slice(data, 9, 12) != "WAVE") {
+            return null, "不是 WAV 数据";
+        }
+
+        var fmt = null;
+        var pcm = null;
+        var pos = 13;
+        while(pos + 7 <= #data) {
+            var id = ..string.slice(data, pos, pos + 3);
+            var size = ..raw.convert(data, { INT v }, pos + 3).v;
+            var body = pos + 8;
+            if(id == "fmt " && size >= 16) {
+                fmt = ..raw.convert(data, { WORD tag; WORD channels; INT rate; INT bytesPerSec; WORD block; WORD bits }, body - 1);
+                if(fmt.tag == 0xFFFE/*WAVE_FORMAT_EXTENSIBLE*/ && size >= 40) {
+                    fmt.tag = ..raw.convert(data, { WORD v }, body - 1 + 24).v;
+                }
+            } elseif(id == "data") {
+                var last = ..math.min(body + size - 1, #data);
+                if(last >= body) pcm = ..raw.slice(data, body, last);
+            }
+            pos = body + size + (size % 2);
+        }
+
+        if(!fmt) return null, "WAV 缺少 fmt 块";
+        if(!pcm) return null, "WAV 缺少 data 块";
+        var validPcm = (fmt.tag == 1 && (fmt.bits == 8 || fmt.bits == 16 || fmt.bits == 24 || fmt.bits == 32));
+        var validFloat = (fmt.tag == 3 && fmt.bits == 32);
+        if(!validPcm && !validFloat) {
+            return null, ..string.format("不支持的 WAV 编码（格式 0x%X，%d 位）", fmt.tag, fmt.bits);
+        }
+
+        var format = makeFormat(fmt.tag, fmt.channels, fmt.rate, fmt.bits);
+        var usable = #pcm - (#pcm % format.block);
+        if(usable < #pcm) pcm = ..raw.slice(pcm, 1, usable);
+        return { data = pcm; format = format };
+    };
+
+    var decodeFileWithMf = function(path) {
+        var mfplat = null;
+        var mfrw = null;
+        try {
+            mfplat = ..raw.loadDll("Mfplat.dll");
+            mfrw = ..raw.loadDll("Mfreadwrite.dll");
+        }
+        if(!mfplat || !mfrw) return null, "系统不支持 Media Foundation 解码";
+
+        var fnStartup = mfplat.api("MFStartup", "int(INT version, INT flags)");
+        var fnShutdown = mfplat.api("MFShutdown", "int()");
+        var fnCreateType = mfplat.api("MFCreateMediaType", "int(pointer& pType)");
+        var fnCreateReader = mfrw.api("MFCreateSourceReaderFromURL", "int(ustring url, pointer attrs, pointer& pReader)");
+
+        var hrStart = fnStartup(0x20070, 0);
+        if(hrStart < 0) return null, "MFStartup 失败";
+
+        var releaseObj = function(p) {
+            if(p) ..raw.vtableFn(p, 2, "INT()")();
+        };
+
+        var hr, pReader = fnCreateReader(..io.fullpath(path), null, null);
+        if(hr < 0 || !pReader) {
+            fnShutdown();
+            return null, "无法打开音频文件：" ++ path;
+        }
+
+        var fnSetSel = ..raw.vtableFn(pReader, 4, "int(INT idx, bool sel)");
+        var fnGetCurType = ..raw.vtableFn(pReader, 6, "int(INT idx, pointer& pType)");
+        var fnSetCurType = ..raw.vtableFn(pReader, 7, "int(INT idx, pointer res, pointer pType)");
+        var fnReadSample = ..raw.vtableFn(pReader, 9, "int(INT idx, INT flags, INT& actual, INT& sFlags, long64& ts, pointer& pSample)");
+
+        var firstAudio = 0xFFFFFFFD;
+        var allStreams = 0xFFFFFFFE;
+        fnSetSel(allStreams, false);
+        fnSetSel(firstAudio, true);
+
+        var hrT, pOutType = fnCreateType(null);
+        if(hrT < 0 || !pOutType) {
+            releaseObj(pReader);
+            fnShutdown();
+            return null, "MFCreateMediaType 失败";
+        }
+
+        var fnSetGuid = ..raw.vtableFn(pOutType, 24, "int(struct key, struct val)");
+        var fnSetU32 = ..raw.vtableFn(pOutType, 21, "int(struct key, INT val)");
+        var kMajor = ..win.guid.fromString("{48EBA18E-F8C9-4687-BF11-0A74C9F96A8F}");
+        var kSub = ..win.guid.fromString("{F7E34C9A-42E8-4714-B74B-CB29D72C35E5}");
+        var kBits = ..win.guid.fromString("{F2DEB57F-40FA-4764-AA33-ED4F2D1FF669}");
+        var gAudio = ..win.guid.fromString("{73647561-0000-0010-8000-00AA00389B71}");
+        var gPcm = ..win.guid.fromString("{00000001-0000-0010-8000-00AA00389B71}");
+
+        fnSetGuid(kMajor, gAudio);
+        fnSetGuid(kSub, gPcm);
+        fnSetU32(kBits, 16);
+
+        var hrSet = fnSetCurType(firstAudio, null, pOutType);
+        releaseObj(pOutType);
+        if(hrSet < 0) {
+            releaseObj(pReader);
+            fnShutdown();
+            return null, "文件不包含可解码的音频流：" ++ path;
+        }
+
+        var hrCur, pActualType = fnGetCurType(firstAudio, null);
+        if(hrCur < 0 || !pActualType) {
+            releaseObj(pReader);
+            fnShutdown();
+            return null, "无法获取解码音频格式";
+        }
+        var fnGetU32 = ..raw.vtableFn(pActualType, 7, "int(struct key, INT& val)");
+        var kCh = ..win.guid.fromString("{37E48BF5-645E-4C5B-89DE-ADA9E29B696A}");
+        var kRate = ..win.guid.fromString("{5FAEEAE7-0290-4C31-9E8A-C534F68D9DBA}");
+        var _, channels = fnGetU32(kCh, 0);
+        var _, sampleRate = fnGetU32(kRate, 0);
+        releaseObj(pActualType);
+
+        if(!channels || !sampleRate) {
+            releaseObj(pReader);
+            fnShutdown();
+            return null, "音频格式信息无效";
+        }
+
+        var chunks = {};
+        var totalLen = 0;
+        while(true) {
+            var hrR, actualIdx, sFlags, ts, pSample = fnReadSample(firstAudio, 0, 0, 0, 0, null);
+            if(hrR < 0) break;
+            if(pSample) {
+                var fnConv = ..raw.vtableFn(pSample, 41, "int(pointer& pBuf)");
+                var hrC, pBuf = fnConv(null);
+                if(hrC >= 0 && pBuf) {
+                    var fnLock = ..raw.vtableFn(pBuf, 3, "int(pointer& pData, INT& maxL, INT& curL)");
+                    var fnUnlock = ..raw.vtableFn(pBuf, 4, "int()");
+                    var hrL, pData, maxL, curL = fnLock(null, 0, 0);
+                    if(hrL >= 0 && pData && curL > 0) {
+                        ..table.push(chunks, ..raw.tostring(pData, 1, curL));
+                        totalLen = totalLen + curL;
+                    }
+                    if(hrL >= 0) fnUnlock();
+                    releaseObj(pBuf);
+                }
+                releaseObj(pSample);
+            }
+            if((sFlags & 2/*MF_SOURCE_READERF_ENDOFSTREAM*/) != 0) break;
+        }
+
+        releaseObj(pReader);
+        fnShutdown();
+
+        if(totalLen <= 0) return null, "文件里没有音频：" ++ path;
+        var pcmBuf = ..raw.buffer(..string.join(chunks));
+        return { data = pcmBuf; format = makeFormat(1, channels, sampleRate, 16) };
+    };
+
+    loadSound = function(source) {
+        var t = type(source);
+        if(t == "table") {
+            if(source.pcm16) {
+                var rate = source.sampleRate;
+                if(!rate) return null, "声音对象缺少 sampleRate";
+                return { data = source.pcm16(0, null, { channels = 2 }); format = makeFormat(1, 2, rate, 16) };
+            }
+            if(source.pcm) {
+                var rate = source.sampleRate;
+                var channels = source.channels : 2;
+                var bits = source.bitsPerSample : 16;
+                if(!rate) return null, "PCM 表缺少 sampleRate";
+                var format = makeFormat(source.float ? 3 : 1, channels, rate, bits);
+                var pcm = ..raw.buffer(source.pcm);
+                if((#pcm % format.block) != 0) return null, "PCM 字节数未按采样帧对齐";
+                return { data = pcm; format = format };
+            }
+            return null, "不支持的声音对象";
+        }
+
+        if(!type.isString(source)) return null, "参数 @2 必须是文件路径、WAV 数据、PCM 表或声音对象";
+        if(..string.left(source, 4) == "RIFF") return parseWav(source);
+        if(type(source) != "string") return null, "buffer 只支持 WAV 数据，原始 PCM 请用 {pcm=;sampleRate=;channels=} 表";
+
+        if(..string.endsWith(source, ".wav", true)) {
+            var data = ..string.load(source);
+            if(!data) return null, "无法读取文件：" ++ source;
+            var snd, err = parseWav(data);
+            if(snd) return snd;
+            var path = ..io.localpath(source) : source;
+            if(!..io.exists(path)) return null, err;
+            return decodeFileWithMf(path);
+        }
+
+        var path = ..io.localpath(source) : source;
+        if(!..io.exists(path)) return null, "文件不存在：" ++ source;
+        return decodeFileWithMf(path);
+    };
+}

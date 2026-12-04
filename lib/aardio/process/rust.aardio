@@ -1,0 +1,172 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.rust（x86/x64 统一实现）
+
+import fsys;
+import fsys.path;
+import win.path;
+import process;
+
+namespace process.rust;
+
+workDir = ..io.fullpath("/");
+
+var findRustTool = function(exeName) {
+    var inPath = ..win.path.search(exeName);
+    if(inPath && ..io.exists(inPath)) return ..io.fullpath(inPath);
+
+    var userProfile = ..string.getenv("USERPROFILE");
+    if(userProfile && #userProfile > 0) {
+        var cand = ..io.joinpath(userProfile, ".cargo", "bin", exeName);
+        if(..io.exists(cand)) {
+            ..win.path.add(..io.joinpath(userProfile, ".cargo", "bin"), null, true);
+            return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+install = function() {
+    var rustupPath = findRustTool("rustup.exe");
+    var cargoPath = findRustTool("cargo.exe");
+    if(!(rustupPath && cargoPath)) {
+        if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+            return null, null;
+        }
+
+        import inet.httpFile;
+        var archSlug = _WIN_64 ? "x86_64-pc-windows-msvc" : "i686-pc-windows-msvc";
+        var url = "https://static.rust-lang.org/rustup/dist/" ++ archSlug ++ "/rustup-init.exe";
+        var tmpDir = ..io.appData("aardio/std/rust/~download");
+        ..io.createDir(tmpDir);
+        var initExe = ..io.joinpath(tmpDir, "rustup-init.exe");
+        var dl = ..inet.httpFile(url, initExe);
+        var ok = dl.download();
+        dl.close();
+        if(!ok) {
+            ..fsys.delete(tmpDir);
+            return null, null;
+        }
+
+        ..process.executeWait(initExe, "-y");
+        ..fsys.delete(tmpDir);
+
+        rustupPath = findRustTool("rustup.exe");
+        cargoPath = findRustTool("cargo.exe");
+    }
+    return rustupPath, cargoPath;
+};
+
+repair = function() {
+    var prcs, err = ..process("cmd.exe", "/c rustup uninstall stable && rustup update nightly && rustup update stable");
+    if(!prcs) return null, err;
+
+    prcs.waitOne();
+    var ret = prcs.getExitCode() == 0;
+    prcs.free();
+    return ret;
+};
+
+rustup = function(cmdline, ...) {
+    var rustupPath = install();
+    if(!rustupPath) return null, "未找到 rustup.exe";
+
+    var args = ..process.cmdArgs(cmdline, ...);
+    var prcs, err = ..process(rustupPath, args, { workDir = self.workDir });
+    if(!prcs) return null, err;
+
+    prcs.waitOne();
+    var ret = prcs.getExitCode() == 0;
+    prcs.free();
+    return ret;
+};
+
+cargo = function(cmdline, ...) {
+    var _, cargoPath = install();
+    if(!cargoPath) return null, "未找到 cargo.exe";
+
+    var args = ..process.cmdArgs(cmdline, ...);
+    var prcs, err = ..process(cargoPath, args, { workDir = self.workDir });
+    if(!prcs) return null, err;
+
+    prcs.waitOne();
+    var ret = prcs.getExitCode() == 0;
+    prcs.free();
+    return ret;
+};
+
+build = function() {
+    if(!rustup("target add i686-pc-windows-msvc")) return false;
+    return cargo("build --target=i686-pc-windows-msvc --release");
+};
+
+createDllProject = function(fileName) {
+    fileName = ..fsys.path.validName(fileName);
+    if(!fileName || #fileName == 0) {
+        return null, "请指定合法的文件名";
+    }
+
+    var targetPath = ..io.joinpath(self.workDir, fileName);
+    if(..io.exists(targetPath)) {
+        return null, "目录已存在";
+    }
+
+    var cargoToml = '[package]\r\n'
+        ++ 'name = "' ++ fileName ++ '"\r\n'
+        ++ 'version = "0.1.0"\r\n'
+        ++ 'authors = ["aardio"]\r\n'
+        ++ '\r\n'
+        ++ '[lib]\r\n'
+        ++ 'name = "' ++ fileName ++ '"\r\n'
+        ++ 'crate-type = ["cdylib"]\r\n';
+    ..fsys.createParentDir(..io.joinpath(targetPath, "Cargo.toml"));
+    ..string.save(..io.joinpath(targetPath, "Cargo.toml"), cargoToml);
+
+    var configToml = '[build]\r\n'
+        ++ 'target = "i686-pc-windows-msvc"\r\n\r\n'
+        ++ '[target.i686-pc-windows-msvc]\r\n'
+        ++ 'rustflags = ["-C", "target-feature=+crt-static"]\r\n';
+    ..fsys.createParentDir(..io.joinpath(targetPath, ".cargo/config.toml"));
+    ..string.save(..io.joinpath(targetPath, ".cargo/config.toml"), configToml);
+
+    var libRs = `use std::ffi::CStr;
+use std::os::raw::c_char;
+
+#[repr(C)]
+pub struct CStruct {
+    i8: i8,
+    i16: i16,
+    i32: i32,
+    i64: i64,
+    u8: u8,
+    u16: u16,
+    u32: u32,
+    u64: u64,
+    f64: f64,
+    arr: [i32; 4],
+}
+
+#[no_mangle]
+pub extern "C" fn hello_rust(ptr_utf8: *const c_char, ptr_buf: *mut c_char, info: &mut CStruct) -> i32 {
+    let cstr_utf8 = unsafe {
+        assert!(!ptr_utf8.is_null());
+        CStr::from_ptr(ptr_utf8)
+    };
+    let s_utf8 = match cstr_utf8.to_str() {
+        Ok(s) => s,
+        Err(_) => "",
+    };
+    println!("Hello, {}!", s_utf8);
+    unsafe {
+        std::ptr::copy(s_utf8.as_ptr(), ptr_buf as *mut u8, s_utf8.len());
+    }
+    info.i8 = 8;
+    info.f64 = 321.321;
+    info.arr[3] = 19;
+    return s_utf8.len() as i32;
+}
+`;
+    ..fsys.createParentDir(..io.joinpath(targetPath, "src/lib.rs"));
+    ..string.save(..io.joinpath(targetPath, "src/lib.rs"), libRs);
+
+    self.workDir = targetPath;
+    return targetPath;
+};

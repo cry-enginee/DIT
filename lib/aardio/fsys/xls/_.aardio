@@ -1,0 +1,1130 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.xls（x86/x64 统一纯 aardio Excel 97-2003 BIFF8/BIFF5/BIFF2 读写实现）
+import fsys.cfb;
+import fsys.openXml.xlsx.address;
+import fsys.openXml.xlsx.styles;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.xls) == "function") ..global.fsys.xls = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.xls); elseif(..type(..global.fsys.xls) != "table" && ..type(..global.fsys.xls) != "class") ..global.fsys.xls = {};
+
+namespace ..fsys.xls;
+
+var cfbMod = ..fsys.cfb;
+var addr = ..fsys.openXml.xlsx.address;
+var st = ..fsys.openXml.xlsx.styles;
+
+var ERR_CODES = {
+    [0x00] = "#NULL!";
+    [0x07] = "#DIV/0!";
+    [0x0F] = "#VALUE!";
+    [0x17] = "#REF!";
+    [0x1D] = "#NAME?";
+    [0x24] = "#NUM!";
+    [0x2A] = "#N/A";
+};
+
+var rdU16 = function(s, p) {
+    return s[p] | (s[p + 1] << 8);
+};
+
+var rdU32 = function(s, p) {
+    return s[p] + s[p + 1] * 256.0 + s[p + 2] * 65536.0 + s[p + 3] * 16777216.0;
+};
+
+var rdI32 = function(s, p) {
+    return s[p] | (s[p + 1] << 8) | (s[p + 2] << 16) | (s[p + 3] << 24);
+};
+
+var rdDouble = function(s, p) {
+    var slice = ..string.sub(s, p, p + 7);
+    if(#slice < 8) return 0;
+    return ..raw.convert(slice, { double v = 0 }).v;
+};
+
+var decodeRk = function(rkInt) {
+    var div100 = (rkInt & 1) != 0;
+    var isInt = (rkInt & 2) != 0;
+    var val;
+    if(isInt) {
+        val = rkInt >> 2;
+    } else {
+        var b = ..raw.buffer(8);
+        b[1] = 0; b[2] = 0; b[3] = 0; b[4] = 0;
+        b[5] = rkInt & 0xFC;
+        b[6] = (rkInt >>> 8) & 0xFF;
+        b[7] = (rkInt >>> 16) & 0xFF;
+        b[8] = (rkInt >>> 24) & 0xFF;
+        val = ..raw.convert(..tostring(b), { double v = 0 }).v;
+    }
+    if(div100) val = val / 100.0;
+    return val;
+};
+
+// Decode compressed 8-bit Latin-1/Windows-1252 slice to UTF-8
+var latin1ToUtf8 = function(s, startPos, count) {
+    if(count <= 0) return "";
+    var endP = startPos + count - 1;
+    if(endP > #s) endP = #s;
+    // Fast scan for pure ASCII
+    var hasHigh = false;
+    for(i = startPos; endP; 1) {
+        if(s[i] >= 0x80) { hasHigh = true; break; }
+    }
+    if(!hasHigh) return ..string.sub(s, startPos, endP);
+    var parts = {};
+    for(i = startPos; endP; 1) {
+        ..table.push(parts, ..string.fromCharCode(s[i]));
+    }
+    return ..string.join(parts, "");
+};
+
+// Decode BIFF8 XLUnicodeString (1-byte or 2-byte cch prefix)
+var readBiff8String = function(data, pos, lenBytes) {
+    var endP = #data;
+    if(pos > endP) return "", pos;
+    var cch;
+    if(lenBytes == 1) {
+        cch = data[pos];
+        pos += 1;
+    } else {
+        if(pos + 1 > endP) return "", endP + 1;
+        cch = rdU16(data, pos);
+        pos += 2;
+    }
+    if(pos > endP) return "", endP + 1;
+    var flags = data[pos];
+    pos += 1;
+    var isUtf16 = (flags & 1) != 0;
+    var hasExt = (flags & 4) != 0;
+    var hasRich = (flags & 8) != 0;
+    var cRun = 0;
+    var cbExt = 0;
+    if(hasRich && pos + 1 <= endP) { cRun = rdU16(data, pos); pos += 2; }
+    if(hasExt && pos + 3 <= endP) { cbExt = rdU32(data, pos); pos += 4; }
+    var str;
+    if(isUtf16) {
+        var blen = cch * 2;
+        str = cfbMod.utf16leToUtf8(data, pos, blen);
+        pos += blen;
+    } else {
+        str = latin1ToUtf8(data, pos, cch);
+        pos += cch;
+    }
+    pos += cRun * 4 + cbExt;
+    return str, pos;
+};
+
+// Parse BIFF8 SST (0x00FC) + following CONTINUE (0x003C) records cleanly across CONTINUE boundaries
+var parseSstRecords = function(recPayloads) {
+    var sst = {};
+    if(!recPayloads || #recPayloads == 0) return sst;
+    var first = recPayloads[1];
+    if(#first < 8) return sst;
+    var uniqueCount = rdU32(first, 5);
+    var rIdx = 1;
+    var pos = 9; // 1-based after cstTotal(4) + cstUnique(4)
+
+    var curRec = first;
+    var curLen = #first;
+
+    var advanceToNextRec = function() {
+        rIdx += 1;
+        if(rIdx > #recPayloads) { curRec = null; curLen = 0; pos = 1; return false; }
+        curRec = recPayloads[rIdx];
+        curLen = #curRec;
+        pos = 1;
+        return true;
+    };
+
+    var ensureBytes = function(n) {
+        if(curRec && pos + n - 1 <= curLen) return true;
+        // Read across record boundary if needed (header fields don't split inside a scalar in Excel, but handle cleanly)
+        if(!curRec || pos > curLen) return advanceToNextRec() && (pos + n - 1 <= curLen);
+        return false;
+    };
+
+    var readRawBytes = function(n) {
+        if(curRec && pos + n - 1 <= curLen) {
+            var s = ..string.sub(curRec, pos, pos + n - 1);
+            pos += n;
+            return s;
+        }
+        var chunks = {};
+        var rem = n;
+        while(rem > 0 && curRec) {
+            var avail = curLen - pos + 1;
+            if(avail <= 0) {
+                if(!advanceToNextRec()) break;
+                avail = curLen;
+            }
+            var take = (avail < rem) ? avail : rem;
+            ..table.push(chunks, ..string.sub(curRec, pos, pos + take - 1));
+            pos += take;
+            rem -= take;
+        }
+        return ..string.join(chunks, "");
+    };
+
+    var skipBytes = function(n) {
+        var rem = n;
+        while(rem > 0 && curRec) {
+            var avail = curLen - pos + 1;
+            if(avail <= 0) {
+                if(!advanceToNextRec()) break;
+                avail = curLen;
+            }
+            if(avail >= rem) {
+                pos += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                if(!advanceToNextRec()) break;
+            }
+        }
+    };
+
+    for(si = 1; uniqueCount; 1) {
+        if(!curRec) break;
+        if(pos > curLen) {
+            if(!advanceToNextRec()) break;
+        }
+        var hdr = readRawBytes(3);
+        if(#hdr < 3) break;
+        var cch = rdU16(hdr, 1);
+        var flags = hdr[3];
+        var isUtf16 = (flags & 1) != 0;
+        var hasExt = (flags & 4) != 0;
+        var hasRich = (flags & 8) != 0;
+        var cRun = 0;
+        var cbExt = 0;
+        if(hasRich) {
+            var b = readRawBytes(2);
+            if(#b == 2) cRun = rdU16(b, 1);
+        }
+        if(hasExt) {
+            var b = readRawBytes(4);
+            if(#b == 4) cbExt = rdU32(b, 1);
+        }
+
+        var strParts = {};
+        var remChars = cch;
+        while(remChars > 0 && curRec) {
+            var availBytes = curLen - pos + 1;
+            if(availBytes <= 0) {
+                if(!advanceToNextRec()) break;
+                if(curLen < 1) break;
+                // MS-XLS §2.4.58: First byte of CONTINUE splitting an SST string is compression flag!
+                isUtf16 = (curRec[1] & 1) != 0;
+                pos = 2;
+                availBytes = curLen - 1;
+            }
+            var bpc = isUtf16 ? 2 : 1;
+            var availChars = ..math.floor(availBytes / bpc);
+            if(availChars <= 0) break;
+            var takeChars = (availChars < remChars) ? availChars : remChars;
+            var takeBytes = takeChars * bpc;
+            if(isUtf16) ..table.push(strParts, cfbMod.utf16leToUtf8(curRec, pos, takeBytes));
+            else ..table.push(strParts, latin1ToUtf8(curRec, pos, takeBytes));
+            pos += takeBytes;
+            remChars -= takeChars;
+        }
+
+        if(cRun > 0) skipBytes(cRun * 4);
+        if(cbExt > 0) skipBytes(cbExt);
+        sst[si] = ..string.join(strParts, "");
+    }
+    return sst;
+};
+
+var isRawBiffBytes = function(raw) {
+    if(!raw || #raw < 8) return false;
+    var recId = rdU16(raw, 1);
+    return recId == 0x0809 || recId == 0x0409 || recId == 0x0209 || recId == 0x0009;
+};
+
+self.isXls = function(path) {
+    if(!path) return false;
+    var full = ..io.fullpath(..tostring(path));
+    var f = ..io.open(full, "rb");
+    if(!f) return false;
+    var hdr = f.read(16);
+    f.close();
+    if(!hdr || #hdr < 8) return false;
+    if(cfbMod.isCfbBytes(hdr ++ ..string.repeat(504, '\0'))) {
+        var cfb = cfbMod.open(full);
+        if(!cfb) return false;
+        var ok = cfb.hasStream("Workbook") || cfb.hasStream("Book");
+        cfb.close();
+        return ok;
+    }
+    return isRawBiffBytes(hdr);
+};
+
+// Load raw BIFF Workbook/Book byte stream from CFB container or unencapsulated BIFF2-4 file
+var loadWorkbookStream = function(path) {
+    var full = ..io.fullpath(..tostring(path));
+    var raw = ..string.load(full);
+    if(raw === null) return null, "unable to read xls file: " ++ full;
+
+    if(cfbMod.isCfbBytes(raw)) {
+        var cfb, cerr = cfbMod.fromString(raw);
+        if(!cfb) return null, cerr;
+        var streamName = null;
+        if(cfb.hasStream("Workbook")) streamName = "Workbook";
+        elseif(cfb.hasStream("Book")) streamName = "Book";
+        if(!streamName) {
+            cfb.close();
+            return null, "CFB archive does not contain Excel Workbook/Book stream";
+        }
+        var wbBytes, serr = cfb.readStream(streamName);
+        var cfbStreams = cfb.listStreams();
+        cfb.close();
+        if(!wbBytes) return null, serr;
+        return wbBytes, { path = full; container = "cfb"; streamName = streamName; streams = cfbStreams; };
+    }
+
+    if(isRawBiffBytes(raw)) {
+        return raw, { path = full; container = "raw-biff"; streamName = "raw"; streams = {}; };
+    }
+    return null, "not a valid Excel .xls (CFB/BIFF) file";
+};
+
+var parseBiffGlobals = function(stream) {
+    var len = #stream;
+    if(len < 8) return null, "truncated BIFF stream";
+    var pos = 1;
+    var firstId = rdU16(stream, 1);
+    var firstLen = rdU16(stream, 3);
+    if(firstId != 0x0809 && firstId != 0x0409 && firstId != 0x0209 && firstId != 0x0009) {
+        return null, "BIFF stream does not start with BOF record";
+    }
+
+    var biffVersion = 8;
+    var isSingleSheet = false;
+    if(firstId == 0x0009) { biffVersion = 2; isSingleSheet = true; }
+    elseif(firstId == 0x0209) { biffVersion = 3; isSingleSheet = true; }
+    elseif(firstId == 0x0409) { biffVersion = 4; isSingleSheet = true; }
+    elseif(firstLen >= 4) {
+        var vers = rdU16(stream, 5);
+        var dt = rdU16(stream, 7);
+        if(vers == 0x0600) biffVersion = 8;
+        elseif(vers == 0x0500) biffVersion = 5;
+        else biffVersion = 8;
+        if(dt == 0x0010) isSingleSheet = true;
+    }
+
+    var meta = {
+        biffVersion = biffVersion;
+        date1904 = false;
+        codepage = 1200;
+        protected = false;
+        isSingleSheet = isSingleSheet;
+        sheets = {};
+        sst = {};
+        numFmts = {};
+        cellXfs = {};
+    };
+
+    if(isSingleSheet) {
+        ..table.push(meta.sheets, {
+            index = 1;
+            name = "Sheet1";
+            sheetId = 1;
+            state = "visible";
+            kind = "worksheet";
+            offset = 0;
+        });
+        return meta;
+    }
+
+    // Walk Workbook Globals Substream (BOF .. EOF)
+    pos = 5 + firstLen;
+    var sheetIdx = 0;
+    while(pos + 3 <= len) {
+        var recId = rdU16(stream, pos);
+        var recLen = rdU16(stream, pos + 2);
+        var dataPos = pos + 4;
+        var nextPos = dataPos + recLen;
+        if(nextPos - 1 > len) break;
+
+        if(recId == 0x000A) { // EOF
+            break;
+        } elseif(recId == 0x002F) { // FILEPASS (encrypted)
+            return null, "encrypted .xls workbooks (FILEPASS) are not supported";
+        } elseif(recId == 0x0042 && recLen >= 2) { // CODEPAGE
+            meta.codepage = rdU16(stream, dataPos);
+        } elseif(recId == 0x0022 && recLen >= 2) { // DATEMODE
+            meta.date1904 = (rdU16(stream, dataPos) == 1);
+        } elseif(recId == 0x0012 && recLen >= 2) { // PROTECT
+            if(rdU16(stream, dataPos) != 0) meta.protected = true;
+        } elseif(recId == 0x0085 && recLen >= 8) { // BOUNDSHEET
+            sheetIdx += 1;
+            var offset = rdU32(stream, dataPos);
+            var grbit = rdU16(stream, dataPos + 4);
+            var visCode = grbit & 0x03;
+            var state = "visible";
+            if(visCode == 1) state = "hidden";
+            elseif(visCode == 2) state = "veryHidden";
+            var typeCode = (grbit >>> 8) & 0xFF;
+            var kind = "worksheet";
+            if(typeCode == 0x02) kind = "chartsheet";
+            elseif(typeCode == 0x01) kind = "macrosheet";
+            elseif(typeCode == 0x06) kind = "vbmodule";
+            var payload = ..string.sub(stream, dataPos + 6, nextPos - 1);
+            var name;
+            if(biffVersion >= 8) {
+                name = readBiff8String(payload, 1, 1);
+            } else {
+                var nlen = payload[1] : 0;
+                name = latin1ToUtf8(payload, 2, nlen);
+            }
+            ..table.push(meta.sheets, {
+                index = sheetIdx;
+                name = #name > 0 ? name : ("Sheet" ++ ..tostring(sheetIdx));
+                sheetId = sheetIdx;
+                state = state;
+                kind = kind;
+                offset = offset;
+            });
+        } elseif((recId == 0x041E || recId == 0x001E) && recLen >= 3) { // FORMAT
+            var fmtId = rdU16(stream, dataPos);
+            var payload = ..string.sub(stream, dataPos + 2, nextPos - 1);
+            var fmtCode;
+            if(biffVersion >= 8 && recId == 0x041E) {
+                fmtCode = readBiff8String(payload, 1, 2);
+            } else {
+                var flen = payload[1] : 0;
+                fmtCode = latin1ToUtf8(payload, 2, flen);
+            }
+            meta.numFmts[fmtId] = fmtCode;
+        } elseif(recId == 0x00E0 && recLen >= 4) { // XF
+            var fontId = rdU16(stream, dataPos);
+            var numFmtId = rdU16(stream, dataPos + 2);
+            ..table.push(meta.cellXfs, {
+                fontId = fontId;
+                numFmtId = numFmtId;
+                formatCode = null;
+                kind = "general";
+            });
+        } elseif(recId == 0x00FC) { // SST (+ consecutive CONTINUE 0x003C)
+            var payloads = { ..string.sub(stream, dataPos, nextPos - 1) };
+            while(nextPos + 3 <= len) {
+                var cid = rdU16(stream, nextPos);
+                var clen = rdU16(stream, nextPos + 2);
+                if(cid != 0x003C) break;
+                var cend = nextPos + 4 + clen - 1;
+                if(cend > len) cend = len;
+                ..table.push(payloads, ..string.sub(stream, nextPos + 4, cend));
+                nextPos = cend + 1;
+            }
+            meta.sst = parseSstRecords(payloads);
+        }
+
+        pos = nextPos;
+    }
+
+    // Finalize XF format classifications once all FORMAT records are known
+    for(i = 1; #meta.cellXfs; 1) {
+        var xf = meta.cellXfs[i];
+        var code = meta.numFmts[xf.numFmtId];
+        xf.formatCode = code;
+        xf.kind = st.classify(code, xf.numFmtId);
+    }
+
+    return meta;
+};
+
+var resolveSheet = function(meta, sheetSel) {
+    if(!meta || !meta.sheets || #meta.sheets == 0) return null, "workbook contains no sheets";
+    if(sheetSel === null) return meta.sheets[1];
+    if(..type(sheetSel) == "table") {
+        if(sheetSel.index !== null) return resolveSheet(meta, sheetSel.index);
+        if(sheetSel.name !== null) return resolveSheet(meta, sheetSel.name);
+        return null, "invalid sheet selector table";
+    }
+    if(..type(sheetSel) == "number") {
+        var idx = ..math.floor(sheetSel);
+        if(idx >= 1 && idx <= #meta.sheets) return meta.sheets[idx];
+        return null, "sheet index out of range: " ++ ..tostring(sheetSel);
+    }
+    var target = ..tostring(sheetSel);
+    var lower = ..string.lower(target);
+    for(i = 1; #meta.sheets; 1) {
+        if(meta.sheets[i].name == target || ..string.lower(meta.sheets[i].name) == lower) return meta.sheets[i];
+    }
+    return null, "sheet not found: " ++ target;
+};
+
+var parseWorksheetSubstream = function(stream, meta, info, options) {
+    var opts = options : {};
+    var formatDates = (opts.formatDates !== false);
+    var rangeFilter = null;
+    if(opts.range) {
+        var parsed, perr = addr.parse(opts.range);
+        if(!parsed) return null, perr;
+        rangeFilter = parsed;
+    }
+    var maxRows = opts.maxRows;
+    var maxCols = opts.maxColumns;
+
+    var len = #stream;
+    var pos = (info.offset : 0) + 1;
+    if(pos + 3 > len) return null, "worksheet substream offset out of range";
+
+    var biffVer = meta.biffVersion;
+    var rowMap = {}; // rIdx -> { cellsMap = { [cIdx] = cellObj }, height, hidden }
+    var mergeCells = {};
+    var cols = {};
+    var freeze = null;
+    var sheetProtected = false;
+    var dimension = null;
+    var pendingFormulaCell = null;
+
+    var recordCell = function(rIdx, cIdx, val, rawVal, ltype, xfIdx, formulaFlag) {
+        if(rIdx < 1 || cIdx < 1) return null;
+        if(rangeFilter && (rIdx < rangeFilter.startRow || rIdx > rangeFilter.endRow || cIdx < rangeFilter.startCol || cIdx > rangeFilter.endCol)) return null;
+        if(maxCols && cIdx > maxCols) return null;
+
+        var fmtKind = "general";
+        if(xfIdx !== null && meta.cellXfs[xfIdx + 1]) {
+            fmtKind = meta.cellXfs[xfIdx + 1].kind;
+        }
+        if(ltype == "number" && formatDates && (fmtKind == "date" || fmtKind == "time" || fmtKind == "datetime")) {
+            ltype = fmtKind;
+            val = st.interpret(val, fmtKind, meta.date1904);
+        }
+
+        var cref = addr.format(rIdx, cIdx);
+        var cellObj = {
+            ref = cref;
+            row = rIdx;
+            col = cIdx;
+            column = cIdx;
+            type = ltype;
+            valueType = ltype;
+            value = val;
+            raw = rawVal;
+            rawValue = rawVal;
+            formula = null;
+            hasFormula = formulaFlag ? true : false;
+            hasValue = (val !== null);
+            styleIndex = xfIdx;
+            formatKind = fmtKind;
+        };
+
+        var rRec = rowMap[rIdx];
+        if(!rRec) {
+            rRec = { index = rIdx; cellsByCol = {}; };
+            rowMap[rIdx] = rRec;
+        }
+        rRec.cellsByCol[cIdx] = cellObj;
+        return cellObj;
+    };
+
+    var bofDepth = 0;
+    while(pos + 3 <= len) {
+        var recId = rdU16(stream, pos);
+        var recLen = rdU16(stream, pos + 2);
+        var dataPos = pos + 4;
+        var nextPos = dataPos + recLen;
+        if(nextPos - 1 > len) break;
+
+        if(recId == 0x0809 || recId == 0x0409 || recId == 0x0209 || recId == 0x0009) {
+            bofDepth += 1;
+        } elseif(recId == 0x000A) { // EOF
+            bofDepth -= 1;
+            if(bofDepth <= 0) break;
+        } elseif(bofDepth <= 1) {
+            if(recId != 0x0207 && recId != 0x04BC && recId != 0x0221) pendingFormulaCell = null;
+
+            if(recId == 0x00FD && recLen >= 10) { // LABELSST (BIFF8)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var sstIdx = rdU32(stream, dataPos + 6);
+                var s = meta.sst[sstIdx + 1] : "";
+                recordCell(rIdx, cIdx, s, s, "string", xfIdx, false);
+            } elseif(recId == 0x0203 && recLen >= 14) { // NUMBER (BIFF3-8)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var num = rdDouble(stream, dataPos + 6);
+                recordCell(rIdx, cIdx, num, num, "number", xfIdx, false);
+            } elseif(recId == 0x0003 && recLen >= 15) { // NUMBER (BIFF2)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var num = rdDouble(stream, dataPos + 7);
+                recordCell(rIdx, cIdx, num, num, "number", null, false);
+            } elseif(recId == 0x0002 && recLen >= 9) { // INTEGER (BIFF2)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var iv = rdU16(stream, dataPos + 7);
+                recordCell(rIdx, cIdx, iv, iv, "number", null, false);
+            } elseif(recId == 0x027E && recLen >= 10) { // RK
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var val = decodeRk(rdI32(stream, dataPos + 6));
+                recordCell(rIdx, cIdx, val, val, "number", xfIdx, false);
+            } elseif(recId == 0x00BD && recLen >= 6) { // MULRK
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var colFirst = rdU16(stream, dataPos + 2) + 1;
+                var colLast = rdU16(stream, nextPos - 2) + 1;
+                var p = dataPos + 4;
+                for(c = colFirst; colLast; 1) {
+                    if(p + 5 > nextPos - 2) break;
+                    var xfIdx = rdU16(stream, p);
+                    var val = decodeRk(rdI32(stream, p + 2));
+                    recordCell(rIdx, c, val, val, "number", xfIdx, false);
+                    p += 6;
+                }
+            } elseif(recId == 0x0204 && recLen >= 8) { // LABEL (BIFF3-8)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var payload = ..string.sub(stream, dataPos + 6, nextPos - 1);
+                var s;
+                if(biffVer >= 8) s = readBiff8String(payload, 1, 2);
+                else {
+                    var slen = rdU16(payload, 1);
+                    s = latin1ToUtf8(payload, 3, slen);
+                }
+                recordCell(rIdx, cIdx, s, s, "string", xfIdx, false);
+            } elseif(recId == 0x0004 && recLen >= 8) { // LABEL (BIFF2)
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var slen = stream[dataPos + 7];
+                var s = latin1ToUtf8(stream, dataPos + 8, slen);
+                recordCell(rIdx, cIdx, s, s, "string", null, false);
+            } elseif(recId == 0x00D6 && recLen >= 8) { // RSTRING
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var payload = ..string.sub(stream, dataPos + 6, nextPos - 1);
+                var s = (biffVer >= 8) ? readBiff8String(payload, 1, 2) : latin1ToUtf8(payload, 3, rdU16(payload, 1));
+                recordCell(rIdx, cIdx, s, s, "string", xfIdx, false);
+            } elseif(recId == 0x0205 && recLen >= 8) { // BOOLERR
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var bv = stream[dataPos + 6];
+                var isErr = stream[dataPos + 7] != 0;
+                if(isErr) {
+                    var es = ERR_CODES[bv] : ("#ERR" ++ ..tostring(bv));
+                    recordCell(rIdx, cIdx, es, es, "error", xfIdx, false);
+                } else {
+                    var b = (bv != 0);
+                    recordCell(rIdx, cIdx, b, b, "boolean", xfIdx, false);
+                }
+            } elseif((recId == 0x0006 || recId == 0x0406) && recLen >= 20) { // FORMULA
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var cIdx = rdU16(stream, dataPos + 2) + 1;
+                var xfIdx = rdU16(stream, dataPos + 4);
+                var b6 = stream[dataPos + 12];
+                var b7 = stream[dataPos + 13];
+                if(b6 == 0xFF && b7 == 0xFF) {
+                    var kind = stream[dataPos + 6];
+                    if(kind == 0) {
+                        // Cached string arrives in immediately following STRING (0x0207) record
+                        pendingFormulaCell = recordCell(rIdx, cIdx, "", "", "string", xfIdx, true);
+                    } elseif(kind == 1) {
+                        var b = stream[dataPos + 8] != 0;
+                        recordCell(rIdx, cIdx, b, b, "boolean", xfIdx, true);
+                    } elseif(kind == 2) {
+                        var ec = stream[dataPos + 8];
+                        var es = ERR_CODES[ec] : "#ERR";
+                        recordCell(rIdx, cIdx, es, es, "error", xfIdx, true);
+                    } elseif(kind == 3) {
+                        recordCell(rIdx, cIdx, "", "", "string", xfIdx, true);
+                    }
+                } else {
+                    var num = rdDouble(stream, dataPos + 6);
+                    recordCell(rIdx, cIdx, num, num, "number", xfIdx, true);
+                }
+            } elseif(recId == 0x0207 && pendingFormulaCell) { // STRING (cached formula string)
+                var payload = ..string.sub(stream, dataPos, nextPos - 1);
+                var s = (biffVer >= 8) ? readBiff8String(payload, 1, 2) : latin1ToUtf8(payload, 3, rdU16(payload, 1));
+                pendingFormulaCell.value = s;
+                pendingFormulaCell.raw = s;
+                pendingFormulaCell.rawValue = s;
+                pendingFormulaCell.hasValue = true;
+                pendingFormulaCell = null;
+            } elseif(recId == 0x0208 && recLen >= 16) { // ROW
+                var rIdx = rdU16(stream, dataPos) + 1;
+                var miyRw = rdU16(stream, dataPos + 6);
+                var grbit = rdU16(stream, dataPos + 12);
+                var rRec = rowMap[rIdx];
+                if(!rRec) { rRec = { index = rIdx; cellsByCol = {}; }; rowMap[rIdx] = rRec; }
+                rRec.height = (miyRw & 0x7FFF) / 20.0;
+                rRec.hidden = ((grbit & 0x20) != 0);
+            } elseif(recId == 0x007D && recLen >= 10) { // COLINFO
+                var cFirst = rdU16(stream, dataPos) + 1;
+                var cLast = rdU16(stream, dataPos + 2) + 1;
+                var colDx = rdU16(stream, dataPos + 4);
+                var grbit = rdU16(stream, dataPos + 8);
+                ..table.push(cols, {
+                    min = cFirst;
+                    max = cLast;
+                    width = colDx / 256.0;
+                    hidden = ((grbit & 1) != 0);
+                });
+            } elseif(recId == 0x00E5 && recLen >= 2) { // MERGEDCELLS
+                var cnt = rdU16(stream, dataPos);
+                var p = dataPos + 2;
+                for(m = 1; cnt; 1) {
+                    if(p + 7 > nextPos - 1) break;
+                    var r1 = rdU16(stream, p) + 1;
+                    var r2 = rdU16(stream, p + 2) + 1;
+                    var c1 = rdU16(stream, p + 4) + 1;
+                    var c2 = rdU16(stream, p + 6) + 1;
+                    var mref = addr.format(r1, c1, r2, c2);
+                    if(mref) ..table.push(mergeCells, mref);
+                    p += 8;
+                }
+            } elseif(recId == 0x0041 && recLen >= 10) { // PANE
+                var xSplit = rdU16(stream, dataPos);
+                var ySplit = rdU16(stream, dataPos + 2);
+                var topRow = rdU16(stream, dataPos + 4) + 1;
+                var leftCol = rdU16(stream, dataPos + 6) + 1;
+                if(xSplit > 0 || ySplit > 0) {
+                    freeze = { col = xSplit; row = ySplit; topLeftCell = addr.format(topRow, leftCol); };
+                }
+            } elseif(recId == 0x0012 && recLen >= 2) { // PROTECT
+                if(rdU16(stream, dataPos) != 0) sheetProtected = true;
+            } elseif(recId == 0x0200 && recLen >= 12) { // DIMENSION (BIFF8)
+                var r1 = rdU32(stream, dataPos) + 1;
+                var r2 = rdU32(stream, dataPos + 4);
+                var c1 = rdU16(stream, dataPos + 8) + 1;
+                var c2 = rdU16(stream, dataPos + 10);
+                if(r2 >= r1 && c2 >= c1) dimension = addr.parse(addr.format(r1, c1, r2, c2));
+            }
+        }
+
+        pos = nextPos;
+    }
+
+    // Assemble sorted rows, cells map, and matrix (matching fsys.openXml.xlsx shape!)
+    var rowIndices = {};
+    for(rk, rv in rowMap) ..table.push(rowIndices, rk);
+    ..table.sort(rowIndices);
+
+    var rows = {};
+    var cellsByRef = {};
+    var matrix = {};
+    var maxRowSeen = 0;
+    var maxColSeen = 0;
+
+    for(ri = 1; #rowIndices; 1) {
+        if(maxRows && #rows >= maxRows) break;
+        var rIdx = rowIndices[ri];
+        var rRec = rowMap[rIdx];
+        var colIndices = {};
+        for(ck, cv in rRec.cellsByCol) ..table.push(colIndices, ck);
+        ..table.sort(colIndices);
+
+        var rowCells = {};
+        var rowValues = {};
+        for(ci = 1; #colIndices; 1) {
+            var cIdx = colIndices[ci];
+            var cell = rRec.cellsByCol[cIdx];
+            ..table.push(rowCells, cell);
+            cellsByRef[cell.ref] = cell;
+            rowValues[cIdx] = cell.value;
+            if(rIdx > maxRowSeen) maxRowSeen = rIdx;
+            if(cIdx > maxColSeen) maxColSeen = cIdx;
+        }
+        if(#rowCells > 0 || opts.includeEmpty) {
+            ..table.push(rows, {
+                index = rIdx;
+                height = rRec.height;
+                hidden = rRec.hidden;
+                cells = rowCells;
+                values = rowValues;
+            });
+            matrix[rIdx] = rowValues;
+        }
+    }
+
+    return {
+        index = info.index;
+        name = info.name;
+        sheetId = info.sheetId;
+        state = info.state;
+        kind = info.kind;
+        biffVersion = biffVer;
+        date1904 = meta.date1904;
+        protected = sheetProtected;
+        dimension = dimension;
+        mergeCells = mergeCells;
+        cols = cols;
+        freeze = freeze;
+        rowCount = maxRowSeen;
+        colCount = maxColSeen;
+        columnCount = maxColSeen;
+        rows = rows;
+        cells = cellsByRef;
+        matrix = matrix;
+    };
+};
+
+var formatSheetText = function(sh, colSep, rowSep) {
+    var lines = {};
+    var cSep = colSep : '\t';
+    var rSep = rowSep : '\r\n';
+    for(ri = 1; #sh.rows; 1) {
+        var r = sh.rows[ri];
+        var vals = {};
+        var maxC = 0;
+        for(ci = 1; #r.cells; 1) {
+            if(r.cells[ci].col > maxC) maxC = r.cells[ci].col;
+        }
+        for(c = 1; maxC; 1) {
+            var v = r.values[c];
+            ..table.push(vals, v !== null ? ..tostring(v) : "");
+        }
+        ..table.push(lines, ..string.join(vals, cSep));
+    }
+    return ..string.join(lines, rSep);
+};
+
+self.listSheets = function(path, options) {
+    var stream, info = loadWorkbookStream(path);
+    if(!stream) return null, info;
+    var meta, merr = parseBiffGlobals(stream);
+    if(!meta) return null, merr;
+    return meta.sheets;
+};
+
+self.inspectWorkbook = function(path, options) {
+    var opts = options : {};
+    var maxSheets = opts.maxSheets : 20;
+    var maxRows = opts.maxRows : 20;
+    var maxColumns = opts.maxColumns : 20;
+
+    var stream, info = loadWorkbookStream(path);
+    if(!stream) return null, info;
+    var meta, merr = parseBiffGlobals(stream);
+    if(!meta) return null, merr;
+
+    var previews = {};
+    var limitSheets = #meta.sheets;
+    if(limitSheets > maxSheets) limitSheets = maxSheets;
+    for(i = 1; limitSheets; 1) {
+        var sinfo = meta.sheets[i];
+        if(sinfo.kind == "worksheet") {
+            var sh = parseWorksheetSubstream(stream, meta, sinfo, {
+                maxRows = maxRows;
+                maxColumns = maxColumns;
+                formatDates = opts.formatDates;
+            });
+            if(sh) {
+                ..table.push(previews, {
+                    index = sinfo.index;
+                    name = sinfo.name;
+                    sheetId = sinfo.sheetId;
+                    state = sinfo.state;
+                    kind = sinfo.kind;
+                    protected = sh.protected;
+                    dimension = sh.dimension;
+                    rowCount = sh.rowCount;
+                    columnCount = sh.columnCount;
+                    mergeCells = sh.mergeCells;
+                    freeze = sh.freeze;
+                    previewRows = sh.rows;
+                });
+            }
+        } else {
+            ..table.push(previews, sinfo);
+        }
+    }
+
+    return {
+        path = info.path;
+        container = info.container;
+        streamName = info.streamName;
+        biffVersion = meta.biffVersion;
+        date1904 = meta.date1904;
+        protected = meta.protected;
+        sheetCount = #meta.sheets;
+        sheets = previews;
+        streams = info.streams;
+    };
+};
+
+self.readSheet = function(path, sheet, options) {
+    var stream, info = loadWorkbookStream(path);
+    if(!stream) return null, info;
+    var meta, merr = parseBiffGlobals(stream);
+    if(!meta) return null, merr;
+    var sinfo, serr = resolveSheet(meta, sheet);
+    if(!sinfo) return null, serr;
+    if(sinfo.kind != "worksheet") return null, "sheet is not a worksheet: " ++ sinfo.kind;
+    return parseWorksheetSubstream(stream, meta, sinfo, options);
+};
+
+self.readWorkbook = function(path, options) {
+    var stream, info = loadWorkbookStream(path);
+    if(!stream) return null, info;
+    var meta, merr = parseBiffGlobals(stream);
+    if(!meta) return null, merr;
+
+    var sheetsOut = {};
+    var byName = {};
+    for(i = 1; #meta.sheets; 1) {
+        var sinfo = meta.sheets[i];
+        if(sinfo.kind != "worksheet") continue;
+        var sh, perr = parseWorksheetSubstream(stream, meta, sinfo, options);
+        if(!sh) return null, perr;
+        ..table.push(sheetsOut, sh);
+        byName[sh.name] = sh;
+    }
+    return {
+        path = info.path;
+        biffVersion = meta.biffVersion;
+        date1904 = meta.date1904;
+        protected = meta.protected;
+        sheets = sheetsOut;
+        byName = byName;
+    };
+};
+
+self.read = self.readWorkbook;
+
+self.extractText = function(path, options) {
+    var opts = options : {};
+    var colSep = opts.colSep : '\t';
+    var rowSep = opts.rowSep : '\r\n';
+    var wb, err = self.readWorkbook(path, opts);
+    if(!wb) return null, err;
+    var allParts = {};
+    for(si = 1; #wb.sheets; 1) {
+        var sh = wb.sheets[si];
+        sh.text = formatSheetText(sh, colSep, rowSep);
+        if(opts.includeSheetName !== false && #wb.sheets > 1) {
+            ..table.push(allParts, "[" ++ sh.name ++ "]" ++ rowSep ++ sh.text);
+        } else {
+            ..table.push(allParts, sh.text);
+        }
+    }
+    wb.text = ..string.join(allParts, rowSep ++ rowSep);
+    return wb;
+};
+
+// Query helpers mirroring fsys.openXml.xlsx.query
+var evalOp;
+evalOp = function(actual, op, expected, caseSensitive) {
+    var o = ..string.lower(..tostring(op : "eq"));
+    if(o == "isnull") return actual === null;
+    if(o == "isempty") return actual === null || actual === "";
+    if(o == "eq" || o == "=") {
+        if(!caseSensitive && ..type(actual) == "string" && ..type(expected) == "string") {
+            return ..string.lower(actual) == ..string.lower(expected);
+        }
+        return actual == expected;
+    }
+    if(o == "ne" || o == "!=") return !evalOp(actual, "eq", expected, caseSensitive);
+    if(o == "contains") {
+        if(actual === null || expected === null) return false;
+        var a = ..tostring(actual);
+        var b = ..tostring(expected);
+        if(!caseSensitive) { a = ..string.lower(a); b = ..string.lower(b); }
+        return ..string.indexOf(a, b) != null;
+    }
+    if(o == "in") {
+        if(..type(expected) != "table") return false;
+        for(i = 1; #expected; 1) if(evalOp(actual, "eq", expected[i], caseSensitive)) return true;
+        return false;
+    }
+    if(o == "gt" || o == "ge" || o == "lt" || o == "le") {
+        if(actual === null || expected === null) return false;
+        var na = null;
+        if(..type(actual) == "number") na = actual;
+        elseif(..type(actual) == "string") na = tonumber(actual);
+        var nb = null;
+        if(..type(expected) == "number") nb = expected;
+        elseif(..type(expected) == "string") nb = tonumber(expected);
+        var cmpA, cmpB;
+        if(na !== null && nb !== null) { cmpA = na; cmpB = nb; }
+        elseif(..type(actual) == "string" && ..type(expected) == "string") {
+            cmpA = caseSensitive ? actual : ..string.lower(actual);
+            cmpB = caseSensitive ? expected : ..string.lower(expected);
+        } else return false;
+        if(o == "gt") return cmpA > cmpB;
+        if(o == "ge") return cmpA >= cmpB;
+        if(o == "lt") return cmpA < cmpB;
+        return cmpA <= cmpB;
+    }
+    return false;
+};
+
+self.findCells = function(path, sheet, options) {
+    var opts = options : {};
+    var sh, err = self.readSheet(path, sheet, opts);
+    if(!sh) return null, err;
+    var op = opts.op;
+    var opVal = opts.value;
+    var contains = opts.contains;
+    var equalsVal = opts.equals;
+    var caseSensitive = (opts.caseSensitive === true);
+    var predicate = opts.predicate || opts.where;
+    var limit = opts.limit;
+    var matched = {};
+    for(ri = 1; #sh.rows; 1) {
+        var r = sh.rows[ri];
+        for(ci = 1; #r.cells; 1) {
+            var c = r.cells[ci];
+            var ok = true;
+            if(op !== null) ok = evalOp(c.value, op, opVal, caseSensitive);
+            if(ok && equalsVal !== null) ok = evalOp(c.value, "eq", equalsVal, caseSensitive);
+            if(ok && contains !== null) ok = evalOp(c.value, "contains", contains, caseSensitive);
+            if(ok && ..type(predicate) == "function") ok = predicate(c) ? true : false;
+            if(ok) {
+                ..table.push(matched, c);
+                if(limit && #matched >= limit) return matched;
+            }
+        }
+    }
+    return matched;
+};
+
+self.querySheet = function(path, sheet, options) {
+    var opts = options : {};
+    var sh, err = self.readSheet(path, sheet, opts);
+    if(!sh) return null, err;
+    var useHeader = (opts.header !== false);
+    var headerRow = 0;
+    if(useHeader) {
+        if(opts.headerRow !== null) headerRow = opts.headerRow;
+        else headerRow = (#sh.rows > 0) ? sh.rows[1].index : 1;
+    }
+    var headers = null;
+    if(headerRow > 0) {
+        headers = {};
+        var hr = sh.matrix[headerRow];
+        if(hr) {
+            for(col = 1; sh.colCount; 1) {
+                var hv = hr[col];
+                headers[col] = (hv !== null && #..tostring(hv) > 0) ? ..tostring(hv) : addr.columnName(col);
+            }
+        }
+    }
+    var where = opts.where || opts.predicate;
+    var cs = (opts.caseSensitive === true);
+    var filtered = {};
+    for(ri = 1; #sh.rows; 1) {
+        var r = sh.rows[ri];
+        if(headerRow > 0 && r.index <= headerRow) continue;
+        var rec;
+        if(headers) {
+            rec = {};
+            for(col = 1; sh.colCount; 1) {
+                var k = headers[col] || addr.columnName(col);
+                if(r.values[col] !== null) rec[k] = r.values[col];
+            }
+        } else {
+            rec = r.values;
+        }
+        var ok = true;
+        if(..type(where) == "function") ok = where(rec, r.index) ? true : false;
+        elseif(..type(where) == "table") {
+            if(where.column !== null && where.op !== null) ok = evalOp(rec[where.column], where.op, where.value, cs);
+            elseif(#where > 0 && ..type(where[1]) == "table" && where[1].column !== null) {
+                for(wi = 1; #where; 1) {
+                    if(!evalOp(rec[where[wi].column], where[wi].op : "eq", where[wi].value, cs)) { ok = false; break; }
+                }
+            } else {
+                for(k, v in where) if(!evalOp(rec[k], "eq", v, cs)) { ok = false; break; }
+            }
+        }
+        if(ok) ..table.push(filtered, rec);
+    }
+    var offset = opts.offset : 0;
+    var limit = 100;
+    if(opts.limit !== null) limit = opts.limit;
+    var out = {};
+    var sIdx = offset + 1;
+    var eIdx = #filtered;
+    if(limit && limit > 0 && sIdx + limit - 1 < eIdx) eIdx = sIdx + limit - 1;
+    for(i = sIdx; eIdx; 1) ..table.push(out, filtered[i]);
+    out.rows = out;
+    out.headers = headers;
+    out.total = #filtered;
+    return out, headers;
+};
+
+// Cross-format conversion helpers (.xls <-> .xlsx)
+self.convertToXlsx = function(xlsPath, xlsxPath, options) {
+    import fsys.openXml.xlsx;
+    var wb, err = self.readWorkbook(xlsPath, { formatDates = false });
+    if(!wb) return null, err;
+    var docSheets = {};
+    for(si = 1; #wb.sheets; 1) {
+        var sh = wb.sheets[si];
+        var rowsOut = {};
+        for(ri = 1; #sh.rows; 1) {
+            var r = sh.rows[ri];
+            var rCells = {};
+            for(ci = 1; #r.cells; 1) {
+                var c = r.cells[ci];
+                if(c.type == "error") rCells[c.col] = { value = c.value; type = "error" };
+                elseif(c.formatKind == "date" || c.formatKind == "datetime" || c.formatKind == "percent" || c.formatKind == "currency") {
+                    rCells[c.col] = { value = c.value; style = c.formatKind };
+                } else {
+                    rCells[c.col] = c.value;
+                }
+            }
+            rowsOut[r.index] = rCells;
+        }
+        ..table.push(docSheets, {
+            name = sh.name;
+            rows = rowsOut;
+            cols = sh.cols;
+            merges = sh.mergeCells;
+            freeze = sh.freeze;
+        });
+    }
+    return ..fsys.openXml.xlsx.write(xlsxPath, { sheets = docSheets }, options);
+};
+
+self.convertFromXlsx = function(xlsxPath, xlsPath, options) {
+    import fsys.openXml.xlsx;
+    import fsys.xls.builder;
+    var wb, err = ..fsys.openXml.xlsx.readWorkbook(xlsxPath, { formatDates = false });
+    if(!wb) return null, err;
+    var docSheets = {};
+    for(si = 1; #wb.sheets; 1) {
+        var sh = wb.sheets[si];
+        var rowsOut = {};
+        for(ri = 1; #sh.rows; 1) {
+            var r = sh.rows[ri];
+            var rCells = {};
+            for(ci = 1; #r.cells; 1) {
+                var c = r.cells[ci];
+                if(c.type == "error") rCells[c.col] = { value = c.value; type = "error" };
+                elseif(c.formatKind == "date" || c.formatKind == "datetime" || c.formatKind == "percent" || c.formatKind == "currency") {
+                    rCells[c.col] = { value = c.value; style = c.formatKind };
+                } else {
+                    rCells[c.col] = c.value;
+                }
+            }
+            rowsOut[r.index] = rCells;
+        }
+        ..table.push(docSheets, {
+            name = sh.name;
+            rows = rowsOut;
+            cols = sh.cols;
+            merges = sh.mergeCells;
+            freeze = sh.freeze;
+        });
+    }
+    return ..fsys.xls.builder.write(xlsPath, { sheets = docSheets }, options);
+};
+
+self.write = function(path, document, options) {
+    import fsys.xls.builder;
+    return ..fsys.xls.builder.write(path, document, options);
+};
+
+self.edit = function(path, options) {
+    import fsys.xls.editor;
+    return ..fsys.xls.editor.open(path, options);
+};

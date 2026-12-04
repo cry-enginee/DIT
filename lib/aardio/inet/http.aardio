@@ -1,0 +1,1129 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：inet.http（x86/x64 统一实现）
+import inet.url;
+
+namespace ..inet;
+
+var _type     = ..type;
+var _tostring = ..tostring;
+var _tonumber = ..tonumber;
+var _push     = ..table.push;
+var _join     = ..string.join;
+var _slice    = ..string.slice;
+var _lower    = ..string.lower;
+var _trim     = ..string.trim;
+var _format   = ..string.format;
+
+::Wininet := ..raw.loadDll("Wininet.dll");
+
+var apiInternetOpenW             = ::Wininet.api("InternetOpenW", "pointer(ustring agent, INT accessType, ustring proxy, ustring bypass, INT flags)");
+var apiInternetConnectW          = ::Wininet.api("InternetConnectW", "pointer(pointer hInet, ustring host, WORD port, ustring user, ustring pass, INT service, INT flags, ADDR ctx)");
+var apiInternetCloseHandle       = ::Wininet.api("InternetCloseHandle", "bool(pointer h)");
+var apiInternetSetOptionPtr      = ::Wininet.api("InternetSetOptionW", "bool(pointer h, INT opt, pointer buf, INT bufLen)");
+var apiInternetSetOptionStruct   = ::Wininet.api("InternetSetOptionW", "bool(pointer h, INT opt, struct buf, INT bufLen)");
+var apiInternetGetConnectedState = ::Wininet.api("InternetGetConnectedState", "bool(INT& flags, INT reserved)");
+var apiInternetReadFilePtr       = ::Wininet.api("InternetReadFile", "bool(pointer hFile, pointer buf, INT bytesToRead, INT& bytesRead)");
+var apiInternetWriteFilePtr      = ::Wininet.api("InternetWriteFile", "bool(pointer hFile, pointer buf, INT bytesToWrite, INT& bytesWritten)");
+var apiHttpQueryInfoPtr          = ::Wininet.api("HttpQueryInfoW", "bool(pointer hReq, INT infoLevel, pointer buf, INT& bufLen, INT& idx)");
+
+var sanitizeHeaderPiece = function(v) {
+    var s = _tostring(v : "");
+    s = ..string.replace(s, '[\r\n\0]+', "");
+    return s;
+};
+
+var encodeHeaderVal = function(v) {
+    return ..inet.url.encodeMbcs(sanitizeHeaderPiece(v));
+};
+
+var joinHeaders;
+joinHeaders = function(h, ...) {
+    var cur = null;
+    if(_type(h) == "table") {
+        if(#h == 0) {
+            var lst = {};
+            for(k, v in h) {
+                var key = ..string.trimRight(sanitizeHeaderPiece(k), ": ") ++ ": ";
+                if(#key <= 2) continue;
+                if(_type(v) == "table") {
+                    for(i = 1; #v; 1) {
+                        var sv = sanitizeHeaderPiece(v[i]);
+                        if(#sv > 0) _push(lst, key, encodeHeaderVal(sv), '\r\n');
+                    }
+                } elseif(v !== null) {
+                    var sv = sanitizeHeaderPiece(v);
+                    if(#sv > 0) _push(lst, key, encodeHeaderVal(sv), '\r\n');
+                }
+            }
+            if(#lst > 0) cur = _join(lst);
+        } else {
+            var items = {};
+            for(i = 1; #h; 1) {
+                var sv = h[i];
+                if(sv !== null) {
+                    var clean = sanitizeHeaderPiece(sv);
+                    if(#clean > 0) _push(items, encodeHeaderVal(clean));
+                }
+            }
+            if(#items > 0) cur = _join(items, '\r\n') ++ '\r\n';
+        }
+    } elseif(h !== null) {
+        var s = _tostring(h);
+        if(#s > 0) {
+            s = ..string.replace(s, '\0+', "");
+            s = ..inet.url.encodeMbcs(s);
+            s = ..string.crlf(s, '\r\n');
+            while(..string.startsWith(s, '\r\n')) s = _slice(s, 3);
+            if(#s > 0 && !..string.endsWith(s, '\r\n')) s = s ++ '\r\n';
+            if(#s > 0) cur = s;
+        }
+    }
+
+    var rest = { ... };
+    if(#rest == 0) return cur;
+    var tail = joinHeaders(...);
+    if(cur && tail) return cur ++ tail;
+    return cur || tail;
+};
+
+var setOptionHelper = function(h, opt, value) {
+    if(!h) return false;
+    if(_type(opt) != "number") error("参数@1必须是数值", 3);
+    if(_type(value) == "number") {
+        return apiInternetSetOptionStruct(h, opt, { INT v = value }, 4);
+    } elseif(_type(value) == "string") {
+        var w = ..string.toUtf16(value);
+        var buf = ..raw.buffer(#w + 2, w);
+        return apiInternetSetOptionPtr(h, opt, buf, #w / 2);
+    } elseif(_type(value) == "table") {
+        return apiInternetSetOptionStruct(h, opt, value, ..raw.sizeof(value));
+    } elseif(_type(value) == "buffer") {
+        return apiInternetSetOptionPtr(h, opt, value, #value);
+    }
+    error("参数@2类型不支持", 3);
+};
+
+class http {
+    ctor(agent, proxy, proxyBypass, flags) {
+        if(flags === null) flags = 0;
+        if(proxy === null) proxy = "";
+        if(proxyBypass === null) proxyBypass = "";
+        if(agent === null) agent = self.userAgent;
+
+        var accessType = 0; // INTERNET_OPEN_TYPE_PRECONFIG
+        if(proxy === false) {
+            accessType = 1; // INTERNET_OPEN_TYPE_DIRECT
+            proxy = null;
+        } elseif(_type(proxy) == "string" && #proxy > 0 && proxy != "IE") {
+            proxy = ..string.replace(proxy, "^[Ss][Oo][Cc][Kk][Ss]\d?\://", "socks=");
+            accessType = 3; // INTERNET_OPEN_TYPE_PROXY
+        } else {
+            proxy = null;
+        }
+
+        this.session = apiInternetOpenW(agent, accessType, proxy, proxyBypass, flags);
+        this.hInet = this.session;
+        this._userAgent = agent;
+        if(!this.session) error("inet.http初始化失败", 2);
+
+        this.flags = 0;
+        this.connectFlags = 0;
+        this.statusCode = null;
+        this.contentLength = null;
+        this.lastError = null;
+        this.lastResponseData = null;
+        this.rawResponseHeaders = null;
+        this.responseHeaders = null;
+        this.responseContentType = null;
+        this.responseContentEncoding = null;
+        this.defaultHeaders = null;
+        this.extraHeaders = null;
+        this.tempHeaders = null;
+        this.headers = null;
+        this.username = null;
+        this.password = null;
+        this.proxyUsername = null;
+        this.proxyPassword = null;
+        this.connect = null;
+        this.requestHandle = null;
+        this.bufferTotal = 0;
+        this.lastReadErrCode = null;
+
+        this.securityFlagIgnoreUnknownCa = false;
+        this.securityFlagIgnoreCertCnInvalid = false;
+        this.securityFlagIgnoreCertDateInvalid = false;
+        this.securityFlagIgnoreWrongUsage = false;
+        this.securityFlagIgnoreRevocation = false;
+
+        ..table.gc(this, "close");
+    };
+
+    beginRequest = function(url, method = "GET", referer, accept, flags = 0, connectFlags = 0) {
+        if(!url || #url == 0) return null, "未指定网址";
+        if(!this.session) return null, "inet.http handle closed", 0;
+
+        var tUrl = ..inet.url.split(url);
+        if(!tUrl) {
+            if(!..string.match(url, "^[Hh][Tt][Tt][Pp][Ss]?\:")) {
+                url = "http://" ++ url;
+                tUrl = ..inet.url.split(url);
+            }
+            if(!tUrl) return null, "地址格式不正确";
+        }
+
+        var schemeNum = tUrl.schemeNum;
+        if(schemeNum == 4) { // HTTPS
+            flags = flags | 0x00800000; // INTERNET_FLAG_SECURE
+            schemeNum = 3; // INTERNET_SERVICE_HTTP
+        } elseif(schemeNum != 1 && schemeNum != 2 && schemeNum != 3) {
+            schemeNum = 3;
+        }
+
+        if(this.requestHandle || this.connect) this.endRequest();
+        if(this.connectFlags) connectFlags = connectFlags | this.connectFlags;
+
+        var user = tUrl.user : this.username;
+        var pass = tUrl.password : this.password;
+        var port = tUrl.port && tUrl.port > 0 ? tUrl.port : ((flags & 0x00800000) ? 443 : 80);
+
+        this.connect = apiInternetConnectW(this.session, tUrl.host, port, user, pass, schemeNum, connectFlags, 0);
+        if(!this.connect) {
+            var emsg, ecode = ..lasterr(null, "beginRequest->InternetConnect");
+            this.lastError = emsg;
+            return null, emsg, ecode;
+        }
+
+        var proxyName = this.proxyUsername : ..thread.get("inet.proxyUsername");
+        if(proxyName) {
+            setOptionHelper(this.connect, 0x2B, proxyName);
+            var proxyPassword = this.proxyPassword : ..thread.get("inet.proxyPassword");
+            if(proxyPassword) setOptionHelper(this.connect, 0x2C, proxyPassword);
+        }
+
+        accept = accept || this.accept;
+        var acceptPtr = null;
+        var acceptBufs = null;
+        if(accept && #accept > 0) {
+            var tAccept = ..string.split(accept, ",");
+            var ptrSize = _PTR_SIZE : ..raw.sizeof("pointer");
+            var arrBuf = ..raw.buffer((#tAccept + 1) * ptrSize);
+            acceptBufs = { arrBuf };
+            for(i = 1; #tAccept; 1) {
+                var s = _trim(tAccept[i]);
+                var w = ..string.toUtf16(s);
+                var sb = ..raw.buffer(#w + 2, w);
+                _push(acceptBufs, sb);
+                var p = ..raw.toPointer(sb);
+                var pbox = ..raw.buffer({ pointer v = p });
+                ..raw.copy(..topointer(..raw.toPointer(arrBuf), (i - 1) * ptrSize), pbox, ptrSize);
+            }
+            acceptPtr = ..raw.toPointer(arrBuf);
+        }
+
+        if(this.flags) flags = flags | this.flags;
+        var ref = referer || this.referer;
+        var objPath = (tUrl.path && #tUrl.path > 0) ? ..inet.url.encodePath(tUrl.path) : "/";
+        if(tUrl.extraInfo && #tUrl.extraInfo > 0) objPath = objPath ++ tUrl.extraInfo;
+
+        this.requestHandle = HttpOpenRequest(this.connect, method : "GET", objPath, null, ref, acceptPtr, flags, 0);
+        if(!this.requestHandle) {
+            var emsg, ecode = ..lasterr(null, "beginRequest->HttpOpenRequest");
+            apiInternetCloseHandle(this.connect);
+            this.connect = null;
+            this.lastError = emsg;
+            return null, emsg, ecode;
+        }
+
+        this.referer = url;
+        this.lastRequestUrl = url;
+        this.lastReadErrCode = null;
+        return true;
+    };
+
+    queryNumber = function(flag = 0) {
+        if(!this.requestHandle) error("无效调用", 2);
+        var buf = ..raw.buffer(4);
+        var len, idx = 4, 0;
+        var ok;
+        ok, len, idx = apiHttpQueryInfoPtr(this.requestHandle, 0x20000000 | flag, buf, len, idx);
+        if(ok) {
+            var st = { INT v };
+            ..raw.convert(buf, st);
+            return st.v;
+        }
+        return null;
+    };
+
+    ignoreCertErrors = function(ignore) {
+        this.securityFlagIgnoreUnknownCa = ignore;
+        this.securityFlagIgnoreCertCnInvalid = ignore;
+        this.securityFlagIgnoreCertDateInvalid = ignore;
+        this.securityFlagIgnoreWrongUsage = ignore;
+        this.securityFlagIgnoreRevocation = ignore;
+    };
+
+    setSecurityOption = function() {
+        if(!this.requestHandle) error("无效调用", 2);
+        var flags = 0;
+        if(this.securityFlagIgnoreCertCnInvalid) flags = flags | 0x1000;
+        if(this.securityFlagIgnoreCertDateInvalid) flags = flags | 0x2000;
+        if(this.securityFlagIgnoreUnknownCa) flags = flags | 0x0100;
+        if(this.securityFlagIgnoreWrongUsage) flags = flags | 0x0200;
+        if(this.securityFlagIgnoreRevocation) flags = flags | 0x0080;
+        if(flags == 0) return false;
+        if(!apiInternetSetOptionStruct(this.requestHandle, 0x1F, { INT feature = flags }, 4)) {
+            return null, ..lasterr(null, "setSecurityOption");
+        }
+        return true;
+    };
+
+    _defaultRequestErrHandle = {
+        [12045] = function(code) {
+            var ok, err = this.setSecurityOption();
+            if(!ok) return null, err || ("TLS certificate verification failed (" ++ _tostring(code) ++ ")");
+            return true;
+        };
+        [12038] = function() { return this._defaultRequestErrHandle[12045](12038); };
+        [12037] = function() { return this._defaultRequestErrHandle[12045](12037); };
+        [12057] = function() { return this._defaultRequestErrHandle[12045](12057); };
+    };
+
+    beginSendData = function(bufferTotal = 0) {
+        if(!this.requestHandle) error("无效调用", 2);
+
+        this.statusCode = null;
+        this.rawResponseHeaders = null;
+        this.responseContentType = null;
+        this.responseContentEncoding = null;
+        this.lastResponseData = null;
+        this.lastError = null;
+        if(this.beforeSend) this.beforeSend();
+
+        var headers = this.tempHeaders || this.headers;
+        headers = joinHeaders(headers, this.defaultHeaders, this.extraHeaders, this.addHeaders);
+        var hdrLen = headers ? #headers : 0;
+
+        var intBuf = INTERNET_BUFFERS();
+        intBuf.header = headers;
+        intBuf.headersLength = hdrLen;
+        intBuf.headersTotal = hdrLen;
+        intBuf.bufferTotal = bufferTotal;
+        this.bufferTotal = bufferTotal;
+
+        this.setSecurityOption();
+
+        var sendstat;
+        if(bufferTotal && bufferTotal > 0) {
+            sendstat = HttpSendRequestEx(this.requestHandle, intBuf, null, 0, 0);
+        } else {
+            sendstat = HttpSendRequest(this.requestHandle, headers, hdrLen, null, 0);
+        }
+
+        if(!sendstat) {
+            var err, code = ..lasterr(null, "beginSendData");
+            var handler = this._defaultRequestErrHandle[code];
+            if(handler) {
+                var ok, herr, hcode = ..invoke(handler, this, code);
+                if(!ok) { this.lastError = herr; return null, herr, hcode; }
+                if(bufferTotal && bufferTotal > 0) {
+                    sendstat = HttpSendRequestEx(this.requestHandle, intBuf, null, 0, 0);
+                } else {
+                    sendstat = HttpSendRequest(this.requestHandle, headers, hdrLen, null, 0);
+                }
+                if(!sendstat) {
+                    var rerr, rcode = ..lasterr(null, "beginSendData->retry");
+                    this.lastError = rerr;
+                    return null, rerr, rcode;
+                }
+            } else {
+                this.lastError = err;
+                return null, err, code;
+            }
+        }
+        return true;
+    };
+
+    writeData = function(str, ...) {
+        if(!this.requestHandle) error("无效调用", 2);
+        return writeFile(this.requestHandle, str, ...);
+    };
+
+    writeBuffer = function(buffer, l) {
+        if(!this.requestHandle) error("无效调用", 2);
+        return writeFileBuffer(this.requestHandle, buffer, l);
+    };
+
+    endSendData = function() {
+        if(!this.requestHandle) error("无效调用", 2);
+        this.tempHeaders = null;
+        this.headers = null;
+
+        if(this.bufferTotal && this.bufferTotal > 0) {
+            if(!HttpEndRequest(this.requestHandle, null, 0, 0)) {
+                var emsg, ecode = ..lasterr(null, "endSendData");
+                this.lastError = emsg;
+                return null, emsg, ecode;
+            }
+        }
+
+        this.statusCode = this.queryNumber(0x13);
+        if(!this.statusCode) {
+            var emsg, ecode = ..lasterr(null, "queryStatus");
+            this.lastError = emsg;
+            return null, emsg, ecode;
+        }
+
+        var cl = this.readHeader("Content-Length:");
+        this.contentLength = cl ? _tonumber(cl, 10) : null;
+        this.responseContentType = this.readHeader("Content-Type:");
+        var ct = this.responseContentType : "";
+        this.eventStream = ..string.startsWith(ct, "text/event-stream", true);
+        this.ndjsonStream = ..string.find(_lower(ct), "application/json\-?l") || ..string.find(_lower(ct), "application/x\-ndjson");
+        this.responseContentEncoding = this.readHeader("Content-Encoding:");
+
+        var r = this.responseHeaders;
+        if(_type(r) == "table") {
+            for(k, v in r) {
+                var val = this.readHeader(k ++ ":");
+                if(val) r[k] = val;
+            }
+        }
+
+        if(this.afterSend) {
+            this.afterSend(this.statusCode, this.contentLength);
+            if(!this.requestHandle) return null, "连接已关闭", 10058;
+        }
+        return true, this.statusCode, this.contentLength;
+    };
+
+    send = function(postData) {
+        if(!this.requestHandle) error("无效调用", 2);
+
+        if(this.onSend) {
+            var size = this.onSendBegin ? this.onSendBegin() : 0;
+            var ok, err, code = this.beginSendData(size);
+            if(!ok) return null, err, code;
+
+            if(size && size > 0) {
+                while(true) {
+                    var str, len = this.onSend(size);
+                    if(!str) break;
+                    var slen = len !== null ? len : #str;
+                    if(slen > 0) {
+                        var written = (_type(str) == "buffer")
+                            ? this.writeBuffer(str, slen)
+                            : this.writeData(len !== null ? _slice(str, 1, slen) : str);
+                        if(!written) return null, "上传数据出错";
+                        size -= written;
+                    }
+                }
+                if(size > 0) return null, "上传数据出错";
+            }
+        } else {
+            var dataLen = postData ? #postData : 0;
+            var ok, err, code = this.beginSendData(dataLen);
+            if(!ok) return null, err, code;
+            if(dataLen > 0) {
+                var written = (_type(postData) == "buffer")
+                    ? this.writeBuffer(postData, dataLen)
+                    : this.writeData(postData);
+                if(!written) return null, ..lasterr(null, "send->writeData");
+            }
+        }
+
+        return this.endSendData();
+    };
+
+    setAuthForRequest = function(user, pwd) {
+        if(!this.requestHandle) error("无效调用", 2);
+        var ok1 = setOptionHelper(this.requestHandle, 28, user : "");
+        var ok2 = setOptionHelper(this.requestHandle, 29, pwd : "");
+        return ok1 && ok2;
+    };
+
+    setAuth = function(user, pwd) {
+        this.username = user;
+        this.password = pwd : "";
+    };
+
+    setProxyAuth = function(user, pwd) {
+        this.proxyUsername = user;
+        this.proxyPassword = pwd;
+    };
+
+    writeHeader = function(header, modifiers = 0xA0000000) {
+        if(!this.requestHandle) error("无效调用", 2);
+        header = joinHeaders(header);
+        if(!header || #header == 0) return true;
+        return AddRequestHeaders(this.requestHandle, header, #header, modifiers);
+    };
+
+    replaceHeader = function(header, v) {
+        if(v !== null) header = header ++ ":" ++ _tostring(v);
+        return this.writeHeader(header, 0x80000000);
+    };
+
+    mergeHeader = function(header, sep = ",") {
+        return this.writeHeader(header, sep == "," ? 0x40000000 : 0x10000000);
+    };
+
+    readHeader = function(name, index = 1) {
+        if(!this.requestHandle) {
+            if(!this.rawResponseHeaders) return null;
+            if(!name) return this.rawResponseHeaders;
+            var clean = ..string.trimRight(name, ": ");
+            var prefix = _lower(clean) ++ ":";
+            var hit = 0;
+            for(line in ..string.lines(this.rawResponseHeaders)) {
+                if(..string.startsWith(_lower(line), prefix)) {
+                    hit += 1;
+                    if(hit == index) return _trim(_slice(line, #prefix + 1));
+                }
+            }
+            return null;
+        }
+
+        if(!name) {
+            var bufLen = 8192;
+            var buf = ..raw.buffer(bufLen);
+            var idx = index - 1;
+            var ok;
+            ok, bufLen, idx = apiHttpQueryInfoPtr(this.requestHandle, 22, buf, bufLen, idx);
+            if(!ok && ::Kernel32.GetLastError() == 122 && bufLen > 0) {
+                buf = ..raw.buffer(bufLen + 2);
+                idx = index - 1;
+                ok, bufLen, idx = apiHttpQueryInfoPtr(this.requestHandle, 22, buf, bufLen, idx);
+            }
+            if(!ok) return null, ..lasterr();
+            var rawStr = bufLen > 0 ? ..string.fromUtf16(buf, 65001, bufLen / 2) : "";
+            this.rawResponseHeaders = rawStr;
+            return rawStr;
+        }
+
+        var cleanName = ..string.trimRight(name, ": ");
+        var wname = ..string.toUtf16(cleanName);
+        var bufLen = #wname + 4096;
+        var buf = ..raw.buffer(bufLen, wname);
+        var idx = index - 1;
+        var ok;
+        ok, bufLen, idx = apiHttpQueryInfoPtr(this.requestHandle, 65535, buf, bufLen, idx);
+        if(!ok && ::Kernel32.GetLastError() == 122 && bufLen > 0) {
+            var need = (bufLen > #wname ? bufLen : #wname) + 4;
+            buf = ..raw.buffer(need, wname);
+            bufLen = need;
+            idx = index - 1;
+            ok, bufLen, idx = apiHttpQueryInfoPtr(this.requestHandle, 65535, buf, bufLen, idx);
+        }
+        if(!ok) return null, ..lasterr();
+        var val = bufLen > 0 ? ..string.fromUtf16(buf, 65001, bufLen / 2) : "";
+        var nextIdx = (idx != 12150 && idx > (index - 1)) ? (idx + 1) : null;
+        return val, nextIdx;
+    };
+
+    setHeaders = function(headers) {
+        if(_type(this.defaultHeaders) != "table") this.defaultHeaders = null;
+        this.defaultHeaders = ..table.assign(this.defaultHeaders : {}, headers);
+    };
+
+    setHeader = function(k, v) {
+        this.setHeaders({ [k] = v });
+    };
+
+    addHeader = function(k, v) {
+        if(_type(this.defaultHeaders) == "table") {
+            var p = this.defaultHeaders[k];
+            if(p !== null) {
+                if(_type(p) == "table") _push(p, v);
+                else this.defaultHeaders[k] = { p; v };
+                return;
+            }
+        }
+        this.setHeaders({ [k] = v });
+    };
+
+    readHeaderList = function(name) {
+        var list = {};
+        var raw = this.readHeader();
+        if(!raw) return list;
+        for(line in ..string.lines(raw)) {
+            if(name && !..string.startsWith(line, name, true)) continue;
+            var kv = ..string.splitEx(line, "\s*\:\s*", 2);
+            if(#kv < 2) continue;
+            var k = _lower(kv[1]);
+            if(!list[k]) list[k] = {};
+            _push(list[k], kv[2]);
+        }
+        return list;
+    };
+
+    readHeaderRange = function() {
+        if(!this.requestHandle) error("无效调用", 2);
+        return {
+            acceptRanges = this.readHeader("Accept-Ranges:");
+            eTag = this.readHeader("ETag:");
+            lastModified = this.readHeader("Last-Modified:");
+        };
+    };
+
+    writeHeaderRange = function(rangeInfo, from = 0, to) {
+        if(!this.requestHandle) error("无效调用", 2);
+        var hdr = {
+            ["If-Range:"] = rangeInfo.eTag : rangeInfo.lastModified;
+            ["If-Match:"] = rangeInfo.eTag;
+            ["Range:"] = "bytes=" ++ _tostring(from) ++ "-" ++ (to !== null ? _tostring(to) : "");
+        };
+        if(!rangeInfo.eTag || #rangeInfo.eTag == 0) {
+            hdr["Unless-Modified-Since:"] = rangeInfo.lastModified;
+            hdr["If-Unmodified-Since:"] = rangeInfo.lastModified;
+        }
+        return this.writeHeader(hdr);
+    };
+
+    readHeaderContent = function() {
+        if(!(this.requestHandle || this.rawResponseHeaders)) error("无效调用", 2);
+        var ret = { type = this.readHeader("Content-Type:") };
+        var disposition = this.readHeader("Content-Disposition:");
+        if(disposition) {
+            var dtype, charset, filename = ..string.match(disposition, `([^;\s]+?)\s*\;.*filename\*\s*\=\s*([A-Za-z0-9\-]+)'[^']*'([^\s\;]+)`);
+            if(filename) {
+                filename = ..inet.url.decode(filename, false);
+            } else {
+                dtype, filename = ..string.match(disposition, `([^;\s]+?)\s*\;.*\s*filename\s*\=\s*"([^"]+)"`);
+                if(!filename) dtype, filename = ..string.match(disposition, `([^;\s]+?)\s*\;.*\s*filename\s*\=\s*([^;\s]+)`);
+                if(filename) filename = ..inet.url.decode(filename, false);
+            }
+            if(filename) {
+                ret.disposition = { type = dtype; filename = filename };
+                return ret;
+            }
+        }
+
+        var loc = this.lastRequestUrl;
+        var u = loc ? ..inet.url.split(loc) : null;
+        var upath = (u && u.path) ? u.path : "";
+        var filename = ..string.match(upath, "[^/\\]+\.[^.]+$") || ..string.match(upath, "[^/\\]+$");
+        if(filename) filename = ..inet.url.decode(filename, false);
+        if((!filename || #filename == 0) && ret.type && ..string.indexOf(ret.type, "text/html")) {
+            filename = "index.html";
+        }
+        ret.disposition = { filename = filename };
+        return ret;
+    };
+
+    getTime = function() {
+        if(!this.requestHandle) error("无效调用", 2);
+        var st = {
+            WORD wYear;
+            WORD wMonth;
+            WORD wDayOfWeek;
+            WORD wDay;
+            WORD wHour;
+            WORD wMinute;
+            WORD wSecond;
+            WORD wMilliseconds;
+        };
+        var ok, out = QueryInfo(this.requestHandle, 0x0B | 0x40000000, st, ..raw.sizeof(st), 0);
+        if(!ok) return null, ..lasterr(null, "getTime");
+        var tm = ..time();
+        tm.year = out.wYear;
+        tm.month = out.wMonth;
+        tm.dayofweek = out.wDayOfWeek;
+        tm.day = out.wDay;
+        tm.hour = out.wHour;
+        tm.minute = out.wMinute;
+        tm.second = out.wSecond;
+        tm.milliseconds = out.wMilliseconds;
+        tm.format = "!%c";
+        return tm.local ? tm.local() : tm;
+    };
+
+    endRequest = function() {
+        if(this.requestHandle) {
+            apiInternetCloseHandle(this.requestHandle);
+            this.requestHandle = null;
+        }
+        if(this.connect) {
+            apiInternetCloseHandle(this.connect);
+            this.connect = null;
+        }
+    };
+
+    close = function() {
+        if(this.session) {
+            this.endRequest();
+            apiInternetCloseHandle(this.session);
+            this.session = null;
+            this.hInet = null;
+            this.lastResponseData = null;
+        }
+    };
+
+    post = function(url, postdata, headers, referer, accept, flags, connectFlags) {
+        headers = joinHeaders(headers);
+        if(_type(postdata) == "table") {
+            postdata = ..inet.url.stringifyParameters(postdata);
+        }
+        return this.request(url, postdata, headers, referer, accept, "POST", flags, connectFlags);
+    };
+
+    get = function(url, headers, referer, accept, flags, connectFlags) {
+        return this.request(url, null, headers, referer, accept, "GET", flags, connectFlags);
+    };
+
+    head = function(url, headers, referer, accept, flags, connectFlags) {
+        return this.request(url, null, headers, referer, accept, "HEAD", flags, connectFlags);
+    };
+
+    headEx = function(url, method, postdata, headers, referer, accept, flags, connectFlags) {
+        return this.request(url, postdata, headers, referer, accept, method : "GET", flags, connectFlags, true);
+    };
+
+    location = function(url, method, postdata, headers, referer, accept, flags, connectFlags) {
+        flags = (flags : 0) | 0x00200000; // INTERNET_FLAG_NO_AUTO_REDIRECT
+        url = url || this.lastRequestUrl;
+        if(this.request(url, postdata, headers, referer, accept, method, flags, connectFlags, true)) {
+            var guard = 0;
+            while(this.statusCode && this.statusCode >= 300 && this.statusCode < 400 && guard < 16) {
+                guard += 1;
+                var u = this.readHeader("Location:");
+                if(u) {
+                    url = ..inet.url.joinpath(url, u);
+                    if(!this.request(url, postdata, headers, referer, accept, method, flags, connectFlags, true)) {
+                        return url;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        return url;
+    };
+
+    request = function(url, postdata, headers, referer, accept, method, flags, connectFlags, noReceiveData) {
+        if(method === null) method = "GET";
+        elseif(#method > 4 && ..string.left(method, 4) == "HEAD") {
+            method = _slice(method, 5);
+            noReceiveData = true;
+        }
+
+        if(method == "GET" && postdata && #_tostring(postdata) > 0) {
+            url = ..inet.url.appendExtraInfo(url, postdata);
+            postdata = null;
+        }
+
+        var ok, err, code = this.beginRequest(url, method, referer, accept, flags, connectFlags);
+        if(!ok) return null, err, code;
+
+        this.headers = joinHeaders(headers, this.headers);
+        if(method == "POST" && postdata && !(this.headers && ..string.indexOf(_lower(this.headers), "content-type:"))) {
+            var ps = _type(postdata) == "string" ? postdata : null;
+            var isJson = ps && #ps > 0 && (ps[1] == 0x7B || ps[1] == 0x5B);
+            this.headers = joinHeaders(
+                this.headers,
+                isJson ? "Content-Type: application/json" : "Content-Type: application/x-www-form-urlencoded; charset=utf-8"
+            );
+        }
+
+        var sok, status, total = this.send(postdata);
+        if(!sok) {
+            this.endRequest();
+            return null, status, total;
+        }
+
+        if(status < 200 || status >= 300) {
+            if(status == 401 && this.username && this.password) {
+                if(this.setAuthForRequest(this.username, this.password)) {
+                    sok, status, total = this.send(postdata);
+                    if(!sok || status < 200 || status >= 300) {
+                        if(method == "HEAD" || noReceiveData) {
+                            this.readHeader();
+                            this.endRequest();
+                            return true;
+                        }
+                        var html = this.readAll();
+                        this.endRequest();
+                        return false, html, status;
+                    }
+                }
+            } else {
+                if(method == "HEAD" || noReceiveData) {
+                    this.readHeader();
+                    this.endRequest();
+                    return (status >= 300 && status < 400);
+                }
+                var html = this.readAll();
+                this.endRequest();
+                if(this.lastReadErrCode) {
+                    return false, ..lasterr(this.lastReadErrCode), this.lastReadErrCode;
+                }
+                if(status >= 300 && status < 400) return html || "";
+                return false, html, status;
+            }
+        }
+
+        if(method == "HEAD" || noReceiveData) {
+            this.readHeader();
+            this.endRequest();
+            return true;
+        }
+
+        if(this.onReceiveBegin) this.onReceiveBegin(status, total);
+
+        var ret;
+        if(this.onReceive) {
+            ret = true;
+            for(str, size in this.eachRead()) {
+                if(this.onReceive(str, size, total) === false) break;
+            }
+        } else {
+            ret = this.readAll();
+        }
+
+        this.endRequest();
+
+        if(this.lastReadErrCode) {
+            return false, ..lasterr(this.lastReadErrCode), this.lastReadErrCode;
+        }
+        return ret;
+    };
+
+    down = function(...) { return this.request(...); };
+
+    read = function(bufferSize) {
+        var str, size, errCode = readFile(this.requestHandle, bufferSize);
+        if(!str && errCode) this.lastReadErrCode = errCode;
+        return str, size;
+    };
+
+    eachLine = function() {
+        return function() {
+            var line = "";
+            var r = this.read;
+            while(true) {
+                var ch = r(1);
+                if(!ch) {
+                    if(#line > 0) {
+                        var out = this.parseStreamData ? this.parseStreamData(line, true) : line;
+                        line = "";
+                        return out;
+                    }
+                    return null;
+                }
+                if(ch == '\r') continue;
+                if(ch == '\n') {
+                    if(#line > 0) {
+                        if(this.parseStreamData) line = this.parseStreamData(line, true);
+                        return line;
+                    }
+                    continue;
+                }
+                line = line ++ ch;
+            }
+        };
+    };
+
+    eachRead = function(bufferSize) {
+        this.lastReadErrCode = null;
+        if(!(this.eventStream || this.ndjsonStream)) {
+            if(this.tryParseJsonStreamData && !this.onReceiveBegin
+                && this.responseContentType && ..string.find(_lower(this.responseContentType), "json")) {
+                var r = this.read;
+                var first = r(1);
+                if(first != "[") return function() {};
+                return function() {
+                    var ch = r(1);
+                    if(!ch || ch == "]") return null;
+                    while(ch != "{") {
+                        ch = r(1);
+                        if(!ch || ch == "]") return null;
+                    }
+                    var block = ch;
+                    while(true) {
+                        var c = r(1);
+                        if(!c) return null;
+                        block = block ++ c;
+                        if(c == "}") {
+                            var data = this.tryParseJsonStreamData(block);
+                            if(data !== null) return data;
+                        }
+                    }
+                };
+            }
+
+            return function() {
+                var str, size, errCode = readFile(this.requestHandle, bufferSize);
+                if(!str) {
+                    if(errCode) this.lastReadErrCode = errCode;
+                    return null;
+                }
+                return str, size;
+            };
+        }
+
+        if(this.ndjsonStream) return this.eachLine();
+
+        return function() {
+            var e = {};
+            var hasField = false;
+            var line = "";
+            var r = this.read;
+            while(true) {
+                var ch = r(1);
+                if(!ch) {
+                    if(hasField) {
+                        if(e.data && this.parseStreamData) e.data = this.parseStreamData(e.data, true);
+                        return e;
+                    }
+                    return null;
+                }
+                if(ch == '\r') continue;
+                if(ch == '\n') {
+                    if(#line > 0) {
+                        var n, v = ..string.match(line, "([^\:]+)\:\s?(.*)");
+                        if(n && v !== null) {
+                            hasField = true;
+                            e[n] = (n == "data" && e.data) ? (e.data ++ '\n' ++ v) : v;
+                        }
+                        line = "";
+                        continue;
+                    } elseif(hasField) {
+                        if(e.data && this.parseStreamData) e.data = this.parseStreamData(e.data, true);
+                        return e;
+                    }
+                    continue;
+                }
+                line = line ++ ch;
+            }
+        };
+    };
+
+    readBuffer = function(buffer, len) {
+        var readSize, err, errCode = readFileBuffer(this.requestHandle, buffer, len);
+        if(!readSize && errCode) this.lastReadErrCode = errCode;
+        return readSize;
+    };
+
+    eachReadBuffer = function(buffer, len) {
+        this.lastReadErrCode = null;
+        return function() {
+            var readSize, err, errCode = readFileBuffer(this.requestHandle, buffer, len);
+            if(!readSize) {
+                if(errCode) this.lastReadErrCode = errCode;
+                return null;
+            }
+            return readSize;
+        };
+    };
+
+    readAll = function() {
+        if(!this.requestHandle) error("无效调用", 2);
+        var bufSize = this.bufferSize || (64 * 1024);
+        var buf = ..raw.buffer(bufSize);
+        var chunks = {};
+        while(true) {
+            var readSize = this.readBuffer(buf, bufSize);
+            if(!readSize) break;
+            _push(chunks, ..raw.tostring(buf, 1, readSize));
+        }
+        this.lastResponseData = _join(chunks);
+
+        if(this.responseContentEncoding && ..string.cmp(this.responseContentEncoding, "gzip") == 0
+            && ..zlib && ..zlib.gzUncompress) {
+            this.lastResponseData = ..zlib.gzUncompress(this.lastResponseData);
+            this.responseContentEncoding = null;
+        }
+        return this.lastResponseData;
+    };
+
+    lastResponse = function() {
+        if(this.statusCode) return this.lastResponseData;
+        return null;
+    };
+
+    enable = function(flags, set) {
+        if(!this.flags) this.flags = 0;
+        if(set || set === null) this.flags = this.flags | flags;
+        else this.flags = this.flags & (~flags);
+    };
+
+    disableRedirects = function(d) { this.enable(0x00200000, d); return this; };
+    disableCache     = function(d) { this.enable(0x84000100, d); return this; };
+    disableCookies   = function(d) { this.enable(0x00080000, d); return this; };
+
+    setTimeouts = function(connect = 60000, send = 30000, receive = 30000) {
+        if(!this.session) return false;
+        if(connect !== null) apiInternetSetOptionStruct(this.session, 2, { INT tm = connect }, 4);
+        if(send !== null) apiInternetSetOptionStruct(this.session, 5, { INT tm = send }, 4);
+        if(receive !== null) apiInternetSetOptionStruct(this.session, 6, { INT tm = receive }, 4);
+        return true;
+    };
+
+    setRequestOption = function(opt, value) {
+        if(!this.requestHandle) error("无效调用", 2);
+        return setOptionHelper(this.requestHandle, opt, value);
+    };
+
+    setOption = function(opt, value) {
+        return setOptionHelper(this.session, opt, value);
+    };
+
+    setSessionOption = function(opt, value) {
+        return this.setOption(opt, value);
+    };
+
+    setUserAgent = function(ua) {
+        this.userAgent = ua;
+        return this.setOption(0x29, ua);
+    };
+
+    getUserAgent = function() {
+        return this.userAgent || this._userAgent;
+    };
+}
+
+namespace http {
+    userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    HttpOpenRequest   = ::Wininet.api("HttpOpenRequestW", "pointer(pointer hConnect, ustring verb, ustring objectName, ustring version, ustring referrer, pointer acceptTypes, INT flags, ADDR context)");
+    AddRequestHeaders = ::Wininet.api("HttpAddRequestHeadersW", "bool(pointer hRequest, ustring headers, INT length, INT modifiers)");
+    QueryInfo         = ::Wininet.api("HttpQueryInfoW", "int(pointer hRequest, INT dwInfoLevel, struct& lpBuffer, INT& lpdwBufferLength, INT& lpdwIndex)");
+    QueryInfoByString = ::Wininet.api("HttpQueryInfoW", "int(pointer hRequest, INT dwInfoLevel, ustring& lpBuffer, INT& lpdwBufferLength, INT& lpdwIndex)");
+    QueryInfoByInt    = ::Wininet.api("HttpQueryInfoW", "int(pointer hRequest, INT dwInfoLevel, int& lpBuffer, INT& lpdwBufferLength, INT& lpdwIndex)");
+    HttpSendRequest   = ::Wininet.api("HttpSendRequestW", "bool(pointer hRequest, ustring lpszHeaders, INT dwHeadersLength, pointer lpOptional, INT dwOptionalLength)");
+    HttpSendRequestEx = ::Wininet.api("HttpSendRequestExW", "bool(pointer hRequest, struct lpBuffersIn, pointer lpBuffersOut, INT flags, ADDR context)");
+    HttpEndRequest    = ::Wininet.api("HttpEndRequestW", "bool(pointer hRequest, pointer buffersOut, INT flags, ADDR context)");
+
+    class INTERNET_BUFFERS {
+        INT cbSize = 40 + (..raw.sizeof("pointer") / 4 - 1) * 16;
+        pointer next;
+        ustring header;
+        INT headersLength;
+        INT headersTotal;
+        pointer Buffer;
+        INT bufferLength;
+        INT bufferTotal;
+        INT offsetLow;
+        INT offsetHigh;
+    }
+
+    writeFile = function(hFile, str, ...) {
+        if(!hFile) return null;
+        var args = { str; ... };
+        var total = 0;
+        for(i = 1; #args; 1) {
+            var item = args[i];
+            if(item === null) continue;
+            var buf, len;
+            if(_type(item) == "buffer") {
+                buf = item;
+                len = #item;
+            } else {
+                var s = _tostring(item);
+                len = #s;
+                if(len == 0) continue;
+                buf = ..raw.buffer(s);
+            }
+            if(len <= 0) continue;
+            var ok, written = apiInternetWriteFilePtr(hFile, buf, len, 0);
+            if(!ok) return null;
+            total += written;
+        }
+        return total;
+    };
+
+    writeFileBuffer = function(hFile, buffer, l) {
+        if(!hFile || !buffer) return null;
+        var m = (_type(buffer) == "buffer" || _type(buffer) == "string") ? #buffer : l;
+        if(l === null) l = m;
+        elseif(m !== null && l > m) l = m;
+        if(l === null || l <= 0) return 0;
+        var src = (_type(buffer) == "string") ? ..raw.buffer(buffer) : buffer;
+        var ok, written = apiInternetWriteFilePtr(hFile, src, l, 0);
+        if(ok) return written;
+        return null;
+    };
+
+    readFile = function(hFile, bufferSize = 10240) {
+        if(!hFile) return null, "invalid handle", 0;
+        if(!bufferSize || bufferSize <= 0) bufferSize = 10240;
+        var buf = ..raw.buffer(bufferSize);
+        var ok, nread = apiInternetReadFilePtr(hFile, buf, bufferSize, 0);
+        if(!ok) {
+            var emsg, ecode = ..lasterr(null, "InternetReadFile");
+            return null, emsg, ecode;
+        }
+        if(nread > 0) return ..raw.tostring(buf, 1, nread), nread;
+        return null;
+    };
+
+    readFileBuffer = function(hFile, buffer, l) {
+        if(!hFile) return null, "invalid handle", 0;
+        var m = 0;
+        var bt = _type(buffer);
+        if(bt == "buffer" || bt == "string") m = #buffer;
+        elseif(bt == "pointer") m = l;
+        else error("参数@2必须指定buffer或pointer对象!", 2);
+
+        if(l === null) l = m;
+        elseif(m !== null && l > m) l = m;
+        if(l === null || l <= 0) return 0;
+
+        var ok, nread = apiInternetReadFilePtr(hFile, buffer, l, 0);
+        if(!ok) {
+            var emsg, ecode = ..lasterr(null, "InternetReadFile");
+            return null, emsg, ecode;
+        }
+        if(nread > 0) return nread;
+        return null;
+    };
+
+    get = function(url, headers, referer, accept, flags, connectFlags) {
+        var cli = ..inet.http();
+        var data, err, code = cli.get(url, headers, referer, accept, flags, connectFlags);
+        cli.close();
+        return data, err, code;
+    };
+
+    post = function(url, postdata, headers, referer, accept, flags, connectFlags) {
+        var cli = ..inet.http();
+        var data, err, code = cli.post(url, postdata, headers, referer, accept, flags, connectFlags);
+        cli.close();
+        return data, err, code;
+    };
+
+    isAlive = function(agent, proxy, proxyBypass, flags) {
+        if(agent !== null || proxy !== null || proxyBypass !== null || flags !== null) {
+            var cli = ..inet.http(agent, proxy, proxyBypass, flags);
+            cli.disableCache();
+            cli.disableRedirects();
+            cli.setTimeouts(1000, 1000, 1000);
+            var alive = (cli.get("http://www.msftncsi.com/ncsi.txt") == "Microsoft NCSI");
+            cli.close();
+            return alive;
+        }
+        var state = 0;
+        var ok;
+        ok, state = apiInternetGetConnectedState(state, 0);
+        return ok ? true : false;
+    };
+
+    self["import"] = function(url) {
+        if(!url) return;
+        var name = ..string.match(url, "([A-Za-z]+[\.A-Za-z0-9_]*[A-Za-z0-9_])\.aardio$");
+        if(name && ..table.get(name)) return;
+        var cli = ..inet.http();
+        var code = cli.get(url);
+        cli.close();
+        if(code) return ..loadcodex(code);
+    };
+
+    status = function(url, nr, method) {
+        var cli = ..inet.http();
+        cli.setTimeouts(1000, 1000, 1000);
+        if(cli.beginRequest(url, method : "HEAD", null, null, nr ? 0x00200000 : 0)) {
+            cli.send();
+        }
+        var code = cli.statusCode;
+        cli.close();
+        return code;
+    };
+}

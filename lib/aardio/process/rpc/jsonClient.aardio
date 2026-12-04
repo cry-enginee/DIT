@@ -1,0 +1,363 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.rpc.jsonClient（x86/x64 统一实现）
+
+import JSON;
+import process.popen;
+import process.job.limitKill;
+import JSON.rpcStream;
+
+namespace process.rpc;
+
+class jsonClient {
+    ctor(prcs, ...) {{
+        var startArgs = { prcs; ... };
+        var restartRpc;
+
+        if(type.isString(prcs)) {
+            var err;
+            restartRpc = function() {
+                prcs, err = ..process.popen(..table.unpack(startArgs));
+                if(!prcs) return null, err;
+
+                prcs.codepage = 65001;
+                prcs.read = prcs.readUtf8;
+                prcs.write = prcs.writeUtf8;
+                prcs.killOnExit();
+                return prcs;
+            };
+
+            if(!restartRpc()) return null, err;
+        } elseif(!..process.popen.is(prcs)) {
+            return null, "参数为无效对象";
+        } elseif(prcs.codepage == 65001) {
+            prcs.read = prcs.readUtf8;
+            prcs.write = prcs.writeUtf8;
+        }
+
+        this.rpc = {
+            process = prcs;
+            charset = "UTF-8";
+            version = "2.0";
+            endCallback = {};
+            varargs = true;
+            autoRestart = true;
+            requestSequence = 0;
+            timeoutMs = 30000;
+            lastDelivery = "not_sent";
+            lastStdout = "";
+            lastStderr = "";
+
+            setStrictMode = function(timeoutMs = 30000) {
+                if(timeoutMs <= 0) return null, "timeoutMs 必须大于 0";
+                owner.strict = true;
+                owner.autoRestart = false;
+                owner.timeoutMs = timeoutMs;
+                if(!owner.stream) owner.stream = ..JSON.rpcStream();
+                return true;
+            };
+
+            postData = function(reqData) {
+                owner.lastResponseData = null;
+                owner.lastStatusCode = null;
+
+                var jsonData = ..JSON.stringify(reqData);
+                if(owner.afterJsonStringify) {
+                    jsonData = owner.afterJsonStringify(jsonData);
+                    if(!jsonData) return;
+                }
+
+                owner.lastDelivery = "not_sent";
+                if(!prcs) return null, "RPC 客户端已关闭";
+                owner.lastDelivery = "unknown";
+                if(!prcs.write(jsonData, '\n')) {
+                    if(!owner.autoRestart || !restartRpc) {
+                        return null, "目标进程已关闭标准输入；未重发请求";
+                    }
+                    this.rpc.process = restartRpc();
+                    if(!prcs || !prcs.write(jsonData, '\n')) {
+                        return null, "目标进程已关闭标准输入";
+                    }
+                }
+
+                var isTransaction = (#reqData > 0 && owner.transaction);
+                if(reqData.id === null) {
+                    if(!isTransaction) {
+                        return;
+                    } else {
+                        var hasId = false;
+                        for(i, v in reqData) {
+                            if(v && v.id !== null) {
+                                hasId = true;
+                                break;
+                            }
+                        }
+                        if(!hasId) return;
+                    }
+                }
+
+                var repData;
+                var stdout = "";
+                var stderr;
+
+                if(owner.strict) {
+                    if(!owner.stream) owner.stream = ..JSON.rpcStream();
+                    if(owner.beforeJsonParse) {
+                        var deadline = ..time.tick() + owner.timeoutMs;
+                        var lineBuf = "";
+                        var lastErr = "";
+                        while(..time.tick() <= deadline) {
+                            var outChunk, errChunk = prcs.peek(0);
+                            if(errChunk && #errChunk > 0) lastErr ++= errChunk;
+                            if(outChunk && #outChunk > 0) lineBuf ++= outChunk;
+                            while(true) {
+                                var nl = ..string.indexOf(lineBuf, '\n');
+                                if(!nl) break;
+                                var rawLine = ..string.trim(..string.slice(lineBuf, 1, nl - 1));
+                                lineBuf = (nl < #lineBuf) ? ..string.slice(lineBuf, nl + 1) : "";
+                                if(#rawLine > 0) {
+                                    var decoded = owner.beforeJsonParse(rawLine);
+                                    if(decoded && #decoded > 0) {
+                                        var obj = ..JSON.tryParse(decoded);
+                                        if(obj && ..JSON.rpcStream.matches(obj, reqData)) {
+                                            repData = obj;
+                                            owner.lastResponseData = rawLine;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if(repData) break;
+                            if(!prcs.stillActive()) break;
+                            ..sleep(5);
+                        }
+                        owner.lastStderr = lastErr;
+                        if(!repData) stderr = (#lastErr > 0) ? lastErr : "JSON-RPC 严格模式响应超时";
+                    } else {
+                        repData, stderr = owner.stream.receive(reqData, function() {
+                            var outChunk, errChunk = prcs.peek(0);
+                            return outChunk, errChunk;
+                        }, owner.timeoutMs);
+                        owner.lastResponseData = owner.stream.lastResponseData;
+                        owner.lastStdout = owner.stream.lastStdout;
+                        owner.lastStderr = owner.stream.lastStderr;
+                    }
+                    if(!repData) return null, stderr;
+                } elseif(owner.beforeJsonParse) {
+                    var pattern = isTransaction ? "%[]\r*\n" : `\{.*"<result>|<error>".+\}\r*\n`;
+                    var rawRep;
+                    rawRep, stderr = prcs.expect(pattern);
+                    if(rawRep) {
+                        owner.lastResponseData = rawRep;
+                        rawRep = owner.beforeJsonParse(rawRep);
+                        if(!rawRep || #rawRep == 0) return;
+                        var parseErr;
+                        repData, parseErr = ..JSON.tryParse(rawRep);
+                        if(!repData) return null, parseErr;
+                    }
+                } else {
+                    var pattern = isTransaction ? "\[[\s\S]+\]\s*" : `\{.*"<result>|<error>".+\}\s*`;
+                    for(all, out, errOut in prcs.each()) {
+                        if(out && #out > 0) {
+                            stdout = stdout ++ out;
+                            var jsonText = ..string.match(stdout, pattern);
+                            if(jsonText) {
+                                var parsed = ..JSON.tryParse(jsonText);
+                                if(parsed && ((parsed[["id"]] == reqData.id)
+                                    || (isTransaction && type(parsed) == "table" && parsed[1] && parsed[1][["id"]] !== null)
+                                    || parsed[["error"]])) {
+                                    repData = parsed;
+                                    owner.lastResponseData = jsonText;
+                                    break;
+                                }
+                            }
+                        } elseif(errOut && #errOut > 0) {
+                            if(..console && ..console.error) {
+                                ..console.error(errOut);
+                            } else {
+                                ..io.stderr.write(errOut);
+                            }
+                            stderr = errOut;
+                            if(this.rpc.onError) this.rpc.onError(stderr);
+                            if(!prcs.stillActive()) break;
+                        }
+                    }
+                }
+
+                if(repData) {
+                    owner.lastDelivery = "responded";
+                    if(isTransaction) {
+                        if(#repData > 0) {
+                            for(i = 1; #repData; 1) {
+                                var item = repData[i];
+                                if(item && item.id !== null) {
+                                    var cb = owner.endCallback[item.id];
+                                    if(cb) {
+                                        owner.endCallback[item.id] = null;
+                                        if(cb["end"]) {
+                                            cb["end"](item.result, item.error);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+
+                    if(repData[["error"]]) {
+                        return repData, ..JSON.stringify(repData[["error"]], true);
+                    }
+                    return repData;
+                } else {
+                    owner.lastResponseData = stderr;
+                    return null, stderr : "未知错误";
+                }
+            };
+
+            notify = function(method, ...) {
+                var reqData = {
+                    jsonrpc = owner.version;
+                    method = method;
+                };
+                if(owner.varargs) {
+                    reqData.params = { ... };
+                } else {
+                    reqData.params = ...;
+                }
+
+                if(owner[["beforeRequest"]]) {
+                    reqData = owner.beforeRequest(reqData);
+                }
+
+                if(owner[["transaction"]]) {
+                    ..table.push(owner.transaction, reqData);
+                    return;
+                }
+
+                var _, err = owner.postData(reqData);
+                if(!err) return true;
+                return null, err;
+            };
+
+            xcall = function(method, ...) {
+                var reqData = {
+                    jsonrpc = owner.version;
+                    method = method;
+                    id = method;
+                };
+                if(owner.strict) {
+                    owner.requestSequence += 1;
+                    reqData.id = "aardio-" ++ tostring(owner.requestSequence);
+                }
+                if(owner.varargs) {
+                    reqData.params = { ... };
+                } else {
+                    reqData.params = ...;
+                }
+
+                if(owner[["beforeRequest"]]) {
+                    reqData = owner.beforeRequest(reqData);
+                }
+
+                if(owner[["transaction"]]) {
+                    var cb = { method = method };
+                    if(owner.strict) {
+                        owner.endCallback[reqData.id] = cb;
+                    } else {
+                        reqData.id = ..table.push(owner.endCallback, cb);
+                    }
+                    ..table.push(owner.transaction, reqData);
+                    return cb;
+                }
+
+                return owner.postData(reqData);
+            };
+
+            beginTrans = function() {
+                owner.transaction = {};
+                owner.endCallback = {};
+            };
+
+            commitTrans = function() {
+                var ok, err = owner.postData(owner.transaction);
+                owner.transaction = null;
+                owner.endCallback = null;
+                return ok, err;
+            };
+
+            rollbackTrans = function() {
+                owner.transaction = null;
+                owner.endCallback = null;
+            };
+
+            lastResponse = function() {
+                var s = owner[["lastResponseData"]];
+                if(..console && _STUDIO_INVOKED) ..console.log(s);
+                else ..io.print(s);
+                return s;
+            };
+
+            stillActive = function() { return prcs ? prcs.stillActive() : false; };
+            suspend = function() { if(prcs) return prcs.suspend(); };
+            resume = function() { if(prcs) return prcs.resume(); };
+            getExitCode = function() { return prcs ? prcs.getExitCode() : null; };
+            wait = function(timeout) { return prcs ? prcs.wait(timeout) : null; };
+            waitOne = function(timeout) { return prcs ? prcs.waitOne(timeout) : null; };
+            ctrlEvent = function(ev) { if(prcs) return prcs.ctrlEvent(ev); };
+            terminate = function() { if(prcs) prcs.terminate(); };
+            close = function() {
+                if(prcs) {
+                    prcs.close();
+                    prcs = null;
+                    owner.process = null;
+                }
+            };
+        };
+    }};
+
+    @_meta;
+}
+
+namespace jsonClient {
+    _meta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = k;
+                if(owner[["method"]]) {
+                    fullMethod = owner[["method"]] ++ "." ++ k;
+                }
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @_meta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    var charsetMap = {
+        ["UTF-8"] = 65001;
+        ["UTF8"] = 65001;
+        ["UTF-16"] = 1200;
+        ["UTF-16LE"] = 1200;
+        ["UTF-16BE"] = 1201;
+        ["GBK"] = 936;
+        ["GB2312"] = 936;
+        ["GB18030"] = 54936;
+        ["BIG5"] = 950;
+        ["SHIFT_JIS"] = 932;
+        ["EUC-KR"] = 949;
+        ["ASCII"] = 20127;
+        ["US-ASCII"] = 20127;
+        ["ISO-8859-1"] = 28591;
+        ["WINDOWS-1252"] = 1252;
+    };
+
+    charset2Codepage = function(charset) {
+        if(!charset) return 65001;
+        var key = ..string.upper(..string.trim(tostring(charset)));
+        return charsetMap[key] : 65001;
+    };
+}

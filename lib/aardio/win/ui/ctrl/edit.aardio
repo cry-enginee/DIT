@@ -1,0 +1,719 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.edit（x86/x64 统一实现）
+
+import win;
+import gdi;
+import win.ui;
+import win.backend;
+import win.ui.ctrl.metaProperty;
+import util.metaProperty;
+
+var _type = ..type;
+var _tonumber = ..tonumber;
+var _table = ..table;
+var _string = ..string;
+var _drv = ..win.backend.current;
+var _drvWnd = _drv.wnd;
+var _editOps = _drv.ctrls.edit;
+
+// Import-time static binding to shared Direct FFI aliases (zero wrapper overhead)
+var apiSendMsgInt     = _drvWnd.sendMsgI32;
+var apiSendMsgAddr    = _drvWnd.sendMsgInt;
+var apiSendMsgStr     = _drvWnd.sendMsgStr;
+var apiSendMsgPtr     = _drvWnd.sendMsgPtrAddr;
+var apiSendMsgStruct  = _drvWnd.sendMsgStruct;
+var apiSendMsgByInt   = _drvWnd.sendMsgByInt;
+var apiIsClipFmtAvail = _drvWnd.isClipFmtAvail;
+var _getSysColor      = _drvWnd.getSysColor;
+var _getKeyState      = _drvWnd.getKeyState;
+
+var apiImmGetContext       = _editOps.immGetContext;
+var apiImmAssociateContext = _editOps.immAssociateContext;
+var apiImmReleaseContext   = _editOps.immReleaseContext;
+var ensureImm32 = function() { return true; };
+
+var apiSHAutoComplete = _editOps.autoComplete;
+var ensureShlwapi = function() { return true; };
+
+var makeCtrlMeta = ..win.ui.ctrl.metaProperty;
+
+namespace win.ui.ctrl;
+
+class edit {
+    ctor(parent, tParam) {
+        if(tParam) {
+            tParam.style := 0;
+            tParam.exstyle := 0;
+            if(tParam.readonly) {
+                tParam.style = tParam.style | 0x800/*_ES_READONLY*/;
+            }
+            if(tParam.password) {
+                tParam.style = tParam.style | 0x20/*_ES_PASSWORD*/;
+            } elseif(tParam.multiline) {
+                tParam.style = tParam.style | 0x4/*_ES_MULTILINE*/ | 0x1000/*_ES_WANTRETURN*/;
+            }
+            if(tParam.num) {
+                tParam.style = tParam.style | 0x2000/*_ES_NUMBER*/;
+            }
+            if(!(tParam.hideSel || tParam.hidesel)) {
+                tParam.style = tParam.style | 0x100/*_ES_NOHIDESEL*/;
+            }
+            if(!tParam.multiline) {
+                tParam.style = tParam.style | 0x80/*_ES_AUTOHSCROLL*/;
+            }
+
+            if(tParam.autoscroll !== null) {
+                if(tParam.autoscroll) {
+                    tParam.style = tParam.style | 0x40/*_ES_AUTOVSCROLL*/ | 0x80/*_ES_AUTOHSCROLL*/;
+                }
+            } else {
+                if(tParam.autovscroll === null || tParam.autovscroll) {
+                    tParam.style = tParam.style | 0x40/*_ES_AUTOVSCROLL*/;
+                }
+                if(tParam.autohscroll === null || tParam.autohscroll) {
+                    tParam.style = tParam.style | 0x80/*_ES_AUTOHSCROLL*/;
+                }
+            }
+
+            if(tParam.color !== null && tParam.bgcolor === null) {
+                tParam.bgcolor = _getSysColor(0x5/*_COLOR_WINDOW*/);
+            }
+
+            if(tParam.align == "center") {
+                tParam.style = tParam.style | 0x1/*_ES_CENTER*/;
+            } elseif(tParam.align == "right") {
+                tParam.style = tParam.style | 0x2/*_ES_RIGHT*/;
+            } else {
+                tParam.style = tParam.style | 0x0/*_ES_LEFT*/;
+            }
+
+            if(tParam.edge) {
+                tParam.exstyle = tParam.exstyle | 0x200/*_WS_EX_CLIENTEDGE*/;
+            }
+
+            var tabstopKey = null;
+            if(tParam.tabstop) {
+                tabstopKey = tParam.multiline ? 0x9/*_VK_TAB*/ : 0xD/*_VK_RETURN*/;
+            }
+            var handleKeys = { [0xD] = 1; [0x1B] = 1; [0x9] = 1; ['A'#] = 1 };
+            var selfCtrl = this;
+            this.defaultTranslateAccelerator = function(msg) {
+                if(msg.message != 0x100/*_WM_KEYDOWN*/) return;
+                var vk = msg.wParam;
+                if(!handleKeys[vk]) return;
+
+                var ctrl = (_getKeyState(0x11/*_VK_CONTROL*/) & 0x8000) != 0;
+                var alt = (_getKeyState(0x12/*_VK_MENU*/) & 0x8000) != 0;
+                var shift = (_getKeyState(0x10/*_VK_SHIFT*/) & 0x8000) != 0;
+
+                if(vk === 0xD/*_VK_RETURN*/ && selfCtrl.onOk) {
+                    if(selfCtrl.onOk(ctrl, alt, shift)) return true;
+                }
+                if(alt || shift) return;
+                if(vk == 'A'# && ctrl) {
+                    selfCtrl.selectAll();
+                    return true;
+                }
+                if(ctrl) return;
+                if(tabstopKey && tabstopKey == vk) {
+                    if(_type(owner.tabNext) == "function") owner.tabNext(true);
+                    return true;
+                }
+                if(vk == 0x1B/*_VK_ESC*/) {
+                    if(selfCtrl.onCancel && selfCtrl.onCancel()) return true;
+                    if(selfCtrl.parent && selfCtrl.parent.onCancel) selfCtrl.parent.onCancel();
+                    return true;
+                }
+            };
+
+            this._commandFuncnames = {
+                [0x300/*_EN_CHANGE*/]    = "onChange";
+                [0x100/*_EN_SETFOCUS*/]  = "onFocusGot";
+                [0x200/*_EN_KILLFOCUS*/] = "onFocusLost";
+            };
+        } else {
+            this.setText = function(text) {
+                if(!owner.hwnd) return 0;
+                return apiSendMsgStr(owner.hwnd, 0x000C/*_WM_SETTEXT*/, 0, text !== null ? tostring(text) : "");
+            };
+        }
+    };
+    @_metaProperty;
+}
+
+edit._metaProperty = makeCtrlMeta({
+    modified = {
+        _get = function() {
+            if(!owner.hwnd) return false;
+            return apiSendMsgInt(owner.hwnd, 0x00B8/*_EM_GETMODIFY*/, 0, 0) != 0;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var flag = v ? true : false;
+            if(owner.onModified) {
+                var cur = apiSendMsgInt(owner.hwnd, 0x00B8/*_EM_GETMODIFY*/, 0, 0) != 0;
+                if(flag == cur) return;
+            }
+            apiSendMsgInt(owner.hwnd, 0x00B9/*_EM_SETMODIFY*/, flag ? 1 : 0, 0);
+            if(owner.onModified) owner.onModified(flag);
+        };
+    };
+    getSel = function() {
+        if(!owner.hwnd) return 0;
+        var _, minVal, maxVal = apiSendMsgByInt(owner.hwnd, 0x00B0/*_EM_GETSEL*/, 0, 0);
+        if(minVal >= 0) {
+            if(minVal == maxVal) return minVal;
+            minVal = minVal + 1;
+        }
+        return minVal, maxVal;
+    };
+    setSel = function(min = 0, max) {
+        if(!owner.hwnd) return;
+        if(max === null) {
+            if(min < 0) min = (owner.caretPos || owner.getLength()) + min + 1;
+            max = min;
+            if(max >= 0) min = max + 1;
+        } elseif((min > max) && (max > 0)) {
+            min, max = max, min;
+        }
+        if(min > 0) min = min - 1;
+        apiSendMsgInt(owner.hwnd, 0x00B1/*_EM_SETSEL*/, min, max);
+    };
+    selType = function() {
+        if(!owner.hwnd) return 0;
+        return apiSendMsgInt(owner.hwnd, 0x0442/*_EM_SELECTIONTYPE*/, 0, 0);
+    };
+    setCueBannerText = function(s, alwaysShow) {
+        if(!owner.hwnd) return;
+        apiSendMsgStr(owner.hwnd, 0x1501/*_EM_SETCUEBANNER*/, alwaysShow ? 1 : 0, s !== null ? tostring(s) : "");
+    };
+    lineCount = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x00BA/*_EM_GETLINECOUNT*/, 0, 0);
+        };
+    };
+    lineLength = function(ind) {
+        if(!owner.hwnd) return 0;
+        if(ind === null) ind = owner.lineFromChar();
+        elseif(ind < 0) ind = owner.lineCount + ind + 1;
+        var chr = owner.lineToChar(ind) - 1;
+        if(chr > -1) return apiSendMsgInt(owner.hwnd, 0x00C1/*_EM_LINELENGTH*/, chr, 0);
+        return null;
+    };
+    lineText = function(ind) {
+        if(!owner.hwnd) return null;
+        if(ind === null) ind = owner.lineFromChar();
+        elseif(ind < 0) ind = owner.lineCount + ind + 1;
+        var chr = owner.lineToChar(ind) - 1;
+        if(chr < 0) return null;
+        var cch = apiSendMsgInt(owner.hwnd, 0x00C1/*_EM_LINELENGTH*/, chr, 0);
+        if(!cch || cch <= 0) return "";
+        var buffer = ..raw.buffer(cch * 2 + 2, { WORD cch = cch });
+        var copied = _tonumber(apiSendMsgPtr(owner.hwnd, 0x00C4/*_EM_GETLINE*/, ind - 1, buffer)) : 0;
+        if(copied > 0) {
+            return _string.fromUtf16(buffer, 65001, copied);
+        }
+        return "";
+    };
+    lineRange = function(idx) {
+        var c = owner.lineToChar(idx);
+        if(!c || c <= 0) return null;
+        var l = owner.lineLength(idx);
+        if(l !== null) return c, c + l - 1;
+        return null;
+    };
+    lines = function(trim) {
+        var thisCtrl = owner;
+        var c = thisCtrl.lineCount;
+        var i = 0;
+        var nextFn = null;
+        nextFn = function() {
+            i += 1;
+            if(i > c) return null;
+            var line = thisCtrl.lineText(i);
+            if(trim) {
+                line = _string.trim(line : "");
+                if(!#line) return nextFn();
+            }
+            return line;
+        };
+        return nextFn;
+    };
+    lineFromChar = function(pos) {
+        if(!owner.hwnd) return 1;
+        if(pos === null) pos = owner.getSel();
+        return apiSendMsgInt(owner.hwnd, 0x00C9/*_EM_LINEFROMCHAR*/, pos, 0) + 1;
+    };
+    lineToChar = function(line) {
+        if(!owner.hwnd) return 0;
+        if(line === null) line = owner.lineFromChar();
+        elseif(line < 0) line = owner.lineCount + line + 1;
+        line -= 1;
+        return apiSendMsgInt(owner.hwnd, 0x00BB/*_EM_LINEINDEX*/, line, 0) + 1;
+    };
+    lineScroll = function(line, h = 0) {
+        if(!owner.hwnd) return 0;
+        if(line) return apiSendMsgInt(owner.hwnd, 0x00B6/*_EM_LINESCROLL*/, h, line - 1);
+        owner.firstVisibleLine = -1;
+        return 0;
+    };
+    scrollToLine = function(line) {
+        var c = owner.lineToChar(line);
+        owner.caretPos = c;
+        owner.firstVisibleLine = line;
+    };
+    scrollCaret = function(pos) {
+        if(!owner.hwnd) return;
+        if(pos !== null) owner.caretPos = pos;
+        apiSendMsgInt(owner.hwnd, 0x00B7/*_EM_SCROLLCARET*/, 0, 0);
+    };
+    canUndo = function() {
+        return owner.hwnd ? (apiSendMsgInt(owner.hwnd, 0x00C6/*_EM_CANUNDO*/, 0, 0) != 0) : false;
+    };
+    canCopy = function() {
+        var minVal, maxVal = owner.getSel();
+        return (maxVal && (maxVal >= minVal)) ? true : false;
+    };
+    redo = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0454/*_EM_REDO*/, 0, 0);
+    };
+    undo = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x00C7/*_EM_UNDO*/, 0, 0);
+    };
+    clear = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0303/*_WM_CLEAR*/, 0, 0);
+    };
+    copy = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0301/*_WM_COPY*/, 0, 0);
+    };
+    cut = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0300/*_WM_CUT*/, 0, 0);
+    };
+    paste = function() {
+        if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0302/*_WM_PASTE*/, 0, 0);
+    };
+    getLength = function() {
+        if(!owner.hwnd) return 0;
+        return apiSendMsgInt(owner.hwnd, 0x000E/*_WM_GETTEXTLENGTH*/, 0, 0);
+    };
+    selectAll = function() {
+        owner.setSel(0, -1);
+    };
+    selectLine = function(idx, text) {
+        var a, b = owner.lineRange(idx);
+        if(a) {
+            owner.setSel(a, b);
+            if(text !== null) {
+                owner.selText = text;
+                owner.selectLine(idx);
+            }
+            return true;
+        }
+        return false;
+    };
+    deselect = function() {
+        owner.setSel(-1, 0);
+    };
+    appendText = function(s, ...) {
+        if(!owner.hwnd) return 0;
+        var len = apiSendMsgInt(owner.hwnd, 0x000E/*_WM_GETTEXTLENGTH*/, 0, 0);
+        owner.setSel(len + 1);
+
+        if(s !== null) {
+            if(_type(s) == "table") {
+                if(!_table.next(s)) {
+                    if(_type(owner.setSelCharformat) == "function") owner.setSelCharformat(null);
+                } else {
+                    if(_type(owner.setSelCharformat) == "function") owner.setSelCharformat(s);
+                    if(s.text !== null) {
+                        len = owner.appendText(s.text);
+                    }
+                    if(... !== null) {
+                        var len2 = owner.appendText(...);
+                        if(_type(owner.setSelCharformat) == "function") owner.setSelCharformat(null);
+                        return len2;
+                    } elseif(#s > 0) {
+                        var len2 = owner.appendText(_table.unpack(s));
+                        if(_type(owner.setSelCharformat) == "function") owner.setSelCharformat(null);
+                        return len2;
+                    }
+                }
+            } else {
+                var u16 = _string.toUtf16(tostring(s));
+                apiSendMsgPtr(owner.hwnd, 0x00C2/*_EM_REPLACESEL*/, 0, u16);
+                len = apiSendMsgInt(owner.hwnd, 0x000E/*_WM_GETTEXTLENGTH*/, 0, 0);
+                owner.setSel(len + 1);
+            }
+        }
+
+        if(... === null) return len;
+        return owner.appendText(...);
+    };
+    print = function(...) {
+        var args = { ... };
+        var b, e = _table.range(args);
+        var pretty = ..JSON ? true : false;
+        for(i = b; e; 1) {
+            var v = args[i];
+            var tv = _type(v);
+            if(tv != "string") {
+                if(tv == "table") {
+                    if(..JSON && _type(..JSON.stringify) == "function") {
+                        args[i] = ..JSON.stringify(v, pretty);
+                    } elseif(v@ && v@[["_tostring"]]) {
+                        args[i] = tostring(v);
+                    } else {
+                        args[i] = _table.tostring(v);
+                    }
+                } else {
+                    args[i] = tostring(v);
+                }
+            } else {
+                args[i] = _string.fromUtf16If(v);
+            }
+        }
+        var str = _string.crlf(_string.join(args, '\t'));
+        owner.log(str, '\r\n');
+    };
+    printf = function(f, ...) {
+        if(f) owner.appendText(_string.format(f, ...), '\r\n');
+        owner.vScroll();
+    };
+    setFocus = function(b, e) {
+        ..win.setFocus(owner.hwnd);
+        if(b === null) return owner.appendText();
+        elseif(b === false) return;
+        owner.setSel(b, e);
+        owner.scrollCaret();
+    };
+    log = function(...) {
+        var s = _string.concat(owner.text, ...);
+        var len = _string.len(s);
+        var lim = owner.limit;
+        if((lim > 0) && (len > lim)) {
+            s = _string.right(s, -(len - lim + 1), true);
+        }
+        owner.text = s;
+        owner.appendText();
+        owner.vScroll();
+    };
+    dump = function(v, ...) {
+        if(_type(v) == "table") owner.log(_table.tostring(v));
+        else owner.log(tostring(v));
+        if(... === null) {
+            owner.log('\r\n');
+            return;
+        }
+        owner.log('\t');
+        return owner.dump(...);
+    };
+    validateText = function(cond, tip, tip2) {
+        var text = owner.text;
+        var valid;
+        if(_type.isString(cond)) valid = _string.match(text, cond);
+        else valid = cond(text);
+
+        if(text != (valid || "")) {
+            owner.text = valid;
+            if(tip) {
+                owner.setFocus();
+                if(_type.isString(tip)) owner.showErrorTip(tip, tip2);
+            }
+            return false;
+        }
+        return true;
+    };
+    getClientRect = function() {
+        var rc = ::RECT();
+        if(owner.hwnd) {
+            var _;
+            _, rc = apiSendMsgStruct(owner.hwnd, 0x00B2/*_EM_GETRECT*/, 0, rc);
+        }
+        return rc;
+    };
+    setClientRect = function(rc, wParam = 0) {
+        if(!owner.hwnd) return;
+        var copy = _table.assign(::RECT(), rc);
+        apiSendMsgStruct(owner.hwnd, 0x00B3/*_EM_SETRECT*/, wParam, copy);
+    };
+    inflateClientRect = function(x = 0, y = 0, wParam = 0) {
+        if(!owner.hwnd) return;
+        var rc = ::RECT();
+        var _;
+        _, rc = apiSendMsgStruct(owner.hwnd, 0x00B2/*_EM_GETRECT*/, 0, rc);
+        rc.inflate(x, y);
+        apiSendMsgStruct(owner.hwnd, 0x00B3/*_EM_SETRECT*/, wParam, rc);
+    };
+    setPadding = function(t, r, b, l, noScale) {
+        var scaleY = owner[["dpiScaleY"]] : 1;
+        var scaleX = owner[["dpiScaleX"]] : scaleY;
+        if(r === null) r = t;
+        if(b === null) b = t;
+        if(l === null) l = r;
+
+        if(noScale) {
+            if(t) t = t / scaleY;
+            if(r) r = r / scaleX;
+            if(b) b = b / scaleY;
+            if(l) l = l / scaleX;
+        }
+
+        if(owner.padding) {
+            if(!t) t = owner.padding.t;
+            if(!r) r = owner.padding.r;
+            if(!b) b = owner.padding.b;
+            if(!l) l = owner.padding.l;
+        }
+
+        owner.padding = (t || r || b || l) ? { t = t; r = r; b = b; l = l } : null;
+        if(!owner.hwnd) return;
+        var rc = ..win.getClientRect(owner.hwnd);
+        rc.top = rc.top + ..math.floor((t : 0) * scaleY);
+        rc.right = rc.right - ..math.floor((r : 0) * scaleX);
+        rc.left = rc.left + ..math.floor((l : 0) * scaleX);
+        rc.bottom = rc.bottom - ..math.floor((b : 0) * scaleY);
+        apiSendMsgStruct(owner.hwnd, 0x00B3/*_EM_SETRECT*/, 0, rc);
+    };
+    _preadjust = function() {
+        var p = owner.padding;
+        if(p) owner.setPadding(p.t, p.r, p.b, p.l);
+        if(owner[["(renderMarkdown)"]]) {
+            ..invoke(owner[["(renderMarkdown)"]], owner);
+        }
+    };
+    readonly = {
+        _get = function() {
+            return owner.hwnd ? (..win.getStyle(owner.hwnd, 0x0800/*_ES_READONLY*/) != 0) : false;
+        };
+        _set = function(v) {
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x00CF/*_EM_SETREADONLY*/, v ? 1 : 0, 0);
+        };
+    };
+    leftText = function(p) {
+        if(p === null) p = owner.caretPos;
+        if(p && p > 0) return ..win.getText(owner.hwnd, p);
+        return "";
+    };
+    rightText = function(p) {
+        if(p === null) p = owner.caretPos;
+        return ..win.getText(owner.hwnd, null, (p : 0) + 1);
+    };
+    caretPos = {
+        _get = function() {
+            var minVal, maxVal = owner.getSel();
+            return maxVal || minVal;
+        };
+        _set = function(v) {
+            if(v < 0) return owner.setSel(owner.getLength() + v + 1);
+            owner.setSel(v);
+        };
+    };
+    selLine = {
+        _get = function() {
+            var minVal = owner.getSel();
+            if(minVal !== null) return owner.lineFromChar(minVal);
+            return 1;
+        };
+        _set = function(v) {
+            var c = owner.lineToChar(v);
+            if(c !== null) return owner.setFocus(c - 1);
+        };
+    };
+    passwordChar = {
+        _get = function() {
+            if(!owner.hwnd) return null;
+            var c = apiSendMsgInt(owner.hwnd, 0x00D2/*_EM_GETPASSWORDCHAR*/, 0, 0);
+            if(c) return ..raw.str({ WORD bytes[1] = { c } }, true);
+            return null;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var ch = 0;
+            if(v) {
+                if(_type(v) == "number") ch = v;
+                else {
+                    var s = tostring(v);
+                    if(#s > 0) {
+                        var u16 = _string.toUtf16(s);
+                        if(#u16 >= 2) ch = (u16[1] | (u16[2] << 8));
+                    }
+                }
+            }
+            apiSendMsgInt(owner.hwnd, 0x00CC/*_EM_SETPASSWORDCHAR*/, ch, 0);
+            owner.redraw();
+        };
+    };
+    disableInputMethod = function() {
+        if(!owner.hwnd || !ensureImm32()) return;
+        var imc = apiImmGetContext(owner.hwnd);
+        if(imc) {
+            apiImmAssociateContext(owner.hwnd, null);
+            apiImmReleaseContext(owner.hwnd, imc);
+        }
+    };
+    showBalloonTip = function(title, text, icon) {
+        if(!owner.hwnd) return;
+        if(text === null) title, text = text, title;
+        var ti = {
+            INT cbSize;
+            ustring title = title : "";
+            ustring text = text : "";
+            int icon = icon : 0;
+        };
+        ti.cbSize = ..raw.sizeof(ti);
+        apiSendMsgStruct(owner.hwnd, 0x1503/*_EM_SHOWBALLOONTIP*/, 0, ti);
+    };
+    showInfoTip = function(title, text, large) {
+        return owner.showBalloonTip(title, text, large ? 4 : 1);
+    };
+    showWarningTip = function(title, text, large) {
+        return owner.showBalloonTip(title, text, large ? 5 : 2);
+    };
+    showErrorTip = function(title, text, large) {
+        return owner.showBalloonTip(title, text, large ? 6 : 3);
+    };
+    popMenu = function(menuTable) {
+        import win.ui.menu;
+        var thisCtrl = owner;
+        var parentForm = thisCtrl._parentForm || thisCtrl.parent;
+        if(!parentForm) return;
+
+        var menu = ..win.ui.popmenu(parentForm);
+        menu.addTable({
+            { '全选\tCtrl+A'; function(id) { thisCtrl.setFocus(0, -1); } };
+            {};
+            { '复制\tCtrl+C'; function(id) { thisCtrl.copy(); }; !thisCtrl.canCopy() ? 1/*_MF_GRAYED*/ : 0 };
+            { '剪切\tCtrl+X'; function(id) { thisCtrl.cut(); }; !thisCtrl.canCopy() ? 1/*_MF_GRAYED*/ : 0 };
+            { '粘贴\tCtrl+V'; function(id) { thisCtrl.paste(); }; !thisCtrl.canPaste() ? 1/*_MF_GRAYED*/ : 0 };
+            { '删除\tDel'; function(id) { thisCtrl.selText = ""; }; !thisCtrl.canCopy() ? 1/*_MF_GRAYED*/ : 0 };
+            {};
+            thisCtrl.canRedo()
+                ? { '重做\tCtrl+Y'; function(id) { thisCtrl.redo(); } }
+                : { '撤消\tCtrl+Z'; function(id) { thisCtrl.undo(); }; !thisCtrl.canUndo() ? 1/*_MF_GRAYED*/ : 0 };
+        });
+
+        if(menuTable) menu.addTable(menuTable);
+        menu.popup();
+        menu.close();
+    };
+    enablePopMenu = function(menuTable) {
+        owner.wndproc = {
+            [0x007B/*_WM_CONTEXTMENU*/] = function(hwnd, message, wParam, lParam) {
+                var items = menuTable;
+                if(_type(menuTable) == "function") items = ..invoke(menuTable, owner);
+                owner.popMenu(items);
+                return true;
+            };
+        };
+    };
+    canRedo = function() {
+        return false;
+    };
+    canPaste = function() {
+        return (apiIsClipFmtAvail(1/*_CF_TEXT*/)
+            || apiIsClipFmtAvail(7/*_CF_OEMTEXT*/)
+            || apiIsClipFmtAvail(0x81/*_CF_DSPTEXT*/)
+            || apiIsClipFmtAvail(0xD/*_CF_UNICODETEXT*/)) ? true : false;
+    };
+    limit = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x00D5/*_EM_GETLIMITTEXT*/, 0, 0);
+        };
+        _set = function(v) {
+            assert(_type(v) == "number", "limit must be a number");
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x00C5/*_EM_LIMITTEXT*/, v, 0);
+        };
+    };
+    sliceText = function(min, max) {
+        if(!owner.hwnd) return "";
+        return ..win.getText(owner.hwnd, max - min + 1, min);
+    };
+    updateLastLine = function(text, ...) {
+        if(text === null) return;
+        var count = owner.lineCount;
+        var a, b = owner.lineRange(count);
+        if(!((b && (b > a)) || (count <= 1))) {
+            a, b = owner.lineRange(count - 1);
+        }
+        if(a) owner.setSel(a, b);
+        if(... !== null) {
+            if((_type(text) == "string") && _string.indexOf(text, '%')) {
+                text = _string.format(text, ...);
+            } else {
+                text = _string.concat(text, ...);
+            }
+        }
+        owner.selText = text;
+    };
+    selText = {
+        _get = function() {
+            var minVal, maxVal = owner.getSel();
+            if((maxVal !== null) && (maxVal >= minVal)) {
+                return ..win.getText(owner.hwnd, maxVal - minVal + 1, minVal);
+            }
+            return null;
+        };
+        _set = function(str) {
+            if(!owner.hwnd) return;
+            apiSendMsgStr(owner.hwnd, 0x00C2/*_EM_REPLACESEL*/, 0, str !== null ? tostring(str) : "");
+        };
+    };
+    load = function(path) {
+        if(!_type.isString(path)) error("文件路径必须是字符串", 2);
+        owner.text = _string.load(path);
+        owner.modified = false;
+    };
+    save = function(path) {
+        if(!_type.isString(path)) error("文件路径必须是字符串", 2);
+        var r, e = _string.save(path, owner.text);
+        owner.modified = false;
+        return r, e;
+    };
+    autoComplete = function(flags) {
+        if(flags === null) flags = 0x21/*_SHACF_FILESYS_DIRS | _SHACF_FILESYSTEM*/;
+        elseif(_type(flags) == "table") {
+            if(..com && ..com[["autoComplete"]]) {
+                var aco = owner.autoCompleteObject || ..com.autoComplete(owner);
+                if(#flags > 0) aco.setStrings(flags);
+                return aco;
+            }
+            error("请先导入 com.autoComplete 库", 2);
+        }
+        if(owner.autoCompleteObject) return;
+        if(owner.hwnd && ensureShlwapi()) {
+            apiSHAutoComplete(owner.hwnd, flags);
+        }
+    };
+    firstVisibleLine = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x00CE/*_EM_GETFIRSTVISIBLELINE*/, 0, 0);
+        };
+        _set = function(l) {
+            if(!owner.hwnd) return;
+            if(l == -1) l = owner.lineCount - 1;
+            var f = apiSendMsgInt(owner.hwnd, 0x00CE/*_EM_GETFIRSTVISIBLELINE*/, 0, 0);
+            if(l != f) owner.lineScroll(l - f + 1);
+        };
+    };
+    getScrollPos = function() {
+        var pt = ::POINT();
+        if(owner.hwnd) {
+            var _;
+            _, pt = apiSendMsgStruct(owner.hwnd, 0x04DD/*_EM_GETSCROLLPOS*/, 0, pt);
+        }
+        return pt;
+    };
+    setScrollPos = function(x, y) {
+        if(!owner.hwnd) return;
+        var pt = ::POINT(x : 0, y : 0);
+        apiSendMsgStruct(owner.hwnd, 0x04DE/*_EM_SETSCROLLPOS*/, 0, pt);
+    };
+});
+
+edit._metaProperty[["getsel"]] = edit._metaProperty[["getSel"]];
+edit._metaProperty[["setsel"]] = edit._metaProperty[["setSel"]];
+edit._metaProperty[["lineSel"]] = edit._metaProperty[["selectLine"]];
+edit._metaProperty[["setPlaceholder"]] = edit._metaProperty[["setCueBannerText"]];
+edit._metaProperty[["readOnly"]] = edit._metaProperty[["readonly"]];

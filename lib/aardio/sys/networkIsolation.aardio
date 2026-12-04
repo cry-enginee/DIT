@@ -1,0 +1,205 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.networkIsolation（x86/x64 统一实现）
+
+import sys.acl;
+import process;
+
+namespace sys.networkIsolation;
+
+try {
+    ::FirewallApi := ..raw.loadDll("Firewallapi.dll");
+}
+
+var apiEnumAppContainers = null;
+var apiFreeAppContainers = null;
+var apiGetAppContainerConfig = null;
+var apiSetAppContainerConfig = null;
+
+if(::FirewallApi) {
+    try {
+        apiEnumAppContainers = ::FirewallApi.api(
+            "NetworkIsolationEnumAppContainers",
+            "INT(INT Flags, INT& pdwNumPublicAppCs, pointer& ppPublicAppCs)"
+        );
+        apiFreeAppContainers = ::FirewallApi.api(
+            "NetworkIsolationFreeAppContainers",
+            "INT(pointer pPublicAppCs)"
+        );
+        apiGetAppContainerConfig = ::FirewallApi.api(
+            "NetworkIsolationGetAppContainerConfig",
+            "INT(INT& pdwNumPublicAppSids, pointer& appContainerSids)"
+        );
+        apiSetAppContainerConfig = ::FirewallApi.api(
+            "NetworkIsolationSetAppContainerConfig",
+            "INT(INT dwNumPublicAppSids, pointer appContainerSids)"
+        );
+    }
+}
+
+var apiGetProcessHeap = ::Kernel32.api("GetProcessHeap", "pointer()");
+var apiHeapFree = ::Kernel32.api("HeapFree", "bool(pointer hHeap, INT dwFlags, pointer lpMem)");
+
+class INET_FIREWALL_APP_CONTAINER {
+    pointer appContainerSid;
+    pointer userSid;
+    ustring appContainerName;
+    ustring displayName;
+    ustring description;
+    struct capabilities = {
+        INT count;
+        pointer capabilities;
+    };
+    struct binaries = {
+        INT count;
+        pointer binaries;
+    };
+    ustring workingDirectory;
+    ustring packageFullName;
+}
+
+class SID_AND_ATTRIBUTES {
+    pointer sid;
+    INT attributes = 0;
+}
+
+var sidToString = ..sys.acl.sidToString;
+var sidFromString = ..sys.acl.sidFromString;
+
+getAppContainerConfig = function() {
+    if(!apiGetAppContainerConfig) return {};
+
+    var err, count, pSids = apiGetAppContainerConfig(0, null);
+    if(err != 0 || !pSids || !count || count <= 0) return {};
+
+    var configs = ..raw.convertArray(pSids, count, SID_AND_ATTRIBUTES);
+    if(!configs) {
+        var hHeap = apiGetProcessHeap();
+        if(hHeap) apiHeapFree(hHeap, 0, pSids);
+        return {};
+    }
+
+    var heap = apiGetProcessHeap();
+    for(i = 1; #configs; 1) {
+        var pSid = configs[i].sid;
+        configs[i].sid = pSid ? sidToString(pSid) : null;
+        if(pSid && heap) apiHeapFree(heap, 0, pSid);
+    }
+    if(heap) apiHeapFree(heap, 0, pSids);
+    return configs;
+};
+
+getLoopbackState = function() {
+    var configs = getAppContainerConfig();
+    var result = {};
+    for(i, cfg in configs) {
+        if(cfg.sid) result[cfg.sid] = true;
+    }
+    return result;
+};
+
+getAppContainers = function() {
+    if(!apiEnumAppContainers) return {};
+
+    var err, count, pApps = apiEnumAppContainers(2/*NETISO_FLAG_MAX*/, 0, null);
+    if(err != 0 || !pApps) return {};
+
+    var apps = {};
+    if(count && count > 0) {
+        apps = ..raw.convertArray(pApps, count, INET_FIREWALL_APP_CONTAINER) : {};
+        for(i = 1; #apps; 1) {
+            apps[i].sid = apps[i].appContainerSid ? sidToString(apps[i].appContainerSid) : null;
+        }
+    }
+    if(apiFreeAppContainers) apiFreeAppContainers(pApps);
+
+    var exemptApps = getLoopbackState();
+    for(k, app in apps) {
+        app.loopback = app.sid ? exemptApps[app.sid] : null;
+    }
+    return apps;
+};
+
+getAppContainerByName = function(name) {
+    if(!name) return null;
+    var apps = getAppContainers();
+    for(i = 1; #apps; 1) {
+        if(apps[i].appContainerName && ..string.cmp(apps[i].appContainerName, name) == 0) {
+            return apps[i];
+        }
+    }
+    return null;
+};
+
+enableLoopback = function(sids) {
+    if(!apiSetAppContainerConfig) return false, "Firewallapi.dll unavailable";
+
+    var configs = getAppContainerConfig();
+    for(i = #configs; 1; -1) {
+        if(configs[i].sid && sids[configs[i].sid] !== null) {
+            ..table.remove(configs, i);
+        }
+    }
+
+    for(sidStr, enabled in sids) {
+        if(enabled) {
+            ..table.push(configs, {
+                sid = sidStr;
+                attributes = 0;
+            });
+        }
+    }
+
+    var keepBuffers = {};
+    var validConfigs = {};
+    for(i = 1; #configs; 1) {
+        var sidBuf = sidFromString(configs[i].sid);
+        if(sidBuf) {
+            ..table.push(keepBuffers, sidBuf);
+            var item = SID_AND_ATTRIBUTES();
+            item.sid = ..raw.toPointer(sidBuf);
+            item.attributes = configs[i].attributes : 0;
+            ..table.push(validConfigs, item);
+        }
+    }
+
+    var nCount = #validConfigs;
+    var rawBuf = null;
+    if(nCount > 0) {
+        var elemSize = ..raw.sizeof(SID_AND_ATTRIBUTES());
+        rawBuf = ..raw.buffer(nCount * elemSize);
+        for(i = 1; nCount; 1) {
+            ..raw.convert(validConfigs[i], rawBuf, (i - 1) * elemSize);
+        }
+    }
+
+    var e = apiSetAppContainerConfig(nCount, rawBuf);
+    if(e != 0) return false, ..lasterr(e);
+    return true;
+};
+
+exempt = function(name, disabled) {
+    var cts = getAppContainers();
+    for(k, ct in cts) {
+        if((ct.appContainerName && ..string.cmp(ct.appContainerName, name) == 0) || (ct.sid == name)) {
+            if(!!ct.loopback == !disabled) return true;
+            return enableLoopback({ [ct.sid] = !disabled });
+        }
+    }
+    return false;
+};
+
+exemptAs = function(name, disabled) {
+    var cts = getAppContainers();
+    for(k, ct in cts) {
+        if((ct.appContainerName && ..string.cmp(ct.appContainerName, name) == 0) || (ct.sid == name)) {
+            if(!!ct.loopback == !disabled) return true;
+            var flag = disabled ? "-d" : "-a";
+            return !!..process.executeWait(
+                "CheckNetIsolation.exe",
+                `LoopbackExempt ` ++ flag ++ ` -p="` ++ ct.sid ++ `"`,
+                "runas",
+                0/*_SW_HIDE*/
+            );
+        }
+    }
+    return false;
+};

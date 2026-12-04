@@ -1,0 +1,715 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：key.hotkey（x86/x64 统一实现）
+
+import win;
+import win.ui;
+import winex;
+import key;
+
+namespace key;
+
+var apiSetWindowsHookExW    = ::User32.api("SetWindowsHookExW", "pointer(int idHook, pointer lpfn, pointer hmod, INT dwThreadId)");
+var apiCallNextHookEx       = ::User32.api("CallNextHookEx", "addr(pointer hhk, int nCode, ADDR wParam, addr lParam)");
+var apiUnhookWindowsHookEx  = ::User32.api("UnhookWindowsHookEx", "bool(pointer hhk)");
+var apiKeybdEvent           = ::User32.api("keybd_event", "void(BYTE vk, BYTE scan, INT flags, ADDR extra)");
+
+var KBDLLHOOKSTRUCT = class {
+    INT vkCode;
+    INT scanCode;
+    INT flags;
+    INT time;
+    ADDR extraInfo;
+};
+
+var LowLevelKeybdProc = function(nCode, wParam, lParam) {
+    if(nCode == 0/*_HC_ACTION*/) {
+        var ll = KBDLLHOOKSTRUCT();
+        ll = ..raw.convert(topointer(lParam), ll);
+        if(type(owner.proc) == "function") {
+            var block = owner.proc(
+                wParam,
+                ll.vkCode,
+                ll.scanCode,
+                ll.flags & 0x10/*_LLKHF_INJECTED*/,
+                ll.flags,
+                ll.time,
+                ll.extraInfo
+            );
+            if(block) return 1;
+        }
+    }
+    return apiCallNextHookEx(owner.hhk, nCode, wParam, lParam);
+};
+
+var KeyHook = class {
+    ctor() {
+        this._proc_c = ..raw.tostdcall(LowLevelKeybdProc, "addr(int nCode, ADDR wParam, addr lParam)", this);
+        this.hhk = apiSetWindowsHookExW(13/*_WH_KEYBOARD_LL*/, this._proc_c, .._HINSTANCE, 0);
+        ..table.gc(this, "close");
+    };
+
+    close = function() {
+        if(this.hhk) {
+            apiUnhookWindowsHookEx(this.hhk);
+            this.hhk = null;
+        }
+    };
+};
+
+// Heap's algorithm for generating permutations of >3 leading control keys
+var buildPermutations = function(arr) {
+    var n = #arr;
+    var work = {};
+    for(i = 1; n; 1) work[i] = arr[i];
+
+    var result = {};
+    var emit = function() {
+        var copy = {};
+        for(i = 1; n; 1) copy[i] = work[i];
+        ..table.push(result, copy);
+    };
+
+    emit();
+    var c = {};
+    for(i = 1; n; 1) c[i] = 1;
+
+    var i = 1;
+    while(i <= n) {
+        if(c[i] < i) {
+            if((i % 2) == 1) {
+                work[1], work[i] = work[i], work[1];
+            } else {
+                work[c[i]], work[i] = work[i], work[c[i]];
+            }
+            emit();
+            c[i] = c[i] + 1;
+            i = 1;
+        } else {
+            c[i] = 1;
+            i = i + 1;
+        }
+    }
+    return result;
+};
+
+class hotkey {
+    ctor() {
+        this.hk = KeyHook();
+        this.actions = {};
+        this.downKeys = {};
+        this.downCount = 0;
+        this.say = ..key.sendString;
+        this.log = logger(this);
+
+        this.log.setEndKeys("-", "(", ")", "[", "]", "{", "}", ":", ";", "'", '"', "/", "\", ",", ".", "?", "!", '\n', " ", '\t');
+        this.log.setControlKeys("CTRL", "SHIFT", "ALT", "WIN", "LCTRL", "RCTRL", "LSHIFT", "RSHIFT", "LALT", "RALT", "LWIN", "RWIN");
+
+        this.setTimeout = function(func, tk = 1, ...) {
+            if(func) ..win.setTimeout(func, tk, ...);
+        };
+
+        this.healthCheckInterval = 60 * 1000;
+        this.setHealthCheckTimer = function(enabled) {
+            if(this.$healthCheckTimer) {
+                ..win.clearInterval(this.$healthCheckTimer);
+                this.$healthCheckTimer = null;
+            }
+            if(!enabled) return;
+            if(!this.healthCheckInterval) return;
+
+            this.$hookHealth = true;
+            this.$healthCheckTimer = ..win.setInterval(
+                function() {
+                    if(this.$hookHealth) {
+                        this.$hookHealth = null;
+                    } else {
+                        if(..win.getIdleTime() < this.healthCheckInterval) {
+                            apiKeybdEvent(0xFF/*_VK_NONE*/, 0, 2/*_KEYEVENTF_KEYUP*/ | 8, 0);
+                            for(i = 1; 10; 1) {
+                                ..thread.delay(20);
+                                if(this.$hookHealth) return;
+                            }
+                            this.reset(true);
+                        } else {
+                            this.$hookHealth = true;
+                        }
+                    }
+                },
+                this.healthCheckInterval
+            );
+        };
+        this.setHealthCheckTimer(true);
+
+        var fireEvent = function(keyUp, vkcode) {
+            var node, lastPressVkCode;
+            node, this.$firstKeyDowning, this.$hasPendingHotkey, lastPressVkCode = this.log.findAction();
+
+            if(!node) {
+                var logLen = this.log.getLength();
+                if(logLen <= 1) {
+                    if(logLen != 0) {
+                        this.log.clear();
+                    }
+                    if(this.onWaiting) this.setTimeout(this.onWaiting, 1, ..winex.getFocus());
+                    return;
+                }
+                if(this.onWaiting) {
+                    this.setTimeout(this.onWaiting, 1);
+                }
+                return true;
+            }
+
+            if(!keyUp && node.waitUp) return;
+
+            var event = node.event;
+            var tEvent = type(event);
+
+            var focus = null;
+            if(event || this.onWaiting) {
+                focus = ..winex.getFocus();
+            }
+
+            if((!(this.$firstKeyDowning && this.$hasPendingHotkey)) && tEvent == "function") {
+                var catchKeys = { this.log.getCatchKeys() };
+                this.log.clear();
+
+                var send;
+                if(this.downKeys[vkcode] === true) {
+                    this.downKeys[vkcode] = -1/*BLOCKED*/;
+                    send = event(focus, ..table.unpack(catchKeys));
+                    if(this.downKeys[vkcode]) {
+                        this.downKeys[vkcode] = true;
+                    }
+                } else {
+                    send = event(focus, ..table.unpack(catchKeys));
+                }
+
+                if(this.onWaiting) {
+                    this.setTimeout(this.onWaiting, 1, focus);
+                }
+
+                if(send) {
+                    if(type(send) == "function") {
+                        ..win.setTimeout(
+                            function() {
+                                send();
+                            }, 1, focus, ..table.unpack(catchKeys)
+                        );
+                        return true;
+                    }
+                    return;
+                }
+                return true;
+            } elseif((!(this.$firstKeyDowning && this.$hasPendingHotkey)) && tEvent == "string") {
+                this.setTimeout(
+                    function(hwnd) {
+                        if(hwnd) {
+                            var str = ..string.trimRight(event, "$");
+                            this.say(str);
+                        }
+                        if(..string.endsWith(event, "$")) {
+                            if(this.downKeys[lastPressVkCode]) {
+                                ..key.down(lastPressVkCode);
+                            } else {
+                                ..key.press(lastPressVkCode);
+                            }
+                        }
+                    }, 1, focus
+                );
+                this.log.clear();
+
+                if(this.onWaiting) {
+                    this.setTimeout(this.onWaiting, 1, focus);
+                }
+                return true;
+            } else {
+                if(this.onWaiting) {
+                    var waitkeys = {};
+                    for(k, v in node) {
+                        if(k != "event" && k != "waitUp") {
+                            ..table.push(waitkeys, (k == 0) ? "[预设终止符]" : ..key.getName(k));
+                        }
+                    }
+                    this.setTimeout(this.onWaiting, 1, focus, { this.log.getCatchKeys() }, waitkeys);
+                }
+                return true;
+            }
+        };
+
+        this.hk.proc = function(msg, vkcode, scancode, injected, flags, timeStamp, extraInfo) {
+            if(injected && injected != 0) {
+                if(vkcode == 0xFF && (!this.$hookHealth)) {
+                    this.$hookHealth = true;
+                    return true;
+                }
+                this.$hookHealth = true;
+                return;
+            }
+            this.$hookHealth = true;
+
+            select(msg) {
+                case 0x100/*_WM_KEYDOWN*/, 0x104/*_WM_SYSKEYDOWN*/ {
+                    if(!this.downKeys[vkcode]) {
+                        this.downCount = this.downCount + 1;
+                        this.downKeys[vkcode] = true;
+
+                        if(this.onKeyDown) {
+                            var ok, result2 = call(this.onKeyDown, this, vkcode);
+                            if(ok && result2) {
+                                this.syncKeyStates();
+                                this.log.clear();
+                                return result2;
+                            }
+                        }
+
+                        this.log.push(vkcode);
+
+                        var ok, result = call(fireEvent, null, false, vkcode);
+                        if(!ok) {
+                            this.syncKeyStates();
+                            this.log.clear();
+                            if(..errput) ..errput(result);
+                            return true;
+                        }
+
+                        if(result && !this.log.controlKeys[vkcode]) {
+                            if(this.downKeys[vkcode]) {
+                                this.downKeys[vkcode] = -1/*BLOCKED*/;
+                                ::GetAsyncKeyState(vkcode);
+                            }
+                            return true;
+                        }
+                    } elseif(this.downKeys[vkcode] === -1/*BLOCKED*/) {
+                        return true;
+                    }
+                }
+                case 0x101/*_WM_KEYUP*/, 0x105/*_WM_SYSKEYUP*/ {
+                    if(this.downKeys[vkcode]) {
+                        if(this.downCount > 0) this.downCount = this.downCount - 1;
+                        this.downKeys[vkcode] = false;
+                    }
+
+                    var ret = null;
+                    if(this.$firstKeyDowning && this.$hasPendingHotkey) {
+                        var ok, result2 = call(fireEvent, null, true, vkcode);
+                        if(!ok) {
+                            this.syncKeyStates();
+                            this.log.clear();
+                            if(..errput) ..errput(result2);
+                            return true;
+                        }
+                        ret = result2;
+                    }
+
+                    if(this.onKeyUp) {
+                        var ok, result2 = call(this.onKeyUp, this, vkcode);
+                        if(ok && result2) return result2;
+                    }
+
+                    return ret && !this.log.controlKeys[vkcode];
+                }
+            }
+        };
+
+        ..table.gc(this, "close");
+    };
+
+    getEndKeys = function() {
+        return this.log.getEndKeys();
+    };
+
+    setEndKeys = function(...) {
+        this.log.setEndKeys(...);
+    };
+
+    getControlKeys = function() {
+        return this.log.getControlKeys();
+    };
+
+    setControlKeys = function(...) {
+        this.log.setControlKeys(...);
+    };
+
+    reg = function(...) {
+        var args = { ... };
+        if(#args < 2) error("至少要指定一个热键、一个触发函数", 2);
+        return this.__regKeys__(true, args);
+    };
+
+    __regKeys__ = function(checkCtrlKeys, args) {
+        var func = args[#args];
+        var t = type(func);
+        if(t != "function" && t != "string") {
+            error("最后一个参数必须是函数对象或字符串", 2);
+        }
+
+        var node = this.actions;
+        var vk;
+        var ctrlKeys = 0;
+
+        for(i = 1; #args - 2; 1) {
+            if(!args[i]) error("按键不能为空值,参数位置:@" ++ tostring(i), 2);
+            vk = ..key.getCode(args[i]);
+            if(!vk) error("指定了错误的按键,参数位置:@" ++ tostring(i), 2);
+            if(!node[vk]) node[vk] = {};
+            node = node[vk];
+
+            if(checkCtrlKeys && this.log.isControlKey(vk)) {
+                ctrlKeys += 1;
+            } else {
+                checkCtrlKeys = false;
+            }
+        }
+
+        vk = args[#args - 1];
+        if(!vk) error("按键不能为空值,参数位置:@" ++ tostring(#args - 1), 2);
+        if(vk === '\0') {
+            vk = 0;
+        } else {
+            vk = ..key.getCode(vk);
+            if(!vk) error("指定了错误的按键,参数位置:@" ++ tostring(#args - 1), 2);
+        }
+
+        if(type(func) == "string") {
+            var compiled = loadcode(func);
+            if(compiled) {
+                func = compiled;
+                args[#args] = func;
+            }
+        }
+
+        if(!node[vk]) node[vk] = {};
+        node[vk].event = func;
+
+        if(ctrlKeys > 1) {
+            if(ctrlKeys == 2) {
+                args[1], args[2] = args[2], args[1];
+                this.__regKeys__(false, args);
+            } elseif(ctrlKeys == 3) {
+                args[2], args[3] = args[3], args[2];
+                this.__regKeys__(false, args);
+
+                args[2], args[1] = args[1], args[2];
+                this.__regKeys__(false, args);
+
+                args[1], args[3] = args[3], args[1];
+                this.__regKeys__(false, args);
+
+                args[2], args[3] = args[3], args[2];
+                this.__regKeys__(false, args);
+
+                args[2], args[1] = args[1], args[2];
+                this.__regKeys__(false, args);
+            } elseif(ctrlKeys > 3) {
+                var args1 = ..table.slice(args, 1, ctrlKeys);
+                var args2 = ..table.slice(args, ctrlKeys + 1);
+                var perms = buildPermutations(args1);
+                for(pIdx = 2; #perms; 1) {
+                    var combined = {};
+                    var p = perms[pIdx];
+                    for(j = 1; #p; 1) ..table.push(combined, p[j]);
+                    for(j = 1; #args2; 1) ..table.push(combined, args2[j]);
+                    this.__regKeys__(false, combined);
+                }
+            }
+        }
+
+        return node[vk];
+    };
+
+    regStr = function(str, proc) {
+        if(type(str) != "string") error("参数 @1 必须是字符串", 2);
+        if(#str == 0) error("参数 @1 不能为空字符串", 2);
+
+        var hasEndSentinel = false;
+        if(str[#str] == 0) {
+            hasEndSentinel = true;
+            str = ..string.slice(str, 1, #str - 1);
+            if(#str > 0 && str[#str] == ','#) {
+                str = ..string.slice(str, 1, #str - 1);
+            }
+        }
+
+        str = ..string.upper(str);
+
+        var t;
+        if(..string.match(str, "^[A-Z]{2,}\+")) {
+            str = ..string.replace(str, "\+\,", "+<");
+            t = ..string.split(str, "+,");
+        } else {
+            if(!hasEndSentinel && str[1] == '@'#) {
+                var k = ..string.right(str, -2);
+                var vk = ..key.getCode(k);
+                if(vk && this.log.isControlKey(vk)) {
+                    var node = this.reg(k, proc);
+                    node.waitUp = true;
+                    return;
+                }
+            }
+
+            if(!hasEndSentinel && ..key.getCode(str)) {
+                return this.reg(str, proc);
+            }
+            if(hasEndSentinel && ..key.getCode(str)) {
+                return this.reg(str, '\0', proc);
+            }
+            t = ..string.split(str);
+        }
+
+        if(hasEndSentinel) ..table.push(t, '\0');
+        ..table.push(t, proc);
+        this.reg(..table.unpack(t));
+    };
+
+    regEndStr = function(str, proc, sepChar) {
+        if(..string.match(..string.upper(str), "^[A-Z]{2,}\+")) {
+            str = str ++ ',\0';
+        } else {
+            str = str ++ '\0';
+        }
+        this.regStr(str, proc);
+    };
+
+    syncKeyStates = function() {
+        var needReset = false;
+        var trackedKeys = {};
+        for(vk, down in this.downKeys) {
+            if(down) trackedKeys[vk] = true;
+        }
+        for(vk in this.log.controlKeys) {
+            trackedKeys[vk] = true;
+        }
+
+        for(vk in trackedKeys) {
+            var actualDown = (::GetAsyncKeyState(vk) & 0x8000) != 0;
+            if(this.downKeys[vk] && !actualDown) {
+                this.downKeys[vk] = false;
+                needReset = true;
+            } elseif(!this.downKeys[vk] && actualDown) {
+                this.downKeys[vk] = true;
+            }
+        }
+
+        this.downCount = 0;
+        for(vk, down in this.downKeys) {
+            if(down) this.downCount += 1;
+        }
+
+        if(needReset) {
+            this.log.clear();
+        }
+    };
+
+    clear = function() {
+        this.actions = {};
+        this.downKeys = {};
+        this.downCount = 0;
+        this.$firstKeyDowning = null;
+        this.$hasPendingHotkey = null;
+        this.log.clear();
+    };
+
+    clearKeys = function() {
+        this.downKeys = {};
+        this.downCount = 0;
+        this.$firstKeyDowning = null;
+        this.$hasPendingHotkey = null;
+        this.log.clear();
+    };
+
+    reset = function(reserveActions) {
+        var savedActions = reserveActions ? this.actions : null;
+
+        this.clear();
+        this.close();
+
+        var proc = this.hk.proc;
+        this.hk = KeyHook();
+        this.hk.proc = proc;
+
+        if(savedActions) {
+            this.actions = savedActions;
+            this.syncKeyStates();
+        }
+
+        this.setHealthCheckTimer(true);
+    };
+
+    loadTable = function(cfg) {
+        if(type(cfg) == "table") {
+            for(k, v in ..table.eachName(cfg)) {
+                this.regStr(k, v);
+            }
+        }
+    };
+
+    close = function() {
+        this.setHealthCheckTimer(false);
+        this.clear();
+        if(this.hk) this.hk.close();
+    };
+}
+
+namespace hotkey {
+    class logger {
+        ctor(hotManager) {
+            this.catchKeys = {};
+            this.hotManager = hotManager;
+            this.endKeys = {};
+            this.controlKeys = {};
+            this.$uniqControlKeys = {};
+        };
+
+        push = function(vkcode) {
+            if(#this.catchKeys == 0) {
+                for(k, v in this.$uniqControlKeys) {
+                    if(k == vkcode) continue;
+                    if((::GetAsyncKeyState(k) & 0x8000) != 0) {
+                        ..table.push(this.catchKeys, k);
+                        this.hotManager.downKeys[k] = true;
+                    } else {
+                        this.hotManager.downKeys[k] = false;
+                    }
+                }
+            }
+            ..table.push(this.catchKeys, vkcode);
+        };
+
+        clear = function() {
+            if(#this.catchKeys > 0) {
+                ..table.pop(this.catchKeys, #this.catchKeys);
+            }
+        };
+
+        back = function(pos) {
+            var len = #this.catchKeys;
+            if(!len || len < pos || pos <= 0) return;
+
+            var backKeys = ..table.splice(this.catchKeys, 1, pos);
+            for(i = 1; #backKeys; 1) {
+                var vk = backKeys[i];
+                if(this.controlKeys[vk]) continue;
+                if(this.hotManager.downKeys[vk]) {
+                    ..key.down(vk);
+                } else {
+                    ..key.press(vk);
+                }
+            }
+        };
+
+        getCatchKeys = function() {
+            var tab = {};
+            for(i = 1; #this.catchKeys; 1) {
+                ..table.push(tab, ..key.getName(this.catchKeys[i]));
+            }
+            return ..table.unpack(tab);
+        };
+
+        getLength = function() {
+            return #this.catchKeys;
+        };
+
+        getEndKeys = function() {
+            var tab = {};
+            for(k, v in this.endKeys) {
+                ..table.push(tab, ..key.getName(k));
+            }
+            return ..table.unpack(tab);
+        };
+
+        setEndKeys = function(...) {
+            this.endKeys = {};
+            var args = { ... };
+            for(i = 1; #args; 1) {
+                var vk = ..key.getCode(args[i]);
+                if(!vk) error("指定了错误的键:" ++ tostring(args[i]), 2);
+                this.endKeys[vk] = true;
+            }
+        };
+
+        isControlKey = function(vk) {
+            return this.controlKeys[vk];
+        };
+
+        getControlKeys = function() {
+            var tab = {};
+            for(k, v in this.controlKeys) {
+                ..table.push(tab, ..key.getName(k));
+            }
+            return ..table.unpack(tab);
+        };
+
+        setControlKeys = function(...) {
+            this.controlKeys = {};
+            this.$uniqControlKeys = {};
+            var VK_NLR = ..key.VK_NLR;
+
+            var nlr = {};
+            var args = { ... };
+            for(i = 1; #args; 1) {
+                var vk = ..key.getCode(args[i]);
+                if(!vk) error("指定了错误的键:" ++ tostring(args[i]), 2);
+
+                var ck = VK_NLR[vk];
+                if(ck && ck != vk) {
+                    nlr[ck] = true;
+                }
+                this.controlKeys[vk] = true;
+            }
+
+            for(k in this.controlKeys) {
+                if(!nlr[k]) this.$uniqControlKeys[k] = true;
+            }
+        };
+
+        findAction = function() {
+            var VK_NLR = ..key.VK_NLR;
+            var node = this.hotManager.actions;
+
+            for(i = 1; #this.catchKeys; 1) {
+                var vk = this.catchKeys[i];
+                var next = node[vk];
+                if(next) {
+                    node = next;
+                } else {
+                    var ilr = VK_NLR[vk];
+                    if(ilr) {
+                        vk = ilr;
+                        next = node[vk];
+                    }
+                    if(!next && this.endKeys[vk]) {
+                        next = node[0];
+                    }
+                    node = next;
+                    if(!node) break;
+                }
+            }
+
+            if(!node) {
+                this.back(#this.catchKeys - 1);
+            }
+
+            var hasPendingHotkey = false;
+            var firstKeyDowning = this.hotManager.downKeys[this.catchKeys[1]];
+            if(firstKeyDowning) {
+                hasPendingHotkey = false;
+                if(node && !this.endKeys[this.catchKeys[#this.catchKeys]]) {
+                    for(k, v in node) {
+                        if(k != "event" && k != "waitUp") {
+                            hasPendingHotkey = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                if(this.controlKeys[this.catchKeys[1]] && (!node || !node[["event"]])) {
+                    this.clear();
+                    node = null;
+                } else {
+                    hasPendingHotkey = !(node && node[["event"]]);
+                }
+            }
+
+            return node, firstKeyDowning, hasPendingHotkey, this.catchKeys[#this.catchKeys];
+        };
+    }
+}

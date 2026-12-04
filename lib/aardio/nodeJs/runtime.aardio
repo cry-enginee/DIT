@@ -1,0 +1,346 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：nodeJs.runtime（x86/x64 统一实现）
+import process.popen;
+import process.job.limitKill;
+import fsys.file;
+import win.path;
+import JSON;
+
+namespace nodeJs.runtime;
+
+var apiPeekNamedPipe = ::Kernel32.api("PeekNamedPipe", "bool(pointer hNamedPipe, pointer lpBuffer, INT nBufferSize, pointer lpBytesRead, struct &lpTotalBytesAvail, pointer lpBytesLeftThisMessage)");
+var apiWaitForSingleObject = ::Kernel32.api("WaitForSingleObject", "INT(pointer hHandle, INT dwMilliseconds)");
+
+// This module intentionally never imports nodeJs (legacy RPC/environment bootstrap).
+var config = function(options) {
+    var defaultArch = _WIN_64 ? "x64" : "ia32";
+    var o = ..table.assign({ version = "24.22.2"; arch = defaultArch; probeTimeout = 5000 }, options);
+    if(!..string.match(o.version, "^\d+\.\d+\.\d+$")) return null, "version 必须为固定的 x.y.z 版本号", 87;
+    if(o.arch == "x86") o.arch = "ia32";
+    if(o.arch != "x64" && o.arch != "ia32" && o.arch != "arm64") return null, "arch 必须为 x64、ia32 或 arm64", 87;
+    if(type(o.probeTimeout) != type.number || o.probeTimeout < 1 || o.probeTimeout > 60000) return null, "probeTimeout 必须为 1..60000 毫秒", 87;
+    if(o.accept !== null && type(o.accept) != type.function) return null, "accept 必须为运行时描述符检查函数", 87;
+    if(o.sha256 !== null && !..string.match(o.sha256, "^[a-fA-F0-9]{64}$")) return null, "sha256 必须为 64 位十六进制字符串", 87;
+    if(o.downloadUrl && !o.sha256) return null, "自定义 downloadUrl 必须同时指定可信 sha256", 87;
+    o.installRoot = ..io.fullpath(o.installRoot : ..io.appData("aardio/std/nodeJs/runtime"));
+    o.name = "node-v" ++ o.version ++ "-win-" ++ (o.arch == "ia32" ? "x86" : o.arch);
+    o.target = ..io.joinpath(o.installRoot, o.name);
+    return o;
+};
+
+var stopped = function(o) {
+    return o.stop && o.stop();
+};
+
+var probe = function(path, source, o) {
+    if(!..io.isFile(path)) return null, "未找到 node.exe：" ++ tostring(path), 2;
+    if(source == "portable") {
+        var receipt = ..JSON.load(..io.joinpath(..io.splitpath(path).dir, ".runtime.json"));
+        if(!receipt || receipt[["version"]] != o.version || receipt[["arch"]] != o.arch) {
+            return null, "便携运行时未完成校验提交", "incomplete";
+        }
+    }
+    if(stopped(o)) return null, "已取消", "cancelled";
+
+    var job, err, code = ..process.job.limitKill();
+    if(!job) return null, err, code;
+
+    var p, perr, pcode = job.popen(
+        ..io.fullpath(path),
+        { "-p"; `JSON.stringify({version:process.versions.node,arch:process.arch,platform:process.platform})` },
+        { environment = { NODE_OPTIONS = ""; NODE_PATH = "" } }
+    );
+    if(!p) {
+        job.dispose();
+        return null, perr, pcode;
+    }
+
+    if(p.textMode) p.textMode(false, false);
+    if(p.writeClose) p.writeClose();
+
+    var out = "";
+    var stderr = "";
+    var deadline = ..time.tick() + o.probeTimeout;
+    var failure, kind, exitCode;
+    var pipes = { p.outPipeRead; p.errPipeRead };
+
+    while(true) {
+        var got = false;
+        for(i = 1; 2; 1) {
+            var h = pipes[i];
+            if(h) {
+                var n = { INT value };
+                if(apiPeekNamedPipe(h, null, 0, null, n, null) && n.value > 0) {
+                    var chunk = ..fsys.file(h).read(..math.min(n.value, 4096));
+                    if(i == 1) out = out ++ (chunk : "");
+                    else stderr = stderr ++ (chunk : "");
+                    got = true;
+                }
+            }
+        }
+        if(#out + #stderr > 16384) {
+            failure = "Node 校验输出超限";
+            kind = "limit";
+            break;
+        }
+        if(stopped(o)) {
+            failure = "已取消";
+            kind = "cancelled";
+            break;
+        }
+        if(apiWaitForSingleObject(p.process.handle, 0) == 0 && !got) {
+            exitCode = p.process.getExitCode();
+            break;
+        }
+        if(..time.tick() >= deadline) {
+            failure = "Node 校验超时";
+            kind = "timeout";
+            break;
+        }
+        ..thread.delay(5);
+    }
+
+    var ok, de, dc = job.dispose(2000);
+    p.close();
+    if(!ok) return null, de, dc;
+    if(failure) return null, failure, kind;
+    if(exitCode != 0) return null, "Node 校验非零退出：" ++ tostring(exitCode) ++ " " ++ ..string.right(stderr, 1024), "probe";
+
+    var data = ..JSON.tryParse(out);
+    if(!data || data[["platform"]] != "win32" || !..string.match(data[["version"]] : "", "^\d+\.\d+\.\d+$")) {
+        return null, "不是有效的 Windows Node.js 运行时", "probe";
+    }
+    if(data.arch != o.arch) return null, "Node 架构不符：" ++ tostring(data.arch) ++ "，需要 " ++ o.arch, "arch";
+    if(source == "portable" && data.version != o.version) return null, "便携 Node.js 实际版本与固定版本不符", "version";
+
+    var fullExe = ..io.fullpath(path);
+    var dir = ..io.splitpath(fullExe).dir;
+    var npm = ..io.joinpath(dir, "node_modules/npm/bin/npm-cli.js");
+    if(!..io.isFile(npm)) {
+        npm = null;
+        if(o.requireNpm !== false) return null, "此 Node.js 缺少 npm-cli.js", "npm";
+    }
+
+    var rt = {
+        nodeExePath = fullExe;
+        npmCliJsPath = npm;
+        nodeDir = dir;
+        version = data.version;
+        arch = data.arch;
+        source = (source == "staged") ? "portable" : source;
+    };
+    if(o.accept && !o.accept(rt)) return null, "Node.js " ++ data.version ++ " 不符合 accept 条件", "incompatible";
+    return rt;
+};
+
+var locate = function(o) {
+    if(stopped(o)) return null, "已取消", "cancelled";
+    if(o.nodeExePath !== null) return probe(o.nodeExePath, "explicit", o);
+
+    var paths = {};
+    if(o.useSystem !== false) {
+        ..table.push(paths, { path = ..string.getenv("NODE_EXE"); source = "environment" });
+        ..table.push(paths, { path = ..win.path.search("node.exe"); source = "path" });
+        var envs = { "%ProgramW6432%"; "%ProgramFiles%"; "%ProgramFiles(x86)%" };
+        for(i = 1; #envs; 1) {
+            var expanded = ..string.expand(envs[i]);
+            if(expanded) {
+                ..table.push(paths, { path = ..io.joinpath(expanded, "nodejs/node.exe"); source = "system" });
+            }
+        }
+    }
+    ..table.push(paths, { path = ..io.joinpath(o.target, "node.exe"); source = "portable" });
+
+    var seen = {};
+    var err = "未找到兼容的 Node.js 运行时";
+    var code = "not_found";
+
+    for(i = 1; #paths; 1) {
+        var item = paths[i];
+        if(!item.path || !..io.isFile(item.path)) continue;
+        var key = ..string.lower(..io.fullpath(item.path));
+        if(seen[key]) continue;
+        seen[key] = true;
+        var rt, e, c = probe(item.path, item.source, o);
+        if(rt) return rt;
+        err, code = e, c;
+        if(c == "cancelled") break;
+    }
+    return null, err, code;
+};
+
+resolve = function(options) {
+    var o, err, code = config(options);
+    if(!o) return null, err, code;
+    return locate(o);
+};
+
+// Native pipe and STARTUPINFO semantics; runtime preparation is explicit, never implicit here.
+popen = function(runtime, cmdArgs, startInfo) {
+    var path = runtime[["nodeExePath"]];
+    if(!path) return null, "需要 resolve/ensure 返回的运行时描述符", 87;
+    var p, err, code = ..process.popen(path, cmdArgs, startInfo);
+    if(p) p.codepage = 65001;
+    return p, err, code;
+};
+
+var prepare = function(o, stage) {
+    import inet.http;
+    import inet.httpFile;
+    import zlib.unzip;
+    import crypt;
+    import fsys;
+    import string.uuid;
+
+    if(stopped(o)) return null, "已取消", "cancelled";
+    var base = "https://nodejs.org/dist/v" ++ o.version ++ "/";
+    var archiveName = o.name ++ ".zip";
+    var expected = o.sha256;
+
+    if(!expected) {
+        var http = ..inet.http();
+        if(http.setTimeouts) http.setTimeouts(10000, 30000, 30000);
+        var sums = "";
+        var overflow = false;
+        http.onReceive = function(chunk, size, total) {
+            if(stopped(o) || #sums + size > 131072) {
+                overflow = true;
+                return false;
+            }
+            sums = sums ++ chunk;
+        };
+        var ok, e, c = http.get(base ++ "SHASUMS256.txt");
+        http.close();
+        if(stopped(o)) return null, "已取消", "cancelled";
+        if(!ok || overflow) return null, e : "无法读取官方 SHASUMS256.txt", c : "checksum";
+        if(#sums == 0 && type(ok) == "string") sums = ok;
+        for(hash, file in ..string.gmatch(sums, "([a-fA-F0-9]{64})[ \t]+([^\r\n]+)")) {
+            if(file == archiveName) {
+                expected = hash;
+                break;
+            }
+        }
+        if(!expected) return null, "官方校验清单中没有 " ++ archiveName, "checksum";
+    }
+
+    var archive = ..io.joinpath(o.installRoot, ".cache", archiveName);
+    ..io.createDir(..io.splitpath(archive).dir);
+
+    if(!..io.isFile(archive)) {
+        var remote = ..inet.httpFile(o.downloadUrl : (base ++ archiveName), archive);
+        if(remote.session && remote.session.setTimeouts) {
+            remote.session.setTimeouts(10000, 30000, 30000);
+        }
+        var received = 0;
+        remote.onReceive = function(buffer, size, total) {
+            if(stopped(o)) return false;
+            received += size;
+            if(o.onProgress) o.onProgress(received, total);
+        };
+        var ok, e, c = remote.download();
+        remote.close();
+        if(remote.removeResumeFile) remote.removeResumeFile();
+        if(!ok || stopped(o)) {
+            ..io.remove(archive);
+            if(stopped(o)) return null, "已取消", "cancelled";
+            return null, e : "Node.js 下载未完成", c : "download";
+        }
+    }
+
+    var actual = ..crypt.sha256File(archive);
+    if(!actual || ..string.lower(actual) != ..string.lower(expected)) {
+        return null, "Node.js ZIP SHA256 不符：" ++ archive, "integrity";
+    }
+    if(stopped(o)) return null, "已取消", "cancelled";
+
+    var zip, zerr = ..zlib.unzip(archive, stage);
+    if(!zip) return null, zerr, "extract";
+
+    var entries = {};
+    for(entryName, info in zip.eachFile()) {
+        var path = ..io.joinpath(stage, ..string.replace(entryName : "", "/", '\\'));
+        if(#..string.toUtf16(path) / 2 >= 248) {
+            zip.close();
+            return null, "解压路径过长，请使用更短的 installRoot：" ++ path, "path";
+        }
+        if(!(info && info.isDir) && !..string.endsWith(entryName : "", "/")) {
+            ..table.push(entries, path);
+        }
+    }
+    var lastErr = zip.lastError;
+    zip.close();
+    if(lastErr) return null, lastErr, "extract";
+
+    var okEx, eEx = ..zlib.unzip.extract(archive, stage, function() {
+        return !stopped(o);
+    });
+    if(stopped(o)) return null, "已取消", "cancelled";
+    if(!okEx) return null, eEx, "extract";
+
+    for(i = 1; #entries; 1) {
+        if(!..io.isFile(entries[i])) return null, "解压不完整：" ++ entries[i], "extract";
+    }
+
+    var staged = ..io.joinpath(stage, o.name);
+    var rt, pe, pc = probe(..io.joinpath(staged, "node.exe"), "staged", o);
+    if(!rt) return null, pe, pc;
+    if(rt.version != o.version) return null, "ZIP 内 Node.js 版本与固定版本不符", "version";
+    if(stopped(o)) return null, "已取消", "cancelled";
+
+    if(!..JSON.save(..io.joinpath(staged, ".runtime.json"), { version = rt.version; arch = rt.arch; sha256 = actual })) {
+        return null, "无法保存运行时校验记录", "commit";
+    }
+
+    var backup;
+    if(..io.exists(o.target)) {
+        backup = o.target ++ ".old-" ++ ..string.uuid();
+        if(!..io.rename(o.target, backup)) return null, "无法替换已有便携运行时目录", "commit";
+    }
+    if(!..io.rename(staged, o.target)) {
+        if(backup) ..io.rename(backup, o.target);
+        return null, "无法提交便携运行时目录", "commit";
+    }
+    if(backup) ..fsys.delete(backup);
+
+    rt.source = "portable";
+    rt.nodeDir = o.target;
+    rt.nodeExePath = ..io.joinpath(o.target, "node.exe");
+    if(rt.npmCliJsPath) rt.npmCliJsPath = ..io.joinpath(o.target, "node_modules/npm/bin/npm-cli.js");
+    return rt;
+};
+
+ensure = function(options) {
+    var o, e, c = config(options);
+    if(!o) return null, e, c;
+
+    var rt, le, lc = locate(o);
+    if(rt || o.nodeExePath !== null || lc == "cancelled") return rt, le, lc;
+
+    import process.mutex;
+    import string.uuid;
+    import crypt;
+    import fsys;
+
+    var mutex = ..process.mutex("nodeJs.runtime." ++ ..crypt.sha256(..string.lower(o.target)));
+    var mok, me, mc = mutex.wait(30000);
+    if(!mok) {
+        mutex.close();
+        return null, "运行时安装锁：" ++ tostring(me), mc;
+    }
+
+    var cok, crt, ce, cc = call(function() {
+        var rt2, e2, c2 = locate(o);
+        if(rt2 || c2 == "cancelled") return rt2, e2, c2;
+
+        var stage = ..io.joinpath(o.installRoot, ".s-" ++ ..string.left(..string.uuid(), 8));
+        ..io.createDir(stage);
+        var pok, prt, pe2, pc2 = call(prepare, null, o, stage);
+        ..fsys.delete(stage);
+        if(!pok) return null, prt, "prepare";
+        return prt, pe2, pc2;
+    }, null);
+
+    mutex.release();
+    mutex.close();
+    if(!cok) return null, crt, "prepare";
+    return crt, ce, cc;
+};

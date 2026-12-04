@@ -1,0 +1,675 @@
+// DIT 标准库：win.ui.agent（x86/x64 统一 AI 语义 UI 树与确定性控件驱动库）
+// 为每个 Win32 控件分配稳定唯一语义 ID（UID），无需截图即可导出紧凑结构化语义树、
+// GDI 实测文字截断/重叠/越界/边距对称/未绑定事件诊断，并支持静默无侵入操控与断言。
+
+import win;
+import JSON;
+
+namespace win.ui;
+
+var _roleMap = {
+	button = "button";
+	plus = "button";
+	edit = "textbox";
+	richedit = "textbox";
+	static = "label";
+	checkbox = "checkbox";
+	radiobutton = "radio";
+	combobox = "combobox";
+	listbox = "listbox";
+	listview = "table";
+	treeview = "tree";
+	progress = "progressbar";
+	groupbox = "group";
+	trackbar = "slider";
+	tab = "tablist";
+};
+
+var _gdi32 = ::Gdi32;
+var _user32 = ::User32;
+var _apiGetTextExtentW = _gdi32.api("GetTextExtentPoint32W", "bool(addr hdc, ustring str, int len, struct& sz)");
+var _apiGetWindowRect = _user32.api("GetWindowRect", "bool(addr hwnd, struct& rc)");
+var _apiGetClientRect = _user32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+var _apiMapWindowPoints = _user32.api("MapWindowPoints", "int(addr hFrom, addr hTo, struct& pts, INT cPoints)");
+var _apiGetWindowLongW = _user32.api("GetWindowLongW", "int(addr hwnd, int idx)");
+var _apiIsWindowVisible = _user32.api("IsWindowVisible", "bool(addr hwnd)");
+var _apiGetDC = _user32.api("GetDC", "addr(addr hwnd)");
+var _apiReleaseDC = _user32.api("ReleaseDC", "int(addr hwnd, addr hdc)");
+var _apiSendMessageW = _user32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wp, addr lp)");
+var _apiSelectObject = _gdi32.api("SelectObject", "addr(addr hdc, addr obj)");
+
+var _getClientChildRect = function(parentHwnd, ctrlHwnd){
+	var rc = { int left = 0; int top = 0; int right = 0; int bottom = 0 };
+	if(!ctrlHwnd || !_apiGetWindowRect(ctrlHwnd, rc)) return rc;
+	if(parentHwnd) _apiMapWindowPoints(0, parentHwnd, rc, 2);
+	return rc;
+};
+
+var _getClientSize = function(hwnd){
+	var rc = { int left = 0; int top = 0; int right = 0; int bottom = 0 };
+	if(hwnd) _apiGetClientRect(hwnd, rc);
+	return rc.right - rc.left, rc.bottom - rc.top;
+};
+
+var _measureTextWidth = function(hwnd, text){
+	if(!hwnd || !text || #text == 0) return 0;
+	var firstLine = text;
+	var nl = ..string.indexOf(firstLine, '\n');
+	if(nl) firstLine = ..string.slice(firstLine, 1, nl - 1);
+	firstLine = ..string.trimright(firstLine, '\r');
+	if(#firstLine == 0) return 0;
+
+	var hdc = _apiGetDC(hwnd);
+	if(!hdc || hdc == 0) return 0;
+	var hFont = _apiSendMessageW(hwnd, 0x31/*_WM_GETFONT*/, 0, 0);
+	var oldFont = 0;
+	if(hFont && hFont != 0){
+		oldFont = _apiSelectObject(hdc, hFont);
+	}
+	var sz = { int cx = 0; int cy = 0 };
+	var ok = _apiGetTextExtentW(hdc, firstLine, ..string.len(firstLine), sz);
+	if(oldFont && oldFont != 0){
+		_apiSelectObject(hdc, oldFont);
+	}
+	_apiReleaseDC(hwnd, hdc);
+	return ok ? sz.cx : 0;
+};
+
+var _isMultiLineCtrl = function(parentHwnd, ctrl){
+	if(!ctrl || !ctrl.hwnd) return false;
+	var cls = ctrl.cls : "";
+	if(cls == "edit" || cls == "richedit"){
+		var st = _apiGetWindowLongW(ctrl.hwnd, -16/*_GWL_STYLE*/);
+		return (st & 0x4/*_ES_MULTILINE*/) != 0;
+	}
+	if(cls == "static"){
+		var rc = _getClientChildRect(parentHwnd, ctrl.hwnd);
+		return (rc.bottom - rc.top) > 34;
+	}
+	return false;
+};
+
+class agent {
+	ctor(winform, formId, opts){
+		if(!winform || !winform.hwnd){
+			error("win.ui.agent requires a valid win.form instance", 2);
+		}
+		this.form = winform;
+		this.formId = formId : "main";
+		this.opts = opts || {};
+		this.uidMap = {};
+		this.shortMap = {};
+		this.dialogs = {};
+		this.origWinMsgbox = null;
+		this.origFormMsgbox = null;
+		this.msgboxHooked = false;
+		this.ordered = {};
+		// DSH/Cordis-style per-instance plugin registry & disposer scope
+		this.customRoles = {};
+		this.customActions = {};
+		this.customAudits = {};
+		this.effects = {};
+		this.plugins = {};
+		this@ = _meta;
+
+		if(this.opts.interceptMsgbox){
+			this.hookMsgbox(true);
+		}
+		this.reindex();
+		// Auto-attach global plugins registered via `win.ui.agent.use(...)`
+		for(i = 1; #_globalPlugins; 1){
+			var gp = _globalPlugins[i];
+			if(gp && gp.active){
+				this.use(gp.plugin, gp.cfg);
+			}
+		}
+	};
+}
+
+namespace agent {
+	_globalPlugins = {};
+
+	_methods = {
+	effect = function(fn){
+		if(type(fn) != "function") return function(){};
+		var rec = { fn = fn; active = true };
+		..table.push(owner.effects, rec);
+		return function(){
+			if(!rec.active) return;
+			rec.active = false;
+			call(rec.fn);
+		};
+	};
+
+	registerRole = function(clsName, roleName){
+		if(!clsName || !roleName) return function(){};
+		var me = owner;
+		var prev = me.customRoles[clsName];
+		me.customRoles[clsName] = roleName;
+		return me.effect(function(){
+			if(me.customRoles[clsName] == roleName) me.customRoles[clsName] = prev;
+		});
+	};
+
+	registerAction = function(opName, handlerFn){
+		if(!opName || type(handlerFn) != "function") return function(){};
+		var me = owner;
+		var prev = me.customActions[opName];
+		me.customActions[opName] = handlerFn;
+		return me.effect(function(){
+			if(me.customActions[opName] == handlerFn) me.customActions[opName] = prev;
+		});
+	};
+
+	registerAudit = function(ruleId, auditFn){
+		if(!ruleId || type(auditFn) != "function") return function(){};
+		var me = owner;
+		var rec = { id = ruleId; fn = auditFn; active = true };
+		..table.push(me.customAudits, rec);
+		return me.effect(function(){
+			rec.active = false;
+		});
+	};
+
+	use = function(plugin, cfg){
+		if(!plugin) return function(){};
+		var fn = type(plugin) == "function" ? plugin : (type(plugin) == "table" ? plugin.apply : null);
+		if(type(fn) != "function"){
+			error("win.ui.agent.use expects function(agent, cfg) or { apply = function(agent, cfg) }", 2);
+		}
+		var pname = (type(plugin) == "table" && plugin.name) ? tostring(plugin.name) : "anonymous";
+		var ok, ret = call(fn, plugin, owner, cfg || {});
+		if(!ok) error("win.ui.agent plugin '" ++ pname ++ "' failed: " ++ tostring(ret), 2);
+		..table.push(owner.plugins, pname);
+		if(type(ret) == "function"){
+			return owner.effect(ret);
+		}
+		return function(){};
+	};
+
+	loadPlugin = function(path, lang, cfg){
+		if(!path || #path == 0) error("win.ui.agent.loadPlugin requires a file path", 2);
+		if(!..dit || type(..dit.runFile) != "function"){
+			error("dit.runFile cross-language loader unavailable", 2);
+		}
+		..shared.__dit_ui_plugin_export = null;
+		var exported = ..dit.runFile(path, lang);
+		var mod = (type(exported) == "table" || type(exported) == "function") ? exported : ..shared.__dit_ui_plugin_export;
+		..shared.__dit_ui_plugin_export = null;
+		return owner.use(mod, cfg);
+	};
+
+	hookMsgbox = function(enable){
+		if(enable && !owner.msgboxHooked){
+			owner.origWinMsgbox = ..win.msgbox;
+			owner.origFormMsgbox = owner.form.msgbox;
+			var me = owner;
+			..win.msgbox = function(text, title, style, hwndOwner){
+				..table.push(me.dialogs, {
+					kind = "msgbox";
+					title = tostring(title : "");
+					text = tostring(text : "");
+				});
+				return 1;
+			};
+			owner.form.msgbox = function(text, title, style){
+				..table.push(me.dialogs, {
+					kind = "msgbox";
+					title = tostring(title : me.form.text : "");
+					text = tostring(text : "");
+				});
+				return 1;
+			};
+			owner.msgboxHooked = true;
+		} elseif(!enable && owner.msgboxHooked){
+			if(owner.origWinMsgbox) ..win.msgbox = owner.origWinMsgbox;
+			if(owner.origFormMsgbox) owner.form.msgbox = owner.origFormMsgbox;
+			owner.msgboxHooked = false;
+		}
+	};
+
+	dispose = function(){
+		for(i = #owner.effects; 1; -1){
+			var rec = owner.effects[i];
+			if(rec && rec.active){
+				rec.active = false;
+				call(rec.fn);
+			}
+		}
+		owner.effects = {};
+		owner.hookMsgbox(false);
+	};
+
+	reindex = function(){
+		var uidMap = {};
+		var shortMap = {};
+		var namedHwnd = {};
+		var list = {};
+		var fhwnd = owner.form.hwnd;
+
+		// 1. Named controls directly attached to form fields (works on BOTH DIT unified win.ui & official aardio win.ui)
+		for(k, v in owner.form){
+			if(type(k) == "string" && type(v) == "table" && k != "parent" && v[["hwnd"]] && v.cls){
+				var h = v.hwnd;
+				if(!namedHwnd[h]){
+					var uid = v.agentId : (owner.formId ++ "/" ++ k);
+					v.agentUid = uid;
+					v.agentName = k;
+					uidMap[uid] = v;
+					shortMap[k] = v;
+					namedHwnd[h] = true;
+					..table.push(list, { uid = uid; name = k; ctrl = v });
+				}
+			}
+		}
+
+		// 2. Dynamically created anonymous controls from internal hwnd registry
+		var anonSeq = {};
+		var hwndReg = owner.form.ctrlsByHwnd || owner.form._ctrlHwnd;
+		if(type(hwndReg) == "table"){
+			for(hwnd, ctrl in hwndReg){
+				if(type(ctrl) == "table" && ctrl[["hwnd"]] && !namedHwnd[ctrl.hwnd]){
+					var cls = ctrl.cls : "ctrl";
+					anonSeq[cls] = (anonSeq[cls] : 0) + 1;
+					var genName = cls ++ "#" ++ anonSeq[cls];
+					var uid = ctrl.agentId : (owner.formId ++ "/" ++ genName);
+					ctrl.agentUid = uid;
+					ctrl.agentName = genName;
+					uidMap[uid] = ctrl;
+					shortMap[genName] = ctrl;
+					namedHwnd[ctrl.hwnd] = true;
+					..table.push(list, { uid = uid; name = genName; ctrl = ctrl });
+				}
+			}
+		}
+
+		// Sort controls in natural reading order (top -> left -> uid)
+		..table.sort(list, function(b){
+			var ra = _getClientChildRect(fhwnd, owner.ctrl.hwnd);
+			var rb = _getClientChildRect(fhwnd, b.ctrl.hwnd);
+			if(..math.abs(ra.top - rb.top) > 8) return ra.top < rb.top;
+			if(ra.left != rb.left) return ra.left < rb.left;
+			return owner.uid < b.uid;
+		});
+
+		owner.uidMap = uidMap;
+		owner.shortMap = shortMap;
+		owner.ordered = list;
+		return #list;
+	};
+
+	resolve = function(id){
+		if(!id) return null;
+		var c = owner.uidMap[id] || owner.shortMap[id];
+		if(!c){
+			owner.reindex();
+			c = owner.uidMap[id] || owner.shortMap[id];
+		}
+		return c;
+	};
+
+	captureStateMap = function(){
+		var st = {};
+		for(i = 1; #owner.ordered; 1){
+			var item = owner.ordered[i];
+			var c = item.ctrl;
+			st[item.uid] = {
+				text = tostring(c.text : "");
+				enabled = !c.disabled;
+				visible = !c.hide;
+				checked = (c.cls == "checkbox" || c.cls == "radiobutton") ? !!c.checked : null;
+				selIndex = (c.cls == "combobox" || c.cls == "listbox") ? (c.selIndex : 0) : null;
+			};
+		}
+		return st;
+	};
+
+	diffStates = function(before, after){
+		var diffs = {};
+		for(i = 1; #owner.ordered; 1){
+			var uid = owner.ordered[i].uid;
+			var b = before[uid];
+			var a = after[uid];
+			if(!b || !a) continue;
+			if(b.text != a.text){
+				..table.push(diffs, { uid = uid; field = "text"; before = b.text; after = a.text });
+			}
+			if(b.checked != a.checked){
+				..table.push(diffs, { uid = uid; field = "checked"; before = b.checked; after = a.checked });
+			}
+			if(b.enabled != a.enabled){
+				..table.push(diffs, { uid = uid; field = "enabled"; before = b.enabled; after = a.enabled });
+			}
+			if(b.visible != a.visible){
+				..table.push(diffs, { uid = uid; field = "visible"; before = b.visible; after = a.visible });
+			}
+			if(b.selIndex != a.selIndex){
+				..table.push(diffs, { uid = uid; field = "selIndex"; before = b.selIndex; after = a.selIndex });
+			}
+		}
+		return diffs;
+	};
+
+	snapshot = function(){
+		owner.reindex();
+		var fhwnd = owner.form.hwnd;
+		var fw, fh = _getClientSize(fhwnd);
+
+		var controls = {};
+		var audit = {};
+		var rows = {};
+		var minLeft = 999999;
+		var maxRight = 0;
+
+		for(i = 1; #owner.ordered; 1){
+			var item = owner.ordered[i];
+			var c = item.ctrl;
+			var cls = c.cls : "custom";
+			var rc = _getClientChildRect(fhwnd, c.hwnd);
+			var l, t, r, b = rc.left, rc.top, rc.right, rc.bottom;
+			var w, h = r - l, b - t;
+			var txt = tostring(c.text : "");
+			var multi = _isMultiLineCtrl(fhwnd, c);
+
+			if(l < minLeft) minLeft = l;
+			if(r > maxRight) maxRight = r;
+
+			var events = {};
+			if(type(c.oncommand) == "function") ..table.push(events, "oncommand");
+			if(type(c.onclick) == "function") ..table.push(events, "onclick");
+			if(type(c.onChange) == "function") ..table.push(events, "onChange");
+
+			var entry = {
+				uid = item.uid;
+				name = item.name;
+				cls = cls;
+				role = c.agentRole : (owner.customRoles[cls] : (_roleMap[cls] : cls));
+				label = c.ariaLabel;
+				text = txt;
+				rect = { x = l; y = t; w = w; h = h; right = r; bottom = b };
+				state = {
+					visible = !c.hide;
+					enabled = !c.disabled;
+					multiline = multi;
+					checked = (cls == "checkbox" || cls == "radiobutton") ? !!c.checked : null;
+				};
+				boundEvents = events;
+				tabIndex = i;
+			};
+			..table.push(controls, entry);
+
+			// Group controls into logical horizontal rows (|topA - topB| <= 12px)
+			var placed = false;
+			for(ri = 1; #rows; 1){
+				if(..math.abs(rows[ri].y - t) <= 12){
+					..table.push(rows[ri].uids, item.uid);
+					placed = true;
+					break;
+				}
+			}
+			if(!placed){
+				..table.push(rows, { y = t; uids = { item.uid } });
+			}
+
+			// Audit 1: Out of form client bounds
+			if(l < 0 || t < 0 || r > fw || b > fh){
+				..table.push(audit, {
+					severity = "error";
+					rule = "out-of-bounds";
+					uid = item.uid;
+					message = item.uid ++ " (" ++ l ++ "," ++ t ++ "," ++ r ++ "," ++ b ++ ") exceeds client area (" ++ fw ++ "x" ++ fh ++ ")";
+				});
+			}
+
+			// Audit 2: GDI real text width clipping check
+			if(#txt > 0 && !multi && (cls == "button" || cls == "plus" || cls == "checkbox" || cls == "radiobutton" || cls == "static")){
+				var pad = (cls == "checkbox" || cls == "radiobutton") ? 22 : (cls == "static" ? 4 : 14);
+				var avail = w - pad;
+				var px = _measureTextWidth(c.hwnd, txt);
+				if(px > 0 && px > avail){
+					..table.push(audit, {
+						severity = "warning";
+						rule = "text-clipped";
+						uid = item.uid;
+						textWidthPx = px;
+						availWidthPx = avail;
+						message = item.uid ++ ' text "' ++ txt ++ '" needs ' ++ px ++ "px but available width is " ++ avail ++ "px (widen by ~" ++ (px - avail + 6) ++ "px)";
+					});
+				}
+			}
+
+			// Audit 3: Unbound button check
+			if((cls == "button" || cls == "plus") && #events == 0){
+				..table.push(audit, {
+					severity = "warning";
+					rule = "unbound-button";
+					uid = item.uid;
+					message = item.uid ++ " has no oncommand handler bound";
+				});
+			}
+		}
+
+		// Audit 4: Pairwise overlap check (excluding groupbox containers)
+		var n = #controls;
+		for(i = 1; n; 1){
+			var a = controls[i];
+			if(a.cls == "groupbox") continue;
+			var ra = a.rect;
+			for(j = i + 1; n; 1){
+				var b = controls[j];
+				if(b.cls == "groupbox") continue;
+				var rb = b.rect;
+				var ox = ..math.min(ra.right, rb.right) - ..math.max(ra.x, rb.x);
+				var oy = ..math.min(ra.bottom, rb.bottom) - ..math.max(ra.y, rb.y);
+				if(ox > 0 && oy > 0){
+					..table.push(audit, {
+						severity = "error";
+						rule = "overlap";
+						uid = a.uid;
+						otherUid = b.uid;
+						areaPx = ox * oy;
+						message = a.uid ++ " overlaps " ++ b.uid ++ " by " ++ ox ++ "x" ++ oy ++ "px";
+					});
+				}
+			}
+		}
+
+		// Audit 5: Horizontal margin symmetry check
+		if(n > 0 && fw > 0 && minLeft < 999999){
+			var rightMargin = fw - maxRight;
+			var delta = ..math.abs(minLeft - rightMargin);
+			if(delta > 20){
+				..table.push(audit, {
+					severity = "info";
+					rule = "asymmetric-margin";
+					leftMarginPx = minLeft;
+					rightMarginPx = rightMargin;
+					message = "Horizontal margins are asymmetric: left=" ++ minLeft ++ "px vs right=" ++ rightMargin ++ "px (delta=" ++ delta ++ "px)";
+				});
+			}
+		}
+
+		// Audit 6: Custom plugin audit rules (`ag.registerAudit`)
+		for(ai = 1; #owner.customAudits; 1){
+			var aRec = owner.customAudits[ai];
+			if(aRec && aRec.active){
+				var aOk, aItems = call(aRec.fn, owner, {
+					form = { id = owner.formId; width = fw; height = fh; title = tostring(owner.form.text : "") };
+					controls = controls;
+					rows = rows;
+				});
+				if(aOk && type(aItems) == "table"){
+					for(k = 1; #aItems; 1){
+						..table.push(audit, aItems[k]);
+					}
+				}
+			}
+		}
+
+		return {
+			form = {
+				id = owner.formId;
+				title = tostring(owner.form.text : "");
+				width = fw;
+				height = fh;
+				visible = !!_apiIsWindowVisible(fhwnd);
+			};
+			controls = controls;
+			rows = rows;
+			audit = audit;
+			plugins = owner.plugins;
+			stats = {
+				controlCount = n;
+				rowCount = #rows;
+				auditCount = #audit;
+			};
+		};
+	};
+
+	act = function(step){
+		if(!step || !step.op){
+			return { ok = false; error = "missing step.op" };
+		}
+		var op = step.op;
+		if(op == "snapshot"){
+			return { ok = true; op = op; snapshot = owner.snapshot() };
+		}
+
+		var uid = step.uid : step.target : step.control;
+		var ctrl = owner.resolve(uid);
+		if(!ctrl){
+			return { ok = false; op = op; uid = uid; error = "control not found: " ++ tostring(uid) };
+		}
+
+		var before = owner.captureStateMap();
+		var dlgStart = #owner.dialogs;
+		var ok = true;
+		var err = null;
+
+		if(op == "setText"){
+			var txtVal = step.value !== null ? step.value : (step.text !== null ? step.text : "");
+			ctrl.text = tostring(txtVal);
+		} elseif(op == "click"){
+			if(type(ctrl.oncommand) == "function"){
+				var callOk, callErr = call(ctrl.oncommand, ctrl, ctrl.id, 0);
+				if(!callOk){ ok = false; err = tostring(callErr); }
+			} elseif(type(ctrl.onclick) == "function"){
+				var callOk, callErr = call(ctrl.onclick, ctrl);
+				if(!callOk){ ok = false; err = tostring(callErr); }
+			} else {
+				_apiSendMessageW(ctrl.hwnd, 0x00F5/*_BM_CLICK*/, 0, 0);
+			}
+		} elseif(op == "toggle"){
+			ctrl.checked = !ctrl.checked;
+			if(type(ctrl.oncommand) == "function"){
+				var callOk, callErr = call(ctrl.oncommand, ctrl, ctrl.id, 0);
+				if(!callOk){ ok = false; err = tostring(callErr); }
+			}
+		} elseif(op == "select"){
+			if(step.index){
+				ctrl.selIndex = tonumber(step.index);
+			} elseif(step.value !== null && ctrl.selText !== null){
+				ctrl.selText = tostring(step.value);
+			}
+			if(type(ctrl.oncommand) == "function"){
+				var callOk, callErr = call(ctrl.oncommand, ctrl, ctrl.id, 1);
+				if(!callOk){ ok = false; err = tostring(callErr); }
+			}
+		} elseif(op == "get"){
+			return {
+				ok = true;
+				op = op;
+				uid = ctrl.agentUid;
+				text = tostring(ctrl.text : "");
+				enabled = !ctrl.disabled;
+				visible = !ctrl.hide;
+				checked = (ctrl.cls == "checkbox" || ctrl.cls == "radiobutton") ? !!ctrl.checked : null;
+			};
+		} elseif(op == "assert"){
+			var actual = tostring(ctrl.text : "");
+			if(step.equals !== null && actual != tostring(step.equals)){
+				ok = false;
+				err = 'expected "' ++ tostring(step.equals) ++ '" but got "' ++ actual ++ '"';
+			} elseif(step.contains !== null && !..string.indexOf(actual, tostring(step.contains))){
+				ok = false;
+				err = 'expected to contain "' ++ tostring(step.contains) ++ '" but got "' ++ actual ++ '"';
+			} elseif(step.notEmpty && #actual == 0){
+				ok = false;
+				err = "expected non-empty text";
+			} elseif(step.enabled !== null && (!ctrl.disabled) != (!!step.enabled)){
+				ok = false;
+				err = "enabled state mismatch";
+			} elseif(step.checked !== null && (!!ctrl.checked) != (!!step.checked)){
+				ok = false;
+				err = "checked state mismatch";
+			}
+			return { ok = ok; op = op; uid = ctrl.agentUid; actual = actual; error = err };
+		} elseif(type(owner.customActions[op]) == "function"){
+			var callOk, resOrErr = call(owner.customActions[op], owner, ctrl, step);
+			if(!callOk){
+				ok = false;
+				err = tostring(resOrErr);
+			} elseif(type(resOrErr) == "table" && resOrErr.ok === false){
+				ok = false;
+				err = tostring(resOrErr.error : "custom action failed");
+			}
+		} else {
+			return { ok = false; op = op; uid = ctrl.agentUid; error = "unknown op: " ++ tostring(op) };
+		}
+
+		var after = owner.captureStateMap();
+		var diffs = owner.diffStates(before, after);
+		var newDialogs = {};
+		for(di = dlgStart + 1; #owner.dialogs; 1){
+			..table.push(newDialogs, owner.dialogs[di]);
+		}
+
+		return {
+			ok = ok;
+			op = op;
+			uid = ctrl.agentUid;
+			diff = diffs;
+			dialogs = #newDialogs > 0 ? newDialogs : null;
+			error = err;
+		};
+	};
+
+	runSteps = function(steps){
+		var t0 = ..time.tick();
+		var initSnap = owner.snapshot();
+		var results = {};
+		var allOk = true;
+
+		if(type(steps) == "table"){
+			for(i = 1; #steps; 1){
+				var r = owner.act(steps[i]);
+				r.step = i;
+				..table.push(results, r);
+				if(!r.ok) allOk = false;
+			}
+		}
+
+		var finalSnap = (#results > 0) ? owner.snapshot() : initSnap;
+		return {
+			ok = allOk;
+			elapsedMs = ..time.tick() - t0;
+			initialSnapshot = initSnap;
+			steps = results;
+			finalSnapshot = finalSnap;
+			dialogs = owner.dialogs;
+		};
+	};
+	};
+
+	_meta = { _get = _methods };
+
+	use = function(plugin, cfg){
+		var rec = { plugin = plugin; cfg = cfg; active = true };
+		..table.push(_globalPlugins, rec);
+		return function(){ rec.active = false; };
+	};
+
+	attach = function(winform, formId, opts){
+		return ..win.ui.agent(winform, formId, opts);
+	};
+}

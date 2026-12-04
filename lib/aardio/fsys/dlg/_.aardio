@@ -1,0 +1,337 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.dlg（x86/x64 统一实现）
+
+if(.._OS == "macos" && ..macos && ..macos.available && ..macos.available()) {
+    import win.backend.macos.dlg;
+    return;
+}
+
+import fsys;
+namespace fsys.dlg;
+
+var _type = ..type;
+var _tostring = ..tostring;
+
+if(!::Comdlg32) {
+    ::Comdlg32 = ..raw.loadDll("comdlg32.dll");
+}
+
+var apiGetOpenFileNameW = ::Comdlg32.api("GetOpenFileNameW", "bool(struct& lpofn)");
+var apiGetSaveFileNameW = ::Comdlg32.api("GetSaveFileNameW", "bool(struct& lpofn)");
+var apiGetActiveWindow  = ::User32 ? ::User32.api("GetActiveWindow", "addr()") : null;
+var apiSendMessageW     = ::User32 ? ::User32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, ustring lParam)") : null;
+var apiSetWindowTextW   = ::User32 ? ::User32.api("SetWindowTextW", "bool(addr hwnd, ustring text)") : null;
+var apiSHBrowseForFolderW = ::Shell32 ? ::Shell32.api("SHBrowseForFolderW", "pointer(struct lpbi)") : null;
+
+var normalizeOwnerHwnd = function(hwndOwner) {
+    if(_type(hwndOwner) == "table") {
+        hwndOwner = hwndOwner[["hwnd"]];
+    }
+    if(!hwndOwner && apiGetActiveWindow) {
+        hwndOwner = apiGetActiveWindow();
+    }
+    return hwndOwner : 0;
+};
+
+var extractDefaultExt = function(filterStr) {
+    var parts = ..string.split(filterStr, '\0');
+    for(i = 2; #parts; 2) {
+        var ext = ..string.match(parts[i], "\.(\w+)");
+        if(ext) return ext;
+    }
+    return null;
+};
+
+var buildFilterBuffer = function(filterStr) {
+    var u = ..string.toUtf16(filterStr ++ '\0\0');
+    return ..raw.buffer(#u, u);
+};
+
+var decodeFileBuffer = function(buf, isMulti) {
+    if(!buf) return null;
+    var blen = #buf;
+    if(blen < 2) return "";
+
+    if(isMulti) {
+        // Scan UTF-16LE buffer up to double-null terminator (two consecutive zero WCHARs)
+        var endBytes = 0;
+        var i = 1;
+        while(i + 1 <= blen) {
+            if(buf[i] == 0 && buf[i + 1] == 0) {
+                if(i + 3 <= blen && buf[i + 2] == 0 && buf[i + 3] == 0) {
+                    endBytes = i - 1;
+                    break;
+                }
+                if(i + 2 > blen) {
+                    endBytes = i - 1;
+                    break;
+                }
+            }
+            i += 2;
+        }
+        if(endBytes <= 0) {
+            // Single entry or single-null terminated fallback
+            var single = ..string.fromUtf16(buf, 65001, -1);
+            if(!single || #single == 0) return {};
+            return { single };
+        }
+        var decoded = ..string.fromUtf16(buf, 65001, ..math.floor(endBytes / 2));
+        var rawFiles = ..string.split(decoded, '\0');
+        if(#rawFiles > 1) {
+            var dir = ..table.remove(rawFiles, 1);
+            var files = {};
+            if(#dir > 0 && dir[#dir] != '\\'#) {
+                dir = dir ++ "\";
+            }
+            for(idx = 1; #rawFiles; 1) {
+                files[idx] = dir ++ rawFiles[idx];
+            }
+            return files, rawFiles;
+        }
+        return rawFiles;
+    }
+
+    return ..string.fromUtf16(buf, 65001, -1);
+};
+
+// Exact OPENFILENAMEW layout: 88 bytes on x86, 152 bytes on x64
+OPENFILENAME = class {
+    ctor(bufSize, defFile) {
+        var sz = (_type(bufSize) == "number" && bufSize >= 4) ? ..math.floor(bufSize) : 0x208;
+        if(sz % 2 != 0) sz += 1;
+        var fbuf = ..raw.buffer(sz);
+        if(_type(defFile) == "string" && #defFile > 0) {
+            var uDef = ..string.toUtf16(defFile);
+            var copyLen = #uDef;
+            if(copyLen > sz - 2) copyLen = sz - 2;
+            if(copyLen > 0) ..raw.copy2(fbuf, 0, uDef, 0, copyLen);
+        }
+        this.file = fbuf;
+        this.maxFile = ..math.floor(sz / 2);
+    };
+    INT structSize = 0;
+    addr hwndOwner = 0;
+    pointer instance;
+    pointer filter;
+    pointer customFilter;
+    INT maxCustFilter = 0;
+    INT filterIndex = 1;
+    pointer file;
+    INT maxFile = 0;
+    ustring fileTitle;
+    INT maxFileTitle = 0;
+    ustring initialDir;
+    ustring title;
+    INT flags = 0;
+    WORD fileOffset = 0;
+    WORD fileExtension = 0;
+    ustring defExt;
+    addr lCustData = 0;
+    pointer lpfnHook;
+    ustring lpTemplateName;
+    pointer pvReserved;
+    INT dwReserved = 0;
+    INT flagsEx = 0;
+
+    _prepare = function() {
+        this.structSize = ..raw.sizeof(this);
+        if(this.initialDir) {
+            this.initialDir = ..io.exists(this.initialDir);
+        }
+
+        if(_type(this.filter) == "string") {
+            var flt = ..string.fromUtf16If(this.filter);
+            flt = ..string.replaceLiteral(flt, "|", '\0');
+            flt = ..string.trimRight(flt, '\0');
+            if(!this.defExt) {
+                this.defExt = extractDefaultExt(flt);
+            }
+            this.filter = buildFilterBuffer(flt);
+        } elseif(_type(this.filter) != "buffer" && _type(this.filter) != "pointer") {
+            this.filter = buildFilterBuffer('所有文件\0*.*');
+        }
+
+        if(_type(this.fileTitle) == "string") {
+            this.maxFileTitle = #this.fileTitle;
+        } else {
+            this.maxFileTitle = 0;
+        }
+
+        if(_type(this.customFilter) == "string") {
+            var uCust = ..string.toUtf16(this.customFilter);
+            var cbuf = ..raw.buffer(80 + #uCust);
+            if(#uCust > 0) ..raw.copy2(cbuf, 0, uCust, 0, #uCust);
+            this.customFilter = cbuf;
+            this.maxCustFilter = ..math.floor(#cbuf / 2);
+        } elseif(_type(this.customFilter) == "buffer") {
+            this.maxCustFilter = ..math.floor(#this.customFilter / 2);
+        } else {
+            this.maxCustFilter = 0;
+        }
+
+        if(_type(this.file) == "buffer") {
+            var maxChars = ..math.floor(#this.file / 2);
+            if(!this.maxFile || this.maxFile > maxChars) {
+                this.maxFile = maxChars;
+            }
+        }
+
+        this.hwndOwner = normalizeOwnerHwnd(this.hwndOwner);
+    };
+
+    _getFileName = function() {
+        var isMulti = (this.flags & 0x200/*_OFN_ALLOWMULTISELECT*/) != 0;
+        return decodeFileBuffer(this.file, isMulti);
+    };
+
+    open = function() {
+        this._prepare();
+        if(apiGetOpenFileNameW(this)) {
+            return this._getFileName();
+        }
+        return null;
+    };
+
+    save = function() {
+        this._prepare();
+        if(apiGetSaveFileNameW(this)) {
+            return this._getFileName();
+        }
+        return null;
+    };
+};
+
+openMulti = function(filter, title, initialDir, hwndOwner, flag, bufSize, defFile) {
+    if(flag === null) flag = 0;
+    if(bufSize === null) bufSize = 52000;
+    var ofn = OPENFILENAME(bufSize, defFile);
+    ofn.initialDir = initialDir;
+    ofn.filter = filter : '所有文件|*.*|';
+    ofn.title = title : "打开文件";
+    ofn.hwndOwner = normalizeOwnerHwnd(hwndOwner);
+    var numFlag = (_type(flag) == "number") ? flag : 0;
+    ofn.flags = numFlag | 0x80000/*_OFN_EXPLORER*/ | 0x200/*_OFN_ALLOWMULTISELECT*/;
+    return ofn.open();
+};
+
+open = function(filter, title, initialDir, hwndOwner, flag, defFile) {
+    if(flag === null) flag = 0;
+    var arg3Type = _type(initialDir);
+    if(arg3Type == "string") {
+        if(..string.find(initialDir, "^[^\\/\:]+\.\a+$")) {
+            defFile, initialDir = initialDir, defFile;
+        }
+    } elseif(arg3Type == "number" || (arg3Type == "table" && initialDir[["hwnd"]])) {
+        hwndOwner, initialDir = initialDir, hwndOwner;
+    } elseif((_type(flag) == "table" && flag[["hwnd"]]) || _type(hwndOwner) == "string") {
+        defFile, hwndOwner, flag = hwndOwner, flag, 0;
+    }
+
+    if(defFile && ..string.indexAny(defFile, "\/")) {
+        defFile = ..io.splitpath(defFile).file;
+    }
+
+    if(_type(flag) == "number") {
+        flag = flag | 0x80000/*_OFN_EXPLORER*/;
+    } elseif(flag === true) {
+        flag = 0x80000/*_OFN_EXPLORER*/ | 0x200/*_OFN_ALLOWMULTISELECT*/;
+    } else {
+        flag = 0;
+    }
+
+    var ofn = OPENFILENAME(null, defFile);
+    ofn.initialDir = initialDir;
+    ofn.filter = filter : '所有文件|*.*||';
+    ofn.title = title : "打开文件";
+    ofn.hwndOwner = normalizeOwnerHwnd(hwndOwner);
+    ofn.flags = 0x80000/*_OFN_EXPLORER*/ | flag;
+    return ofn.open();
+};
+
+save = function(filter, title, initialDir, hwndOwner, flag, defFile) {
+    if(flag === null) flag = 0;
+    var arg3Type = _type(initialDir);
+    if(arg3Type == "string") {
+        if(..string.find(initialDir, "^[^\\/\:]+\.\a+$")) {
+            defFile, initialDir = initialDir, defFile;
+        }
+    } elseif(arg3Type == "number" || (arg3Type == "table" && initialDir[["hwnd"]])) {
+        hwndOwner, initialDir = initialDir, hwndOwner;
+    } elseif((_type(flag) == "table" && flag[["hwnd"]]) || _type(hwndOwner) == "string") {
+        defFile, hwndOwner, flag = hwndOwner, flag, 0;
+    }
+
+    if(defFile && ..string.indexAny(defFile, "\/")) {
+        defFile = ..io.splitpath(defFile).file;
+    }
+
+    if(flag === true) {
+        flag = 2/*_OFN_OVERWRITEPROMPT*/;
+    } elseif(_type(flag) != "number") {
+        flag = 0;
+    }
+
+    var ofn = OPENFILENAME(null, defFile);
+    ofn.initialDir = initialDir;
+    ofn.filter = filter : '所有文件|*.*||';
+    ofn.title = title : "保存文件";
+    ofn.hwndOwner = normalizeOwnerHwnd(hwndOwner);
+    ofn.flags = 0x80000/*_OFN_EXPLORER*/ | flag;
+    return ofn.save();
+};
+
+saveOp = function(filter, title, initialDir, hwndOwner, defFile) {
+    return save(filter, title, initialDir, hwndOwner, 2/*_OFN_OVERWRITEPROMPT*/, defFile);
+};
+
+// Exact BROWSEINFOW layout: 32 bytes on x86, 64 bytes on x64
+BROWSEINFO = class {
+    addr hwndOwner = 0;
+    pointer pidlRoot;
+    pointer pszDisplayName;
+    ustring lpszTitle;
+    INT ulFlags = 0xD5; // BIF_STATUSTEXT | BIF_NEWDIALOGSTYLE | BIF_EDITBOX | BIF_RETURNONLYFSDIRS | BIF_BROWSEINCLUDEURLS
+    pointer lpfn;
+    addr lParam = 0;
+    int iImage = 0;
+};
+
+openDir = function(dir, hwndOwner, title, caption) {
+    if(!apiSHBrowseForFolderW) return null;
+    dir = dir ? ..io.exists(dir) : null;
+
+    var browseCallbackProc = function(hwnd, uMsg, lp, pData) {
+        if(uMsg == 1/*_BFFM_INITIALIZED*/) {
+            if(dir && apiSendMessageW) {
+                apiSendMessageW(hwnd, 0x467/*_BFFM_SETSELECTIONW*/, 1, dir);
+            }
+            if(caption && apiSetWindowTextW) {
+                apiSetWindowTextW(hwnd, caption);
+            }
+        } elseif(uMsg == 2/*_BFFM_SELCHANGED*/) {
+            var p = ..fsys.pathFromIdList(lp);
+            if(p && #p > 0 && apiSendMessageW) {
+                apiSendMessageW(hwnd, 0x0464/*_BFFM_SETSTATUSTEXTW*/, 0, p);
+            }
+        }
+        return 0;
+    };
+
+    var bi = BROWSEINFO();
+    var dispBuf = ..raw.buffer(0x208/*_MAX_PATH_U16*/);
+    bi.pszDisplayName = dispBuf;
+    bi.hwndOwner = normalizeOwnerHwnd(hwndOwner);
+    bi.lpszTitle = title || "请选择目录";
+    bi.lpfn = ..raw.tostdcall(browseCallbackProc, "int(addr,INT,pointer,addr)");
+
+    var pidl = apiSHBrowseForFolderW(bi);
+    if(!pidl) return null;
+    return ..fsys.pathFromIdList(pidl, true);
+};
+
+// Compatibility aliases
+opendir  = openDir;
+browse   = openDir;
+saveFile = save;
+openFile = open;
+openMult = openMulti;
+openEx   = openMulti;

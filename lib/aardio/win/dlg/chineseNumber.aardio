@@ -1,0 +1,466 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.dlg.chineseNumber（x86/x64 统一实现）
+
+import win;
+import win.ui;
+import win.ui.tabs;
+import winex;
+import key;
+
+namespace win.dlg;
+
+var u32 = ::User32;
+var k32 = ::Kernel32;
+
+var apiGetUserDefaultLCID = null;
+if(k32) {
+    apiGetUserDefaultLCID = k32.api("GetUserDefaultLCID", "INT()");
+}
+var apiGetGUIThreadInfo = null;
+var apiClientToScreen = null;
+if(u32) {
+    apiGetGUIThreadInfo = u32.api("GetGUIThreadInfo", "bool(INT idThread, struct& lpgui)");
+    apiClientToScreen = u32.api("ClientToScreen", "bool(addr hwnd, struct& lpPoint)");
+}
+
+var getCaretRect = function(hwndParent) {
+    if(!apiGetGUIThreadInfo) return null, null;
+    var tid = 0;
+    if(hwndParent) {
+        tid = ..win.getThreadProcessId(hwndParent);
+    }
+    var info = {
+        INT cbSize = 0;
+        INT flags;
+        addr hwndActive;
+        addr hwndFocus;
+        addr hwndCapture;
+        addr hwndMenuOwner;
+        addr hwndMoveSize;
+        addr hwndCaret;
+        struct rcCaret = ::RECT();
+    };
+    info.cbSize = ..raw.sizeof(info);
+    var ok;
+    ok, info = apiGetGUIThreadInfo(tid, info);
+    if(!ok) return null, null;
+
+    var hCaret = info.hwndCaret;
+    var hFocus = info.hwndFocus;
+    if(!hCaret) return null, hFocus;
+
+    var rc = info.rcCaret;
+    if(apiClientToScreen) {
+        var pt1 = { int x = rc.left; int y = rc.top };
+        var pt2 = { int x = rc.right; int y = rc.bottom };
+        var ok1, p1 = apiClientToScreen(hCaret, pt1);
+        var ok2, p2 = apiClientToScreen(hCaret, pt2);
+        if(ok1 && ok2) {
+            rc.left = p1.x;
+            rc.top = p1.y;
+            rc.right = p2.x;
+            rc.bottom = p2.y;
+        }
+    }
+    return rc, hFocus;
+};
+
+var splitUtf8Chars = function(str) {
+    var list = {};
+    for ch in ..string.gmatch(str, "[\x00-\x7F\xC2-\xF4][\x80-\xBF]*") {
+        ..table.push(list, ch);
+    }
+    return list;
+};
+
+var makeZhConverter = function(numChars, unitChars) {
+    var digits = splitUtf8Chars(numChars : "〇一二三四五六七八九");
+    var units = splitUtf8Chars(unitChars : "十百千");
+    var bigUnits = { ""; "万"; "亿"; "兆" };
+    var isTraditional = (digits[3] == "貳");
+    if(isTraditional) {
+        bigUnits = { ""; "萬"; "億"; "兆" };
+    }
+
+    var convertSection = function(n) {
+        var out = "";
+        var zero = false;
+        var pos = 0;
+        while(n > 0) {
+            var d = n % 10;
+            if(d == 0) {
+                if(#out > 0 && !zero) {
+                    out = digits[1] + out;
+                    zero = true;
+                }
+            } else {
+                zero = false;
+                var u = "";
+                if(pos > 0) u = units[pos] : "";
+                out = digits[d + 1] + u + out;
+            }
+            n = ..math.floor(n / 10);
+            pos = pos + 1;
+        }
+        return out;
+    };
+
+    var convertInt = function(numStr) {
+        var n = tonumber(numStr, 10);
+        if(n === null) return "";
+        if(n == 0) return digits[1];
+        var neg = false;
+        if(n < 0) {
+            neg = true;
+            n = -n;
+        }
+        var res = "";
+        var secIdx = 1;
+        var needZero = false;
+        while(n > 0) {
+            var sec = n % 10000;
+            if(sec > 0) {
+                var s = convertSection(sec);
+                if(needZero && sec < 1000) {
+                    s = digits[1] + s;
+                }
+                res = s + (bigUnits[secIdx] : "") + res;
+                needZero = (sec < 1000);
+            } else {
+                if(#res > 0) needZero = true;
+            }
+            n = ..math.floor(n / 10000);
+            secIdx = secIdx + 1;
+        }
+        if(neg) res = "负" + res;
+        return res;
+    };
+
+    var convertNumber = function(val) {
+        var s = tostring(val);
+        var neg = false;
+        if(..string.startsWith(s, "-")) {
+            neg = true;
+            s = ..string.right(s, -2);
+        } elseif(..string.startsWith(s, "+")) {
+            s = ..string.right(s, -2);
+        }
+        var intPart, fracPart = ..string.match(s, "^(\d+)\.?(\d*)$");
+        if(!intPart) return s;
+        var res = convertInt(intPart);
+        if(fracPart && #fracPart > 0) {
+            res = res + (isTraditional ? "點" : "点");
+            for(i = 1; #fracPart; 1) {
+                var idx = (fracPart[i] - '0'#) + 1;
+                res = res + (digits[idx] : "");
+            }
+        }
+        if(neg) res = (isTraditional ? "負" : "负") + res;
+        return res;
+    };
+
+    var convertMoney = function(val) {
+        var num = tonumber(val);
+        if(num === null) return "";
+        var neg = false;
+        if(num < 0) {
+            neg = true;
+            num = -num;
+        }
+        var centsTotal = ..math.floor(num * 100 + 0.5);
+        var yuan = ..math.floor(centsTotal / 100);
+        var jiao = ..math.floor((centsTotal % 100) / 10);
+        var fen = centsTotal % 10;
+
+        var yuanUnit = isTraditional ? "圓" : "元";
+        var zhengUnit = "整";
+        var res = convertInt(tostring(yuan)) + yuanUnit;
+        if(jiao == 0 && fen == 0) {
+            res = res + zhengUnit;
+        } else {
+            if(jiao > 0) {
+                res = res + digits[jiao + 1] + "角";
+            } elseif(yuan > 0) {
+                res = res + digits[1];
+            }
+            if(fen > 0) {
+                res = res + digits[fen + 1] + "分";
+            }
+        }
+        if(neg) res = (isTraditional ? "負" : "负") + res;
+        return res;
+    };
+
+    var convertYear = function(y) {
+        var s = tostring(y);
+        var out = "";
+        for(i = 1; #s; 1) {
+            var idx = (s[i] - '0'#) + 1;
+            out = out + (digits[idx] : "");
+        }
+        return out;
+    };
+
+    var convertSmall = function(n) {
+        if(n == 0) return digits[1];
+        if(n < 10) return digits[n + 1];
+        if(n < 20) {
+            if(n == 10) return units[1];
+            return units[1] + digits[(n % 10) + 1];
+        }
+        var t = ..math.floor(n / 10);
+        var o = n % 10;
+        if(o == 0) return digits[t + 1] + units[1];
+        return digits[t + 1] + units[1] + digits[o + 1];
+    };
+
+    var weekNames = { "日"; "一"; "二"; "三"; "四"; "五"; "六" };
+
+    var convertDate = function(tm, fmt) {
+        if(!tm) return "";
+        var out = fmt : "%Y年%m月%d日";
+        out = ..string.replace(out, "%Y", convertYear(tm.year));
+        out = ..string.replace(out, "%m", convertSmall(tm.month));
+        out = ..string.replace(out, "%d", convertSmall(tm.day));
+        out = ..string.replace(out, "%w", weekNames[(tm.dayofweek : 0) + 1] : "日");
+        return out;
+    };
+
+    var convertTime = function(tm, fmt) {
+        if(!tm) return "";
+        var out = fmt : "%H时%M分%S秒";
+        var h12 = tm.hour % 12;
+        if(h12 == 0) h12 = 12;
+        var ampm = (tm.hour < 12) ? "上午" : "下午";
+        out = ..string.replace(out, "%p", ampm);
+        out = ..string.replace(out, "%H", convertSmall(tm.hour));
+        out = ..string.replace(out, "%I", convertSmall(h12));
+        out = ..string.replace(out, "%M", convertSmall(tm.minute));
+        out = ..string.replace(out, "%S", convertSmall(tm.second));
+        return out;
+    };
+
+    return {
+        number = convertNumber;
+        money = convertMoney;
+        date = convertDate;
+        time = convertTime;
+        datetime = function(tm) {
+            return convertDate(tm, "%Y年%m月%d日") + " " + convertTime(tm, "%H时%M分%S秒");
+        };
+    };
+};
+
+class chineseNumber {
+    ctor(parent, numberChars, unitChars) {
+        if(!parent) parent = ..win.getForeground();
+        var rcCaret, oldFocus = getCaretRect(parent);
+        if(!oldFocus && ..winex && ..winex.getFocus) {
+            oldFocus = ..winex.getFocus(parent);
+        }
+
+        /*DSG{{*/
+        this = ..win.form(text="中文化数值";right=418;bottom=30;border="none";exmode="toolwindow";mode="popup";parent=parent;topmost=1);
+        this.add(
+            btnClose={cls="plus";text="r";left=386;top=0;right=420;bottom=34;color=2368548;font=LOGFONT(name='Marlett';h=-15;charset=2);notify=1;z=5};
+            dropdown={cls="plus";left=0;top=0;right=386;bottom=31;align="right";bgcolor=16777215;border={color=-3546113;width=2};editable="edit";font=LOGFONT(h=-16);forecolor=16777215;iconStyle={align="right";font=LOGFONT(name='imtip');padding={right=8}};notify=1;textPadding={left=2;top=6;right=7;bottom=2};z=1};
+            menuItem={cls="plus";text="";left=1;top=33;right=420;bottom=78;align="right";bgcolor=11525002;border={left=1;right=1;bottom=1;color=-3546113};tabstop=1;textPadding={right=20};z=2};
+            menuItem2={cls="plus";text="";left=1;top=78;right=420;bottom=123;align="right";bgcolor=11525002;border={left=1;right=1;bottom=1;color=-3546113};tabstop=1;textPadding={right=20};z=3};
+            menuItem3={cls="plus";text="";left=1;top=123;right=420;bottom=168;align="right";bgcolor=11525002;border={left=1;right=1;bottom=1;color=-3546113};tabstop=1;textPadding={right=20};z=4}
+        );
+        /*}}*/
+
+        this.autoQuitMessage = false;
+
+        var lcid = apiGetUserDefaultLCID ? apiGetUserDefaultLCID() : 0x0804;
+        if(lcid == 0x404/*zh-TW*/ || lcid == 0x0C04/*zh-HK*/ || lcid == 0x1404/*zh-MO*/) {
+            this.numberChars = numberChars : "零壹貳參肆伍陸柒捌玖";
+            this.timeFormat = "%H時%M分%S秒";
+            this.timeFormat2 = "%p %I時%M分%S秒";
+            this.lang = "cht";
+        } else {
+            this.numberChars = numberChars : "零壹贰叁肆伍陆柒捌玖";
+            this.timeFormat = "%H时%M分%S秒";
+            this.timeFormat2 = "%p %I时%M分%S秒";
+            this.lang = "chs";
+        }
+        this.unitChars = unitChars : "拾佰仟";
+
+        this.dropdown.skin({
+            background = {
+                default = 0;
+                hover = 0xFF928BB3;
+                active = 0x99928BB3;
+            };
+            color = {
+                disabled = 0xFFCCCCCC;
+            };
+            iconColor = {
+                disabled = 0xFFCCCCCC;
+            };
+        });
+
+        this.btnClose.skin({
+            background = {
+                default = 0x668FB2B0;
+                hover = 0xFF928BB3;
+                disabled = 0xFFCCCCCC;
+            };
+        });
+
+        var menu = ..win.ui.tabs(this.menuItem, this.menuItem2, this.menuItem3);
+        menu.skin({
+            foreground = {
+                default = 0xFFFFFFFF;
+                hover = 0xFF8ADBAF;
+            };
+            checked = {
+                foreground = {
+                    default = 0xFFDB8A8E;
+                    hover = 0xFF8ADBAF;
+                };
+            };
+        });
+
+        if(menu.initPopup) {
+            menu.initPopup(this.dropdown.editBox);
+        }
+
+        if(this.dropdown.editBox && this.dropdown.editBox.disableInputMethod) {
+            this.dropdown.editBox.disableInputMethod();
+        }
+
+        var dlgSelf = this;
+        if(this.dropdown.editBox) {
+            this.dropdown.editBox.onChange = function() {
+                var items = {};
+                var text = ..string.replace(owner.text : "", "[\s,\_]", "");
+                var num = ..string.match(text, "^([+-]?0*\d+\.?\d*)$");
+
+                if(!#num) {
+                    var dateStr = ..string.match(text, "^(\d{2,4}\.[01]*\d\.\d*)$");
+                    if(dateStr) {
+                        if(..string.endsWith(dateStr, ".")) {
+                            menu.popup(false);
+                            return;
+                        }
+                        var tmDate = ..time(dateStr, "%Y.%m.%d");
+                        var zhDate = makeZhConverter("〇一二三四五六七八九");
+                        items[1] = zhDate.date(tmDate, "%Y年%m月%d日");
+                        items[2] = zhDate.date(tmDate, "%Y年%m月%d日 星期%w");
+                    } else {
+                        var tmStr = ..string.match(text, "^(\d{1,2}\:\d{1,2}\:\d{1,2})$");
+                        if(tmStr) {
+                            var zhTime = makeZhConverter("〇一二三四五六七八九");
+                            var tmObj = ..time(tmStr, "%H:%M:%S");
+                            items[1] = zhTime.time(tmObj, dlgSelf.timeFormat);
+                            items[2] = zhTime.time(tmObj, dlgSelf.timeFormat2);
+                        } elseif(..string.indexOf(text, ":")) {
+                            return;
+                        } elseif(text == "now") {
+                            var zhNow = makeZhConverter("〇一二三四五六七八九");
+                            var now = ..time();
+                            items[1] = zhNow.date(now, "%Y年%m月%d日 星期%w");
+                            items[2] = zhNow.time(now, dlgSelf.timeFormat2);
+                            items[3] = zhNow.datetime(now);
+                            items[4] = tostring(now, "%Y/%m/%d  %H:%M:%S");
+                        } else {
+                            var evalVal = null;
+                            try {
+                                evalVal = ..eval(text);
+                            }
+                            if(..type(evalVal) != "number") {
+                                if(owner.showInfoTip) {
+                                    if(dlgSelf.lang == "cht") {
+                                        owner.showInfoTip("可輸入以下格式：", '數值或金額示例: 12345.67 或 12,345.67 或 12_345.67\n自定義進位示例:2#1010 或 0xFFFF\n數學表達式示例: (12+23)*2\n日期示例: 2020.2.29\n時間示例: 23:50:56\n當前日期時間: now');
+                                    } else {
+                                        owner.showInfoTip("可输入以下格式：", '数值或金额示例: 12345.67 或 12,345.67 或 12_345.67\n自定义进制示例:2#1010 或 0xFFFF\n数学表达式示例: (12+23)*2\n日期示例: 2020.2.29\n时间示例: 23:50:56\n当前日期时间: now');
+                                    }
+                                }
+                                menu.popup(false);
+                                return;
+                            } else {
+                                num = evalVal;
+                                items[1] = tostring(num);
+                            }
+                        }
+                    }
+                }
+
+                if(num !== null) {
+                    var zhCap = makeZhConverter(dlgSelf.numberChars, dlgSelf.unitChars);
+                    items[#items + 1] = zhCap.money(num);
+                    items[#items + 1] = zhCap.number(num);
+
+                    var zhLow = makeZhConverter();
+                    items[#items + 1] = zhLow.number(num);
+                }
+
+                if(menu.setItemTexts) menu.setItemTexts(items);
+                if(!menu.isVisible || !menu.isVisible()) {
+                    if(self.prevSelIndex && self.prevSelIndex <= #items) {
+                        menu.selIndex = self.prevSelIndex;
+                    } else {
+                        menu.selIndex = 1;
+                    }
+                }
+                if(menu.popup) menu.popup(true);
+            };
+        }
+
+        menu.onOk = function(strip) {
+            self.prevSelIndex = menu.selIndex;
+            var selectedText = strip ? strip.text : "";
+            dlgSelf.onDestroy = function() {
+                if(dlgSelf.oldFocus && ..winex && ..winex.attach) {
+                    ..winex.attach(dlgSelf.oldFocus, true);
+                    ..thread.delay(100);
+                    ..win.setFocus(dlgSelf.oldFocus);
+                    ..winex.attach(dlgSelf.oldFocus, false);
+                }
+                if(#selectedText > 0 && ..key && ..key.sendString) {
+                    ..key.sendString(selectedText);
+                }
+            };
+            dlgSelf.close();
+        };
+
+        this.btnClose.oncommand = function() {
+            dlgSelf.close();
+        };
+
+        this.enableDpiScaling("init");
+
+        var hOwner = ..win.getOwner(this.hwnd) : ..win.getForeground();
+        if(rcCaret) {
+            var h = rcCaret.bottom ? (rcCaret.bottom - rcCaret.top) : this.dpiScale(50);
+            this.setPos(rcCaret.left, rcCaret.top + h);
+        } else {
+            ..win.center(this.hwnd, hOwner);
+        }
+
+        var scrX, scrY, scrWidth, scrHeight = ..win.getScreenPos(this.hwnd, hOwner);
+        var x, y, cx, cy = this.getPos();
+        var _, minHeight = this.dpiScale(0, 200);
+        if(scrHeight && (y + minHeight > scrHeight)) {
+            y = scrHeight - minHeight;
+            this.setPos(x, y);
+        }
+        if(scrWidth && (x + cx > scrWidth)) {
+            x = scrWidth - cx;
+            this.setPos(x, y);
+        }
+
+        this.oldFocus = oldFocus;
+        this.show();
+        ..win.setTopmost(this.hwnd);
+        if(this.dropdown.editBox) {
+            this.dropdown.editBox.setFocus();
+            this.dropdown.editBox.onOk = function() {
+                dlgSelf.close();
+            };
+            this.dropdown.editBox.onCancel = function() {
+                dlgSelf.close();
+            };
+        }
+    };
+}

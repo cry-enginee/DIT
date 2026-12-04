@@ -1,0 +1,202 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：winex.selection（x86/x64 统一实现）
+
+import win;
+import winex;
+import win.ui.ctrl.edit;
+import win.ui.ctrl.richedit;
+import win.clip;
+import win.clip.bitmap;
+import key;
+
+namespace winex.selection;
+
+var apiGetAsyncKeyState = ::User32.api("GetAsyncKeyState", "word(int vKey)");
+var apiOpenClipboard = ::User32.api("OpenClipboard", "bool(addr hwnd)");
+var apiEmptyClipboard = ::User32.api("EmptyClipboard", "bool()");
+var apiCloseClipboard = ::User32.api("CloseClipboard", "bool()");
+var apiRegisterClipboardFormatW = ::User32.api("RegisterClipboardFormatW", "INT(ustring lpszFormat)");
+var apiGetClipboardData = ::User32.api("GetClipboardData", "pointer(INT uFormat)");
+var apiSetClipboardData = ::User32.api("SetClipboardData", "pointer(INT uFormat, pointer hMem)");
+var apiGlobalAlloc = ::Kernel32.api("GlobalAlloc", "pointer(INT uFlags, ADDR dwBytes)");
+var apiGlobalLock = ::Kernel32.api("GlobalLock", "pointer(pointer hMem)");
+var apiGlobalUnlock = ::Kernel32.api("GlobalUnlock", "bool(pointer hMem)");
+var apiGlobalSize = ::Kernel32.api("GlobalSize", "ADDR(pointer hMem)");
+var apiGlobalFree = ::Kernel32.api("GlobalFree", "pointer(pointer hMem)");
+
+var makeClipFormat = function(fmtName) {
+    var fmtId = apiRegisterClipboardFormatW(fmtName);
+    return {
+        read = function() {
+            if(!fmtId || !apiOpenClipboard(0)) return null;
+            var data = null;
+            var hMem = apiGetClipboardData(fmtId);
+            if(hMem) {
+                var sz = apiGlobalSize(hMem);
+                var p = apiGlobalLock(hMem);
+                if(p && sz && sz > 0) {
+                    data = ..raw.tostring(p, 1, sz);
+                }
+                if(p) apiGlobalUnlock(hMem);
+            }
+            apiCloseClipboard();
+            return data;
+        };
+        write = function(data, emptyFirst) {
+            if(!fmtId || !data || !#data) return false;
+            if(!apiOpenClipboard(0)) return false;
+            if(emptyFirst) apiEmptyClipboard();
+            var hMem = apiGlobalAlloc(0x2/*_GMEM_MOVEABLE*/, #data);
+            var ok = false;
+            if(hMem) {
+                var p = apiGlobalLock(hMem);
+                if(p) {
+                    ..raw.copy(p, data, #data);
+                    apiGlobalUnlock(hMem);
+                    if(apiSetClipboardData(fmtId, hMem)) {
+                        ok = true;
+                    } else {
+                        apiGlobalFree(hMem);
+                    }
+                } else {
+                    apiGlobalFree(hMem);
+                }
+            }
+            apiCloseClipboard();
+            return ok;
+        };
+    };
+};
+
+var cbHtml = makeClipFormat("HTML Format");
+var cbRtf = makeClipFormat("RTF");
+var cbPng = makeClipFormat("PNG");
+
+var editCtrl = ..win.ui.ctrl.edit();
+var richeditCtrl = ..win.ui.ctrl.richedit();
+
+getByEdit = function(copyText) {
+    var hFocus = ..winex.getFocus(null, true);
+    if(hFocus) {
+        var cls = ..win.getClass(hFocus) : "";
+        if(cls == "Edit" || ..string.cmpMatch(cls, "aardioCodeEditor")) {
+            editCtrl.hwnd = hFocus;
+            return editCtrl.selText, hFocus;
+        } elseif(cls != "RichEditD2DPT" && ..string.find(cls, "@@richedit")) {
+            richeditCtrl.hwnd = hFocus;
+            return richeditCtrl.selText, hFocus;
+        } elseif(..string.startsWith(cls, "SunAwt") && ..java && ..java[["accessBridge"]]) {
+            var ret = ..java.accessBridge.getSelection(hFocus);
+            if(ret) return ret, hFocus;
+            return;
+        }
+
+        if(copyText) {
+            var ret;
+            var orig = ..win.clip.read();
+            var origBmp = ..win.clip.readBitmap ? ..win.clip.readBitmap() : null;
+            var origHtml = cbHtml.read();
+            var origRtf = cbRtf.read();
+            var origPng = cbPng.read();
+
+            if(..key.getState("SHIFT")) ..key.up("SHIFT");
+            if(..key.getState("ALT")) ..key.up("ALT");
+
+            if(!apiOpenClipboard(0)) return;
+            apiEmptyClipboard();
+            apiCloseClipboard();
+
+            ..key.combine("CTRL", "INSERT");
+            ..thread.delay(100);
+
+            var str = ..win.clip.read();
+            if(str && #str) {
+                ret = str;
+            }
+
+            ..win.clip.write(orig : "");
+            if(origBmp && ..win.clip.writeBitmap) ..win.clip.writeBitmap(origBmp, true, false);
+            if(origHtml) cbHtml.write(origHtml, false);
+            if(origRtf) cbRtf.write(origRtf, false);
+            if(origPng) cbPng.write(origPng, false);
+
+            return ret, hFocus;
+        }
+    }
+};
+
+get = function(copyText, copyText2) {
+    if(apiGetAsyncKeyState(1/*_VK_LBUTTON*/) < 0) return;
+
+    var auto3 = (..System && ..System[["Windows"]] && ..System.Windows[["Automation"]])
+        ? ..System.Windows.Automation[["3"]] : null;
+
+    if(!auto3 || !auto3[["AutomationElement"]]) {
+        return self.getByEdit(copyText);
+    }
+
+    var autoElement = auto3.AutomationElement;
+    var focusedEle;
+    try { focusedEle = autoElement.RootElement.FocusedElement; }
+    if(!focusedEle) {
+        return self.getByEdit(copyText);
+    }
+
+    var textPattern, selections;
+    try {
+        textPattern = focusedEle.GetCurrentPattern(auto3.TextPattern.Pattern);
+        if(textPattern) {
+            selections = textPattern.GetSelection();
+            ..com.Release(textPattern);
+        }
+    } catch(e) {
+        if(textPattern) ..com.Release(textPattern);
+    }
+
+    var ret;
+    if(selections) {
+        if(selections.Length) {
+            var parts = {};
+            for(i = 1; selections.Length; 1) {
+                var txtRange = selections[i];
+                var str = txtRange.GetText(-1);
+                if(str && #str) ..table.push(parts, str);
+                ..com.Release(txtRange);
+            }
+            ret = ..string.join(parts, '\r\n');
+
+            if(!ret || !#ret) {
+                var name = focusedEle.Current.Name;
+                if(name && ..string.indexOf(name, "Shift+Alt+F1")) {
+                    var hFocus = focusedEle.GetCurrentPropertyValue(autoElement.NativeWindowHandleProperty);
+                    if(!hFocus) {
+                        ..com.Release(selections);
+                        ..com.Release(focusedEle);
+                        if(copyText) return self.getByEdit(copyText);
+                        return;
+                    }
+                }
+            }
+        }
+
+        ..com.Release(selections);
+        if((!ret || !#ret) && !copyText2) {
+            ..com.Release(focusedEle);
+            return;
+        }
+    } else {
+        ret = self.getByEdit(copyText);
+    }
+
+    var hFocus = focusedEle.GetCurrentPropertyValue(autoElement.NativeWindowHandleProperty);
+    ..com.Release(focusedEle);
+
+    if(!ret || !#ret) {
+        return self.getByEdit(copyText);
+    }
+
+    if(!hFocus) {
+        hFocus = ..winex.getFocus(null, true);
+    }
+
+    return ret, hFocus;
+};

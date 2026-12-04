@@ -1,0 +1,1338 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.excel（x86/x64 统一纯 aardio Excel 文件对象库，屏蔽 xls/xlsx 底层差异）
+import fsys;
+import fsys.cfb;
+import fsys.xls;
+import fsys.xls.builder;
+import fsys.openXml.xlsx;
+import fsys.openXml.xlsx.address;
+import fsys.openXml.xlsx.styles;
+import fsys.openXml.xlsx.builder;
+import fsys.openXml.xlsx.editor;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+
+namespace ..fsys;
+
+var addr = ..fsys.openXml.xlsx.address;
+var st = ..fsys.openXml.xlsx.styles;
+var xlsxMod = ..fsys.openXml.xlsx;
+var xlsMod = ..fsys.xls;
+
+var STYLE_INDEX_TO_NAME = {
+    [0] = "general"; [1] = "header"; [2] = "bold"; [3] = "date"; [4] = "datetime";
+    [5] = "percent"; [6] = "currency"; [7] = "number"; [8] = "integer"; [9] = "wrap";
+    [15] = "general"; [16] = "header"; [17] = "bold"; [18] = "date"; [19] = "datetime";
+    [20] = "percent"; [21] = "currency"; [22] = "number"; [23] = "integer"; [24] = "wrap";
+};
+
+var STYLE_NAME_TO_XLSX_IDX = {
+    general = 0; header = 1; bold = 2; date = 3; datetime = 4;
+    percent = 5; currency = 6; number = 7; integer = 8; wrap = 9;
+};
+
+var detectFormatByExt = function(path) {
+    if(!path) return "xlsx";
+    var low = ..string.lower(..tostring(path));
+    if(..string.endWith(low, ".xls")) return "xls";
+    if(..string.endWith(low, ".xlsx") || ..string.endWith(low, ".xlsm") || ..string.endWith(low, ".xltx")) return "xlsx";
+    return "xlsx";
+};
+
+var detectFormat = function(path) {
+    if(!path || #..tostring(path) == 0) return null;
+    var full = ..io.fullpath(..tostring(path));
+    if(..io.exist(full)) {
+        var f = ..io.open(full, "rb");
+        if(f) {
+            var hdr = f.read(8);
+            f.close();
+            if(hdr && #hdr >= 4) {
+                // ZIP signature PK\x03\x04
+                if(hdr[1] == 0x50 && hdr[2] == 0x4B && hdr[3] == 0x03 && hdr[4] == 0x04) return "xlsx";
+                // MS-CFB signature D0 CF 11 E0 A1 B1 1A E1
+                if(#hdr >= 8 && hdr[1] == 0xD0 && hdr[2] == 0xCF && hdr[3] == 0x11 && hdr[4] == 0xE0
+                    && hdr[5] == 0xA1 && hdr[6] == 0xB1 && hdr[7] == 0x1A && hdr[8] == 0xE1) return "xls";
+                // Raw BIFF2-8 BOF signature
+                var recId = hdr[1] | (hdr[2] << 8);
+                if(recId == 0x0809 || recId == 0x0409 || recId == 0x0209 || recId == 0x0009) return "xls";
+            }
+        }
+    }
+    var low = ..string.lower(full);
+    if(..string.endWith(low, ".xls")) return "xls";
+    if(..string.endWith(low, ".xlsx") || ..string.endWith(low, ".xlsm") || ..string.endWith(low, ".xltx")) return "xlsx";
+    return null;
+};
+
+var parseRefOrRowCol = function(refOrRow, colOpt) {
+    if(..type(refOrRow) == "number" && ..type(colOpt) == "number") {
+        var r = ..math.floor(refOrRow);
+        var c = ..math.floor(colOpt);
+        var ref = addr.format(r, c);
+        if(!ref) return null, "row/col out of range";
+        return r, c, ref;
+    }
+    var p, perr = addr.parse(..tostring(refOrRow : ""));
+    if(!p || p.isRange) return null, perr : ("invalid cell address: " ++ ..tostring(refOrRow));
+    return p.row, p.col, p.ref;
+};
+
+// Shared query operator evaluator (works identically across live xls & xlsx sheets)
+var evalOp;
+evalOp = function(actual, op, expected, caseSensitive) {
+    var o = ..string.lower(..tostring(op : "eq"));
+    if(o == "isnull") return actual === null;
+    if(o == "isempty") return actual === null || actual === "";
+    if(o == "eq" || o == "=") {
+        if(!caseSensitive && ..type(actual) == "string" && ..type(expected) == "string") {
+            return ..string.lower(actual) == ..string.lower(expected);
+        }
+        return actual == expected;
+    }
+    if(o == "ne" || o == "!=") return !evalOp(actual, "eq", expected, caseSensitive);
+    if(o == "contains") {
+        if(actual === null || expected === null) return false;
+        var a = ..tostring(actual);
+        var b = ..tostring(expected);
+        if(!caseSensitive) { a = ..string.lower(a); b = ..string.lower(b); }
+        return ..string.indexOf(a, b) != null;
+    }
+    if(o == "in") {
+        if(..type(expected) != "table") return false;
+        for(i = 1; #expected; 1) if(evalOp(actual, "eq", expected[i], caseSensitive)) return true;
+        return false;
+    }
+    if(o == "gt" || o == "ge" || o == "lt" || o == "le") {
+        if(actual === null || expected === null) return false;
+        var na = null;
+        if(..type(actual) == "number") na = actual;
+        elseif(..type(actual) == "string") na = tonumber(actual);
+        var nb = null;
+        if(..type(expected) == "number") nb = expected;
+        elseif(..type(expected) == "string") nb = tonumber(expected);
+        var cmpA, cmpB;
+        if(na !== null && nb !== null) { cmpA = na; cmpB = nb; }
+        elseif(..type(actual) == "string" && ..type(expected) == "string") {
+            cmpA = caseSensitive ? actual : ..string.lower(actual);
+            cmpB = caseSensitive ? expected : ..string.lower(expected);
+        } else return false;
+        if(o == "gt") return cmpA > cmpB;
+        if(o == "ge") return cmpA >= cmpB;
+        if(o == "lt") return cmpA < cmpB;
+        return cmpA <= cmpB;
+    }
+    return false;
+};
+
+var matchWhere = function(record, rowIdx, where, cs) {
+    if(where === null) return true;
+    if(..type(where) == "function") return where(record, rowIdx) ? true : false;
+    if(..type(where) != "table") return true;
+    if(where.column !== null && where.op !== null) {
+        return evalOp(record[where.column], where.op, where.value, cs);
+    }
+    if(#where > 0 && ..type(where[1]) == "table" && where[1].column !== null) {
+        for(i = 1; #where; 1) {
+            if(!evalOp(record[where[i].column], where[i].op : "eq", where[i].value, cs)) return false;
+        }
+        return true;
+    }
+    for(k, v in where) {
+        if(!evalOp(record[k], "eq", v, cs)) return false;
+    }
+    return true;
+};
+
+var parseOrderSpec;
+parseOrderSpec = function(orderBy) {
+    if(!orderBy) return null;
+    var list = {};
+    if(..type(orderBy) == "string") {
+        var col, dir = ..string.match(..string.trim(orderBy), "^(.+?)\s+(asc|desc|ASC|DESC)$");
+        if(col) ..table.push(list, { column = ..string.trim(col); desc = (..string.lower(dir) == "desc"); });
+        else ..table.push(list, { column = ..string.trim(orderBy); desc = false; });
+        return list;
+    }
+    if(..type(orderBy) == "table") {
+        if(orderBy.column !== null) {
+            var isDesc = (orderBy.desc === true) || (..string.lower(..tostring(orderBy.dir : orderBy.direction : "")) == "desc");
+            ..table.push(list, { column = orderBy.column; desc = isDesc; });
+            return list;
+        }
+        for(i = 1; #orderBy; 1) {
+            var item = orderBy[i];
+            if(..type(item) == "string") {
+                var sub = parseOrderSpec(item);
+                if(sub && #sub > 0) ..table.push(list, sub[1]);
+            } elseif(..type(item) == "table" && item.column !== null) {
+                var isDesc = (item.desc === true) || (..string.lower(..tostring(item.dir : item.direction : "")) == "desc");
+                ..table.push(list, { column = item.column; desc = isDesc; });
+            }
+        }
+    }
+    return #list > 0 ? list : null;
+};
+
+var computeAggregates = function(records, aggSpecs) {
+    if(!aggSpecs || #aggSpecs == 0) return null;
+    var out = {};
+    for(i = 1; #aggSpecs; 1) {
+        var spec = aggSpecs[i];
+        var op = ..string.lower(..tostring(spec.op : "count"));
+        var col = spec.column;
+        var alias = spec.as || (col ? (op ++ "_" ++ ..tostring(col)) : op);
+        if(op == "count") {
+            if(!col) out[alias] = #records;
+            else {
+                var c = 0;
+                for(r = 1; #records; 1) if(records[r][col] !== null) c += 1;
+                out[alias] = c;
+            }
+        } else {
+            var sum = 0; var cnt = 0; var minV = null; var maxV = null;
+            for(r = 1; #records; 1) {
+                var v = records[r][col];
+                var n = null;
+                if(..type(v) == "number") n = v;
+                elseif(..type(v) == "string") n = tonumber(v);
+                if(n !== null) {
+                    sum += n; cnt += 1;
+                    if(minV === null || n < minV) minV = n;
+                    if(maxV === null || n > maxV) maxV = n;
+                }
+            }
+            if(op == "sum") out[alias] = sum;
+            elseif(op == "avg") out[alias] = cnt > 0 ? (sum / cnt) : null;
+            elseif(op == "min") out[alias] = minV;
+            elseif(op == "max") out[alias] = maxV;
+        }
+    }
+    return out;
+};
+
+var inferStyleName = function(cell) {
+    if(!cell) return "general";
+    if(cell.style && ..type(cell.style) == "string") return cell.style;
+    if(cell.formatKind && cell.formatKind != "general") return cell.formatKind;
+    if(cell.styleIndex !== null && STYLE_INDEX_TO_NAME[cell.styleIndex]) return STYLE_INDEX_TO_NAME[cell.styleIndex];
+    return "general";
+};
+
+var cloneCellSpec = function(rawVal, prevCell) {
+    if(rawVal === null) return null;
+    var cell = {
+        value = null;
+        type = "string";
+        formula = null;
+        style = prevCell ? prevCell.style : null;
+        styleIndex = prevCell ? prevCell.styleIndex : null;
+        formatKind = prevCell ? prevCell.formatKind : "general";
+        comment = prevCell ? prevCell.comment : null;
+        hyperlink = prevCell ? prevCell.hyperlink : null;
+        richText = null;
+    };
+
+    if(..type(rawVal) == "table") {
+        if(rawVal.clear === true) return null;
+        cell.value = rawVal.value;
+        if(rawVal.formula !== null) {
+            var f = ..tostring(rawVal.formula);
+            if(..string.startWith(f, "=")) f = ..string.sub(f, 2);
+            cell.formula = f;
+        }
+        if(rawVal.style !== null) {
+            cell.style = rawVal.style;
+            if(..type(rawVal.style) == "string") {
+                var sn = ..string.lower(rawVal.style);
+                cell.formatKind = sn;
+                if(STYLE_NAME_TO_XLSX_IDX[sn] !== null) cell.styleIndex = STYLE_NAME_TO_XLSX_IDX[sn];
+            }
+        } elseif(rawVal.styleIndex !== null) {
+            cell.styleIndex = rawVal.styleIndex;
+            if(STYLE_INDEX_TO_NAME[rawVal.styleIndex]) cell.style = STYLE_INDEX_TO_NAME[rawVal.styleIndex];
+        }
+        if(rawVal.comment !== null) cell.comment = rawVal.comment;
+        if(rawVal.hyperlink !== null) cell.hyperlink = rawVal.hyperlink;
+        if(rawVal.richText !== null) {
+            cell.richText = rawVal.richText;
+            if(cell.value === null) {
+                var parts = {};
+                for(i = 1; #rawVal.richText; 1) {
+                    var r = rawVal.richText[i];
+                    ..table.push(parts, ..type(r) == "table" ? ..tostring(r.text : "") : ..tostring(r));
+                }
+                cell.value = ..string.join(parts, "");
+            }
+        }
+        if(rawVal.type !== null) {
+            cell.type = rawVal.type;
+            if(rawVal.type == "date" || rawVal.type == "datetime") cell.formatKind = rawVal.type;
+        } elseif(cell.formula !== null && cell.value === null) {
+            cell.type = "formula";
+        } elseif(..type(cell.value) == "number") {
+            cell.type = "number";
+        } elseif(..type(cell.value) == "boolean") {
+            cell.type = "boolean";
+        } else {
+            cell.type = "string";
+        }
+        return cell;
+    }
+
+    cell.value = rawVal;
+    var vt = ..type(rawVal);
+    if(vt == "number") cell.type = "number";
+    elseif(vt == "boolean") cell.type = "boolean";
+    else cell.type = "string";
+    return cell;
+};
+
+var makeSheetModelFromParsed = function(parsedSh) {
+    var grid = {};
+    var maxR = 0;
+    var maxC = 0;
+    for(ri = 1; #parsedSh.rows; 1) {
+        var r = parsedSh.rows[ri];
+        var rowT = {};
+        for(ci = 1; #r.cells; 1) {
+            var c = r.cells[ci];
+            var cm = null;
+            if(c.comment) cm = { text = c.comment.text; author = c.comment.author; };
+            var hl = null;
+            if(c.hyperlink) hl = { target = c.hyperlink.target || c.hyperlink.location; tooltip = c.hyperlink.tooltip; display = c.hyperlink.display; };
+            rowT[c.col] = {
+                value = c.value;
+                type = c.type;
+                formula = c.formula;
+                style = inferStyleName(c);
+                styleIndex = c.styleIndex;
+                formatKind = c.formatKind : "general";
+                comment = cm;
+                hyperlink = hl;
+            };
+            if(r.index > maxR) maxR = r.index;
+            if(c.col > maxC) maxC = c.col;
+        }
+        grid[r.index] = rowT;
+    }
+
+    var merges = {};
+    if(parsedSh.mergeCells) {
+        for(i = 1; #parsedSh.mergeCells; 1) ..table.push(merges, parsedSh.mergeCells[i]);
+    }
+    var cols = {};
+    if(parsedSh.cols) {
+        for(i = 1; #parsedSh.cols; 1) {
+            var cd = parsedSh.cols[i];
+            ..table.push(cols, { min = cd.min; max = cd.max; width = cd.width; hidden = cd.hidden; });
+        }
+    }
+    var freeze = null;
+    if(parsedSh.freeze) freeze = { row = parsedSh.freeze.row : 0; col = parsedSh.freeze.col : 0; };
+
+    return {
+        name = parsedSh.name;
+        origName = parsedSh.name;
+        hidden = (parsedSh.state && parsedSh.state != "visible") ? true : false;
+        protected = parsedSh.protected ? true : false;
+        grid = grid;
+        maxRow = maxR;
+        maxCol = maxC;
+        merges = merges;
+        cols = cols;
+        freeze = freeze;
+        autoFilter = parsedSh.autoFilter;
+        validations = parsedSh.dataValidations : {};
+        headerStyle = null;
+    };
+};
+
+var createBlankSheetModel = function(name) {
+    return {
+        name = name;
+        origName = null;
+        hidden = false;
+        protected = false;
+        grid = {};
+        maxRow = 0;
+        maxCol = 0;
+        merges = {};
+        cols = {};
+        freeze = null;
+        autoFilter = null;
+        validations = {};
+        headerStyle = null;
+    };
+};
+
+// Build clean Workbook object encapsulating both .xls and .xlsx behind one uniform interface
+var buildWorkbookObject = function(state) {
+    // state = { path, format, properties, definedNames, sheetModels, xlsxEditor, xlsxPassThrough, closed }
+    var wb = {};
+
+    var recomputeBounds = function(m) {
+        var mr = 0; var mc = 0;
+        for(rk, rt in m.grid) {
+            if(..type(rk) == "number" && ..type(rt) == "table") {
+                var hasAny = false;
+                for(ck, cv in rt) {
+                    if(..type(ck) == "number" && cv !== null) {
+                        hasAny = true;
+                        if(ck > mc) mc = ck;
+                    }
+                }
+                if(hasAny && rk > mr) mr = rk;
+            }
+        }
+        m.maxRow = mr;
+        m.maxCol = mc;
+    };
+
+    var isCellMergedInModel = function(m, r, c) {
+        for(i = 1; #m.merges; 1) {
+            var p = addr.parse(m.merges[i]);
+            if(p && r >= p.startRow && r <= p.endRow && c >= p.startCol && c <= p.endCol) return true, p.ref;
+        }
+        return false;
+    };
+
+    var ensureXlsxEditor = function() {
+        if(!state.xlsxPassThrough) return null;
+        if(state.xlsxEditor) return state.xlsxEditor;
+        if(!state.path || !..io.exist(state.path)) {
+            state.xlsxPassThrough = false;
+            return null;
+        }
+        var ed = ..fsys.openXml.xlsx.editor.open(state.path, state.openOptions);
+        if(!ed) {
+            state.xlsxPassThrough = false;
+            return null;
+        }
+        state.xlsxEditor = ed;
+        return ed;
+    };
+
+    var wrapSheet;
+    wrapSheet = function(m) {
+        var sh = {};
+
+        var getIndex = function() {
+            for(i = 1; #state.sheetModels; 1) if(state.sheetModels[i] == m) return i;
+            return null;
+        };
+
+        var buildCleanCell = function(r, c, rec) {
+            var refStr = addr.format(r, c);
+            var merged, mref = isCellMergedInModel(m, r, c);
+            if(!rec) {
+                return {
+                    ref = refStr;
+                    row = r;
+                    col = c;
+                    value = null;
+                    type = "blank";
+                    formula = null;
+                    style = "general";
+                    comment = null;
+                    hyperlink = null;
+                    merged = merged;
+                    mergeRef = mref;
+                };
+            }
+            var cmOut = null;
+            if(rec.comment) cmOut = ..type(rec.comment) == "table" ? { text = rec.comment.text; author = rec.comment.author; } : { text = ..tostring(rec.comment); };
+            var hlOut = null;
+            if(rec.hyperlink) hlOut = ..type(rec.hyperlink) == "table" ? { target = rec.hyperlink.target || rec.hyperlink.url; tooltip = rec.hyperlink.tooltip; } : { target = ..tostring(rec.hyperlink); };
+            return {
+                ref = refStr;
+                row = r;
+                col = c;
+                value = rec.value;
+                type = rec.type : "string";
+                formula = rec.formula;
+                style = rec.style || inferStyleName(rec);
+                comment = cmOut;
+                hyperlink = hlOut;
+                merged = merged;
+                mergeRef = mref;
+            };
+        };
+
+        sh.cell = function(refOrRow, colOpt) {
+            var r, c, ref = parseRefOrRowCol(refOrRow, colOpt);
+            if(!r) return null, c;
+            var rowT = m.grid[r];
+            return buildCleanCell(r, c, rowT ? rowT[c] : null);
+        };
+
+        sh.get = function(refOrRow, colOpt) {
+            var r, c, ref = parseRefOrRowCol(refOrRow, colOpt);
+            if(!r) return null, c;
+            var rowT = m.grid[r];
+            var rec = rowT ? rowT[c] : null;
+            return rec ? rec.value : null;
+        };
+
+        sh.set = function(a1, a2, a3, a4) {
+            var r, c, ref, val, opts;
+            if(..type(a1) == "number" && ..type(a2) == "number") {
+                r, c, ref = parseRefOrRowCol(a1, a2);
+                val = a3;
+                opts = a4;
+            } else {
+                r, c, ref = parseRefOrRowCol(a1, null);
+                val = a2;
+                opts = a3;
+            }
+            if(!r) return null, c;
+            var o = opts : {};
+            if(m.protected && !o.allowProtected) return null, "worksheet is protected: " ++ m.name;
+
+            var prev = m.grid[r] ? m.grid[r][c] : null;
+            if(prev && prev.formula !== null && val !== null) {
+                var replacingWithFormula = (..type(val) == "table" && val.formula !== null);
+                if(!replacingWithFormula && o.allowFormulaOverwrite !== true && !(..type(val) == "table" && val.allowFormulaOverwrite === true)) {
+                    return null, "cell " ++ ref ++ " contains a formula (pass allowFormulaOverwrite=true to overwrite)";
+                }
+            }
+
+            // Mirror edit into lossless xlsxEditor if pass-through is active
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) {
+                    var isRichMeta = (..type(val) == "table" && (val.comment !== null || val.hyperlink !== null || val.richText !== null));
+                    if(isRichMeta) {
+                        // Rich new comments/hyperlinks require full rebuild on save
+                        state.xlsxPassThrough = false;
+                    } else {
+                        var edSpec = val;
+                        if(val === null) edSpec = { clear = true; allowFormulaOverwrite = true; };
+                        elseif(..type(val) == "table" && val.style !== null && val.styleIndex === null) {
+                            var sIdx = STYLE_NAME_TO_XLSX_IDX[..string.lower(..tostring(val.style))];
+                            edSpec = { value = val.value; formula = val.formula; clear = val.clear; styleIndex = sIdx; allowFormulaOverwrite = (o.allowFormulaOverwrite === true || val.allowFormulaOverwrite === true); };
+                        }
+                        var okE, errE = ed.setCell(m.name, ref, edSpec, o);
+                        if(!okE) return null, errE;
+                    }
+                }
+            }
+
+            if(val === null || (..type(val) == "table" && val.clear === true)) {
+                if(m.grid[r]) m.grid[r][c] = null;
+                recomputeBounds(m);
+                return sh;
+            }
+
+            var rec = cloneCellSpec(val, prev);
+            if(!m.grid[r]) m.grid[r] = {};
+            m.grid[r][c] = rec;
+            if(r > m.maxRow) m.maxRow = r;
+            if(c > m.maxCol) m.maxCol = c;
+            return sh;
+        };
+
+        sh.clear = function(refOrRow, colOpt, opts) {
+            var r, c, ref = parseRefOrRowCol(refOrRow, colOpt);
+            if(!r) return null, c;
+            var o = opts : {};
+            if(o.allowFormulaOverwrite === null) o.allowFormulaOverwrite = true;
+            return sh.set(ref, { clear = true; allowFormulaOverwrite = o.allowFormulaOverwrite; }, o);
+        };
+
+        sh.setCells = function(cellMap, opts) {
+            if(!cellMap) return sh;
+            for(ref, v in cellMap) {
+                var ok, err = sh.set(ref, v, opts);
+                if(!ok) return null, err;
+            }
+            return sh;
+        };
+
+        sh.getRow = function(rowIdx) {
+            var rowT = m.grid[rowIdx];
+            var vals = {};
+            if(!rowT) return vals;
+            var maxC = 0;
+            for(ck, cv in rowT) if(..type(ck) == "number" && cv !== null && ck > maxC) maxC = ck;
+            for(c = 1; maxC; 1) {
+                var rec = rowT[c];
+                vals[c] = rec ? rec.value : null;
+            }
+            return vals;
+        };
+
+        sh.setRow = function(rowIdx, values, startCol, opts) {
+            if(!values) return sh;
+            var baseCol = startCol : 1;
+            for(i = 1; #values; 1) {
+                if(values[i] !== null) {
+                    var ok, err = sh.set(rowIdx, baseCol + i - 1, values[i], opts);
+                    if(!ok) return null, err;
+                }
+            }
+            return sh;
+        };
+
+        sh.appendRow = function(values, startCol, opts) {
+            var nextRow = m.maxRow + 1;
+            var ok, err = sh.setRow(nextRow, values, startCol, opts);
+            if(!ok) return null, err;
+            return nextRow;
+        };
+
+        sh.appendRows = function(rowsList, startCol, opts) {
+            if(!rowsList) return 0;
+            var added = 0;
+            for(i = 1; #rowsList; 1) {
+                var nr, err = sh.appendRow(rowsList[i], startCol, opts);
+                if(!nr) return null, err;
+                added += 1;
+            }
+            return added;
+        };
+
+        sh.deleteRow = function(rowIdx) {
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) ed.deleteRow(m.name, rowIdx);
+            }
+            m.grid[rowIdx] = null;
+            recomputeBounds(m);
+            return sh;
+        };
+
+        sh.getRange = function(rangeRef) {
+            var p, perr = addr.parse(rangeRef);
+            if(!p) return null, perr;
+            var out = {};
+            for(r = 1; p.rowCount; 1) {
+                var rowOut = {};
+                var rowT = m.grid[p.startRow + r - 1];
+                for(c = 1; p.columnCount; 1) {
+                    var rec = rowT ? rowT[p.startCol + c - 1] : null;
+                    rowOut[c] = rec ? rec.value : null;
+                }
+                out[r] = rowOut;
+            }
+            return out;
+        };
+
+        sh.setRange = function(rangeRef, matrix2D, opts) {
+            var p, perr = addr.parse(rangeRef);
+            if(!p) return null, perr;
+            if(..type(matrix2D) != "table" || #matrix2D != p.rowCount) return null, "setRange row count mismatch";
+            var o = opts : {};
+            if(m.protected && !o.allowProtected) return null, "worksheet is protected: " ++ m.name;
+
+            // Validate before mutating (atomic)
+            for(r = 1; p.rowCount; 1) {
+                var rowArr = matrix2D[r];
+                if(..type(rowArr) != "table" || #rowArr > p.columnCount) return null, "setRange invalid row " ++ ..tostring(r);
+                for(c = 1; p.columnCount; 1) {
+                    var v = rowArr[c];
+                    if(v === null) continue;
+                    var tr = p.startRow + r - 1;
+                    var tc = p.startCol + c - 1;
+                    var prev = m.grid[tr] ? m.grid[tr][tc] : null;
+                    if(prev && prev.formula !== null && o.allowFormulaOverwrite !== true) {
+                        var isF = (..type(v) == "table" && v.formula !== null);
+                        if(!isF && !(..type(v) == "table" && v.allowFormulaOverwrite === true)) {
+                            return null, "setRange cell " ++ addr.format(tr, tc) ++ " contains formula";
+                        }
+                    }
+                }
+            }
+            var changed = 0;
+            for(r = 1; p.rowCount; 1) {
+                var rowArr = matrix2D[r];
+                for(c = 1; p.columnCount; 1) {
+                    if(rowArr[c] === null) continue;
+                    var ok, err = sh.set(p.startRow + r - 1, p.startCol + c - 1, rowArr[c], o);
+                    if(!ok) return null, err;
+                    changed += 1;
+                }
+            }
+            return changed;
+        };
+
+        sh.rows = function(options) {
+            var o = options : {};
+            if(o.header === true || o.headerRow !== null) {
+                return sh.query({
+                    range = o.range;
+                    header = true;
+                    headerRow = o.headerRow;
+                    limit = 0;
+                });
+            }
+            var rangeFilter = o.range ? addr.parse(o.range) : null;
+            var rKeys = {};
+            for(rk, rt in m.grid) {
+                if(..type(rk) == "number") {
+                    if(!rangeFilter || (rk >= rangeFilter.startRow && rk <= rangeFilter.endRow)) ..table.push(rKeys, rk);
+                }
+            }
+            ..table.sort(rKeys);
+            var out = {};
+            for(i = 1; #rKeys; 1) {
+                var rk = rKeys[i];
+                var rowT = m.grid[rk];
+                var vals = {};
+                var cStart = rangeFilter ? rangeFilter.startCol : 1;
+                var cEnd = rangeFilter ? rangeFilter.endCol : m.maxCol;
+                var hasAny = false;
+                for(c = cStart; cEnd; 1) {
+                    var rec = rowT ? rowT[c] : null;
+                    if(rec && rec.value !== null) hasAny = true;
+                    vals[c - cStart + 1] = rec ? rec.value : null;
+                }
+                if(hasAny || o.includeEmpty) ..table.push(out, vals);
+            }
+            return out;
+        };
+
+        sh.eachRow = function(options) {
+            var rKeys = {};
+            for(rk, rt in m.grid) if(..type(rk) == "number") ..table.push(rKeys, rk);
+            ..table.sort(rKeys);
+            var idx = 0;
+            return function() {
+                idx += 1;
+                if(idx > #rKeys) return null;
+                var rk = rKeys[idx];
+                return rk, sh.getRow(rk);
+            };
+        };
+
+        sh.find = function(options) {
+            var o = options : {};
+            var rangeFilter = o.range ? addr.parse(o.range) : null;
+            var target = o.target : "value";
+            var op = o.op;
+            var opVal = o.value;
+            var contains = o.contains;
+            var equalsVal = o.equals;
+            var cs = (o.caseSensitive === true);
+            var pred = o.predicate || o.where;
+            var limit = o.limit;
+
+            var rKeys = {};
+            for(rk in m.grid) if(..type(rk) == "number") ..table.push(rKeys, rk);
+            ..table.sort(rKeys);
+
+            var matched = {};
+            for(ri = 1; #rKeys; 1) {
+                var rk = rKeys[ri];
+                if(rangeFilter && (rk < rangeFilter.startRow || rk > rangeFilter.endRow)) continue;
+                var rowT = m.grid[rk];
+                var cKeys = {};
+                for(ck in rowT) if(..type(ck) == "number" && rowT[ck] !== null) ..table.push(cKeys, ck);
+                ..table.sort(cKeys);
+                for(ci = 1; #cKeys; 1) {
+                    var ck = cKeys[ci];
+                    if(rangeFilter && (ck < rangeFilter.startCol || ck > rangeFilter.endCol)) continue;
+                    var cell = buildCleanCell(rk, ck, rowT[ck]);
+                    var actual = (target == "formula") ? cell.formula : cell.value;
+                    var ok = true;
+                    if(op !== null) ok = evalOp(actual, op, opVal, cs);
+                    if(ok && equalsVal !== null) ok = evalOp(actual, "eq", equalsVal, cs);
+                    if(ok && contains !== null) ok = evalOp(actual, "contains", contains, cs);
+                    if(ok && ..type(pred) == "function") ok = pred(cell) ? true : false;
+                    if(ok) {
+                        ..table.push(matched, cell);
+                        if(limit && #matched >= limit) return matched;
+                    }
+                }
+            }
+            return matched;
+        };
+
+        sh.query = function(options) {
+            var o = options : {};
+            var rangeFilter = o.range ? addr.parse(o.range) : null;
+            var rKeys = {};
+            for(rk in m.grid) {
+                if(..type(rk) == "number" && (!rangeFilter || (rk >= rangeFilter.startRow && rk <= rangeFilter.endRow))) {
+                    ..table.push(rKeys, rk);
+                }
+            }
+            ..table.sort(rKeys);
+
+            var cStart = rangeFilter ? rangeFilter.startCol : 1;
+            var cEnd = rangeFilter ? rangeFilter.endCol : m.maxCol;
+
+            var useHeader = (o.header !== false);
+            var headerRow = 0;
+            if(useHeader) {
+                if(o.headerRow !== null) headerRow = o.headerRow;
+                else headerRow = (#rKeys > 0) ? rKeys[1] : 1;
+            }
+
+            var headers = null;
+            if(headerRow > 0) {
+                headers = {};
+                var hrT = m.grid[headerRow];
+                for(c = cStart; cEnd; 1) {
+                    var rec = hrT ? hrT[c] : null;
+                    var hv = rec ? rec.value : null;
+                    headers[c] = (hv !== null && #..tostring(hv) > 0) ? ..tostring(hv) : addr.columnName(c);
+                }
+            }
+
+            var where = o.where || o.predicate;
+            var cs = (o.caseSensitive === true);
+            var filtered = {};
+            for(ri = 1; #rKeys; 1) {
+                var rk = rKeys[ri];
+                if(headerRow > 0 && rk <= headerRow) continue;
+                var rowT = m.grid[rk];
+                var recObj;
+                if(headers) {
+                    recObj = {};
+                    for(c = cStart; cEnd; 1) {
+                        var cellRec = rowT ? rowT[c] : null;
+                        if(cellRec && cellRec.value !== null) recObj[headers[c]] = cellRec.value;
+                    }
+                } else {
+                    recObj = {};
+                    for(c = cStart; cEnd; 1) {
+                        var cellRec = rowT ? rowT[c] : null;
+                        if(cellRec && cellRec.value !== null) recObj[c - cStart + 1] = cellRec.value;
+                    }
+                }
+                if(matchWhere(recObj, rk, where, cs)) ..table.push(filtered, recObj);
+            }
+
+            var totalMatched = #filtered;
+            var aggResult = computeAggregates(filtered, o.aggregates);
+
+            var orderSpec = parseOrderSpec(o.orderBy);
+            if(orderSpec && #filtered > 1) {
+                ..table.sort(filtered, function(b) {
+                    var a = owner;
+                    for(k = 1; #orderSpec; 1) {
+                        var col = orderSpec[k].column;
+                        var desc = orderSpec[k].desc;
+                        var va = a[col]; var vb = b[col];
+                        if(va != vb) {
+                            if(va === null) { if(desc) return false; return true; }
+                            if(vb === null) { if(desc) return true; return false; }
+                            var na = null;
+                            if(..type(va) == "number") na = va;
+                            elseif(..type(va) == "string") na = tonumber(va);
+                            var nb = null;
+                            if(..type(vb) == "number") nb = vb;
+                            elseif(..type(vb) == "string") nb = tonumber(vb);
+                            var lt = (na !== null && nb !== null) ? (na < nb) : (..tostring(va) < ..tostring(vb));
+                            if(desc) return !lt;
+                            return lt;
+                        }
+                    }
+                    return false;
+                });
+            }
+
+            var offset = o.offset : 0;
+            var limit = 100;
+            if(o.limit !== null) limit = o.limit;
+            var colsProj = o.columns;
+            var out = {};
+            var sIdx = offset + 1;
+            var eIdx = #filtered;
+            if(limit && limit > 0 && sIdx + limit - 1 < eIdx) eIdx = sIdx + limit - 1;
+
+            for(i = sIdx; eIdx; 1) {
+                var rec = filtered[i];
+                if(colsProj && #colsProj > 0) {
+                    var proj = {};
+                    for(ci = 1; #colsProj; 1) {
+                        var ck = colsProj[ci];
+                        if(rec[ck] !== null) proj[ck] = rec[ck];
+                    }
+                    ..table.push(out, proj);
+                } else {
+                    ..table.push(out, rec);
+                }
+            }
+            out.rows = out;
+            out.headers = headers;
+            out.total = totalMatched;
+            out.aggregates = aggResult;
+            return out, headers, aggResult;
+        };
+
+        sh.toText = function(options) {
+            var o = options : {};
+            var cSep = o.colSep : '\t';
+            var rSep = o.rowSep : '\r\n';
+            var rKeys = {};
+            for(rk in m.grid) if(..type(rk) == "number") ..table.push(rKeys, rk);
+            ..table.sort(rKeys);
+            var lines = {};
+            for(ri = 1; #rKeys; 1) {
+                var rowT = m.grid[rKeys[ri]];
+                var maxC = 0;
+                for(ck, cv in rowT) if(..type(ck) == "number" && cv !== null && ck > maxC) maxC = ck;
+                var vals = {};
+                for(c = 1; maxC; 1) {
+                    var rec = rowT[c];
+                    ..table.push(vals, (rec && rec.value !== null) ? ..tostring(rec.value) : "");
+                }
+                ..table.push(lines, ..string.join(vals, cSep));
+            }
+            return ..string.join(lines, rSep);
+        };
+
+        sh.setColWidth = function(colOrLetter, width) {
+            var cIdx = ..type(colOrLetter) == "number" ? ..math.floor(colOrLetter) : addr.columnIndex(..tostring(colOrLetter));
+            if(!cIdx) return null, "invalid column: " ++ ..tostring(colOrLetter);
+            ..table.push(m.cols, { min = cIdx; max = cIdx; width = width; });
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) ed.setColWidth(m.name, cIdx, width);
+            }
+            return sh;
+        };
+
+        sh.setColWidths = function(widths) {
+            if(!widths) return sh;
+            for(i = 1; #widths; 1) {
+                if(widths[i] !== null) sh.setColWidth(i, widths[i]);
+            }
+            return sh;
+        };
+
+        sh.merge = function(rangeRef) {
+            var p, perr = addr.parse(rangeRef);
+            if(!p) return null, perr;
+            var norm = p.ref;
+            for(i = 1; #m.merges; 1) if(m.merges[i] == norm) return sh;
+            ..table.push(m.merges, norm);
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) ed.setMergeCells(m.name, m.merges);
+            }
+            return sh;
+        };
+
+        sh.unmerge = function(rangeRef) {
+            var p = addr.parse(rangeRef);
+            var norm = p ? p.ref : rangeRef;
+            for(i = #m.merges; 1; -1) if(m.merges[i] == norm) ..table.remove(m.merges, i);
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) ed.setMergeCells(m.name, m.merges);
+            }
+            return sh;
+        };
+
+        sh.setFreeze = function(row, col) {
+            m.freeze = { row = row : 0; col = col : 0; };
+            state.xlsxPassThrough = false;
+            return sh;
+        };
+
+        sh.setAutoFilter = function(rangeRef) {
+            m.autoFilter = rangeRef;
+            if(state.xlsxPassThrough) {
+                var ed = ensureXlsxEditor();
+                if(ed) ed.setAutoFilter(m.name, rangeRef);
+            }
+            return sh;
+        };
+
+        sh.setHeaderStyle = function(styleName) {
+            m.headerStyle = styleName;
+            return sh;
+        };
+
+        sh.rename = function(newName) {
+            return wb.renameSheet(m.name, newName);
+        };
+
+        sh@ = {
+            _get = function(k) {
+                if(k == "name") return m.name;
+                if(k == "index") return getIndex();
+                if(k == "rowCount") return m.maxRow;
+                if(k == "colCount") return m.maxCol;
+                if(k == "hidden") return m.hidden;
+                if(k == "protected") return m.protected;
+                if(k == "merges") return m.merges;
+                if(k == "freeze") return m.freeze;
+                if(k == "autoFilter") return m.autoFilter;
+                return null;
+            };
+        };
+
+        return sh;
+    };
+
+    var findSheetModel = function(sel) {
+        if(state.closed) return null, "workbook closed";
+        if(sel === null) return state.sheetModels[1];
+        if(..type(sel) == "number") {
+            var idx = ..math.floor(sel);
+            if(idx >= 1 && idx <= #state.sheetModels) return state.sheetModels[idx];
+            return null, "sheet index out of range: " ++ ..tostring(sel);
+        }
+        var target = ..tostring(sel);
+        var low = ..string.lower(target);
+        for(i = 1; #state.sheetModels; 1) {
+            if(state.sheetModels[i].name == target || ..string.lower(state.sheetModels[i].name) == low) return state.sheetModels[i];
+        }
+        return null, "sheet not found: " ++ target;
+    };
+
+    wb.sheet = function(nameOrIndex) {
+        var m, err = findSheetModel(nameOrIndex);
+        if(!m) return null, err;
+        return wrapSheet(m);
+    };
+    wb.getSheet = wb.sheet;
+    wb.activeSheet = function() { return wb.sheet(1); };
+
+    wb.sheets = function() {
+        var res = {};
+        for(i = 1; #state.sheetModels; 1) ..table.push(res, wrapSheet(state.sheetModels[i]));
+        return res;
+    };
+
+    wb.eachSheet = function() {
+        var idx = 0;
+        return function() {
+            idx += 1;
+            if(idx > #state.sheetModels) return null;
+            return idx, wrapSheet(state.sheetModels[idx]);
+        };
+    };
+
+    wb.hasSheet = function(name) {
+        var m = findSheetModel(name);
+        return m != null;
+    };
+
+    wb.addSheet = function(name, rows) {
+        if(state.closed) return null, "workbook closed";
+        var nm = name ? ..tostring(name) : ("Sheet" ++ ..tostring(#state.sheetModels + 1));
+        if(wb.hasSheet(nm)) return null, "sheet already exists: " ++ nm;
+        var m = createBlankSheetModel(nm);
+        ..table.push(state.sheetModels, m);
+        if(state.xlsxPassThrough) {
+            var ed = ensureXlsxEditor();
+            if(ed) ed.addSheet(nm);
+        }
+        var sh = wrapSheet(m);
+        if(rows && #rows > 0) sh.appendRows(rows);
+        return sh;
+    };
+
+    wb.renameSheet = function(oldSel, newName) {
+        var m, err = findSheetModel(oldSel);
+        if(!m) return null, err;
+        if(!newName || #..tostring(newName) == 0) return null, "new sheet name required";
+        var nm = ..tostring(newName);
+        for(i = 1; #state.sheetModels; 1) {
+            if(state.sheetModels[i] != m && ..string.lower(state.sheetModels[i].name) == ..string.lower(nm)) {
+                return null, "sheet name already exists: " ++ nm;
+            }
+        }
+        if(state.xlsxPassThrough) {
+            var ed = ensureXlsxEditor();
+            if(ed) ed.renameSheet(m.name, nm);
+        }
+        m.name = nm;
+        return true;
+    };
+
+    wb.removeSheet = function(sel) {
+        if(#state.sheetModels <= 1) return null, "cannot remove the last remaining sheet";
+        var m, err = findSheetModel(sel);
+        if(!m) return null, err;
+        if(state.xlsxPassThrough) {
+            var ed = ensureXlsxEditor();
+            if(ed) ed.removeSheet(m.name);
+        }
+        for(i = #state.sheetModels; 1; -1) {
+            if(state.sheetModels[i] == m) { ..table.remove(state.sheetModels, i); break; }
+        }
+        return true;
+    };
+
+    wb.toText = function(options) {
+        var o = options : {};
+        var rSep = o.rowSep : '\r\n';
+        var parts = {};
+        for(i = 1; #state.sheetModels; 1) {
+            var sh = wrapSheet(state.sheetModels[i]);
+            var txt = sh.toText(o);
+            if(o.includeSheetName !== false && #state.sheetModels > 1) {
+                ..table.push(parts, "[" ++ sh.name ++ "]" ++ rSep ++ txt);
+            } else {
+                ..table.push(parts, txt);
+            }
+        }
+        return ..string.join(parts, rSep ++ rSep);
+    };
+
+    var buildDocSpec = function() {
+        var docSheets = {};
+        for(si = 1; #state.sheetModels; 1) {
+            var m = state.sheetModels[si];
+            var rowsOut = {};
+            for(rIdx, rowT in m.grid) {
+                if(..type(rIdx) == "number" && ..type(rowT) == "table") {
+                    var rCells = {};
+                    var hasAny = false;
+                    for(cIdx, cell in rowT) {
+                        if(..type(cIdx) == "number" && cell !== null) {
+                            hasAny = true;
+                            var cellSpec = {
+                                value = cell.value;
+                                type = cell.type;
+                                formula = cell.formula;
+                                style = cell.style;
+                                comment = cell.comment;
+                                hyperlink = cell.hyperlink;
+                                richText = cell.richText;
+                            };
+                            rCells[cIdx] = cellSpec;
+                        }
+                    }
+                    if(hasAny) rowsOut[rIdx] = rCells;
+                }
+            }
+            ..table.push(docSheets, {
+                name = m.name;
+                headerStyle = m.headerStyle;
+                cols = m.cols;
+                merges = m.merges;
+                freeze = m.freeze;
+                autoFilter = m.autoFilter;
+                validations = m.validations;
+                protected = m.protected;
+                rows = rowsOut;
+            });
+        }
+        return {
+            properties = state.properties;
+            definedNames = state.definedNames;
+            sheets = docSheets;
+        };
+    };
+
+    wb.save = function(outputPath, options) {
+        if(state.closed) return null, "workbook closed";
+        var o = options : {};
+        var target = outputPath ? ..io.fullpath(..tostring(outputPath)) : state.path;
+        if(!target || #target == 0) return null, "output path required";
+
+        var targetFmt = o.format ? ..string.lower(..tostring(o.format)) : detectFormatByExt(target);
+        var overwrite = (o.overwrite !== false);
+
+        // Lossless fast path: opened .xlsx -> saving .xlsx with raw pass-through of untouched assets!
+        if(targetFmt == "xlsx" && state.xlsxPassThrough && state.path) {
+            var ed = ensureXlsxEditor();
+            if(ed) {
+                var sameFile = (..fsys.openXml.file.identity(target) == ..fsys.openXml.file.identity(state.path));
+                var outP, serr = ed.save(target, {
+                    overwrite = overwrite;
+                    allowOverwriteSource = sameFile ? true : (o.allowOverwriteSource === true);
+                    compressionLevel = o.compressionLevel;
+                });
+                if(!outP) return null, serr;
+                return outP, null, { path = outP; format = "xlsx"; sheetCount = #state.sheetModels; };
+            }
+        }
+
+        var doc = buildDocSpec();
+        var outP, werr;
+        if(targetFmt == "xls") {
+            outP, werr = ..fsys.xls.builder.write(target, doc, { overwrite = overwrite; });
+        } else {
+            outP, werr = ..fsys.openXml.xlsx.builder.write(target, doc, {
+                overwrite = overwrite;
+                useSharedStrings = o.useSharedStrings;
+                compressionLevel = o.compressionLevel;
+            });
+        }
+        if(!outP) return null, werr;
+        if(!state.path) { state.path = outP; state.format = targetFmt; }
+        return outP, null, { path = outP; format = targetFmt; sheetCount = #state.sheetModels; };
+    };
+    wb.saveAs = wb.save;
+
+    wb.close = function() {
+        if(state.closed) return true;
+        state.closed = true;
+        if(state.xlsxEditor) {
+            state.xlsxEditor.close();
+            state.xlsxEditor = null;
+        }
+        state.sheetModels = {};
+        return true;
+    };
+
+    wb@ = {
+        _get = function(k) {
+            if(k == "path") return state.path;
+            if(k == "format") return state.format;
+            if(k == "sheetCount") return #state.sheetModels;
+            if(k == "properties") return state.properties;
+            if(k == "sheetNames") {
+                var names = {};
+                for(i = 1; #state.sheetModels; 1) ..table.push(names, state.sheetModels[i].name);
+                return names;
+            }
+            return null;
+        };
+    };
+
+    ..table.gc(wb, "close");
+    return wb;
+};
+
+// --- Public Entry Module: fsys.excel ---
+var openWorkbook = function(path, options) {
+    if(!path || #..tostring(path) == 0) return null, "excel file path required";
+    var full = ..io.fullpath(..tostring(path));
+    if(!..io.exist(full)) return null, "excel file not found: " ++ full;
+
+    var fmt = (options && options.format) ? ..string.lower(..tostring(options.format)) : detectFormat(full);
+    if(!fmt) return null, "unrecognized Excel file format: " ++ full;
+
+    var parsed, err;
+    if(fmt == "xlsx") parsed, err = xlsxMod.readWorkbook(full, options);
+    elseif(fmt == "xls") parsed, err = xlsMod.readWorkbook(full, options);
+    else return null, "unsupported Excel format: " ++ fmt;
+
+    if(!parsed) return null, err;
+
+    var models = {};
+    for(i = 1; #parsed.sheets; 1) ..table.push(models, makeSheetModelFromParsed(parsed.sheets[i]));
+    if(#models == 0) ..table.push(models, createBlankSheetModel("Sheet1"));
+
+    return buildWorkbookObject({
+        path = full;
+        format = fmt;
+        properties = parsed.properties : {};
+        definedNames = parsed.definedNames : {};
+        sheetModels = models;
+        xlsxPassThrough = (fmt == "xlsx");
+        xlsxEditor = null;
+        openOptions = options;
+        closed = false;
+    });
+};
+
+var createWorkbook = function(options) {
+    var opts = options : {};
+    var path = opts.path ? ..io.fullpath(..tostring(opts.path)) : null;
+    var fmt = opts.format ? ..string.lower(..tostring(opts.format)) : detectFormatByExt(path);
+    var props = opts.properties : {};
+    if(opts.title) props.title = opts.title;
+    if(opts.author || opts.creator) props.creator = opts.author || opts.creator;
+    if(opts.subject) props.subject = opts.subject;
+
+    var models = {};
+    if(opts.sheets && #opts.sheets > 0) {
+        for(i = 1; #opts.sheets; 1) {
+            var s = opts.sheets[i];
+            var nm = (..type(s) == "table" && s.name) ? ..tostring(s.name) : (..type(s) == "string" ? s : ("Sheet" ++ ..tostring(i)));
+            ..table.push(models, createBlankSheetModel(nm));
+        }
+    } elseif(!opts.empty) {
+        ..table.push(models, createBlankSheetModel(opts.sheetName : "Sheet1"));
+    }
+
+    var wb = buildWorkbookObject({
+        path = path;
+        format = fmt;
+        properties = props;
+        definedNames = opts.definedNames : {};
+        sheetModels = models;
+        xlsxPassThrough = false;
+        xlsxEditor = null;
+        openOptions = null;
+        closed = false;
+    });
+
+    if(opts.sheets && #opts.sheets > 0) {
+        for(i = 1; #opts.sheets; 1) {
+            var s = opts.sheets[i];
+            if(..type(s) == "table") {
+                var sh = wb.sheet(i);
+                if(s.headerStyle) sh.setHeaderStyle(s.headerStyle);
+                if(s.cols) sh.setColWidths(s.cols);
+                if(s.freeze) sh.setFreeze(s.freeze.row, s.freeze.col);
+                if(s.autoFilter) sh.setAutoFilter(s.autoFilter);
+                if(s.merges) for(mi = 1; #s.merges; 1) sh.merge(s.merges[mi]);
+                if(s.rows) sh.appendRows(s.rows);
+            }
+        }
+    }
+    return wb;
+};
+
+var excelModule = {
+    open = openWorkbook;
+    create = createWorkbook;
+    detectFormat = detectFormat;
+
+    read = function(path, sheetOrOpts, options) {
+        var sheetSel = null;
+        var opts = options;
+        if(..type(sheetOrOpts) == "table" && options === null && sheetOrOpts.index === null && sheetOrOpts.name === null) {
+            opts = sheetOrOpts;
+        } else {
+            sheetSel = sheetOrOpts;
+        }
+        var wb, err = openWorkbook(path, opts);
+        if(!wb) return null, err;
+        if(sheetSel !== null) return wb.sheet(sheetSel);
+        return wb;
+    };
+
+    write = function(path, data, options) {
+        if(!path) return null, "output path required";
+        var opts = options : {};
+        var fmt = opts.format ? ..string.lower(..tostring(opts.format)) : detectFormatByExt(path);
+        var overwrite = (opts.overwrite !== false);
+        var outP, err;
+        if(fmt == "xls") {
+            outP, err = ..fsys.xls.builder.write(path, data, { overwrite = overwrite; });
+        } else {
+            outP, err = ..fsys.openXml.xlsx.builder.write(path, data, {
+                overwrite = overwrite;
+                useSharedStrings = opts.useSharedStrings;
+                compressionLevel = opts.compressionLevel;
+            });
+        }
+        if(!outP) return null, err;
+        return outP, null, { path = outP; format = fmt; };
+    };
+
+    convert = function(srcPath, dstPath, options) {
+        var wb, err = openWorkbook(srcPath, options);
+        if(!wb) return null, err;
+        var outP, serr, rep = wb.save(dstPath, options);
+        wb.close();
+        return outP, serr, rep;
+    };
+};
+
+// Callable module: fsys.excel() creates new workbook; fsys.excel(path) opens existing or creates bound workbook
+excelModule@ = {
+    _call = function(path, options) {
+        if(!path) return createWorkbook(options);
+        if(..type(path) == "table") return createWorkbook(path);
+        var full = ..io.fullpath(..tostring(path));
+        if(..io.exist(full)) return openWorkbook(full, options);
+        var opts = {};
+        if(..type(options) == "table") for(k, v in options) opts[k] = v;
+        opts.path = full;
+        return createWorkbook(opts);
+    };
+};
+
+..global.fsys.excel = excelModule;

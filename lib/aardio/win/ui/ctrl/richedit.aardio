@@ -1,0 +1,941 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.richedit（x86/x64 统一实现）
+
+import win;
+import gdi;
+import win.ui;
+import win.ui.menu;
+import win.ui.ctrl.edit;
+import util.metaProperty;
+
+var _u32 = ::User32;
+var _type = ..type;
+var _tonumber = ..tonumber;
+var _table = ..table;
+var _string = ..string;
+
+var apiSendMsgInt      = _u32.api("SendMessageW", "int(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMsgAddr     = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMsgStr      = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, ustring lParam)");
+var apiSendMsgPtr      = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, pointer lParam)");
+var apiSendMsgStruct   = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, struct& lParam)");
+var apiSendMsgZoomGet  = _u32.api("SendMessageW", "bool(addr hwnd, INT msg, int& num, int& den)");
+var apiSendMsgPosChar  = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, struct& pt, ADDR idx)");
+var apiSendMsgLenEx    = _u32.api("SendMessageW", "int(addr hwnd, INT msg, struct gtl, addr lParam)");
+var apiSendMsgTargetDc = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, pointer hdc, addr lineWidth)");
+
+var _dllMsftedit = null;
+var _dllRiched20 = null;
+
+var _ctrlMetaFactory = null;
+try {
+    import win.ui.ctrl.metaProperty;
+    if(..win && ..win.ui && ..win.ui.ctrl && ..win.ui.ctrl.metaProperty) {
+        _ctrlMetaFactory = ..win.ui.ctrl.metaProperty;
+    }
+} catch(e) {}
+
+var makeInheritedMeta = function(parentMeta, overrides) {
+    var merged = {};
+    if(_type(parentMeta) == "table") {
+        for(k, v in parentMeta) {
+            if(k != "_get" && k != "_set" && k != "_proto"
+               && k != "_isUtilMetaProperty" && k != "_metaProperty_tag") {
+                merged[k] = v;
+            }
+        }
+    }
+    if(_type(overrides) == "table") {
+        for(k, v in overrides) {
+            merged[k] = v;
+        }
+    }
+    if(_ctrlMetaFactory) {
+        return _ctrlMetaFactory(merged);
+    }
+    var baseProto = (_type(parentMeta) == "table") ? parentMeta[["_proto"]] : null;
+    if(baseProto) {
+        return ..util.metaProperty(baseProto, merged);
+    }
+    return ..util.metaProperty(merged);
+};
+
+namespace win.ui.ctrl;
+
+class richedit {
+    ctor(parent, tParam) {
+        if(tParam) {
+            tParam.style := 0;
+            tParam.exstyle := 0;
+            if((!tParam.className) || (tParam.className == "RICHEDIT50W")) {
+                if(!_dllMsftedit) _dllMsftedit = ..raw.loadDll("msftedit.dll");
+                tParam.cls = "RICHEDIT50W";
+            } else {
+                if(!_dllRiched20) _dllRiched20 = ..raw.loadDll("RICHED20.DLL");
+                tParam.cls = "RichEdit20W";
+            }
+
+            if(tParam.multiline) {
+                tParam.style = tParam.style | 0x4/*_ES_MULTILINE*/ | 0x1000/*_ES_WANTRETURN*/;
+            }
+            if(tParam.readonly) {
+                tParam.style = tParam.style | 0x800/*_ES_READONLY*/;
+            }
+            if(tParam.password) {
+                tParam.style = tParam.style | 0x20/*_ES_PASSWORD*/;
+            }
+            if((tParam.hidesel !== null) && (!tParam.hidesel)) {
+                tParam.style = tParam.style | 0x100/*_ES_NOHIDESEL*/;
+            }
+            if((tParam.savesel === null) || tParam.savesel) {
+                tParam.style = tParam.style | 0x8000/*_ES_SAVESEL*/;
+            }
+
+            if(tParam.autoscroll !== null) {
+                if(tParam.autoscroll) {
+                    tParam.style = tParam.style | 0x40/*_ES_AUTOVSCROLL*/ | 0x80/*_ES_AUTOHSCROLL*/;
+                }
+            } else {
+                if(tParam.autovscroll === null || tParam.autovscroll) {
+                    tParam.style = tParam.style | 0x40/*_ES_AUTOVSCROLL*/;
+                }
+                if(tParam.autohscroll === null || tParam.autohscroll) {
+                    tParam.style = tParam.style | 0x80/*_ES_AUTOHSCROLL*/;
+                }
+            }
+
+            if(!tParam.noscroll) {
+                tParam.style = tParam.style | 0x2000/*_ES_DISABLENOSCROLL*/;
+            }
+
+            if(tParam.align == "center") {
+                tParam.style = tParam.style | 0x1/*_ES_CENTER*/;
+            } elseif(tParam.align == "right") {
+                tParam.style = tParam.style | 0x2/*_ES_RIGHT*/;
+            } else {
+                tParam.style = tParam.style | 0x0/*_ES_LEFT*/;
+            }
+
+            if(tParam.edge) {
+                tParam.exstyle = tParam.exstyle | 0x200/*_WS_EX_CLIENTEDGE*/;
+            }
+
+            this["(text)"] = tParam.text;
+            tParam.text = "";
+
+            var handleKeys = { [0xD] = 1; [0x1B] = 1; [0x9] = 1 };
+            var multilineFlag = tParam.multiline;
+            var tabstopFlag = tParam.tabstop;
+            var selfCtrl = this;
+            this.defaultTranslateAccelerator = function(msg) {
+                if(msg.message == 0x100/*_WM_KEYDOWN*/) {
+                    var vk = msg.wParam;
+                    if(!handleKeys[vk]) return;
+
+                    var ctrl = (::GetKeyState(0x11/*_VK_CONTROL*/) & 0x8000) != 0;
+                    var alt = (::GetKeyState(0x12/*_VK_MENU*/) & 0x8000) != 0;
+                    var shift = (::GetKeyState(0x10/*_VK_SHIFT*/) & 0x8000) != 0;
+
+                    if(vk === 0xD/*_VK_RETURN*/ && selfCtrl.onOk) {
+                        if(selfCtrl.onOk(ctrl, alt, shift)) return true;
+                    }
+                    if(ctrl || alt || shift) return;
+                    if((tabstopFlag && (vk == 0x9/*_VK_TAB*/)) || ((vk == 0xD/*_VK_RETURN*/) && (!multilineFlag))) {
+                        if(_type(owner.tabNext) == "function") owner.tabNext(true);
+                        return true;
+                    }
+                    if(vk == 0x1B/*_VK_ESC*/) {
+                        if(selfCtrl.onCancel && selfCtrl.onCancel()) return true;
+                        if(selfCtrl.parent && selfCtrl.parent.onCancel) selfCtrl.parent.onCancel();
+                        return true;
+                    }
+                }
+            };
+
+            this._commandFuncnames = {
+                [0x300/*_EN_CHANGE*/]    = "onChange";
+                [0x100/*_EN_SETFOCUS*/]  = "onFocusGot";
+                [0x200/*_EN_KILLFOCUS*/] = "onFocusLost";
+            };
+        } else {
+            this.setText = function(text) {
+                if(!owner.hwnd) return 0;
+                return apiSendMsgStr(owner.hwnd, 0x000C/*_WM_SETTEXT*/, 0, text !== null ? tostring(text) : "");
+            };
+        }
+    };
+    onCreated = function() {
+        if(this["(text)"]) {
+            this.text = this["(text)"];
+            this["(text)"] = null;
+        }
+        if(this.password) {
+            this.disableInputMethod();
+        }
+    };
+    @_metaProperty;
+}
+
+// RichEdit structs (richedit.h uses #include <pshpack4.h>, so 4-byte packing on x64)
+var TEXTRANGE = class {
+    struct chrg = {
+        int cpMin;
+        int cpMax;
+    };
+    pointer lpstrText;
+};
+
+var EN_CHARRANG = class {
+    _struct_aligned = 4;
+    struct hdr = ::NMHDR();
+    INT msg;
+    ADDR wParam;
+    addr lParam;
+    struct chrg = {
+        int cpMin;
+        int cpMax;
+    };
+};
+
+// CHARFORMAT2W: 116 bytes identically on both x86 and x64
+class CHARFORMAT2 {
+    INT cbSize = 116;
+    INT mask;
+    INT effects;
+    int yHeight;
+    int yOffset;
+    INT textColor;
+    BYTE charSet;
+    BYTE pitchAndFamily;
+    WORD faceName[32];
+    WORD weight;
+    word spacing;
+    INT backColor;
+    INT lcid;
+    INT reserved;
+    word style;
+    WORD kerning;
+    BYTE underlineType;
+    BYTE animation;
+    BYTE revAuthor;
+    BYTE underlineColor;
+    getFont = function() {
+        var lf = ::LOGFONT();
+        if(owner.mask & 0x08000000/*_CFM_CHARSET*/) lf.charset = owner.charSet;
+        if(owner.mask & 0x00400000/*_CFM_WEIGHT*/) lf.weight = owner.weight;
+        if(owner.mask & 0x80000000/*_CFM_SIZE*/) lf.point = owner.yHeight / 20;
+        if((owner.mask & 3) == 3) {
+            lf.weight = (owner.effects & 1/*_CFE_BOLD*/) ? 700 : 400;
+            lf.italic = (owner.effects & 2/*_CFE_ITALIC*/) ? 1 : 0;
+        }
+        if((owner.mask & 0x0000000C) == 0x0000000C) {
+            lf.underline = (owner.effects & 4/*_CFE_UNDERLINE*/) ? 1 : 0;
+            lf.strike = (owner.effects & 8/*_CFE_STRIKEOUT*/) ? 1 : 0;
+        }
+        if(owner.mask & 0x20000000/*_CFM_FACE*/) {
+            lf.family = owner.pitchAndFamily;
+            lf.name = owner.faceName;
+        }
+        return lf;
+    };
+}
+
+var charFormat2Cls = CHARFORMAT2;
+
+richedit._metaProperty = makeInheritedMeta(edit._metaProperty, {
+    setCharformat = function(fm, wParam) {
+        if(!owner.hwnd) return false;
+        var cf = charFormat2Cls();
+        if(_type(fm) == "table") {
+            for(k, v in fm) {
+                if(k != "_struct" && k != "cbSize") cf[k] = v;
+            }
+        }
+        if(cf.mask === null) cf.mask = 0;
+
+        if(cf.point) cf.yHeight = ..math.floor(cf.point * 20);
+        if(cf.bold !== null) {
+            cf.weight = cf.bold ? 700 : 400;
+            if(cf.bold) cf.effects = (cf.effects : 0) | 1/*_CFE_BOLD*/;
+            else cf.effects = (cf.effects : 0) & (~1);
+            cf.mask = cf.mask | 1/*_CFM_BOLD*/;
+        }
+        if(cf.underline !== null) {
+            if(cf.underline) cf.effects = (cf.effects : 0) | 4/*_CFE_UNDERLINE*/;
+            else cf.effects = (cf.effects : 0) & (~4);
+            cf.mask = cf.mask | 4/*_CFM_UNDERLINE*/;
+            if(cf.underlineType === null || cf.underlineType == 0) cf.underlineType = 1/*_CFU_UNDERLINE*/;
+        }
+        if(cf.italic !== null) {
+            if(cf.italic) cf.effects = (cf.effects : 0) | 2/*_CFE_ITALIC*/;
+            else cf.effects = (cf.effects : 0) & (~2);
+            cf.mask = cf.mask | 2/*_CFM_ITALIC*/;
+        }
+        if(cf.strikeout !== null) {
+            if(cf.strikeout) cf.effects = (cf.effects : 0) | 8/*_CFE_STRIKEOUT*/;
+            else cf.effects = (cf.effects : 0) & (~8);
+            cf.mask = cf.mask | 8/*_CFM_STRIKEOUT*/;
+        }
+        if(cf.disabled !== null) {
+            if(cf.disabled) cf.effects = (cf.effects : 0) | 0x2000/*_CFE_DISABLED*/;
+            else cf.effects = (cf.effects : 0) & (~0x2000);
+            cf.mask = cf.mask | 0x2000/*_CFM_DISABLED*/;
+        }
+        if(cf.link !== null) {
+            if(cf.link) cf.effects = (cf.effects : 0) | 0x20/*_CFE_LINK*/;
+            else cf.effects = (cf.effects : 0) & (~0x20);
+            cf.mask = cf.mask | 0x20/*_CFM_LINK*/;
+        }
+        if(cf.hidden !== null) {
+            if(cf.hidden) cf.effects = (cf.effects : 0) | 0x100/*_CFE_HIDDEN*/;
+            else cf.effects = (cf.effects : 0) & (~0x100);
+            cf.mask = cf.mask | 0x100/*_CFM_HIDDEN*/;
+        }
+        if(cf.protected !== null) {
+            if(cf.protected) cf.effects = (cf.effects : 0) | 0x10/*_CFE_PROTECTED*/;
+            else cf.effects = (cf.effects : 0) & (~0x10);
+            cf.mask = cf.mask | 0x10/*_CFM_PROTECTED*/;
+        }
+
+        if(cf.textColor) cf.mask = cf.mask | 0x40000000/*_CFM_COLOR*/;
+        if(cf.backColor) cf.mask = cf.mask | 0x04000000/*_CFM_BACKCOLOR*/;
+        if(cf.yHeight) cf.mask = cf.mask | 0x80000000/*_CFM_SIZE*/;
+        if(cf.yOffset) cf.mask = cf.mask | 0x10000000/*_CFM_OFFSET*/;
+        if(cf.charSet) cf.mask = cf.mask | 0x08000000/*_CFM_CHARSET*/;
+        if(cf.faceName && #tostring(cf.faceName) > 0) cf.mask = cf.mask | 0x20000000/*_CFM_FACE*/;
+        if(cf.weight) cf.mask = cf.mask | 0x00400000/*_CFM_WEIGHT*/;
+        if(cf.spacing) cf.mask = cf.mask | 0x00200000/*_CFM_SPACING*/;
+        if(cf.lcid) cf.mask = cf.mask | 0x02000000/*_CFM_LCID*/;
+        if(cf.style) cf.mask = cf.mask | 0x00080000/*_CFM_STYLE*/;
+        if(cf.kerning) cf.mask = cf.mask | 0x00100000/*_CFM_KERNING*/;
+        if(cf.revAuthor) cf.mask = cf.mask | 0x00008000/*_CFM_REVAUTHOR*/;
+
+        if(cf.yHeight) {
+            var scale = (_type(owner.dpiScale) == "function") ? owner.dpiScale(1) : 1;
+            if(scale && scale > 0) cf.yHeight = ..math.floor(cf.yHeight / scale);
+        }
+        cf.mask = (cf.mask : 0) >>> 0;
+        cf.effects = (cf.effects : 0) >>> 0;
+        return apiSendMsgStruct(owner.hwnd, 0x0444/*_EM_SETCHARFORMAT*/, wParam || 0/*_SCF_DEFAULT*/, cf) != 0;
+    };
+    getCharformat = function(mask) {
+        var f = charFormat2Cls();
+        if(mask) f.mask = mask;
+        if(owner.hwnd) {
+            var _;
+            _, f = apiSendMsgStruct(owner.hwnd, 0x043A/*_EM_GETCHARFORMAT*/, 0/*_SCF_DEFAULT*/, f);
+            if(f.yHeight) {
+                var scale = (_type(owner.dpiScale) == "function") ? owner.dpiScale(1) : 1;
+                if(scale && scale > 0) f.yHeight = ..math.floor(f.yHeight * scale);
+            }
+        }
+        return f;
+    };
+    getFont = function(noScale) {
+        var cf = owner.getCharformat();
+        if(!cf) return null;
+        var lf = cf.getFont();
+        if(lf) {
+            lf.stripPoint(null, owner.hwnd);
+            lf.color = owner.color;
+            if(noScale) {
+                lf.noScale = true;
+            } else {
+                var yScale = owner[["dpiScaleY"]];
+                if(yScale && yScale > 1 && lf[["h"]]) {
+                    lf[["h"]] = ..math.floor(lf[["h"]] / yScale);
+                }
+            }
+            return lf;
+        }
+        return null;
+    };
+    setSelCharformat = function(fm) {
+        if(!fm) fm = owner.getCharformat();
+        return owner.setCharformat(fm, 1/*_SCF_SELECTION*/);
+    };
+    getSelCharformat = function(mask) {
+        var f = charFormat2Cls();
+        if(mask) f.mask = mask;
+        if(owner.hwnd) {
+            var _;
+            _, f = apiSendMsgStruct(owner.hwnd, 0x043A/*_EM_GETCHARFORMAT*/, 1/*_SCF_SELECTION*/, f);
+        }
+        return f;
+    };
+    setLink = function(href) {
+        if(href) {
+            var doc = owner.textDocument;
+            if(doc && doc.Selection) {
+                doc.Selection.URL = '"' ++ tostring(href) ++ '"';
+            } else {
+                owner.setSelCharformat({ link = true });
+            }
+            if(!owner.onHyperlink) {
+                owner.onHyperlink = function(message, linkHref) {
+                    if(message == 0x0202/*_WM_LBUTTONUP*/) {
+                        ..raw.execute(linkHref);
+                    }
+                };
+            }
+        }
+    };
+    appendLink = function(title, href) {
+        var b = owner.getLength();
+        var e = owner.appendText(title);
+        owner.setSel(b + 1, e);
+        owner.setLink(href);
+        owner.setSel(e + 1);
+    };
+    selText = {
+        _get = function() {
+            if(!owner.hwnd) return null;
+            var minVal, maxVal = owner.getSel();
+            if(maxVal && maxVal >= minVal) {
+                var bufChars = (maxVal - minVal) + 2;
+                var buf = ..raw.buffer(bufChars * 2);
+                var copied = _tonumber(apiSendMsgPtr(owner.hwnd, 0x043E/*_EM_GETSELTEXT*/, 0, buf)) : 0;
+                if(copied > 0) {
+                    return _string.fromUtf16(buf, 65001, copied);
+                }
+            }
+            return null;
+        };
+        _set = function(str) {
+            if(!owner.hwnd) return;
+            apiSendMsgStr(owner.hwnd, 0x00C2/*_EM_REPLACESEL*/, 0, str !== null ? tostring(str) : "");
+        };
+    };
+    text = {
+        _get = function() {
+            return ..win.getText(owner.hwnd);
+        };
+        _set = function(v) {
+            owner[["(renderMarkdown)"]] = null;
+            owner[["(lastRenderMarkdown)"]] = null;
+            var zm = owner.zoom;
+            ..win.setText(owner.hwnd, v !== null ? tostring(v) : "");
+            var transParent = owner[["transparent"]];
+            if(transParent === null && owner.hwnd) {
+                transParent = ..win.getStyleEx(owner.hwnd, 0x20/*_WS_EX_TRANSPARENT*/) != 0;
+                owner[["transparent"]] = transParent;
+            }
+            owner.zoom = zm;
+            if(transParent && _type(owner.redrawTransparent) == "function") {
+                owner.redrawTransparent();
+            }
+        };
+    };
+    langOptions = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x0479/*_EM_GETLANGOPTIONS*/, 0, 0);
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            apiSendMsgInt(owner.hwnd, 0x0478/*_EM_SETLANGOPTIONS*/, 0, v : 0);
+        };
+    };
+    zoom = {
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            var ok, num, den = apiSendMsgZoomGet(owner.hwnd, 0x04E0/*_EM_GETZOOM*/, 0, 0);
+            if(ok && num && den && den != 0) {
+                var v = num / den;
+                if(owner[["dpiScaleY"]]) v = v / owner[["dpiScaleY"]];
+                return v;
+            }
+            return 0;
+        };
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var st = ..win.getStyle(owner.hwnd);
+            var isLeft = (st & 3/*_ES_CENTER | _ES_RIGHT*/) == 0;
+            if(v) {
+                if(isLeft && owner[["dpiScaleY"]]) v = v * owner[["dpiScaleY"]];
+            } else {
+                if(isLeft && owner[["dpiScaleY"]] && owner[["dpiScaleY"]] != 1) v = owner[["dpiScaleY"]];
+            }
+            if(v && v > 0) {
+                apiSendMsgInt(owner.hwnd, 0x04E1/*_EM_SETZOOM*/, ..math.floor(v * 100), 100);
+            } else {
+                apiSendMsgInt(owner.hwnd, 0x04E1/*_EM_SETZOOM*/, 0, 0);
+            }
+        };
+    };
+    onDpiFontChange = function(f, scale) {
+        var st = ..win.getStyle(owner.hwnd);
+        if(st & 3/*_ES_CENTER | _ES_RIGHT*/) {
+            return owner.setFont(f);
+        }
+        var zm = 1;
+        var ok, num, den = apiSendMsgZoomGet(owner.hwnd, 0x04E0/*_EM_GETZOOM*/, 0, 0);
+        if(ok && num && den && den != 0) zm = num / den;
+        var v = zm * (scale : 1);
+        if(v == 1) v = 0;
+        if(v && v > 0) {
+            apiSendMsgInt(owner.hwnd, 0x04E1/*_EM_SETZOOM*/, ..math.floor(v * 100), 100);
+        } else {
+            apiSendMsgInt(owner.hwnd, 0x04E1/*_EM_SETZOOM*/, 0, 0);
+        }
+    };
+    rangeText = function(min, max) {
+        if(!owner.hwnd) return "";
+        if(min > 0) min -= 1;
+        if(max < min) return "";
+        var buf = ..raw.buffer((max - min + 1) * 2);
+        var rg = TEXTRANGE();
+        rg.chrg.cpMin = min;
+        rg.chrg.cpMax = max;
+        rg.lpstrText = buf;
+        var copied = _tonumber(apiSendMsgStruct(owner.hwnd, 0x044B/*_EM_GETTEXTRANGE*/, 0, rg)) : 0;
+        if(copied > 0) {
+            return _string.fromUtf16(buf, 65001, copied);
+        }
+        return "";
+    };
+    modifyEvent = function(remove = 0, add = 0) {
+        if(!owner.hwnd) return 0;
+        var cur = apiSendMsgInt(owner.hwnd, 0x043B/*_EM_GETEVENTMASK*/, 0, 0);
+        var next = (cur & (~remove)) | add;
+        apiSendMsgInt(owner.hwnd, 0x0445/*_EM_SETEVENTMASK*/, 0, next);
+        return next;
+    };
+    limit = {
+        _set = function(v) {
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0435/*_EM_EXLIMITTEXT*/, 0, v : 0);
+        };
+        _get = function() {
+            if(!owner.hwnd) return 0;
+            return apiSendMsgInt(owner.hwnd, 0x00D5/*_EM_GETLIMITTEXT*/, 0, 0);
+        };
+    };
+    wrap = {
+        _set = function(v) {
+            if(!owner.hwnd) return;
+            var hwnd = owner.hwnd;
+            if(v) {
+                var hdc = ::GetDC(hwnd);
+                apiSendMsgTargetDc(hwnd, 0x0448/*_EM_SETTARGETDEVICE*/, hdc, 0);
+                if(hdc) ::ReleaseDC(hwnd, hdc);
+            } else {
+                apiSendMsgTargetDc(hwnd, 0x0448/*_EM_SETTARGETDEVICE*/, null, 1);
+            }
+        };
+    };
+    link = {
+        _set = function(v) {
+            owner.modifyEvent(0, 0x04000000/*_ENM_LINK*/);
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x045B/*_EM_AUTOURLDETECT*/, v ? 1 : 0, 0);
+            if(v && !owner.onHyperlink) {
+                owner.onHyperlink = function(message, href) {
+                    if(message == 0x0202/*_WM_LBUTTONUP*/) {
+                        ..raw.execute(href);
+                    }
+                };
+            }
+        };
+    };
+    color = {
+        _get = function() {
+            var f = owner.getCharformat(0x40000000/*_CFM_COLOR*/);
+            return f ? f.textColor : 0;
+        };
+        _set = function(v) {
+            owner.setCharformat({ textColor = v; mask = 0x40000000/*_CFM_COLOR*/ });
+        };
+    };
+    bgcolor = {
+        _set = function(v) {
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x0443/*_EM_SETBKGNDCOLOR*/, 0, v : 0);
+        };
+    };
+    onChange = {
+        _get = function() {
+            return owner[["onChange"]];
+        };
+        _set = function(v) {
+            if(v) owner.modifyEvent(0, 1/*_ENM_CHANGE*/);
+            owner[["onChange"]] = v;
+        };
+    };
+    onSelChange = {
+        _get = function() {
+            return owner[["$onSelChange"]];
+        };
+        _set = function(v) {
+            if(v) {
+                owner.modifyEvent(0, 0x80000/*_ENM_SELCHANGE*/);
+                owner.prenotify = {
+                    [0x0702/*_EN_SELCHANGE*/] = function(id, code, ptr) {
+                        if(!owner[["$onSelChange"]] || !ptr) return;
+                        var sc = ..raw.convert(ptr, {
+                            struct nmhdr = ::NMHDR();
+                            struct chrg = { int min; int max };
+                            WORD typ;
+                        });
+                        var minVal, maxVal = sc.chrg.min, sc.chrg.max;
+                        if(minVal >= 0 && minVal != maxVal) minVal = minVal + 1;
+                        return owner[["$onSelChange"]](minVal, maxVal, sc.typ);
+                    };
+                };
+            } else {
+                owner.modifyEvent(0x80000/*_ENM_SELCHANGE*/, 0);
+            }
+            owner[["$onSelChange"]] = v;
+        };
+    };
+    canRedo = function() {
+        return owner.hwnd ? (apiSendMsgInt(owner.hwnd, 0x0455/*_EM_CANREDO*/, 0, 0) != 0) : false;
+    };
+    canPaste = function() {
+        return owner.hwnd ? (apiSendMsgInt(owner.hwnd, 0x0432/*_EM_CANPASTE*/, 0, 0) != 0) : false;
+    };
+    onHyperlink = {
+        _get = function() {
+            return owner[["onHyperlink"]];
+        };
+        _set = function(v) {
+            owner[["onHyperlink"]] = v;
+            if(v) owner.modifyEvent(0, 0x04000000/*_ENM_LINK*/);
+            owner.prenotify = {
+                [0x070B/*_EN_LINK*/] = function(id, code, ptr) {
+                    if(!owner[["onHyperlink"]] || !ptr) return;
+                    var link = ..raw.convert(ptr, EN_CHARRANG());
+                    var href = tostring(owner.rangeText(link.chrg.cpMin + 1, link.chrg.cpMax));
+                    return owner[["onHyperlink"]](link.msg, href, link);
+                };
+            };
+        };
+    };
+    onClipFormat = {
+        _get = function() {
+            return owner[["onClipFormat"]];
+        };
+        _set = function(v) {
+            owner[["onClipFormat"]] = v;
+            if(v) owner.modifyEvent(0, 0x80/*_ENM_CLIPFORMAT*/);
+            owner.prenotify = {
+                [0x0712/*_EN_CLIPFORMAT*/] = function(id, code, ptr) {
+                    if(!owner[["onClipFormat"]] || !ptr) return;
+                    var cf = ..raw.convert(ptr, { struct hdr = ::NMHDR(); int format });
+                    return owner[["onClipFormat"]](cf.format);
+                };
+            };
+        };
+    };
+    oleCallback = function(v) {
+        if(!_table.get("com.interface.IRichEditOleCallback")) {
+            error("请先导入 com.interface.IRichEditOleCallback 接口库！", 2);
+        }
+        var oleCb = ..com.interface(v, "IRichEditOleCallback");
+        if(owner.hwnd && apiSendMsgPtr(owner.hwnd, 0x0446/*_EM_SETOLECALLBACK*/, 0, oleCb) != 0) {
+            return oleCb;
+        }
+        return null;
+    };
+    onProtected = {
+        _get = function() {
+            return owner[["onProtected"]];
+        };
+        _set = function(v) {
+            owner[["onProtected"]] = v;
+            if(v) owner.modifyEvent(0, 0x200000/*_ENM_PROTECTED*/);
+            owner.prenotify = {
+                [0x0704/*_EN_PROTECTED*/] = function(id, code, ptr) {
+                    if(!owner[["onProtected"]] || !ptr) return;
+                    var ep = ..raw.convert(ptr, EN_CHARRANG());
+                    return owner[["onProtected"]](ep.chrg.cpMin + 1, ep.chrg.cpMax, ep.msg, ep);
+                };
+            };
+        };
+    };
+    rtf = {
+        _get = function() {
+            return owner.streamOut(2/*_SF_RTF*/);
+        };
+        _set = function(v) {
+            var scroll = owner.getScrollPos();
+            var lc1 = owner.lineCount;
+            if(v && _string.find(v, ":")) {
+                owner.streamIn(v, 0xFDE90022/*(_CP_UTF8 << 16) | _SF_USECODEPAGE | _SF_RTF*/);
+            } else {
+                owner.streamIn(v || "");
+            }
+            var lc2 = owner.lineCount;
+            if(scroll && (lc2 >= lc1)) {
+                owner.setScrollPos(0, scroll.y);
+            }
+        };
+    };
+    load = function(path) {
+        if(!_type.isString(path)) error("文件路径必须是字符串", 2);
+        var fmt = _string.endsWith(path, ".rtf", true) ? 2/*_SF_RTF*/ : 1/*_SF_TEXT*/;
+        var r, e = owner.streamIn(fmt, path);
+        owner.modified = false;
+        return r, e;
+    };
+    save = function(path) {
+        if(!_type.isString(path)) error("文件路径必须是字符串", 2);
+        var fmt = _string.endsWith(path, ".rtf", true) ? 2/*_SF_RTF*/ : 1/*_SF_TEXT*/;
+        var r, e = owner.streamOut(fmt, path);
+        owner.modified = false;
+        return r, e;
+    };
+    streamOut = function(format, callback) {
+        if(!owner.hwnd) return null, 0;
+        if(format === null) format = 2/*_SF_RTF*/;
+        var file = null;
+        var err = null;
+        var ret = true;
+        var cbFn = callback;
+
+        if(_type(cbFn) != "function") {
+            if(_type.isString(cbFn)) {
+                file, err = ..io.file(cbFn, "w+b");
+                if(!file) return null, err;
+                cbFn = function(cookie, buf, len) {
+                    if(len > 0) {
+                        var ok, bytes = file.writeBuffer(buf, len);
+                        if(ok) return 0, bytes;
+                        return 0x1D/*_ERROR_WRITE_FAULT*/, 0;
+                    }
+                    return 0, 0;
+                };
+            } else {
+                var chunks = {};
+                cbFn = function(cookie, buf, len) {
+                    if(len > 0) {
+                        _table.push(chunks, ..raw.tostring(buf, 1, len));
+                        return 0, len;
+                    }
+                    return 0, 0;
+                };
+                var rawCb = ..raw.tostdcall(cbFn, "INT(ADDR cookie, pointer buf, int count, int& written)");
+                var edstream = {
+                    _struct_aligned = 4;
+                    ADDR cookie = format;
+                    INT err = 0;
+                    pointer pfnCallback = rawCb;
+                };
+                var _;
+                _, edstream = apiSendMsgStruct(owner.hwnd, 0x044A/*_EM_STREAMOUT*/, format, edstream);
+                if(!edstream.err) return _string.join(chunks, "");
+                return null, edstream.err;
+            }
+        }
+
+        var rawCb = ..raw.tostdcall(cbFn, "INT(ADDR cookie, pointer buf, int count, int& written)");
+        var edstream = {
+            _struct_aligned = 4;
+            ADDR cookie = format;
+            INT err = 0;
+            pointer pfnCallback = rawCb;
+        };
+        var _;
+        _, edstream = apiSendMsgStruct(owner.hwnd, 0x044A/*_EM_STREAMOUT*/, format, edstream);
+        if(file) file.close();
+        if(!edstream.err) return ret;
+        return null, edstream.err;
+    };
+    streamIn = function(format, callback) {
+        if(!owner.hwnd) return null, 0;
+        owner[["(renderMarkdown)"]] = null;
+        owner[["(lastRenderMarkdown)"]] = null;
+
+        var dataIn = null;
+        if(_type.isString(format)) {
+            dataIn = format;
+            format = (_type(callback) == "number") ? callback : 2/*_SF_RTF*/;
+            callback = null;
+        } elseif(format === null) {
+            format = 2/*_SF_RTF*/;
+        }
+
+        var cbFn = callback;
+        var file = null;
+        if(_type.isString(cbFn)) {
+            file = ..io.file(cbFn, "rb");
+            if(!file) {
+                if(..io.localpath(cbFn)) {
+                    dataIn = _string.load(cbFn);
+                    cbFn = null;
+                } else {
+                    return null, "Opening file failed";
+                }
+            } else {
+                cbFn = function(cookie, buf, len) {
+                    var sz = file.readBuffer(buf, len) : 0;
+                    if(!sz) file.close();
+                    return 0, sz;
+                };
+            }
+        }
+
+        if(dataIn !== null) {
+            if(cbFn) error("参数 @2 应为 null", 2);
+            var offset = 0;
+            var totalLen = #dataIn;
+            cbFn = function(cookie, buf, len) {
+                var sz = totalLen - offset;
+                if(sz > len) sz = len;
+                if(sz <= 0) return 0, 0;
+                ..raw.copy(buf, ..raw.toPointer(dataIn, offset), sz);
+                offset = offset + sz;
+                return 0, sz;
+            };
+        }
+
+        var rawCb = ..raw.tostdcall(cbFn, "INT(ADDR cookie, pointer buf, int count, int& read)");
+        if(_type(owner.enableDpiScaling) == "function") {
+            owner.enableDpiScaling("init");
+        }
+        apiSendMsgInt(owner.hwnd, 0x04E1/*_EM_SETZOOM*/, 0, 0);
+        if(format & 2/*_SF_RTF*/) {
+            owner.link = true;
+        }
+        var edstream = {
+            _struct_aligned = 4;
+            ADDR cookie = format;
+            INT err = 0;
+            pointer pfnCallback = rawCb;
+        };
+        var _;
+        _, edstream = apiSendMsgStruct(owner.hwnd, 0x0449/*_EM_STREAMIN*/, format, edstream);
+        if(!edstream.err) return true;
+        return null, edstream.err;
+    };
+    textDocument = {
+        _get = function() {
+            if(!owner.hwnd) return null;
+            if(owner[["(textDocument)"]]) return owner[["(textDocument)"]];
+            var out = { pointer ptr };
+            var ok;
+            ok, out = apiSendMsgStruct(owner.hwnd, 0x043C/*_EM_GETOLEINTERFACE*/, 0, out);
+            if(ok && out.ptr) {
+                import com;
+                owner[["(textDocument)"]] = ..com.QueryObject(out.ptr);
+                ..com.Release(out.ptr);
+                return owner[["(textDocument)"]];
+            }
+            return null;
+        };
+    };
+    replaceAll = function(str, rep, flags) {
+        owner.setSel(0);
+        while(owner.replaceText(str, rep, flags)) {}
+    };
+    replaceText = function(str, rep, flags, b, e) {
+        var minVal, maxVal = owner.getSel();
+        if(maxVal && maxVal >= minVal) {
+            owner.selText = rep;
+        }
+        var fmin, fmax = owner.findText(str, flags, b, e);
+        if(fmin && fmin > 0 && fmax >= fmin) {
+            return fmin, fmax;
+        }
+        return null;
+    };
+    findText = function(str, flags, b, e) {
+        if(!owner.hwnd) return -1, -1;
+        if(flags === null) flags = 0x1/*_FR_DOWN*/;
+        var asel = (b === null) && (e === null);
+        var _, curMin, curMax = ::SendMessageByInt(owner.hwnd, 0x00B0/*_EM_GETSEL*/, 0, 0);
+        var len = owner.getLength();
+
+        if(flags & 0x1/*_FR_DOWN*/) {
+            if(b === null) {
+                if(curMin === len) b = 0;
+                else b = curMax;
+            }
+            if(e === null) e = -1;
+            if(e < b && e >= 0) b, e = e, b;
+        } else {
+            if(b === null) {
+                if(curMax === 0) b = len;
+                else b = curMin;
+            }
+            if(e === null) e = 0;
+            if(b < e && b >= 0) b, e = e, b;
+        }
+
+        var ft = {
+            struct chrg = { int min = b; int max = e };
+            ustring text = tostring(str : "");
+            struct chrgText = { int min = -1; int max = -1 };
+        };
+        var _;
+        _, ft = apiSendMsgStruct(owner.hwnd, 0x047C/*_EM_FINDTEXTEXW*/, flags, ft);
+        var fmin, fmax = ft.chrgText.min, ft.chrgText.max;
+        if((fmin >= 0) && (fmax >= 0)) {
+            if(fmin == fmax) return fmin;
+            fmin = fmin + 1;
+            if(asel) owner.setSel(fmin, fmax);
+        } elseif(asel) {
+            if(flags & 0x1/*_FR_DOWN*/) owner.setSel(-1);
+            else owner.setSel(0);
+        }
+        return fmin, fmax;
+    };
+    setFont = function(f, own = true) {
+        if(!owner.hwnd) return false;
+        var h = (_type(f) == "table") ? f[["h"]] : null;
+        if(_type(f) == "table") {
+            if(f[["point"]]) {
+                f = ::LOGFONT(f);
+                f.stripPoint(null, owner.hwnd);
+                h = f[["h"]];
+                var scale = ..gdi.getDpiScale(null, owner.hwnd);
+                if(scale && scale > 0) f[["h"]] = ..math.floor(h / scale);
+            } elseif(h && f[["noScale"]]) {
+                var yScale = owner[["dpiScaleY"]];
+                if(yScale && yScale > 1) f[["h"]] = ..math.floor(h / yScale);
+            }
+        }
+
+        var hfont = ..gdi.setFont(owner.hwnd, f);
+        if(_type(f) == "table") {
+            if(f[["color"]] !== null) owner.color = f.color;
+            if(h) f[["h"]] = h;
+        }
+        if(hfont) {
+            if(owner[["transparent"]] && ..win.getParent(owner.hwnd) && _type(owner.redrawTransparent) == "function") {
+                owner.redrawTransparent();
+            }
+            if(own) {
+                if(owner[["(ownFontHandle)"]]) ::DeleteObject(owner[["(ownFontHandle)"]]);
+                owner[["(ownFontHandle)"]] = hfont;
+                if(_type(f) == "table" && f[["handle"]]) f[["handle"]] = null;
+            }
+            return true;
+        }
+        return false;
+    };
+    charFromPoint = function(x, y) {
+        if(!owner.hwnd) return 0;
+        var pt = ::POINT(x : 0, y : 0);
+        var r = _tonumber(apiSendMsgStruct(owner.hwnd, 0x0427/*_EM_CHARFROMPOS*/, 0, pt)) : 0;
+        return r + 1;
+    };
+    pointFromChar = function(idx) {
+        if(!owner.hwnd) return 0, 0;
+        if(idx === null) idx = owner.caretPos;
+        var pt = ::POINT();
+        var _;
+        _, pt = apiSendMsgPosChar(owner.hwnd, 0x0426/*_EM_POSFROMCHAR*/, pt, (idx : 1) - 1);
+        return pt.x, pt.y;
+    };
+    getLength = function(rawLen) {
+        if(!owner.hwnd) return 0;
+        if(rawLen) return apiSendMsgInt(owner.hwnd, 0x000E/*_WM_GETTEXTLENGTH*/, 0, 0);
+        return apiSendMsgLenEx(owner.hwnd, 0x045F/*_EM_GETTEXTLENGTHEX*/, { INT flags = 0; INT codepage = 1200 }, 0);
+    };
+    getLengthEx = function(flags) {
+        if(!owner.hwnd) return 0;
+        var len = apiSendMsgLenEx(owner.hwnd, 0x045F/*_EM_GETTEXTLENGTHEX*/, { INT flags = flags : 0; INT codepage = 1200 }, 0);
+        if(len < 0) error(..lasterr(len), 2);
+        return len;
+    };
+});
+
+richedit._metaProperty[["createTextDocument"]] = richedit._metaProperty[["textDocument"]]._get;
+richedit._metaProperty[["getTextObjectModel"]] = richedit._metaProperty[["textDocument"]]._get;

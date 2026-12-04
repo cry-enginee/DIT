@@ -1,0 +1,750 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：winex（x86/x64 统一实现）
+
+import win;
+
+namespace winex;
+
+var _u32 = ::User32;
+var _is64 = (.._PTR_SIZE == 8);
+var _type = ..type;
+var _string = ..string;
+var _win = ..win;
+
+AttachThreadInput = _u32.api("AttachThreadInput", "int(INT idAttach, INT idAttachTo, int fAttach)");
+EnumWindows       = _u32.api("EnumWindows", "int(POINTER lpEnumFunc, ADDR lParam)");
+EnumChildWindows  = _u32.api("EnumChildWindows", "int(addr hWndParent, POINTER lpEnumFunc, ADDR lParam)");
+isUtf16           = _u32.api("IsWindowUnicode", "bool(addr hwnd)");
+
+var apiIsHungAppWindow   = _u32.api("IsHungAppWindow", "bool(addr hwnd)");
+var apiFindWindowExW     = _u32.api("FindWindowExW", "addr(addr parent, addr after, ustring cls, ustring title)");
+var apiIsWindow          = _u32.api("IsWindow", "bool(addr hwnd)");
+var apiGetGUIThreadInfo  = _u32.api("GetGUIThreadInfo", "bool(INT idThread, struct& lpgui)");
+var apiPostMessageW      = _u32.api("PostMessageW", "bool(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiPostMessageA      = _u32.api("PostMessageA", "bool(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMessageW      = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+var apiSendMessageWStr   = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, ustring lParam)");
+var apiGetMenu           = _u32.api("GetMenu", "pointer(addr hwnd)");
+var apiGetMenuItemCount  = _u32.api("GetMenuItemCount", "int(pointer hMenu)");
+var apiGetMenuStringW    = _u32.api("GetMenuStringW", "int(pointer hMenu, INT uIDItem, pointer lpString, int cchMax, INT flags)");
+var apiGetMenuItemID     = _u32.api("GetMenuItemID", "int(pointer hMenu, int nPos)");
+var apiGetSubMenu        = _u32.api("GetSubMenu", "pointer(pointer hMenu, int nPos)");
+
+var apiWindowFromPoint;
+var apiChildWindowFromPointEx;
+var apiRealChildWindowFromPoint;
+if(_is64) {
+    apiWindowFromPoint          = _u32.api("WindowFromPoint", "addr(LONG64 pt)");
+    apiChildWindowFromPointEx   = _u32.api("ChildWindowFromPointEx", "addr(addr hwnd, LONG64 pt, INT flags)");
+    apiRealChildWindowFromPoint = _u32.api("RealChildWindowFromPoint", "addr(addr hwnd, LONG64 pt)");
+} else {
+    apiWindowFromPoint          = _u32.api("WindowFromPoint", "addr(int x, int y)");
+    apiChildWindowFromPointEx   = _u32.api("ChildWindowFromPointEx", "addr(addr hwnd, int x, int y, INT flags)");
+    apiRealChildWindowFromPoint = _u32.api("RealChildWindowFromPoint", "addr(addr hwnd, int x, int y)");
+}
+
+var packPoint64 = function(x, y) {
+    var px = (x : 0) & 0xFFFFFFFF;
+    var py = (y : 0) & 0xFFFFFFFF;
+    return px | (py << 32);
+};
+
+isHung = function(hwnd, timeout) {
+    if(timeout === null) timeout = 500;
+    if(!hwnd) return false;
+    if(apiIsHungAppWindow(hwnd)) return true;
+    var ok = ::SendMessageTimeout(hwnd, 0x0/*_WM_NULL*/, null, null, 0x2/*_SMTO_ABORTIFHUNG*/, timeout, 0);
+    return !ok;
+};
+
+getText = function(hwnd, len, timeout) {
+    if(!hwnd) return null;
+    if(timeout === null) timeout = 500;
+    var ok;
+    if(!len) {
+        ok, len = ::SendMessageTimeout(hwnd, 0xE/*_WM_GETTEXTLENGTH*/, null, null, 0x2/*_SMTO_ABORTIFHUNG*/, timeout, 0);
+    }
+
+    if(len && (len > 0) && (len < 0x10000)) {
+        var buf = ..raw.buffer((len + 1) * 2);
+        if(!buf) return null;
+        var resLen;
+        ok, resLen = ::SendMessageTimeout(hwnd, 0xD/*_WM_GETTEXT*/, topointer(len + 1), buf, 0x2/*_SMTO_ABORTIFHUNG*/, timeout, 0);
+        if(ok && resLen && resLen > 0) {
+            return _string.fromUtf16(buf, 65001, resLen);
+        }
+    }
+
+    if(!ok) return null;
+    return "";
+};
+
+setText = function(hwnd, str, timeout) {
+    if(!hwnd) return 0;
+    if(timeout === null) timeout = 500;
+    var u16 = _string.toUtf16(tostring(str : ""));
+    var buf = ..raw.buffer(#u16 + 2, u16);
+    var ok, res = ::SendMessageTimeout(hwnd, 0xC/*_WM_SETTEXT*/, null, buf, 0x2/*_SMTO_ABORTIFHUNG*/, timeout, 0);
+    return ok, res;
+};
+
+match = function(hwnd, text, cls, id, timeout) {
+    if(!hwnd) return false;
+
+    if(cls && #cls > 0) {
+        if(!_string.find(_win.getClass(hwnd), cls)) {
+            return false;
+        }
+    }
+
+    if(text !== null) {
+        var txtWnd = getText(hwnd, null, timeout);
+        if(txtWnd === null) return null;
+
+        if(text === "") {
+            if(txtWnd !== "") {
+                return false;
+            }
+        } elseif(!_string.find(txtWnd, text)) {
+            return false;
+        }
+    }
+
+    if(id !== null) {
+        if(_win.getId(hwnd) != id) {
+            return false;
+        }
+    }
+
+    return true;
+};
+
+// Deep recursive enumeration of child windows (supports UWP windows)
+var enumWindows;
+enumWindows = function(onfind, parent, cls, text, id, depth) {
+    var next = apiFindWindowExW(parent : 0, 0, null, null);
+    if(!next) return;
+
+    var matched;
+    var hwnds = {};
+    do {
+        sleep(0);
+        if(hwnds[next]) return;
+        hwnds[next] = true;
+
+        matched = match(next, text, cls, id);
+        if(matched !== null) {
+            if(enumWindows(onfind, next, cls, text, id, depth + 1) === false) return false;
+
+            if(matched) {
+                if(onfind(next, depth) === false) return false;
+            }
+        }
+
+        next = apiFindWindowExW(parent : 0, next, null, null);
+    } while(next);
+};
+
+enum = function(onfind, parent, cls, text, id) {
+    return enumWindows(onfind, parent, cls, text, id, 2);
+};
+
+enumTop = function(onfind, cls, text) {
+    var hwnd = 0;
+    var hwnds = {};
+    do {
+        hwnd = apiFindWindowExW(0, hwnd, cls, text);
+        if(hwnd) {
+            if(hwnds[hwnd]) return;
+            hwnds[hwnd] = true;
+            if(onfind(hwnd) === false) return false;
+        }
+    } while(hwnd);
+};
+
+each = function(mcls, mtitle, parent, timeout) {
+    var hwnds = {};
+    var pHwnd = parent : 0;
+
+    return function(hwnd) {
+        do {
+            hwnd = apiFindWindowExW(pHwnd, hwnd : 0, null, null);
+            if(!hwnd) return null;
+            if(!apiIsWindow(hwnd)) return null;
+            if(hwnds[hwnd]) return null;
+            hwnds[hwnd] = true;
+
+            if(!match(hwnd, mtitle, mcls, null, timeout)) {
+                continue;
+            }
+            var tid, pid = _win.getThreadProcessId(hwnd);
+            return hwnd, getText(hwnd, null, timeout), tid, pid;
+        } while(true);
+    };
+};
+
+find = function(cls, title, pid, tid, timeout) {
+    for(hwnd, wtitle, threadId, processId in each(cls, title, null, timeout)) {
+        if(pid && pid != processId) continue;
+        if(tid && tid != threadId) continue;
+        return hwnd, threadId, processId;
+    }
+};
+
+findMainWnd = function(cls, title, pid, tid, timeout) {
+    if(title === null) title = ".+";
+    var hwnds = {};
+    var hwnd = 0;
+
+    do {
+        hwnd = apiFindWindowExW(0, hwnd, null, null);
+        if(!hwnd) return null;
+        if(!apiIsWindow(hwnd)) return null;
+        if(hwnds[hwnd]) return null;
+        hwnds[hwnd] = true;
+
+        var own = _win.getOwner(hwnd);
+        if(own) {
+            var ownTxt = getText(own, 20, timeout);
+            if(ownTxt && #ownTxt > 0) continue;
+        }
+
+        var threadId, processId = _win.getThreadProcessId(hwnd);
+        if(pid && pid != processId) continue;
+        if(tid && tid != threadId) continue;
+
+        if(!match(hwnd, title, cls, null, timeout)) {
+            continue;
+        }
+
+        return hwnd, threadId, processId;
+    } while(true);
+};
+
+eachFindEx = function(cls, title, parent, parentTitle) {
+    if(parentTitle || _type(parent) === "string") {
+        parent = apiFindWindowExW(0, 0, parent, parentTitle);
+        if(!parent) return function() { return null; };
+    }
+    var pHwnd = parent : 0;
+    return function(hwnd) {
+        var next = apiFindWindowExW(pHwnd, hwnd : 0, cls, title);
+        if(!next) return null;
+        return next, pHwnd;
+    };
+};
+
+findEx = function(parent, number, cls, text, id, style, nStyle) {
+    var count = 0;
+    var result = null;
+
+    enum(
+        function(hwndfind, depth) {
+            if((style !== null) || (nStyle !== null)) {
+                if(!_win.getStyle(hwndfind, style, nStyle)) {
+                    result = null;
+                    return true;
+                }
+            }
+
+            result = hwndfind;
+            if(number) {
+                count += 1;
+                return count < number;
+            }
+            return false;
+        },
+        parent,
+        cls,
+        text,
+        id
+    );
+
+    if(!result) {
+        for(hwndfind, title, threadId, processId in each(cls, text)) {
+            if(_win.getOwner(hwndfind) != parent) continue;
+            if((style !== null) || (nStyle !== null)) {
+                if(!_win.getStyle(hwndfind, style, nStyle)) continue;
+            }
+            return hwndfind;
+        }
+    }
+    return result;
+};
+
+findEx2 = function(ctrlCls, ctrlText, wndCls, wndTitle, ctrlPrcsId) {
+    if(ctrlPrcsId) {
+        for(hCtrl, hwnd in eachFindEx(ctrlCls, ctrlText, wndCls, wndTitle)) {
+            var tid, pid = _win.getThreadProcessId(hCtrl);
+            if(pid === ctrlPrcsId) return hCtrl, hwnd;
+        }
+        return null;
+    }
+
+    var wnd = find(wndCls, wndTitle);
+    if(wnd) return findEx(wnd, 0, ctrlCls, ctrlText), wnd;
+};
+
+findExists = function(title, text, cls, ctrlcls, ctrlid, pid, number, style, nStyle) {
+    var ctrl;
+    for(parent, wtitle, threadId, processId in each(cls, title)) {
+        ctrl = null;
+        if(text || ctrlcls || ctrlid) {
+            ctrl = findEx(parent, number, ctrlcls, text, ctrlid, style, nStyle);
+            if(!ctrl) continue;
+        }
+
+        if((pid !== null) && (pid != processId)) continue;
+
+        if((style !== null) || (nStyle !== null)) {
+            if((!_win.getStyle(parent, style, nStyle))
+                || (ctrl && (!_win.getStyle(ctrl, style, nStyle)))) {
+                continue;
+            }
+        }
+
+        return parent, ctrl, threadId, processId;
+    }
+};
+
+findActivate = function(title, text, cls, ctrlcls, ctrlid, pid, number) {
+    var parent, ctrl, threadId, processId = findExists(title, text, cls, ctrlcls, ctrlid, pid, number);
+    if(parent) {
+        _win.setForeground(parent);
+        sleep(1);
+    }
+    return parent, ctrl, threadId, processId;
+};
+
+waitTimeout = 30000;
+waitDelay = 100;
+
+waitEx = function(parent, number, cls, text, id, style, nStyle) {
+    var tk = ..time.tick();
+    var hwndfind = null;
+
+    while(!hwndfind) {
+        hwndfind = findEx(parent, number, cls, text, id, style, nStyle);
+        if(hwndfind) break;
+        if(waitTimeout && (..time.tick() - tk > waitTimeout)) {
+            return hwndfind;
+        }
+        if(!..thread.delay(waitDelay)) break;
+    }
+
+    return hwndfind;
+};
+
+wait = function(title, text, cls, ctrlcls, ctrlid, pid, number, style, nStyle) {
+    var tk = ..time.tick();
+    var parent, ctrl, threadId, processId;
+
+    while(!parent) {
+        parent, ctrl, threadId, processId = findExists(title, text, cls, ctrlcls, ctrlid, pid, number, style, nStyle);
+        if(parent) break;
+        if(waitTimeout && (..time.tick() - tk > waitTimeout)) {
+            return parent, ctrl, threadId, processId;
+        }
+        if(!..thread.delay(waitDelay)) break;
+    }
+    return parent, ctrl, threadId, processId;
+};
+
+waitStyle = function(title, text, cls, ctrlcls, ctrlid, pid, number, style, nStyle) {
+    var tk = ..time.tick();
+
+    if(_type(title) == "number") {
+        while(!_win.getStyle(title, text, cls) && ..thread.delay(waitDelay)) {
+            if(waitTimeout && (..time.tick() - tk > waitTimeout)) {
+                return false;
+            }
+        }
+        return title;
+    }
+    return wait(title, text, cls, ctrlcls, ctrlid, pid, number, style, nStyle);
+};
+
+waitEnabled = function(title, text, cls, ctrlcls, ctrlid, pid, number) {
+    if(_type(title) == "number") {
+        return waitStyle(title, null, 0x8000000/*_WS_DISABLED*/);
+    }
+    return waitStyle(title, text, cls, ctrlcls, ctrlid, pid, number, null, 0x8000000/*_WS_DISABLED*/);
+};
+
+waitVisible = function(title, text, cls, ctrlcls, ctrlid, pid, number) {
+    if(_type(title) == "number") {
+        return waitStyle(title, 0x10000000/*_WS_VISIBLE*/);
+    }
+    return waitStyle(title, text, cls, ctrlcls, ctrlid, pid, number, 0x10000000/*_WS_VISIBLE*/);
+};
+
+waitClose = function(title, text, cls, ctrlcls, ctrlid, pid, number) {
+    var tk = ..time.tick();
+    var waitfunc = (_type(title) == "number") ? _win.isWindow : findExists;
+    while(waitfunc(title, text, cls, ctrlcls, ctrlid, pid, number) && ..thread.delay(waitDelay)) {
+        if(waitTimeout && (..time.tick() - tk > waitTimeout)) {
+            return false;
+        }
+    }
+    return true;
+};
+
+waitActive = function(title, text, cls, ctrlcls, ctrlid, pid, number) {
+    var tk = ..time.tick();
+    var hwnd = (_type(title) == "number") ? title : null;
+    var f;
+
+    while(..thread.delay(waitDelay)) {
+        if(waitTimeout && (..time.tick() - tk > waitTimeout)) {
+            return null;
+        }
+        f = _win.getForeground();
+        if(!f) continue;
+
+        if(hwnd) {
+            if(hwnd == f) return f;
+        } else {
+            if(match(f, title, cls)) {
+                var ctrl = findEx(f, number, ctrlcls, text, ctrlid);
+                if(ctrl) {
+                    var tid2, pid2 = _win.getThreadProcessId(f);
+                    if((pid === null) || (pid == pid2)) {
+                        return f, ctrl, tid2, pid2;
+                    }
+                }
+            }
+        }
+        sleep(0);
+    }
+};
+
+waitMainWnd = function(cls, title, pid, tid, timeoutMs) {
+    var limit;
+    if(timeoutMs !== null) {
+        limit = timeoutMs;
+    } else {
+        limit = waitTimeout;
+    }
+    var hwnd = null;
+    var tk = ..time.tick();
+    while(true) {
+        hwnd = findMainWnd(cls, title, pid, tid);
+        if(hwnd) return hwnd;
+        if(limit && (..time.tick() - tk > limit)) {
+            return false;
+        }
+        if(!..thread.delay(waitDelay)) break;
+    }
+    return hwnd;
+};
+
+fromPoint = function(x, y) {
+    if(_is64) {
+        return apiWindowFromPoint(packPoint64(x, y));
+    }
+    return apiWindowFromPoint(x : 0, y : 0);
+};
+
+fromClientPoint = function(hwnd, x, y, flags) {
+    if(flags === null) flags = 0x0001/*_CWP_SKIPINVISIBLE*/;
+    if(_is64) {
+        return apiChildWindowFromPointEx(hwnd : 0, packPoint64(x, y), flags);
+    }
+    return apiChildWindowFromPointEx(hwnd : 0, x : 0, y : 0, flags);
+};
+
+fromClientPointReal = function(hwnd, x, y) {
+    if(_is64) {
+        return apiRealChildWindowFromPoint(hwnd : 0, packPoint64(x, y));
+    }
+    return apiRealChildWindowFromPoint(hwnd : 0, x : 0, y : 0);
+};
+
+fromPointReal = function(x, y, cwp) {
+    var hwnd = fromPoint(x, y);
+    if(hwnd) {
+        var parent = _win.getParent(hwnd) : hwnd;
+        while(parent) {
+            var cx, cy = _win.toClient(parent, x, y);
+            var h;
+            if(cwp !== null) {
+                h = fromClientPoint(parent, cx, cy, cwp);
+            } else {
+                h = fromClientPointReal(parent, cx, cy);
+            }
+            if(h && h != hwnd) {
+                hwnd = h;
+                parent = hwnd;
+            } else {
+                break;
+            }
+        }
+    }
+    return hwnd;
+};
+
+attachThread = function(idAttach, att) {
+    if(att === null) att = true;
+    var idCur = ..thread.getId();
+    if(idAttach == idCur) return att;
+
+    var hfore = _win.getForeground();
+    var ret = AttachThreadInput(idCur, idAttach, att ? 1 : 0);
+    if(hfore) _win.setForeground(hfore);
+    return ret;
+};
+
+attach = function(hwndAttach, att, ...) {
+    if(!hwndAttach) error("无效的窗口句柄", 2);
+    if(att === null) att = true;
+    if(_type(att) === "function") {
+        attach(hwndAttach, true);
+        var ret = att(...);
+        attach(hwndAttach, false);
+        return ret;
+    }
+    var idAttach = _win.getThreadProcessId(hwndAttach);
+    return attachThread(idAttach, att);
+};
+
+getUiInfo = function(hwnd) {
+    var tid = 0;
+    if(hwnd) {
+        tid = _win.getThreadProcessId(hwnd);
+    }
+    var info = {
+        INT cbSize;
+        INT flags;
+        addr hwndActive;
+        addr hwndFocus;
+        addr hwndCapture;
+        addr hwndMenuOwner;
+        addr hwndMoveSize;
+        addr hwndCaret;
+        struct rcCaret = ::RECT();
+    };
+    info.cbSize = ..raw.sizeof(info);
+    var ok;
+    ok, info = apiGetGUIThreadInfo(tid, info);
+    if(ok) return info;
+    return null;
+};
+
+getFocus = function(hwnd, real) {
+    if(hwnd === null) hwnd = _win.getForeground();
+
+    var info = getUiInfo(hwnd);
+    if(info) {
+        if(info.hwndFocus) return info.hwndFocus;
+        if(info.hwndCaret && (info.flags & 1/*_GUI_CARETBLINKING*/)) return info.hwndCaret;
+    }
+    if(real) return null;
+
+    var leaf = _win.getLeaf(hwnd);
+    if(!leaf || leaf == hwnd) return hwnd;
+    return null;
+};
+
+getCaret = function(hwnd) {
+    var info = getUiInfo(hwnd);
+    if(info && info[["hwndCaret"]] && (info.flags & 1/*_GUI_CARETBLINKING*/)) {
+        info.rcCaret.hwnd = info[["hwndCaret"]];
+        return _win.toScreenRect(info[["hwndCaret"]], info.rcCaret), (info.hwndFocus || hwnd);
+    }
+    return null;
+};
+
+say = function(str, hwnd) {
+    hwnd = getFocus(hwnd);
+    if(!hwnd) return;
+    var u16 = _string.toUtf16(tostring(str : ""));
+    for(i = 1; #u16 - 1; 2) {
+        var ch = u16[i] | (u16[i + 1] << 8);
+        apiPostMessageW(hwnd, 0x102/*_WM_CHAR*/, ch, 0x0001);
+    }
+    ..thread.delay(1);
+};
+
+sayAnsi = function(str, hwnd) {
+    hwnd = getFocus(hwnd);
+    if(!hwnd) return;
+    var ansi = _string.fromto(tostring(str : ""), 65001, 0);
+    for(i = 1; #ansi; 1) {
+        apiPostMessageA(hwnd, 0x102/*_WM_CHAR*/, ansi[i] & 0xFF, 0x0001);
+    }
+    ..thread.delay(1);
+};
+
+sayIme = function(str, hwnd) {
+    hwnd = getFocus(hwnd);
+    if(!hwnd) return;
+    var u16 = _string.toUtf16(tostring(str : ""));
+    for(i = 1; #u16 - 1; 2) {
+        var ch = u16[i] | (u16[i + 1] << 8);
+        apiPostMessageW(hwnd, 0x286/*_WM_IME_CHAR*/, ch, 0x0001);
+    }
+    ..thread.delay(1);
+};
+
+sayImeAnsi = function(str, hwnd) {
+    hwnd = getFocus(hwnd);
+    if(!hwnd) return;
+    var ansi = _string.fromto(tostring(str : ""), 65001, 0);
+    var i = 1;
+    var n = #ansi;
+    while(i <= n) {
+        if(ansi[i] > 0x80 && i < n) {
+            apiPostMessageA(hwnd, 0x102/*_WM_CHAR*/, (ansi[i + 1] << 8) | ansi[i], 1);
+            i += 2;
+        } else {
+            apiPostMessageA(hwnd, 0x102/*_WM_CHAR*/, ansi[i], 1);
+            i += 1;
+        }
+    }
+    ..thread.delay(1);
+};
+
+sendString = function(str, hwnd) {
+    hwnd = getFocus(hwnd);
+    if(hwnd && _win.isWindow(hwnd)) {
+        apiSendMessageWStr(hwnd, 0xC2/*_EM_REPLACESEL*/, 0, tostring(str : ""));
+    }
+};
+
+findSubMenu = function(hMenu, label, ...) {
+    if(!hMenu) return hMenu;
+    var count = apiGetMenuItemCount(hMenu);
+    if(count < 1) return null;
+
+    if(_type(label) == "string") {
+        var buf = ..raw.buffer(1024);
+        for(pos = 0; count - 1; 1) {
+            var len = apiGetMenuStringW(hMenu, pos, buf, 512, 0x400/*_MF_BYPOSITION*/);
+            var target = len > 0 ? _string.fromUtf16(buf, 65001, len) : "";
+
+            if(!_string.find(label, "\&")) {
+                target = (_string.replace(target, "\&", ""));
+            }
+
+            if(_string.find(target, label)) {
+                label = pos + 1;
+                break;
+            }
+        }
+    }
+
+    if(_type(label) == "number") {
+        if((label < 1) || (label > count)) return null;
+
+        var menuId = apiGetMenuItemID(hMenu, label - 1);
+        if(menuId == -1/*_MENU_ITEM_IS_SUBMENU*/) {
+            var extra = { ... };
+            if(#extra == 0) return hMenu;
+            var sub = apiGetSubMenu(hMenu, label - 1);
+            return findSubMenu(sub, ...);
+        } else {
+            return hMenu, menuId;
+        }
+    }
+};
+
+findMenu = function(hwnd, ...) {
+    if(!hwnd) return null;
+    return findSubMenu(apiGetMenu(hwnd), ...);
+};
+
+click = function(hwnd, cmdId, ...) {
+    if(!cmdId) {
+        ::PostMessage(hwnd, 0xF5/*_BM_CLICK*/, 0, 0);
+    } elseif(_type(cmdId) == "string" || (#{ ... } > 0)) {
+        var _, id = findMenu(hwnd, cmdId, ...);
+        if(id) ::PostMessage(hwnd, 0x111/*_WM_COMMAND*/, id, 0);
+    } else {
+        ::PostMessage(hwnd, 0x111/*_WM_COMMAND*/, cmdId, 0);
+    }
+};
+
+quit = function(hwnd) {
+    ::PostThreadMessage(_win.getThreadProcessId(hwnd), 0x12/*_WM_QUIT*/, 0, 0);
+};
+
+close = function(hwnd) {
+    ::PostMessage(hwnd, 0x10/*_WM_CLOSE*/, 0, 0);
+};
+
+closeAndWait = function(hwnd) {
+    ..thread.invokeAndWait(function(h) {
+        var u = ::User32;
+        var fn = u.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+        fn(h, 0x10/*_WM_CLOSE*/, 0, 0);
+    }, hwnd);
+    return !_win.isWindow(hwnd);
+};
+
+var apiDwmGetWindowAttribute = null;
+if(!.._WINXP) {
+    try {
+        if(!::DwmApi) ::DwmApi = ..raw.loadDll("Dwmapi.dll");
+        if(::DwmApi) {
+            apiDwmGetWindowAttribute = ::DwmApi.api("DwmGetWindowAttribute", "int(addr hwnd, INT attr, INT& val, INT cb)");
+        }
+    } catch(e) {}
+}
+
+if(apiDwmGetWindowAttribute) {
+    isVisible = function(hwnd) {
+        if(!_win.isVisible(hwnd)) return false;
+        var hr, cloaked = apiDwmGetWindowAttribute(hwnd, 14/*_DWMWA_CLOAKED*/, 0, 4);
+        if(hr >= 0 && cloaked != 0) return false;
+        return true;
+    };
+} else {
+    isVisible = _win.isVisible;
+}
+
+removeBorder = function(hwnd, r) {
+    if(r || r === null) {
+        _win.modifyStyle(hwnd, 0xCF0000);
+    } else {
+        _win.modifyStyle(hwnd, null, 0xCF0000);
+    }
+    _win.setPos(hwnd, null, null, null, null, null, 0x20/*_SWP_FRAMECHANGED*/ | 0x10/*_SWP_NOACTIVATE*/);
+};
+
+orphanWindow = function(ctrl, hwnd) {
+    removeBorder(hwnd);
+    attach(hwnd);
+    if(ctrl && _type(ctrl.orphanWindow) == "function") {
+        ctrl.orphanWindow(false, hwnd);
+    }
+};
+
+var _msgboxStyles = {
+    error    = 0x10;
+    stop     = 0x10;
+    hand     = 0x10;
+    question = 0x23;
+    confirm  = 0x21;
+    test     = 0x21;
+    warn     = 0x30;
+    info     = 0x40;
+};
+
+msgbox = function(str, title, style, hwndOwner, timeout) {
+    title = title || self.title || "信息提示";
+    if(style === null) {
+        style = 0x40;
+    } else {
+        style = _msgboxStyles[style] || tonumber(style) || 0;
+    }
+    style = style | 0x1000/*_MB_SYSTEMMODAL*/ | 0x10000/*_MB_SETFOREGROUND*/;
+    return _win.msgbox(str, title, style, hwndOwner, timeout);
+};
+
+// Deprecated compatibility aliases
+getClientRect = _win.getClientRect;
+getRect       = _win.getRect;
+setRect       = _win.setRect;
+getPos        = _win.getPos;
+setPos        = _win.setPos;
+getClass      = _win.getClass;
+getClassName  = getClass;

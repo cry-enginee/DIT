@@ -1,0 +1,196 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.dirWatcher（x86/x64 统一实现）
+
+import fsys.file;
+import thread.table;
+import win.ui;
+
+namespace fsys;
+
+class dirWatcher {
+    ctor(dir, onFileChanged, ...) {
+        if(!dir || !..io.exist(dir)) {
+            error("请指定正确的目录参数", 2);
+        }
+
+        if(..type(onFileChanged) == "function") {
+            return ..fsys.dirWatcher.thread(onFileChanged, dir, ...);
+        }
+
+        this = ..fsys.file(
+            dir,
+            0x1/*_FILE_LIST_DIRECTORY*/,
+            7/*_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE*/,
+            0x3/*_OPEN_EXISTING*/,
+            0x2000000/*_FILE_FLAG_BACKUP_SEMANTICS*/
+        );
+        if(!this) return null, ..lasterr();
+
+        // Buffer must be DWORD-aligned and <= 64KB
+        var buffer = ..raw.buffer(0x10000);
+    };
+
+    readDirectoryChanges = function(flags = 0x5F/*_FILE_NOTIFY_CHANGE_NORMAL_ALL*/, subTree = true) {
+        if(!owner.hfile) return null;
+        var bufLen = #buffer;
+        var ok, size = ReadDirectoryChangesW(owner.hfile, buffer, bufLen, subTree, flags, 0, null, null);
+        if(ok && size && size > 0) {
+            var offset = 0;
+            var entry = FILE_NOTIFY_INFORMATION();
+            var changes = {};
+            var convert = ..raw.convert;
+            var push = ..table.push;
+
+            while(true) {
+                convert(buffer, entry, offset);
+                var nameLen = entry.FileNameLength : 0;
+                var pathW = "";
+                if(nameLen > 0 && offset + 12 + nameLen <= size) {
+                    pathW = ..raw.tostring(buffer, offset + 13, offset + 12 + nameLen);
+                }
+                push(changes, {
+                    filename   = ..string.fromUtf16(pathW);
+                    filenameW  = pathW;
+                    action     = entry.Action;
+                    actionText = ACTION_TEXT[entry.Action];
+                });
+                if(!entry.NextEntryOffset || entry.NextEntryOffset <= 0) break;
+                offset = offset + entry.NextEntryOffset;
+                if(offset + 14 > size) break;
+            }
+            return changes;
+        }
+        return null;
+    };
+
+    eachChanges = function(flags, subTree) {
+        var shift = ..table.remove;
+        var changes = this.readDirectoryChanges(flags, subTree);
+        var selfObj = this;
+
+        return function() {
+            var item = changes ? shift(changes, 1) : null;
+            if(!item) {
+                changes = selfObj.readDirectoryChanges(flags, subTree);
+                item = changes ? shift(changes, 1) : null;
+            }
+            if(item) return item.filename, item.action, item.actionText, item;
+        };
+    };
+}
+
+namespace dirWatcher {
+    ReadDirectoryChangesW = ::Kernel32.api(
+        "ReadDirectoryChangesW",
+        "bool(pointer hDir, pointer buf, INT len, bool subtree, INT filter, INT& bytesRet, pointer overlapped, pointer completionRoutine)"
+    );
+
+    var apiPostMessageW = ::User32.api("PostMessageW", "bool(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+    var wmDirChange = 0x8201; // WM_APP + 0x201
+
+    class FILE_NOTIFY_INFORMATION {
+        INT NextEntryOffset;
+        INT Action;
+        INT FileNameLength;
+    }
+
+    ACTION_TEXT = {
+        [1/*_FILE_ACTION_ADDED*/]            = "added";
+        [2/*_FILE_ACTION_REMOVED*/]          = "removed";
+        [3/*_FILE_ACTION_MODIFIED*/]         = "modified";
+        [4/*_FILE_ACTION_RENAMED_OLD_NAME*/] = "renamed:old";
+        [5/*_FILE_ACTION_RENAMED_NEW_NAME*/] = "renamed:new";
+    };
+
+    thread = class {
+        ctor(onFileChange, dir, flags, subTree) {
+            if(..type(flags) == "boolean") {
+                var tmp = flags;
+                flags = subTree;
+                subTree = tmp;
+            }
+
+            this._dir = ..io.fullpath(dir);
+            this.queue = ..thread.table();
+            this.queue.set("stop", false);
+
+            this.listener = ..win.form({});
+            this.listener.messageOnly();
+            this.listener.onFileChange = onFileChange;
+
+            var queueRef = this.queue;
+            var listenerRef = this.listener;
+            this.listener.wndproc = function(hwnd, msg, wParam, lParam) {
+                if(msg == wmDirChange) {
+                    while(true) {
+                        var ev = queueRef.shift(1);
+                        if(!ev) break;
+                        if(listenerRef.onFileChange) {
+                            listenerRef.onFileChange(ev.filename, ev.action, ev.actionText, ev.filenameW);
+                        }
+                    }
+                    return 0;
+                }
+            };
+
+            ..table.gc(this, "close");
+
+            this.thrdHandle = ..thread.create(
+                function(watchDir, hwndListener, notifyFlags, watchSubTree, queueName, msgId) {
+                    import fsys.dirWatcher;
+                    import thread.table;
+
+                    var q = thread.table(queueName);
+                    var postMsg = ::User32.api("PostMessageW", "bool(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+                    var watcher = fsys.dirWatcher(watchDir);
+                    if(!watcher) return;
+
+                    for(filename, action, actionText, item in watcher.eachChanges(notifyFlags, watchSubTree)) {
+                        if(q.get("stop")) break;
+                        q.push({
+                            filename   = filename;
+                            action     = action;
+                            actionText = actionText;
+                            filenameW  = item ? item.filenameW : "";
+                        });
+                        postMsg(hwndListener, msgId, 0, 0);
+                    }
+                    watcher.close();
+                },
+                this._dir,
+                this.listener.hwnd,
+                flags,
+                subTree,
+                this.queue.name,
+                wmDirChange
+            );
+        };
+
+        close = function() {
+            if(!this.queue) return;
+
+            if(this.listener) this.listener.onFileChange = null;
+            this.queue.set("stop", true);
+
+            if(this.thrdHandle) {
+                var h = this.thrdHandle;
+                this.thrdHandle = null;
+                var attempts = 0;
+                while(!..thread.waitOne(h, 200) && attempts < 15) {
+                    attempts = attempts + 1;
+                    var marker = ..fsys.file.temp(..io.joinpath(this._dir, "fsys.dirWatcher.~"));
+                    if(marker) marker.close();
+                }
+                ..raw.closeHandle(h);
+            }
+
+            if(this.listener) {
+                this.listener.close();
+                this.listener = null;
+            }
+
+            var q = this.queue;
+            this.queue = null;
+            q.release();
+        };
+    };
+}

@@ -1,0 +1,946 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：raw.peFile（x86/x64 统一实现）
+import fsys.file;
+import win.guid;
+
+namespace raw;
+
+::OleAut32 := ..raw.loadDll("OleAut32.dll");
+var apiLoadLibraryExW    = ::Kernel32.api("LoadLibraryExW", "pointer(ustring lpLibFileName, pointer hFile, INT dwFlags)");
+var apiGetModuleFileName = ::Kernel32.api("GetModuleFileNameW", "INT(pointer hModule, ustring& lpFilename, INT nSize)");
+var apiGetProcAddress    = ::Kernel32.api("GetProcAddress", "pointer(pointer hModule, string lpProcName)");
+var apiFreeLibrary       = ::Kernel32.api("FreeLibrary", "bool(pointer hLibModule)");
+var apiLoadTypeLibEx     = ::OleAut32.api("LoadTypeLibEx", "int(ustring szFile, int regkind, pointer& pptlib)");
+var apiSysFreeString     = ::OleAut32.api("SysFreeString", "void(pointer bstr)");
+
+var readBstr = function(bstrPtr) {
+    if(!bstrPtr) return null;
+    var s = ..string.fromUtf16(bstrPtr, 65001, -1);
+    apiSysFreeString(bstrPtr);
+    return s;
+};
+
+var readComTypeLibSummary = function(path) {
+    var full = ..io.fullpath(path);
+    var hr, pTlib = apiLoadTypeLibEx(full, 2/*REGKIND_NONE*/, null);
+    if(hr < 0 || !pTlib) return null;
+
+    var fnReleaseLib  = ..raw.vtableFn(pTlib, 2, "INT()");
+    var fnGetCount    = ..raw.vtableFn(pTlib, 3, "INT()");
+    var fnGetTypeInfo = ..raw.vtableFn(pTlib, 4, "int(INT index, pointer& ppTInfo)");
+    var fnGetKind     = ..raw.vtableFn(pTlib, 5, "int(INT index, int& pTKind)");
+    var fnGetLibDoc   = ..raw.vtableFn(pTlib, 9, "int(int index, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+
+    var hrDoc, pLibName, pLibDoc, _, pLibHelp = fnGetLibDoc(-1, null, null, 0, null);
+    var libName = (hrDoc >= 0) ? (readBstr(pLibName) : "") : "";
+    if(hrDoc >= 0) {
+        readBstr(pLibDoc);
+        readBstr(pLibHelp);
+    }
+
+    var coclasses = {};
+    var count = fnGetCount();
+    for(idx = 0; count - 1; 1) {
+        var hrKind, tkind = fnGetKind(idx, 0);
+        if(hrKind >= 0 && tkind == 5/*TKIND_COCLASS*/) {
+            var hrInfo, pInfo = fnGetTypeInfo(idx, null);
+            if(hrInfo >= 0 && pInfo) {
+                var fnRelInfo = ..raw.vtableFn(pInfo, 2, "INT()");
+                var fnGetAttr = ..raw.vtableFn(pInfo, 3, "int(pointer& ppTypeAttr)");
+                var fnGetDoc  = ..raw.vtableFn(pInfo, 12, "int(int memid, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+                var fnRelAttr = ..raw.vtableFn(pInfo, 19, "void(pointer pTypeAttr)");
+
+                var hrAttr, pAttr = fnGetAttr(null);
+                var guidStr = null;
+                if(hrAttr >= 0 && pAttr) {
+                    var g = ..raw.convert(pAttr, ..win.guid());
+                    guidStr = g.toString(false, true);
+                    fnRelAttr(pAttr);
+                }
+
+                var hrD, pN, pD, _, pH = fnGetDoc(-1, null, null, 0, null);
+                var cname = (hrD >= 0) ? (readBstr(pN) : "") : "";
+                if(hrD >= 0) {
+                    readBstr(pD);
+                    readBstr(pH);
+                }
+                fnRelInfo();
+
+                if(guidStr) {
+                    ..table.push(coclasses, { name = cname; GUID = guidStr });
+                }
+            }
+        }
+    }
+
+    fnReleaseLib();
+    return { name = libName; coclasses = coclasses };
+};
+
+class peFile {
+    ctor(path) {{
+        if(!..io.exists(path)) {
+            return null, "请输入有效的文件路径";
+        }
+
+        var file = ..fsys.file(path, "rb");
+        if(!file) return null, "文件路径错误";
+        this.path = path;
+
+        if((file.read(2) != '\x4d\x5a') || (file.seek("set", 60) != 60)) {
+            file.close();
+            return null, "文件不是PE格式";
+        }
+
+        file.seek("set", 60);
+        var lfanewStruct = file.read({ INT lfanew });
+        this.headerAddress = lfanewStruct ? lfanewStruct.lfanew : null;
+        if(!this.headerAddress) {
+            file.close();
+            return null, "PE格式错误";
+        }
+
+        file.seek("set", this.headerAddress);
+        this.imageHeader = file.read({
+            BYTE signature[4];
+            WORD machine;
+            WORD numberOfSections;
+            INT timeDateStamp;
+            INT f4;
+            INT f5;
+            WORD sizeOfOptionalHeader;
+            WORD characteristics;
+        });
+
+        if(!this.imageHeader || ..string.left(this.imageHeader.signature, 4) != 'PE\0\0') {
+            file.close();
+            return null, "PE格式错误";
+        }
+        this.imageHeader.timeDate = ..time(this.imageHeader.timeDateStamp, "!%Y-%m-%d %H:%M:%S");
+        this.machine = machineNames[this.imageHeader.machine] : ..string.format("0x%X", this.imageHeader.machine);
+        this.isDll = (this.imageHeader.characteristics & 0x2000/*_IMAGE_FILE_DLL*/) != 0;
+
+        var optionalHeader = file.read({ WORD magic; BYTE majorLinkerVersion; BYTE minorLinkerVersion });
+        if(!optionalHeader) {
+            file.close();
+            return null, "PE格式错误";
+        }
+        this.majorLinkerVersion = optionalHeader.majorLinkerVersion;
+        this.minorLinkerVersion = optionalHeader.minorLinkerVersion;
+
+        this.optionalMagic = ({ [0x10B] = "PE32"; [0x20B] = "PE64"; [0x107] = "ROM" })[optionalHeader.magic];
+        this.isPe32 = (optionalHeader.magic == 0x10B);
+        this.sizeNtHeader = 24 + this.imageHeader.sizeOfOptionalHeader;
+
+        var optionalBase = this.headerAddress + 24;
+        file.seek("set", optionalBase + (this.isPe32 ? 28 : 24));
+        if(this.isPe32) {
+            var base32 = file.read({ INT value });
+            this.imageBase = base32 ? base32.value : 0;
+        } else {
+            var base64 = file.read({ INT low; INT high });
+            this.imageBase = base64 ? (base64.low + base64.high * 0x100000000) : 0;
+        }
+
+        file.seek("set", optionalBase + (this.isPe32 ? 92 : 108));
+        var numRva = file.read({ INT value });
+        this.numberOfRvaAndSizes = numRva ? numRva.value : 16;
+        this.dataDirectoryOffset = optionalBase + (this.isPe32 ? 96 : 112);
+
+        file.seek("set", this.headerAddress + 0x5C);
+        var subStruct = file.read({ WORD subsystem });
+        this.subsystem = subStruct ? subStruct.subsystem : 0;
+
+        this.sections = {};
+        for(i = 1; this.imageHeader.numberOfSections; 1) {
+            file.seek("set", this.headerAddress + this.sizeNtHeader + (i - 1) * 40);
+            var sec = file.read({
+                BYTE name[8];
+                INT virtualSize;
+                INT virtualAddress;
+                INT sizeOfRawData;
+                INT pointerToRawData;
+                INT pointerToRelocations;
+                INT pointerToLinenumbers;
+                WORD numberOfRelocations;
+                WORD numberOfLinenumbers;
+                INT characteristics;
+            });
+            if(!sec) {
+                file.close();
+                return null, "PE格式错误";
+            }
+            ..table.push(this.sections, sec);
+        }
+
+        this.file = file;
+        ..table.gc(this, "close");
+    }};
+
+    close = function() {
+        if(this.file) {
+            this.file.close();
+            this.file = null;
+        }
+    };
+
+    read = function(...) {
+        return this.file.read(...);
+    };
+
+    seek = function(...) {
+        return this.file.seek(...);
+    };
+
+    rvaToOffset = function(rva) {
+        if(rva === null) return;
+        for(i = 1; #this.sections; 1) {
+            var section = this.sections[i];
+            var size = ..math.max(section.virtualSize, section.sizeOfRawData);
+            if(rva >= section.virtualAddress && rva < section.virtualAddress + size) {
+                return rva - section.virtualAddress + section.pointerToRawData;
+            }
+        }
+        if(#this.sections && rva < this.sections[1].virtualAddress) return rva;
+    };
+
+    getDataDirectory = function(index) {
+        if(index >= this.numberOfRvaAndSizes) return;
+        var file = this.file;
+        file.seek("set", this.dataDirectoryOffset + index * 8);
+        var header = file.read({ INT address; INT size });
+        if(!header || !header.address) return;
+        return header;
+    };
+
+    isImported = function(name) {
+        var data = this.getImportDirectory();
+        if(!data) return false;
+        for(i = 1; #data; 1) {
+            if(..string.cmp(data[i].name, name) === 0) return true;
+        }
+        return false;
+    };
+
+    getImportDirectory = function() {
+        var file = this.file;
+        var header = this.getDataDirectory(1);
+        if(!header) return;
+
+        var index = 1;
+        var offsetFirst = this.rvaToOffset(header.address);
+        if(offsetFirst === null) return null, "PE格式错误";
+        file.seek("set", offsetFirst);
+
+        var push = ..table.push;
+        var thunkData = this.isPe32 ? { INT ordinal } : { INT ordinal; INT high };
+        var thunkDataSize = ..raw.sizeof(thunkData);
+
+        var result = {};
+        while(true) {
+            var importDescriptor = file.read({
+                INT originalFirstThunk;
+                INT timeDateStamp;
+                INT forwarderChain;
+                INT name;
+                INT runtimeFirstThunk;
+            });
+            if(!importDescriptor || !importDescriptor.name) break;
+
+            var firstThunk = importDescriptor.originalFirstThunk : importDescriptor.runtimeFirstThunk;
+            if(!firstThunk) break;
+
+            var dllInfo = { functions = {} };
+            var nameOffset = this.rvaToOffset(importDescriptor.name);
+            if(nameOffset === null) break;
+            file.seek("set", nameOffset);
+            dllInfo.name = file.readTo('\0');
+
+            var i = 1;
+            var firstOffset = this.rvaToOffset(firstThunk);
+            if(firstOffset === null) break;
+            file.seek("set", firstOffset);
+
+            while(true) {
+                var thunk = file.read(thunkData);
+                if(!thunk) break;
+                var ordinal = thunk.ordinal;
+                var byOrdinal = false;
+                if(this.isPe32) {
+                    if(!ordinal) break;
+                    byOrdinal = (ordinal >= 0x80000000);
+                } else {
+                    if(!ordinal && !thunk.high) break;
+                    byOrdinal = (thunk.high >= 0x80000000);
+                }
+
+                if(!byOrdinal) {
+                    var hintOffset = this.rvaToOffset(ordinal);
+                    if(hintOffset === null) break;
+                    file.seek("set", hintOffset);
+                    var hint = file.read({ WORD value });
+                    var funcName = file.readTo('\0');
+                    if(funcName && #funcName) push(dllInfo.functions, { hint = hint ? hint.value : 0; name = funcName });
+                } else {
+                    push(dllInfo.functions, { hint = ordinal % 0x80000000 });
+                }
+
+                file.seek("set", firstOffset + i * thunkDataSize);
+                i += 1;
+            }
+
+            push(result, dllInfo);
+            file.seek("set", offsetFirst + 20 * index);
+            index += 1;
+        }
+
+        return result;
+    };
+
+    getDelayImportDirectory = function() {
+        var file = this.file;
+        var header = this.getDataDirectory(13);
+        if(!header) return;
+
+        var offset = this.rvaToOffset(header.address);
+        if(offset === null) return;
+
+        var result = {};
+        for(i = 0; 255; 1) {
+            file.seek("set", offset + i * 32);
+            var descriptor = file.read({
+                INT attributes;
+                INT name;
+                INT moduleHandle;
+                INT importAddressTable;
+                INT importNameTable;
+                INT boundImportAddressTable;
+                INT unloadInformationTable;
+                INT timeDateStamp;
+            });
+            if(!descriptor || !descriptor.name) break;
+
+            var nameRva = descriptor.name;
+            if((descriptor.attributes & 1) == 0) nameRva = nameRva - this.imageBase;
+            var nameOffset = this.rvaToOffset(nameRva);
+            if(nameOffset === null) break;
+            file.seek("set", nameOffset);
+            ..table.push(result, { name = file.readTo('\0') });
+        }
+        return result;
+    };
+
+    getExportDirectory = function() {
+        var file = this.file;
+        var header = this.getDataDirectory(0);
+        if(!header) return;
+
+        var offset = this.rvaToOffset(header.address);
+        if(offset === null) return null, "PE格式错误";
+        file.seek("set", offset);
+        var exportDirectory = file.read({
+            INT characteristics;
+            INT timeDateStamp;
+            WORD majorVersion;
+            WORD minorVersion;
+            INT name;
+            INT base;
+            INT numberOfFunctions;
+            INT numberOfNames;
+            INT addressOfFunctions;
+            INT addressOfNames;
+            INT addressOfNameOrdinals;
+        });
+        if(!exportDirectory) return null, "PE格式错误";
+
+        var result = {
+            module = "";
+            names = {};
+            numberOfFunctions = exportDirectory.numberOfFunctions;
+            timeDate = ..time(exportDirectory.timeDateStamp);
+        };
+        var nameOffset = exportDirectory.name ? this.rvaToOffset(exportDirectory.name) : null;
+        if(nameOffset) {
+            file.seek("set", nameOffset);
+            result.module = file.readTo('\0');
+        }
+        if(!exportDirectory.numberOfFunctions) return result;
+
+        offset = this.rvaToOffset(exportDirectory.addressOfFunctions);
+        if(offset === null) return result;
+        file.seek("set", offset);
+        var funcsRead = file.read({ INT rvas[] = { length = exportDirectory.numberOfFunctions } });
+        result.addressOfFunctions = funcsRead ? funcsRead.rvas : {};
+        if(!exportDirectory.numberOfNames) return result;
+
+        offset = this.rvaToOffset(exportDirectory.addressOfNameOrdinals);
+        if(offset === null) return result;
+        file.seek("set", offset);
+        var ordsRead = file.read({ WORD ordinals[] = { length = exportDirectory.numberOfNames } });
+        result.nameOrdinals = ordsRead ? ordsRead.ordinals : {};
+
+        offset = this.rvaToOffset(exportDirectory.addressOfNames);
+        if(offset === null) return result;
+        file.seek("set", offset);
+        var namesRead = file.read({ INT rvas[] = { length = exportDirectory.numberOfNames } });
+        result.addressOfNames = namesRead ? namesRead.rvas : null;
+        if(!result.addressOfNames) return result;
+
+        var push = ..table.push;
+        for(i = 1; #result.addressOfNames; 1) {
+            var rva = result.addressOfNames[i];
+            var off = this.rvaToOffset(rva);
+            if(off === null) { push(result.names, ""); continue; }
+            file.seek("set", off);
+            push(result.names, file.readTo('\0') : "");
+        }
+
+        result.base = exportDirectory.base;
+        return result;
+    };
+
+    getExportEntries = function() {
+        var items = { fields = { "ordinal"; "address"; "name" } };
+        var data = this.getExportDirectory();
+        if(!data) return;
+
+        for(i = 1; #data.names; 1) {
+            var ord = data.nameOrdinals[i];
+            ..table.push(items, {
+                ordinal = ord + data.base;
+                address = data.addressOfFunctions[ord + 1];
+                name = data.names[i];
+            });
+        }
+        return items;
+    };
+
+    getExportNames = function() {
+        var data = this.getExportDirectory();
+        if(!data || !data.names) return;
+        return ..table.clone(data.names);
+    };
+
+    verifyExports = function(required) {
+        var names = this.getExportNames() || {};
+        var has = {};
+        for(i = 1; #names; 1) has[names[i]] = true;
+        var missing = {};
+        if(required) {
+            for(i = 1; #required; 1) {
+                if(!has[required[i]]) ..table.push(missing, required[i]);
+            }
+        }
+        return {
+            ok = (#missing == 0);
+            missing = missing;
+            exports = names;
+        };
+    };
+
+    exportDeclaration = function() {
+        var names = this.getExportEntries();
+        if(!names) return;
+
+        var defaultCalling = null;
+        var cdeclCount, fastcallCount, stdcallCount = 0, 0, 0;
+        for(i = 1; #names; 1) {
+            var v = names[i];
+            var func, calling, proto = ..string.match(v.name, "^\?(\w+)[\@\w]*?\@\@(<YA>|<YG>|<YI>)(.+?)[\@X]Z$");
+            if(calling == "YA") cdeclCount += 1;
+            elseif(calling == "YI") fastcallCount += 1;
+            elseif(calling == "YG") stdcallCount += 1;
+        }
+
+        if(stdcallCount > cdeclCount && stdcallCount > fastcallCount) defaultCalling = "stdcall";
+        elseif(cdeclCount > fastcallCount) defaultCalling = "cdecl";
+        elseif(stdcallCount > 0) defaultCalling = "stdcall";
+        else return;
+
+        var declaration = {
+            '/* 自动生成的 C++ 修饰名 API 声明 */';
+            'var dll = ..raw.loadDll("' ++ this.path ++ '",,"' ++ defaultCalling ++ '")';
+        };
+        var usedCounts = {};
+        for(i = 1; #names; 1) {
+            var v = names[i];
+            var func, calling, proto = ..string.match(v.name, "^\?(\w+)[\@\w]*?\@\@(<YA>|<YG>|<YI>)(.+?)[\@X]Z$");
+            if(!func) continue;
+
+            var types = getDecoratedTypes(proto);
+            if(!types || !#types) continue;
+
+            if(calling == "YA") calling = "cdecl";
+            elseif(calling == "YI") calling = "fastcall";
+            elseif(calling == "YG") calling = "stdcall";
+
+            if(usedCounts[func] === null) {
+                usedCounts[func] = 0;
+            } else {
+                usedCounts[func] += 1;
+                func = func ++ ..tostring(usedCounts[func]);
+            }
+
+            var retType = ..table.shift(types);
+            if(retType == "void") retType = "";
+            if(defaultCalling == calling) {
+                ..table.push(declaration, ..string.format('%s = dll.api("%s","%s(%s)")', func, v.name, retType, ..string.join(types, ",")));
+            } else {
+                ..table.push(declaration, ..string.format('%s = dll.api("%s","%s(%s)","%s")', func, v.name, retType, ..string.join(types, ","), calling));
+            }
+        }
+
+        return ..string.join(declaration, '\r\n');
+    };
+
+    getClrHeader = function() {
+        var file = this.file;
+        var header = this.getDataDirectory(14);
+        if(!header || !header.size) return;
+
+        var offset = this.rvaToOffset(header.address);
+        if(offset === null) return;
+        file.seek("set", offset);
+        return file.read({
+            INT cb;
+            WORD major;
+            WORD minor;
+            struct metaData = { INT addr; INT size };
+            INT flags;
+            INT entryPoint;
+        });
+    };
+
+    getSectionByName = function(name) {
+        for(i = 1; #this.sections; 1) {
+            if(..string.str(this.sections[i].name) == name) return this.sections[i];
+        }
+    };
+
+    summary = function() {
+        var push = ..table.push;
+        var curMachine = (..raw.sizeof("pointer") == 8) ? "x64" : "x86";
+        var info = {
+            path = this.path;
+            machine = this.machine;
+            bits = this.isPe32 ? 32 : 64;
+            isDll = this.isDll;
+            subsystem = subsystemNames[this.subsystem] : this.subsystem;
+            linker = ..string.format("%d.%d", this.majorLinkerVersion, this.minorLinkerVersion);
+            timeDate = ..tostring(this.imageHeader.timeDate);
+            exportCount = 0;
+            exports = {};
+            dependencies = {};
+            delayDependencies = {};
+            missingDependencies = {};
+            notes = {};
+        };
+
+        var exportDirectory = this.getExportDirectory();
+        if(exportDirectory) {
+            info.exportCount = exportDirectory.numberOfFunctions;
+            info.exports = exportDirectory.names;
+        }
+
+        var imports = this.getImportDirectory();
+        if(imports) {
+            for(i = 1; #imports; 1) push(info.dependencies, imports[i].name);
+        }
+        var delayImports = this.getDelayImportDirectory();
+        if(delayImports) {
+            for(i = 1; #delayImports; 1) push(info.delayDependencies, delayImports[i].name);
+        }
+
+        var dir = ..io.splitpath(..io.fullpath(this.path)).dir;
+        for(i = 1; #info.dependencies; 1) {
+            if(!findDll(info.dependencies[i], dir)) push(info.missingDependencies, info.dependencies[i]);
+        }
+
+        var clr = this.getClrHeader();
+        if(clr) {
+            var flags = clr.flags;
+            var ilOnly = (flags & 0x1/*_COMIMAGE_FLAGS_ILONLY*/) != 0;
+            var require32 = (flags & 0x2/*_COMIMAGE_FLAGS_32BITREQUIRED*/) != 0;
+            var prefer32 = (flags & 0x20000/*_COMIMAGE_FLAGS_32BITPREFERRED*/) != 0;
+            var platform;
+            if(!this.isPe32) platform = (this.machine == "arm64") ? "ARM64" : "x64";
+            elseif(require32 && prefer32) platform = "AnyCPU(32-bit preferred)";
+            elseif(require32) platform = "x86";
+            else platform = "AnyCPU";
+            info.dotNet = {
+                ilOnly = ilOnly;
+                platform = platform;
+                runtime = readMetadataVersion(this, clr);
+                flags = flags;
+            };
+        }
+
+        info.isComServer = false;
+        var mangled = 0;
+        for(i = 1; #info.exports; 1) {
+            var name = info.exports[i];
+            if(name == "DllGetClassObject") info.isComServer = true;
+            if(#name > 0 && name[1] == '?'#) mangled += 1;
+        }
+
+        info.toolchain = guessToolchain(this);
+        if(this.machine == "x86" && #info.exports) {
+            info.calling, info.callingCounts = callingFromExportNames(info.exports);
+        }
+
+        var pureDotNet = info.dotNet && info.dotNet.ilOnly;
+        info.loadable = (this.machine == curMachine) && this.isDll && (!pureDotNet) && (#info.missingDependencies == 0);
+
+        if(!this.isDll) push(info.notes, "这是 EXE（或驱动）而不是 DLL");
+        if(this.machine != curMachine) {
+            push(info.notes, ..string.format("%s 模块：当前 %s 进程不能用 raw.loadDll 直接加载", this.machine, curMachine));
+        }
+        if(pureDotNet) push(info.notes, "纯 .NET 程序集（IL only，" ++ info.dotNet.platform ++ "）");
+        elseif(info.dotNet) push(info.notes, "混合模式 .NET 程序集（含原生代码，" ++ info.dotNet.platform ++ "）");
+
+        if(info.isComServer || ..string.endsWith(this.path, ".ocx", true)) {
+            info.comTypeLib = readComTypeLibSummary(this.path);
+        }
+        if(info.isComServer) {
+            push(info.notes, "COM 组件（导出 DllGetClassObject）：优先用 com.lite(path) 免注册调用");
+            var firstCo = (info.comTypeLib && info.comTypeLib.coclasses) ? info.comTypeLib.coclasses[1] : null;
+            if(firstCo) {
+                push(info.notes, ..string.format("内嵌 TypeLib (%s)：首个 CoClass 为 %s %s", info.comTypeLib.name : "", firstCo.name : "", firstCo.GUID : ""));
+            }
+        }
+
+        var debugDeps = {};
+        var vc14Deps = false;
+        for(i = 1; #info.dependencies; 1) {
+            var dep = ..string.lower(info.dependencies[i]);
+            if(..string.match(dep, "^(<vcruntime>|<msvcp>|<ucrtbase>|<mfc>|<vcomp>)\d*u?d\.dll$")) {
+                push(debugDeps, info.dependencies[i]);
+            } elseif(..string.match(dep, "^(<vcruntime140>|<msvcp140>|<mfc140>)\w*\.dll$")) {
+                vc14Deps = true;
+            }
+        }
+        if(#debugDeps) {
+            info.debugRuntimes = debugDeps;
+            push(info.notes, "导入了 Debug 版 VC/MFC 运行库：" ++ ..string.join(debugDeps, ", "));
+        } elseif(vc14Deps) {
+            push(info.notes, "依赖 VC++ 14.x 动态运行库（/MD）");
+        }
+        if(#info.missingDependencies) push(info.notes, "缺少依赖 DLL：" ++ ..string.join(info.missingDependencies, ", "));
+        if(mangled) push(info.notes, ..string.format("%d 个 C++ 修饰名导出，可用 exportDeclaration() 自动生成声明", mangled));
+        if(info.exportCount > #info.exports) push(info.notes, ..string.format("%d 个函数仅按序号导出", info.exportCount - #info.exports));
+
+        return info;
+    };
+
+    verify = function(required, options) {
+        if(..type(required) == "string") required = { required };
+        if(!required) required = {};
+        if(!options) options = {};
+        var push = ..table.push;
+        var info = this.summary();
+        var errors = {};
+        var curMachine = (..raw.sizeof("pointer") == 8) ? "x64" : "x86";
+
+        var machine = options.machine;
+        if(machine === null) machine = curMachine;
+        if(machine && machine != "any" && info.machine != machine) {
+            push(errors, ..string.format("架构不符：文件是 %s，需要 %s", info.machine, machine));
+        }
+        if(!info.isDll && !options.allowExe) push(errors, "不是 DLL 文件");
+        if(info.dotNet && info.dotNet.ilOnly && !options.allowDotNet) push(errors, "纯 .NET 程序集，raw.loadDll 不能加载");
+        if(options.checkDependencies !== false && #info.missingDependencies) {
+            push(errors, "缺少依赖 DLL：" ++ ..string.join(info.missingDependencies, ", "));
+        }
+
+        var has = {};
+        for(i = 1; #info.exports; 1) has[info.exports[i]] = true;
+        var missing = {};
+        for(i = 1; #required; 1) {
+            if(!has[required[i]]) push(missing, required[i]);
+        }
+        if(#missing) push(errors, "缺少导出函数：" ++ ..string.join(missing, ", "));
+
+        var result = {
+            ok = false;
+            errors = errors;
+            missing = missing;
+            missingDependencies = info.missingDependencies;
+            exports = info.exports;
+            info = info;
+        };
+
+        if(options.load && info.machine == curMachine) {
+            var h = apiLoadLibraryExW(..io.fullpath(this.path), null, 8/*_LOAD_WITH_ALTERED_SEARCH_PATH*/);
+            if(!h) {
+                var msg, code = ..lasterr();
+                push(errors, ..string.format("LoadLibrary 失败(%d)：%s", code : 0, ..string.match(msg : "", "^[^\r\n]+") : (msg : "")));
+            } else {
+                result.loaded = true;
+                var runtimeMissing = {};
+                for(i = 1; #required; 1) {
+                    if(!apiGetProcAddress(h, required[i])) push(runtimeMissing, required[i]);
+                }
+                apiFreeLibrary(h);
+                if(#runtimeMissing) {
+                    result.runtimeMissing = runtimeMissing;
+                    push(errors, "GetProcAddress 找不到：" ++ ..string.join(runtimeMissing, ", "));
+                }
+            }
+        }
+
+        result.ok = (#errors == 0);
+        result.error = #errors ? ..string.join(errors, '\n') : null;
+        return result;
+    };
+}
+
+namespace peFile {
+    machineNames = { [0x14C] = "x86"; [0x8664] = "x64"; [0xAA64] = "arm64"; [0x1C0] = "arm"; [0x1C4] = "arm"; [0x200] = "ia64" };
+    subsystemNames = { [1] = "native"; [2] = "GUI"; [3] = "CUI"; [9] = "WindowsCE"; [16] = "bootApplication" };
+
+    findDll = function(name, dir) {
+        if(!name) return;
+        if(..string.startsWith(name, "api-ms-", true) || ..string.startsWith(name, "ext-ms-", true)) return "apiset";
+        if(dir) {
+            var path = ..io.exists(..io.joinpath(dir, name));
+            if(path) return path;
+        }
+        var h = apiLoadLibraryExW(name, null, 2/*_LOAD_LIBRARY_AS_DATAFILE*/);
+        if(!h) return;
+        var len, modPath = apiGetModuleFileName(h, 0x104, 0x104);
+        apiFreeLibrary(h);
+        if(len && len > 0 && modPath && #modPath > 0) return modPath;
+        return true;
+    };
+
+    callingFromExportNames = function(names) {
+        var counts = { stdcall = 0; cdecl = 0; fastcall = 0; plain = 0 };
+        for(i = 1; #names; 1) {
+            var name = names[i];
+            if(#name > 0 && name[1] == '?'#) {
+                var c = ..string.match(name, "\@\@(<YA>|<YG>|<YI>)");
+                if(c == "YG") counts.stdcall += 1;
+                elseif(c == "YA") counts.cdecl += 1;
+                elseif(c == "YI") counts.fastcall += 1;
+                else counts.plain += 1;
+            } elseif(..string.match(name, "^\@\w+\@\d+$")) {
+                counts.fastcall += 1;
+            } elseif(..string.match(name, "^_?\w+\@\d+$")) {
+                counts.stdcall += 1;
+            } else {
+                counts.plain += 1;
+            }
+        }
+        var best, bestCount = null, 0;
+        for(k, v in counts) {
+            if(k != "plain" && v > bestCount) { best = k; bestCount = v; }
+        }
+        if(!best) return null, counts;
+        if(counts.plain > 0) return "mixed", counts;
+        return best, counts;
+    };
+
+    guessToolchain = function(pe) {
+        var major, minor = pe.majorLinkerVersion, pe.minorLinkerVersion;
+        var sections = {};
+        for(i = 1; #pe.sections; 1) {
+            sections[..string.str(pe.sections[i].name)] = true;
+        }
+        var msvcrt = pe.isImported("msvcrt.dll");
+
+        if(pe.getClrHeader()) return ".NET";
+        if(sections[".itext"]) return "Delphi";
+        if(sections[".symtab"]) return "Go";
+        if(sections[".eh_frame"] || sections[".eh_fram"] || sections[".ctors"] || sections[".dtors"]) return "MinGW/GCC";
+        if(major == 14) return ..string.format("MSVC 14.%d", minor);
+        if(major >= 7 && major <= 12) return ..string.format("MSVC %d.%d", major, minor);
+        if(major == 6) {
+            if(msvcrt && !sections[".rdata"] && !sections[".idata"]) return "tcc(likely)";
+            return "MSVC 6.0";
+        }
+        if(msvcrt) return "MinGW/GCC(likely)";
+        return ..string.format("unknown(linker %d.%d)", major, minor);
+    };
+
+    readMetadataVersion = function(pe, clr) {
+        var md = clr.metaData;
+        if(!md || !md.addr) return;
+        var offset = pe.rvaToOffset(md.addr);
+        if(offset === null) return;
+        pe.file.seek("set", offset);
+        var root = pe.file.read({ INT signature; WORD major; WORD minor; INT reserved; INT length });
+        if(!root || root.signature != 0x424A5342/*BSJB*/ || root.length <= 0 || root.length > 255) return;
+        var version = pe.file.read(root.length);
+        return version ? ..string.str(version) : null;
+    };
+
+    inspect = function(path) {
+        if(!path) return null, "请指定 PE 文件或目录路径";
+        import fsys;
+        if(..fsys.isDir(path)) {
+            var list = {};
+            ..fsys.enum(path, "*.dll|*.exe|*.ocx|*.pyd|*.node|*.sys",
+                function(dirname, filename, fullpath) {
+                    if(!filename) return;
+                    var pe = ..raw.peFile(fullpath);
+                    if(pe) {
+                        ..table.push(list, pe.summary());
+                        pe.close();
+                    }
+                }
+            );
+            return list;
+        }
+        var pe, err = ..raw.peFile(path);
+        if(!pe) return null, err;
+        var info = pe.summary();
+        pe.close();
+        return info;
+    };
+
+    decoratedCharToTypes = {
+        ['C'#] = "byte";
+        ['D'#] = "byte";
+        ['E'#] = "BYTE";
+        ['F'#] = "word";
+        ['G'#] = "WORD";
+        ['H'#] = "int";
+        ['I'#] = "INT";
+        ['J'#] = "long";
+        ['K'#] = "LONG";
+        ['N'#] = "double";
+        ['M'#] = "float";
+        ['W'#] = "INT";
+        ['X'#] = "void";
+    };
+
+    getDecoratedTypes = function(types) {
+        var i = 1;
+        var nextType;
+        nextType = function() {
+            var c = types[i];
+            i += 1;
+
+            if(c >= '0'# && c <= '9'#) return types[[i - 1]];
+
+            if(c == '_'#) {
+                c = types[i];
+                i += 1;
+                if(c == 'W'#) return "WORD", "wchar_t";
+                if(c == 'N'#) return "bool";
+                return decoratedCharToTypes[c];
+            }
+
+            if(decoratedCharToTypes[c]) return decoratedCharToTypes[c];
+
+            if(c == 'U'#) {
+                var e = ..string.indexOf(types, "@@", i);
+                if(e) i = e + 2;
+                elseif(types[i + 1] == '@'#) i = i + 2;
+                else return;
+                return "struct";
+            }
+
+            if(c == 'P'#) {
+                c = types[i];
+                i += 1;
+
+                if(c >= '0'# && c <= '9'#) {
+                    var j = ..string.indexOf(types, "@Z", i);
+                    if(j) {
+                        i = j + 2;
+                        return "pointer";
+                    }
+                }
+
+                if(c == 'A'#) {
+                    if(..string.slice(types, i, i + 8) == "UHWND__@@") {
+                        i = i + 9;
+                        return "addr";
+                    }
+                    if(..string.slice(types, i, i + 7) == "UHDC__@@") {
+                        i = i + 8;
+                        return "pointer";
+                    }
+
+                    var t, rawKind = nextType();
+                    if(!t) return;
+                    if(rawKind == "wchar_t") return "ustring&";
+                    if(t == "byte") return "string&";
+                    if(t == "void") return "pointer";
+                    if(t == "struct" || t == "BYTE" || t == "word" || t == "WORD" || t == "int" || t == "INT" || t == "long" || t == "LONG" || t == "double" || t == "float" || t == "bool") {
+                        return t ++ "&";
+                    }
+                    if(t == "string" || t == "ustring") return "pointer&";
+                    return "pointer";
+                }
+
+                if(c == 'B'#) {
+                    var t = nextType();
+                    if(!t) return;
+                    if(t == "byte") return "string";
+                    if(t == "WORD") return "ustring";
+                    if(t == "struct") return "struct";
+                    return "pointer";
+                }
+            }
+        };
+
+        var ntype = {};
+        var result = {};
+        while(i <= #types) {
+            var j = i;
+            var t = nextType();
+            if(!t) return;
+
+            if(#result >= 1 && i > j + 1) {
+                if(ntype[#ntype] != t) ..table.push(ntype, t);
+            }
+
+            var refIdx = ..tonumber(t);
+            if(refIdx !== null) {
+                t = ntype[refIdx + 1];
+                if(!t) return;
+            }
+
+            ..table.push(result, t);
+        }
+        return result;
+    };
+
+    setTime = function(path, value) {
+        var file = ..fsys.file(path, "r+b");
+        if(!file) return null, "打开文件失败！";
+
+        if((file.read(2) != '\x4d\x5a') || (file.seek("set", 60) != 60)) {
+            file.close();
+            return null, "文件不是 PE 格式";
+        }
+
+        var r, e = null, null;
+        var lfanewStruct = file.read({ INT lfanew });
+        var headerAddress = lfanewStruct ? lfanewStruct.lfanew : null;
+        if(headerAddress && file.seek("set", headerAddress + 8)) {
+            r, e = file.write({ INT timeDateStamp = ..tonumber(..time(value).utc()) });
+        }
+        file.close();
+        return r, e;
+    };
+
+    getTime = function(path) {
+        var file = ..raw.peFile(path);
+        if(!file) return;
+        var r = file.imageHeader.timeDate;
+        file.close();
+        return r;
+    };
+
+    verifyFile = function(path, required, options) {
+        var pe, err = ..raw.peFile(path);
+        if(!pe) return null, err;
+        var result = pe.verify(required, options);
+        pe.close();
+        return result;
+    };
+}
+
+pefile = peFile;

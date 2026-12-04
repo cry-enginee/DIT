@@ -1,0 +1,490 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.r（x86/x64 统一实现）
+
+import win.reg;
+import JSON;
+import JSON.rpcStream;
+import process;
+import process.popen;
+import fsys;
+import inet.http;
+import inet.url;
+
+var searchPathExe = function(filename) {
+    if(!filename || #filename == 0) return null;
+    var pathEnv = ..string.getenv("PATH");
+    if(!pathEnv || #pathEnv == 0) return null;
+    var parts = ..string.split(pathEnv, ";");
+    for(i = 1; #parts; 1) {
+        var dir = ..string.trim(parts[i], ' \t\r\n"');
+        if(#dir > 0) {
+            var cand = ..io.joinpath(dir, filename);
+            if(..io.exists(cand)) return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+var joinRArgs;
+joinRArgs = function(args) {
+    if(args === null) return "";
+    if(type(args) != "table") {
+        return ..process.escapeArgument(tostring(args));
+    }
+
+    var out = {};
+    for(k, v in ..table.eachName(args)) {
+        if(k[1] != '-'# && k[1] != '/'#) {
+            k = "--" ++ ..string.replace(k, "[A-Z]", function(c) {
+                return "-" ++ ..string.lower(c);
+            });
+        }
+        if(v === true) {
+            ..table.push(out, k);
+        } elseif(v !== false && v !== null) {
+            ..table.push(out, k ++ "=" ++ ..process.escapeArgument(tostring(v)));
+        }
+    }
+
+    var maxIdx = #args;
+    for(k, v in args) {
+        if(type(k) == "number" && k > maxIdx && k == ..math.floor(k)) {
+            maxIdx = k;
+        }
+    }
+    for(i = 1; maxIdx; 1) {
+        var v = args[i];
+        if(v === null) continue;
+        if(type(v) == "table") {
+            var sub = joinRArgs(v);
+            if(#sub > 0) ..table.push(out, sub);
+        } else {
+            ..table.push(out, ..process.escapeArgument(tostring(v)));
+        }
+    }
+    return ..string.join(out, " ");
+};
+
+var buildRRpcScript = function(autoUnbox, simplifyDataFrame, simplifyVector, simplifyMatrix) {
+    var bAutoUnbox = autoUnbox ? "TRUE" : "FALSE";
+    var bSimpVec = simplifyVector ? "TRUE" : "FALSE";
+    var bSimpDf = simplifyDataFrame ? "TRUE" : "FALSE";
+    var bSimpMat = simplifyMatrix ? "TRUE" : "FALSE";
+
+    return 'library("jsonlite")\n'
+        ++ 'library("utils")\n'
+        ++ 'source_files <- Sys.getenv("R_SERVER_SOURCE")\n'
+        ++ 'if (source_files != "") {\n'
+        ++ '  source_files <- strsplit(source_files, ":")[[1]]\n'
+        ++ '  for (s in source_files) source(s)\n'
+        ++ '}\n'
+        ++ 'do.rpc <- function(rpc) {\n'
+        ++ '  rpc$params <- as.list(rpc$params)\n'
+        ++ '  result <- try(do.call(rpc$method, rpc$params), silent = TRUE)\n'
+        ++ '  if (inherits(result, "try-error")) {\n'
+        ++ '    rpc_result <- list(jsonrpc = unbox("2.0"), error = list(code = -32601, message = "Procedure not found.", data = as.character(result)), id = unbox(rpc$id))\n'
+        ++ '  } else {\n'
+        ++ '    rpc_result <- list(jsonrpc = unbox("2.0"), result = result, id = unbox(rpc$id))\n'
+        ++ '  }\n'
+        ++ '  ret <- toJSON(rpc_result, auto_unbox = ' ++ bAutoUnbox ++ ', null = "null", pretty = FALSE)\n'
+        ++ '  paste(ret, "\\n", sep = "")\n'
+        ++ '}\n'
+        ++ 'process_stdin <- file("stdin", blocking = TRUE, open = "rb")\n'
+        ++ 'while (TRUE) {\n'
+        ++ '  s <- readLines(process_stdin, n = 1)\n'
+        ++ '  if (length(s) == 0) break\n'
+        ++ '  json_data <- try(fromJSON(s, simplifyVector = ' ++ bSimpVec ++ ', simplifyDataFrame = ' ++ bSimpDf ++ ', simplifyMatrix = ' ++ bSimpMat ++ '), silent = TRUE)\n'
+        ++ '  if (inherits(json_data, "try-error")) {\n'
+        ++ '    cat(\'{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}\\n\')\n'
+        ++ '  } else {\n'
+        ++ '    cat(do.rpc(json_data))\n'
+        ++ '  }\n'
+        ++ '}\n'
+        ++ 'q()\n';
+};
+
+var createRRpcClient = function(exePath, cmdLine, workDir) {
+    var prcs, err = ..process.popen(exePath, cmdLine, { workDir = workDir });
+    if(!prcs) return null, err;
+    prcs.codepage = 65001;
+    prcs.killOnExit();
+
+    var stream = ..JSON.rpcStream();
+    var rpcObj = {
+        process = prcs;
+        charset = "UTF-8";
+        version = "2.0";
+        varargs = true;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastResponseData = null;
+
+        setStrictMode = function(ms) {
+            if(ms === null) ms = 30000;
+            if(ms <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.timeoutMs = ms;
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            if(!owner.process) return null, "RPC 客户端已关闭";
+            var jsonData = ..JSON.stringify(reqData);
+            if(!owner.process.writeUtf8(jsonData, '\n')) {
+                return null, "目标 R 进程已关闭标准输入";
+            }
+            if(reqData.id === null) return true;
+
+            var proc = owner.process;
+            var repData, recvErr = stream.receive(reqData, function() {
+                var out, errOut = proc.peek(0);
+                return out, errOut;
+            }, owner.timeoutMs);
+            owner.lastResponseData = stream.lastResponseData;
+            if(!repData) return null, recvErr : stream.lastStderr : "R RPC 无响应";
+            if(repData[["error"]]) {
+                return repData, ..JSON.stringify(repData[["error"]], true);
+            }
+            return repData;
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                params = owner.varargs ? { ... } : ...;
+            };
+            var _, perr = owner.postData(reqData);
+            if(!perr) return true;
+            return null, perr;
+        };
+
+        xcall = function(method, ...) {
+            owner.requestSequence += 1;
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = owner.requestSequence;
+                params = owner.varargs ? { ... } : ...;
+            };
+            return owner.postData(reqData);
+        };
+
+        stillActive = function() { return owner.process ? owner.process.stillActive() : false; };
+        getExitCode = function() { return owner.process ? owner.process.getExitCode() : null; };
+        wait = function(t) { return owner.process ? owner.process.wait(t) : null; };
+        waitOne = function(t) { return owner.process ? owner.process.waitOne(t) : null; };
+        terminate = function() { if(owner.process) owner.process.terminate(); };
+        close = function() {
+            if(owner.process) {
+                owner.process.close();
+                owner.process = null;
+            }
+        };
+    };
+
+    var clientMeta;
+    clientMeta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @clientMeta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    return { rpc = rpcObj; @clientMeta };
+};
+
+namespace process;
+
+class r {
+    ctor(...) {
+        var rPath = install();
+        if(!rPath) return null, "未找到 Rscript.exe";
+
+        var first = ...;
+        var args = first;
+        if(first !== null && type(first) != "table") {
+            if(!(type.isString(first) && ..string.startsWith(first, "--"))) {
+                args = ..table.assign({}, options);
+            } else {
+                args = {};
+            }
+            ..table.push(args, ...);
+            for(i = 1; #args; 1) {
+                if(type(args[i]) == "table") {
+                    args[i] = ..JSON.stringify(args[i]);
+                }
+            }
+        }
+
+        var cmdLine = ..string.crlf(joinRArgs(args), '\n');
+        var prcs, err = ..process.popen(rPath, cmdLine, { workDir = workDir });
+        if(prcs && codepage !== null) {
+            prcs.codepage = codepage;
+        }
+        return prcs, err;
+    };
+}
+
+namespace r {
+    codepage = null;
+    if(_WIN10_LATER) {
+        codepage = 65001;
+    }
+
+    workDir = ..io.fullpath("/");
+    options = { "--vanilla" };
+    x86 = null;
+    repos = "https://mirrors.ustc.edu.cn/CRAN/";
+    logger = null;
+    libPaths = {};
+
+    setLibPaths = function(paths) {
+        if(type(paths) != "table") paths = { paths };
+        var resolved = {};
+        for(i = 1; #paths; 1) {
+            var p = paths[i];
+            if(p && #p > 0) {
+                var expanded = ..string.expand(p) : p;
+                var full = ..io.fullpath(expanded);
+                ..io.createDir(full);
+                ..table.push(resolved, full);
+            }
+        }
+        libPaths = resolved;
+        if(#libPaths > 0) {
+            ..string.setenv("R_LIBS_USER", ..string.join(libPaths, ";"));
+        }
+        return libPaths;
+    };
+
+    var defaultSiteLib = ..io.appData("aardio/std/r/site-library");
+    if(defaultSiteLib) {
+        setLibPaths({ defaultSiteLib });
+    }
+
+    exec = function(code, ...) {
+        var prcs, err;
+        if(type.isString(code) && #code < 0x410 && !..string.find(code, "[\r\n]") && ..io.exists(code)) {
+            prcs, err = ..process.r(..io.fullpath(code), ...);
+        } else {
+            prcs, err = ..process.r("-e", code, ...);
+        }
+        if(!prcs) return null, err;
+
+        prcs.killOnExit();
+        return prcs.readAll();
+    };
+
+    json = function(code, ...) {
+        var out, err = exec(code, ...);
+        if(out && #out > 0) {
+            if(!err) {
+                if(!..string.match(out, "\[\d+\]\s+")) {
+                    var parsed = ..JSON.tryParse(out);
+                    if(parsed !== null) return parsed;
+                }
+                return out;
+            }
+            return null, err;
+        }
+        return null, err;
+    };
+
+    start = function(code, ...) {
+        var args = {};
+        if(type.isString(code) && #code < 0x410 && !..string.find(code, "[\r\n]") && ..io.exists(code)) {
+            ..table.push(args, ..io.fullpath(code));
+        } else {
+            ..table.push(args, "-e", code);
+        }
+        var extra = { ... };
+        if(#extra > 0) {
+            for(i = 1; #extra; 1) {
+                ..table.push(args, extra[i]);
+            }
+        }
+        var prcs, err = ..process.r(args);
+        if(prcs) prcs.killOnExit();
+        return prcs, err;
+    };
+
+    var rpcInitCode = null;
+    startRpcSet = function(autoUnbox, simplifyDataFrame, simplifyVector, simplifyMatrix) {
+        rpcInitCode = buildRRpcScript(autoUnbox, simplifyDataFrame, simplifyVector, simplifyMatrix);
+        return rpcInitCode;
+    };
+    startRpcSet(true, true, false, false);
+
+    startRpc = function(code, ...) {
+        if(!require("jsonlite")) return null, "安装或加载 jsonlite 包失败";
+
+        var args = {};
+        ..table.push(args, "-e", code);
+        ..table.push(args, "-e", rpcInitCode);
+        var extra = { ... };
+        for(i = 1; #extra; 1) {
+            ..table.push(args, extra[i]);
+        }
+
+        var cmdLine = ..string.crlf(joinRArgs(args), '\n');
+        var rPath = install();
+        if(!rPath) return null, "未找到 Rscript.exe";
+        return createRRpcClient(rPath, cmdLine, workDir);
+    };
+
+    var isPackageInstalled = function(pkg) {
+        if(existPath("library\" ++ pkg)) return true;
+        for(i = 1; #libPaths; 1) {
+            if(..io.exists(..io.joinpath(libPaths[i], pkg))) return true;
+        }
+        return false;
+    };
+
+    require = function(package, ...) {
+        var lst = { package; ... };
+        var codeStr = 'install_if_missing <- function(package) {\n'
+            ++ '  if (!require(package, character.only = TRUE)) {\n'
+            ++ "    install.packages(package, repos='" ++ self.repos ++ "')" ++ '\n'
+            ++ '  }\n}\n';
+
+        var count = 0;
+        for(i = 1; #lst; 1) {
+            var pkg = lst[i];
+            if(pkg && !isPackageInstalled(pkg)) {
+                count += 1;
+                codeStr = codeStr ++ 'install_if_missing("' ++ tostring(pkg) ++ '")\n';
+            }
+        }
+        if(count == 0) return true;
+
+        var prcs, err = start(codeStr);
+        if(!prcs) return null, err;
+
+        prcs.logger = self.logger;
+        prcs.logResponse();
+        prcs.close();
+
+        var missing = 0;
+        for(i = 1; #lst; 1) {
+            var pkg = lst[i];
+            if(pkg && !isPackageInstalled(pkg)) missing += 1;
+        }
+        if(missing == 0) return true;
+        return null, err : "安装 R 包失败";
+    };
+
+    self.loadcode = function(code, ...) {
+        if(!..io.exists(code)) {
+            if(!..string.find(code, '^<\xEF\xBB\xBF>?\\s*<\\?\\>>|<\\<\\?>')) {
+                code = "?>" ++ tostring(code);
+            }
+        }
+        var rendered, err = ..string.loadcode(code, ...);
+        if(rendered === null) error(err : "模板渲染失败", 2);
+        return ..process.r("-e", rendered);
+    };
+
+    self@ = {
+        _set = function(k, v) {
+            if(k == "code") {
+                var prcs, err = self.loadcode(v);
+                if(!prcs) error(err : "未知错误", 2);
+                prcs.logger = self.logger;
+                prcs.logResponse();
+                prcs.close();
+            } else {
+                self[[k]] = v;
+            }
+        };
+    };
+
+    var installDir = null;
+    var scriptPath = null;
+
+    var queryRInstallRoot = function() {
+        var root = ..win.reg.queryWow64("HKEY_CURRENT_USER\SOFTWARE\R-core\R", "InstallPath")
+            || ..win.reg.query("HKEY_CURRENT_USER\SOFTWARE\R-core\R", "InstallPath")
+            || ..win.reg.queryWow64("HKEY_LOCAL_MACHINE\SOFTWARE\R-core\R", "InstallPath")
+            || ..win.reg.query("HKEY_LOCAL_MACHINE\SOFTWARE\R-core\R", "InstallPath");
+        if(root && ..io.exists(root)) return root;
+
+        var envHome = ..string.getenv("R_HOME");
+        if(envHome && ..io.exists(envHome)) return envHome;
+
+        var pf = "C:\Program Files\R";
+        if(..io.exists(pf)) {
+            var latest = null;
+            ..fsys.enum(pf, "R-*", function(dir, filename, fullpath) {
+                if(!filename) {
+                    if(..io.exists(..io.joinpath(fullpath, "bin\x64\Rscript.exe"))
+                       || ..io.exists(..io.joinpath(fullpath, "bin\i386\Rscript.exe"))
+                       || ..io.exists(..io.joinpath(fullpath, "bin\Rscript.exe"))) {
+                        latest = fullpath;
+                    }
+                }
+            }, false);
+            if(latest) return latest;
+        }
+        return null;
+    };
+
+    setScriptPath = function(p) {
+        p = p ? ..io.exists(p) : null;
+        if(!p) return null;
+
+        scriptPath = ..io.fullpath(p);
+        installDir = ..string.match(scriptPath, "(.+)\\bin\\\w+\\\w+\.\w+$")
+            || ..string.match(scriptPath, "(.+)\\bin\\\w+\.\w+$");
+
+        if(!installDir || !..io.exists(installDir)) {
+            scriptPath = null;
+            installDir = null;
+            return null;
+        }
+        return true;
+    };
+
+    getScriptPath = function() {
+        if(scriptPath && ..io.exists(scriptPath)) return scriptPath;
+
+        var root = queryRInstallRoot();
+        if(root) {
+            if(!_WIN_64 || self.x86) {
+                var p32 = ..io.joinpath(root, "bin\i386\Rscript.exe");
+                if(..io.exists(p32)) return p32;
+            }
+            var p64 = ..io.joinpath(root, "bin\x64\Rscript.exe");
+            if(..io.exists(p64)) return p64;
+            var pFlat = ..io.joinpath(root, "bin\Rscript.exe");
+            if(..io.exists(pFlat)) return pFlat;
+        }
+
+        var inPath = searchPathExe("Rscript.exe");
+        if(inPath) return inPath;
+        return null;
+    };
+
+    existPath = function(subPath) {
+        var root = installDir || queryRInstallRoot();
+        if(!root) return null;
+        if(!subPath || #subPath == 0) return ..io.exists(root);
+        return ..io.exists(..io.joinpath(root, subPath));
+    };
+
+    install = function() {
+        var p = getScriptPath();
+        if(p) return p;
+        return null;
+    };
+}

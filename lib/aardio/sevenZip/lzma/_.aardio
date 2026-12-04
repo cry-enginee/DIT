@@ -1,0 +1,905 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sevenZip.lzma（x86/x64 统一实现）
+import fsys;
+import fsys.untar;
+import inet.http;
+import inet.url;
+import inet.downBox;
+import win;
+
+namespace ..sevenZip.lzma;
+
+var kTopValue = 16777216.0;
+var kBitModelTotal = 2048;
+var kNumStates = 12;
+var kNumPosSlotBits = 6;
+var kNumLenToPosStates = 4;
+var kStartPosModelIndex = 4;
+var kEndPosModelIndex = 14;
+var kNumFullDistances = 128;
+var kNumAlignBits = 4;
+var kAlignTableSize = 16;
+var kMatchMinLen = 2;
+var kMatchMaxLen = 273;
+
+var pow2 = {};
+for(i = 0; 32; 1) {
+    pow2[i] = 2.0 ** i;
+}
+
+var floor = ..math.floor;
+
+var initProbs = function(n) {
+    var t = {};
+    for(i = 1; n; 1) t[i] = 1024;
+    return t;
+};
+
+var readU32LE = function(s, pos) {
+    return s[pos] + s[pos + 1] * 256.0 + s[pos + 2] * 65536.0 + s[pos + 3] * 16777216.0;
+};
+
+var packU32LE = function(v) {
+    var n = floor(v : 0);
+    if(n < 0) n += 4294967296.0;
+    var b0 = n % 256;
+    n = floor(n / 256);
+    var b1 = n % 256;
+    n = floor(n / 256);
+    var b2 = n % 256;
+    n = floor(n / 256);
+    var b3 = n % 256;
+    return ..string.pack(b0, b1, b2, b3);
+};
+
+var packI64LE = function(v) {
+    if(v === null || v < 0) {
+        return '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF';
+    }
+    var n = floor(v);
+    var lo = n % 4294967296.0;
+    var hi = floor(n / 4294967296.0);
+    return packU32LE(lo) ++ packU32LE(hi);
+};
+
+var readI64LE = function(s, pos) {
+    var lo = readU32LE(s, pos);
+    var hi = readU32LE(s, pos + 4);
+    if(lo == 4294967295.0 && hi == 4294967295.0) return -1;
+    return lo + hi * 4294967296.0;
+};
+
+var getPosSlot = function(pos) {
+    if(pos < 4) return pos;
+    var n = pos;
+    var bits = 0;
+    while(n >= 2) {
+        n = floor(n / 2);
+        bits += 1;
+    }
+    var secondBit = floor(pos / pow2[bits - 1]) % 2;
+    return bits * 2 + secondBit;
+};
+
+// --- Pure aardio LZMA1 Decoder ---
+var lzmaDecodeRaw = function(src, startPos, srcEnd, lc, lp, pb, dictSize, outSize) {
+    if(startPos + 4 > srcEnd) return null, "LZMA 数据流过短";
+    if(src[startPos] != 0) return null, "LZMA 范围编码头字节无效";
+
+    var inPos = startPos + 1;
+    var code = src[inPos] * 16777216.0 + src[inPos + 1] * 65536.0 + src[inPos + 2] * 256.0 + src[inPos + 3];
+    inPos += 4;
+    var range = 4294967295.0;
+
+    var nextByte = function() {
+        if(inPos <= srcEnd) {
+            var b = src[inPos];
+            inPos += 1;
+            return b;
+        }
+        return 0;
+    };
+
+    var decodeBit = function(probs, idx) {
+        var prob = probs[idx];
+        var bound = floor(range / 2048.0) * prob;
+        if(code < bound) {
+            range = bound;
+            probs[idx] = prob + floor((2048 - prob) / 32);
+            if(range < kTopValue) {
+                range = range * 256.0;
+                code = code * 256.0 + nextByte();
+            }
+            return 0;
+        } else {
+            range = range - bound;
+            code = code - bound;
+            probs[idx] = prob - floor(prob / 32);
+            if(range < kTopValue) {
+                range = range * 256.0;
+                code = code * 256.0 + nextByte();
+            }
+            return 1;
+        }
+    };
+
+    var decodeBitTree = function(probs, baseIdx, numBits) {
+        var m = 1;
+        for(i = 1; numBits; 1) {
+            m = m * 2 + decodeBit(probs, baseIdx + m);
+        }
+        return m - pow2[numBits];
+    };
+
+    var decodeBitTreeRev = function(probs, baseIdx, numBits) {
+        var m = 1;
+        var sym = 0;
+        for(i = 0; numBits - 1; 1) {
+            var bit = decodeBit(probs, baseIdx + m);
+            m = m * 2 + bit;
+            if(bit == 1) sym += pow2[i];
+        }
+        return sym;
+    };
+
+    var decodeDirectBits = function(numBits) {
+        var res = 0;
+        for(i = 1; numBits; 1) {
+            range = floor(range / 2.0);
+            var t = code - range;
+            if(t < 0) {
+                res = res * 2;
+            } else {
+                code = t;
+                res = res * 2 + 1;
+            }
+            if(range < kTopValue) {
+                range = range * 256.0;
+                code = code * 256.0 + nextByte();
+            }
+        }
+        return res;
+    };
+
+    var makeLenDecoder = function() {
+        return {
+            choice = initProbs(2);
+            low = initProbs(16 * 8);
+            mid = initProbs(16 * 8);
+            high = initProbs(256);
+        };
+    };
+
+    var decodeLen = function(ld, posState) {
+        if(decodeBit(ld.choice, 1) == 0) {
+            return decodeBitTree(ld.low, posState * 8, 3);
+        }
+        if(decodeBit(ld.choice, 2) == 0) {
+            return 8 + decodeBitTree(ld.mid, posState * 8, 3);
+        }
+        return 16 + decodeBitTree(ld.high, 0, 8);
+    };
+
+    var isMatch = initProbs(kNumStates * 16);
+    var isRep = initProbs(kNumStates);
+    var isRepG0 = initProbs(kNumStates);
+    var isRepG1 = initProbs(kNumStates);
+    var isRepG2 = initProbs(kNumStates);
+    var isRep0Long = initProbs(kNumStates * 16);
+    var posSlotDec = initProbs(kNumLenToPosStates * 64);
+    var posDecoders = initProbs(kNumFullDistances - kEndPosModelIndex + 1);
+    var alignDec = initProbs(kAlignTableSize);
+    var lenDec = makeLenDecoder();
+    var repLenDec = makeLenDecoder();
+
+    var numLitStates = pow2[lc + lp];
+    var litProbs = initProbs(numLitStates * 768);
+
+    var posMask = pow2[pb] - 1;
+    var lpMask = pow2[lp] - 1;
+    var lcShift = 8 - lc;
+    var lcDiv = pow2[lcShift];
+
+    var state = 0;
+    var rep0 = 0;
+    var rep1 = 0;
+    var rep2 = 0;
+    var rep3 = 0;
+
+    var outBytes = {};
+    var outPos = 0;
+    var prevByte = 0;
+
+    while(outSize < 0 || outPos < outSize) {
+        var posState = outPos % (posMask + 1);
+        var matchIdx = state * 16 + posState + 1;
+
+        if(decodeBit(isMatch, matchIdx) == 0) {
+            var litState = (outPos % (lpMask + 1)) * pow2[lc] + floor(prevByte / lcDiv);
+            var litBase = litState * 768;
+            var sym = 1;
+            if(state >= 7) {
+                var matchOff = outPos - rep0;
+                var matchByte = (matchOff >= 1 && matchOff <= outPos) ? outBytes[matchOff] : 0;
+                while(sym < 256) {
+                    var matchBit = floor(matchByte / 128) % 2;
+                    matchByte = (matchByte * 2) % 256;
+                    var bit = decodeBit(litProbs, litBase + (1 + matchBit) * 256 + sym);
+                    sym = sym * 2 + bit;
+                    if(matchBit != bit) break;
+                }
+            }
+            while(sym < 256) {
+                sym = sym * 2 + decodeBit(litProbs, litBase + sym);
+            }
+            var b = sym - 256;
+            outPos += 1;
+            outBytes[outPos] = b;
+            prevByte = b;
+            if(state < 4) state = 0;
+            elseif(state < 10) state = state - 3;
+            else state = state - 6;
+        } else {
+            var len = 0;
+            if(decodeBit(isRep, state + 1) == 1) {
+                if(decodeBit(isRepG0, state + 1) == 0) {
+                    if(decodeBit(isRep0Long, matchIdx) == 0) {
+                        state = (state < 7) ? 9 : 11;
+                        var srcIdx = outPos - rep0;
+                        if(srcIdx < 1 || srcIdx > outPos) return null, "LZMA 距离越界";
+                        var b = outBytes[srcIdx];
+                        outPos += 1;
+                        outBytes[outPos] = b;
+                        prevByte = b;
+                        continue;
+                    }
+                } else {
+                    var dist;
+                    if(decodeBit(isRepG1, state + 1) == 0) {
+                        dist = rep1;
+                    } else {
+                        if(decodeBit(isRepG2, state + 1) == 0) {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
+                }
+                len = decodeLen(repLenDec, posState) + kMatchMinLen;
+                state = (state < 7) ? 8 : 11;
+            } else {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = decodeLen(lenDec, posState) + kMatchMinLen;
+                state = (state < 7) ? 7 : 10;
+
+                var lenState = (len - kMatchMinLen < kNumLenToPosStates) ? (len - kMatchMinLen) : (kNumLenToPosStates - 1);
+                var posSlot = decodeBitTree(posSlotDec, lenState * 64, kNumPosSlotBits);
+                if(posSlot >= kStartPosModelIndex) {
+                    var numDirectBits = floor(posSlot / 2) - 1;
+                    rep0 = (2 + (posSlot % 2)) * pow2[numDirectBits];
+                    if(posSlot < kEndPosModelIndex) {
+                        rep0 += decodeBitTreeRev(posDecoders, rep0 - posSlot, numDirectBits);
+                    } else {
+                        rep0 += decodeDirectBits(numDirectBits - kNumAlignBits) * kAlignTableSize;
+                        rep0 += decodeBitTreeRev(alignDec, 0, kNumAlignBits);
+                    }
+                } else {
+                    rep0 = posSlot;
+                }
+            }
+
+            if(rep0 == 4294967295.0) {
+                break;
+            }
+            if(rep0 >= outPos) {
+                return null, "LZMA 匹配距离超出已解压长度";
+            }
+
+            var copyLen = len;
+            if(outSize >= 0 && outPos + copyLen > outSize) {
+                copyLen = outSize - outPos;
+            }
+            for(k = 1; copyLen; 1) {
+                var b = outBytes[outPos - rep0];
+                outPos += 1;
+                outBytes[outPos] = b;
+            }
+            prevByte = outBytes[outPos];
+        }
+    }
+
+    if(outPos == 0) return "";
+    var buf = ..raw.buffer(outPos);
+    for(i = 1; outPos; 1) {
+        buf[i] = outBytes[i];
+    }
+    return ..raw.tostring(buf, 1, outPos);
+};
+
+// --- Pure aardio LZMA1 Encoder ---
+var lzmaEncodeRaw = function(src, level, dictSize, lc, lp, pb, fb) {
+    var srcLen = #src;
+    var outBytes = {};
+    var outCount = 0;
+
+    var low = 0.0;
+    var range = 4294967295.0;
+    var cacheSize = 1;
+    var cache = 0;
+
+    var shiftLow = function() {
+        var lowHi = floor(low / 4294967296.0);
+        var low32 = low - lowHi * 4294967296.0;
+        if(low32 < 4278190080.0 || lowHi != 0) {
+            var temp = cache;
+            while(cacheSize > 0) {
+                outCount += 1;
+                outBytes[outCount] = (temp + lowHi) % 256;
+                temp = 255;
+                cacheSize -= 1;
+            }
+            cache = floor(low32 / 16777216.0) % 256;
+        }
+        cacheSize += 1;
+        low = (low32 % 16777216.0) * 256.0;
+    };
+
+    var encodeBit = function(probs, idx, bit) {
+        var prob = probs[idx];
+        var bound = floor(range / 2048.0) * prob;
+        if(bit == 0) {
+            range = bound;
+            probs[idx] = prob + floor((2048 - prob) / 32);
+        } else {
+            low = low + bound;
+            range = range - bound;
+            probs[idx] = prob - floor(prob / 32);
+        }
+        if(range < kTopValue) {
+            range = range * 256.0;
+            shiftLow();
+        }
+    };
+
+    var encodeBitTree = function(probs, baseIdx, numBits, sym) {
+        var m = 1;
+        for(i = numBits - 1; 0; -1) {
+            var bit = floor(sym / pow2[i]) % 2;
+            encodeBit(probs, baseIdx + m, bit);
+            m = m * 2 + bit;
+        }
+    };
+
+    var encodeBitTreeRev = function(probs, baseIdx, numBits, sym) {
+        var m = 1;
+        var s = sym;
+        for(i = 1; numBits; 1) {
+            var bit = s % 2;
+            s = floor(s / 2);
+            encodeBit(probs, baseIdx + m, bit);
+            m = m * 2 + bit;
+        }
+    };
+
+    var encodeDirectBits = function(val, numBits) {
+        for(i = numBits - 1; 0; -1) {
+            range = floor(range / 2.0);
+            var bit = floor(val / pow2[i]) % 2;
+            if(bit == 1) low = low + range;
+            if(range < kTopValue) {
+                range = range * 256.0;
+                shiftLow();
+            }
+        }
+    };
+
+    var makeLenEncoder = function() {
+        return {
+            choice = initProbs(2);
+            low = initProbs(16 * 8);
+            mid = initProbs(16 * 8);
+            high = initProbs(256);
+        };
+    };
+
+    var encodeLen = function(le, sym, posState) {
+        if(sym < 8) {
+            encodeBit(le.choice, 1, 0);
+            encodeBitTree(le.low, posState * 8, 3, sym);
+        } elseif(sym < 16) {
+            encodeBit(le.choice, 1, 1);
+            encodeBit(le.choice, 2, 0);
+            encodeBitTree(le.mid, posState * 8, 3, sym - 8);
+        } else {
+            encodeBit(le.choice, 1, 1);
+            encodeBit(le.choice, 2, 1);
+            encodeBitTree(le.high, 0, 8, sym - 16);
+        }
+    };
+
+    var isMatch = initProbs(kNumStates * 16);
+    var isRep = initProbs(kNumStates);
+    var isRepG0 = initProbs(kNumStates);
+    var isRepG1 = initProbs(kNumStates);
+    var isRepG2 = initProbs(kNumStates);
+    var isRep0Long = initProbs(kNumStates * 16);
+    var posSlotEnc = initProbs(kNumLenToPosStates * 64);
+    var posEncoders = initProbs(kNumFullDistances - kEndPosModelIndex + 1);
+    var alignEnc = initProbs(kAlignTableSize);
+    var lenEnc = makeLenEncoder();
+    var repLenEnc = makeLenEncoder();
+
+    var numLitStates = pow2[lc + lp];
+    var litProbs = initProbs(numLitStates * 768);
+
+    var posMask = pow2[pb] - 1;
+    var lpMask = pow2[lp] - 1;
+    var lcShift = 8 - lc;
+    var lcDiv = pow2[lcShift];
+
+    var state = 0;
+    var rep0 = 0;
+    var rep1 = 0;
+    var rep2 = 0;
+    var rep3 = 0;
+
+    // 3-byte hash chain for fast LZ77 match finding
+    var hashHead = {};
+    var prevChain = {};
+    var maxChain = (level <= 1) ? 4 : ((level <= 3) ? 12 : 24);
+    var maxMatch = (fb && fb >= 5 && fb <= kMatchMaxLen) ? fb : 32;
+    var maxDist = (dictSize && dictSize >= 4096) ? dictSize : 65536;
+
+    var hash3 = function(p) {
+        return src[p] + src[p + 1] * 256 + src[p + 2] * 65536;
+    };
+
+    var insertHash = function(p) {
+        if(p + 2 <= srcLen) {
+            var h = hash3(p);
+            prevChain[p] = hashHead[h];
+            hashHead[h] = p;
+        }
+    };
+
+    var pos = 0; // 0-based byte offset into src
+    var prevByte = 0;
+
+    while(pos < srcLen) {
+        var posState = pos % (posMask + 1);
+        var matchIdx = state * 16 + posState + 1;
+        var p1 = pos + 1;
+        var rem = srcLen - pos;
+        var curMax = (rem < maxMatch) ? rem : maxMatch;
+
+        // Check rep0..rep3 matches first
+        var bestRepIdx = -1;
+        var bestRepLen = 0;
+        var reps = { rep0, rep1, rep2, rep3 };
+        if(pos > 0 && curMax >= 2) {
+            for(ri = 1; 4; 1) {
+                var rDist = reps[ri];
+                if(rDist < pos) {
+                    var cmpPos = p1 - rDist - 1;
+                    var mlen = 0;
+                    while(mlen < curMax && src[cmpPos + mlen] == src[p1 + mlen]) {
+                        mlen += 1;
+                    }
+                    if(mlen > bestRepLen) {
+                        bestRepLen = mlen;
+                        bestRepIdx = ri - 1;
+                    }
+                }
+            }
+        }
+
+        // Check shortrep (rep0, len 1)
+        var canShortRep = (pos > 0 && rep0 < pos && src[p1 - rep0 - 1] == src[p1]);
+
+        // Search hash chain for normal match (length >= 3)
+        var bestLen = 0;
+        var bestDist = 0;
+        if(rem >= 3 && bestRepLen < curMax) {
+            var h = hash3(p1);
+            var cand = hashHead[h];
+            var steps = 0;
+            while(cand && steps < maxChain) {
+                var dist = p1 - cand - 1;
+                if(dist >= maxDist) break;
+                if(src[cand + bestLen] == src[p1 + bestLen]) {
+                    var mlen = 0;
+                    while(mlen < curMax && src[cand + mlen] == src[p1 + mlen]) {
+                        mlen += 1;
+                    }
+                    if(mlen >= 3 && mlen > bestLen) {
+                        bestLen = mlen;
+                        bestDist = dist;
+                        if(mlen >= curMax) break;
+                    }
+                }
+                cand = prevChain[cand];
+                steps += 1;
+            }
+        }
+
+        if(bestRepLen >= 2 && bestRepLen >= bestLen) {
+            // Emit rep match
+            encodeBit(isMatch, matchIdx, 1);
+            encodeBit(isRep, state + 1, 1);
+            if(bestRepIdx == 0) {
+                encodeBit(isRepG0, state + 1, 0);
+                encodeBit(isRep0Long, matchIdx, 1);
+            } else {
+                encodeBit(isRepG0, state + 1, 1);
+                if(bestRepIdx == 1) {
+                    encodeBit(isRepG1, state + 1, 0);
+                    var tmp = rep1;
+                    rep1 = rep0;
+                    rep0 = tmp;
+                } else {
+                    encodeBit(isRepG1, state + 1, 1);
+                    if(bestRepIdx == 2) {
+                        encodeBit(isRepG2, state + 1, 0);
+                        var tmp = rep2;
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = tmp;
+                    } else {
+                        encodeBit(isRepG2, state + 1, 1);
+                        var tmp = rep3;
+                        rep3 = rep2;
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = tmp;
+                    }
+                }
+            }
+            encodeLen(repLenEnc, bestRepLen - kMatchMinLen, posState);
+            state = (state < 7) ? 8 : 11;
+            for(k = 0; bestRepLen - 1; 1) insertHash(p1 + k);
+            pos += bestRepLen;
+            prevByte = src[pos];
+        } elseif(bestLen >= 3) {
+            // Emit normal match
+            encodeBit(isMatch, matchIdx, 1);
+            encodeBit(isRep, state + 1, 0);
+            encodeLen(lenEnc, bestLen - kMatchMinLen, posState);
+            state = (state < 7) ? 7 : 10;
+
+            var lenState = (bestLen - kMatchMinLen < kNumLenToPosStates) ? (bestLen - kMatchMinLen) : (kNumLenToPosStates - 1);
+            var posSlot = getPosSlot(bestDist);
+            encodeBitTree(posSlotEnc, lenState * 64, kNumPosSlotBits, posSlot);
+            if(posSlot >= kStartPosModelIndex) {
+                var numDirectBits = floor(posSlot / 2) - 1;
+                var baseDist = (2 + (posSlot % 2)) * pow2[numDirectBits];
+                var reduced = bestDist - baseDist;
+                if(posSlot < kEndPosModelIndex) {
+                    encodeBitTreeRev(posEncoders, baseDist - posSlot, numDirectBits, reduced);
+                } else {
+                    encodeDirectBits(floor(reduced / kAlignTableSize), numDirectBits - kNumAlignBits);
+                    encodeBitTreeRev(alignEnc, 0, kNumAlignBits, reduced % kAlignTableSize);
+                }
+            }
+            rep3 = rep2;
+            rep2 = rep1;
+            rep1 = rep0;
+            rep0 = bestDist;
+
+            for(k = 0; bestLen - 1; 1) insertHash(p1 + k);
+            pos += bestLen;
+            prevByte = src[pos];
+        } elseif(canShortRep && state >= 7) {
+            // Emit shortrep (1 byte at rep0)
+            encodeBit(isMatch, matchIdx, 1);
+            encodeBit(isRep, state + 1, 1);
+            encodeBit(isRepG0, state + 1, 0);
+            encodeBit(isRep0Long, matchIdx, 0);
+            state = (state < 7) ? 9 : 11;
+            insertHash(p1);
+            pos += 1;
+            prevByte = src[pos];
+        } else {
+            // Emit literal
+            encodeBit(isMatch, matchIdx, 0);
+            var litState = (pos % (lpMask + 1)) * pow2[lc] + floor(prevByte / lcDiv);
+            var litBase = litState * 768;
+            var curByte = src[p1];
+            var sym = 1;
+            if(state >= 7) {
+                var matchOff = p1 - rep0 - 1;
+                var matchByte = (matchOff >= 1 && matchOff <= srcLen) ? src[matchOff] : 0;
+                var same = true;
+                for(bi = 7; 0; -1) {
+                    var bit = floor(curByte / pow2[bi]) % 2;
+                    if(same) {
+                        var mbit = floor(matchByte / pow2[bi]) % 2;
+                        encodeBit(litProbs, litBase + (1 + mbit) * 256 + sym, bit);
+                        if(mbit != bit) same = false;
+                    } else {
+                        encodeBit(litProbs, litBase + sym, bit);
+                    }
+                    sym = sym * 2 + bit;
+                }
+            } else {
+                for(bi = 7; 0; -1) {
+                    var bit = floor(curByte / pow2[bi]) % 2;
+                    encodeBit(litProbs, litBase + sym, bit);
+                    sym = sym * 2 + bit;
+                }
+            }
+            if(state < 4) state = 0;
+            elseif(state < 10) state = state - 3;
+            else state = state - 6;
+
+            insertHash(p1);
+            pos += 1;
+            prevByte = curByte;
+        }
+    }
+
+    for(i = 1; 5; 1) shiftLow();
+
+    var buf = ..raw.buffer(outCount);
+    for(i = 1; outCount; 1) {
+        buf[i] = outBytes[i];
+    }
+    return ..raw.tostring(buf, 1, outCount);
+};
+
+// --- Public API ---
+
+class LZMA_HEADER {
+    BYTE properties[5];
+    long uncompressedSize;
+    _struct_aligned = 1;
+}
+
+var buildHeaderBytes = function(lc, lp, pb, dictSize, uncompressedSize) {
+    var propByte = (pb * 5 + lp) * 9 + lc;
+    return ..string.pack(propByte) ++ packU32LE(dictSize) ++ packI64LE(uncompressedSize);
+};
+
+var parseHeaderBytes = function(hdrBytes) {
+    if(!hdrBytes || #hdrBytes < 13) return null, "LZMA 文件头长度不足 13 字节";
+    var propByte = hdrBytes[1];
+    if(propByte >= 225) return null, "LZMA 属性字节超出合法范围";
+    var lc = propByte % 9;
+    var rem = floor(propByte / 9);
+    var lp = rem % 5;
+    var pb = floor(rem / 5);
+    var dictSize = readU32LE(hdrBytes, 2);
+    if(dictSize < 4096) dictSize = 4096;
+    var uncompSize = readI64LE(hdrBytes, 6);
+    return {
+        lc = lc;
+        lp = lp;
+        pb = pb;
+        dictSize = dictSize;
+        uncompressedSize = uncompSize;
+    };
+};
+
+self.compress = function(src, level, dictSize, numThreads, lc, lp, pb, fb) {
+    if(src === null) return false, "输入数据不能为空";
+    var data = ..tostring(src);
+    if(level === null) level = 5;
+    if(dictSize === null) dictSize = 0x100000;
+    if(dictSize < 4096) dictSize = 4096;
+    if(lc === null) lc = 3;
+    if(lp === null) lp = 0;
+    if(pb === null) pb = 2;
+    if(fb === null) fb = 32;
+
+    var compressed = lzmaEncodeRaw(data, level, dictSize, lc, lp, pb, fb);
+    var hdrBytes = buildHeaderBytes(lc, lp, pb, dictSize, #data);
+    var header = LZMA_HEADER();
+    ..raw.convert(hdrBytes, header);
+    header._rawHeader = hdrBytes;
+    return header, compressed;
+};
+
+self.unCompress = function(src, header) {
+    if(src === null) return false, "输入数据不能为空";
+    var data = ..tostring(src);
+    var hdrBytes = null;
+    var payloadStart = 1;
+
+    if(!header) {
+        if(#data < 13) return false, "LZMA 数据不足 13 字节";
+        hdrBytes = ..string.slice(data, 1, 13);
+        payloadStart = 14;
+    } elseif(..type(header) == "string") {
+        hdrBytes = header;
+    } elseif(..type(header) == "table") {
+        if(header._rawHeader && #header._rawHeader >= 13) {
+            hdrBytes = header._rawHeader;
+        } else {
+            hdrBytes = ..raw.tostring(header);
+        }
+    }
+
+    var info, err = parseHeaderBytes(hdrBytes);
+    if(!info) return false, err;
+
+    var out, derr = lzmaDecodeRaw(data, payloadStart, #data, info.lc, info.lp, info.pb, info.dictSize, info.uncompressedSize);
+    if(out === null) return false, derr;
+    return out;
+};
+
+self.encodeBuffer = function(src, level, dictSize, lc, lp, pb, fb) {
+    var hdr, body = self.compress(src, level, dictSize, 1, lc, lp, pb, fb);
+    if(!hdr) return null, body;
+    return hdr._rawHeader ++ body;
+};
+
+self.decodeBuffer = function(src) {
+    var out, err = self.unCompress(src);
+    if(out === false) return null, err;
+    return out;
+};
+
+self.save = function(str, path, ...) {
+    if(!path) return null, "请指定输出路径";
+    var h, s = self.compress(str, ...);
+    if(!h) return null, s;
+    ..fsys.createParentDir(path);
+    var ok, err = ..string.save(path, h._rawHeader ++ s);
+    if(!ok) return null, err;
+    return true;
+};
+
+self.load = function(path) {
+    if(!path || !..io.exists(path)) return null, "打开文件失败";
+    var raw = ..string.load(path);
+    if(!raw || #raw < 13) return null, "无效的 LZMA 文件";
+    var out, err = self.unCompress(raw);
+    if(out === false) return null, err;
+    return out;
+};
+
+self.encodeFile = function(inFile, outFile, progress) {
+    var resolved = ..io.exists(inFile);
+    if(!resolved) return null, "读输入文件失败";
+    if(!outFile) outFile = resolved ++ ".lzma";
+    outFile = ..io.fullpath(outFile);
+    if(!..fsys.createParentDir(outFile)) return null, "创建输出目录失败";
+
+    var raw = ..string.load(resolved);
+    if(raw === null) return false, "读输入文件失败";
+
+    var encoded, err = self.encodeBuffer(raw);
+    if(!encoded) return false, err : "压缩失败";
+
+    if(..type(progress) == "function") {
+        if(progress(#raw, #encoded) === true) return false, "已取消";
+    }
+
+    var ok, serr = ..string.save(outFile, encoded);
+    if(!ok) return false, serr : "写输出文件失败";
+    return true;
+};
+
+self.decodeFile = function(inFile, outFile, progress) {
+    var resolved = ..io.exists(inFile);
+    if(!resolved) return null, "打开输入文件失败";
+    if(!outFile) ..error("请指定输出路径参数@2", 2);
+    outFile = ..io.fullpath(outFile);
+    if(!..fsys.createParentDir(outFile)) return null, "创建输出目录失败";
+
+    var raw = ..string.load(resolved);
+    if(!raw) return false, "读输入文件失败";
+
+    var decoded, err = self.decodeBuffer(raw);
+    if(decoded === null) return false, err : "解压失败";
+
+    if(..type(progress) == "function") {
+        if(progress(#raw, #decoded) === true) return false, "已取消";
+    }
+
+    var ok, serr = ..string.save(outFile, decoded);
+    if(!ok) return false, serr : "写输出文件失败";
+    return true;
+};
+
+// Built-in httpFile helper (mirrors sevenZip.lzma.httpFile)
+self.httpFile = {
+    headers = null;
+    referer = null;
+    userAgent = null;
+    preget = null;
+};
+
+self.httpFile.download = function(url, title, saveDir, extractDir, saveName, parentForm) {
+    if(title === null) title = "下载";
+    var tUrl = ..inet.url.split(url);
+    if(!tUrl) ..error("错误的URL参数", 2);
+    var tPath = ..io.splitpath(tUrl.path : "");
+
+    saveDir = ..io.fullpath(saveDir : "~\downloads\");
+    ..fsys.createDir(saveDir);
+
+    var savePath = (saveName && #saveName > 0) ? ..io.joinpath(saveDir, saveName) : saveDir;
+    var downBox = ..inet.downBox(parentForm, title, false);
+    downBox.headers = self.httpFile.headers;
+    downBox.referer = self.httpFile.referer;
+    downBox.userAgent = self.httpFile.userAgent;
+
+    var resolvedExtractDir = extractDir;
+
+    downBox.endProc = function(actualSavePath) {
+        if(!resolvedExtractDir) {
+            var sp = ..io.splitpath(actualSavePath);
+            if(sp.ext && #sp.ext > 0) {
+                resolvedExtractDir = ..io.joinpath(sp.dir, sp.name);
+            } else {
+                resolvedExtractDir = actualSavePath ++ ".uncompress";
+            }
+        } else {
+            resolvedExtractDir = ..io.fullpath(resolvedExtractDir);
+        }
+
+        var dispName = saveName : (tPath.file : "archive");
+        downBox.text = "正在解压缩:" ++ dispName;
+        var tarTempName = actualSavePath ++ ".tar";
+        downBox.progress.hide = false;
+        downBox.progress.setProgressRange(1, 1000);
+
+        var ok, err = self.decodeFile(actualSavePath, tarTempName);
+        if(!ok) {
+            owner.complete = false;
+            downBox.labInfo.text = err : "";
+            owner.endModal();
+            return;
+        }
+
+        downBox.text = "正在展开:" ++ dispName;
+        var tarFile, terr = ..fsys.untar(tarTempName, resolvedExtractDir);
+        if(!tarFile) {
+            ..io.remove(tarTempName);
+            owner.complete = false;
+            downBox.labInfo.text = terr : "";
+            owner.endModal();
+            return;
+        }
+        tarFile.onProgressFile = function(path) {
+            downBox.labInfo.text = path : "";
+        };
+        for(fileName, writeSize, remainSize, pos in tarFile.eachBlock(1000)) {
+            downBox.progress.progressPos = pos;
+            if(..win && ..win.peekPumpMessage) ..win.peekPumpMessage();
+        }
+        tarFile.close();
+        ..io.remove(tarTempName);
+
+        if(tarFile.complete) {
+            owner.endModal();
+        } else {
+            downBox.text = tarFile.lastError : "解包失败";
+        }
+    };
+
+    var ok, err, errCode = downBox.download(url, savePath);
+    if(!downBox.complete) return null, err, errCode;
+    if(!downBox.savePath || !..io.exists(downBox.savePath, 4)) return null, err, errCode;
+    return true;
+};
+
+self.httpFile.saveFromUrl = function(url, path) {
+    var http = ..inet.http();
+    http.disableCache();
+    var bin, err = http.get(url, self.httpFile.headers);
+    http.close();
+    if(!bin) return null, err;
+
+    var decoded, derr = self.decodeBuffer(bin);
+    if(decoded === null) return null, derr;
+    ..fsys.createParentDir(path);
+    var ok, serr = ..string.save(path, decoded);
+    if(!ok) return null, serr;
+    return true;
+};

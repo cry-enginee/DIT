@@ -1,0 +1,483 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：raw.apiHook（x86/x64 统一实现）
+import process;
+
+namespace raw;
+
+class apiHook {
+    ctor(dllName, apiName, apiProto, callback) {
+        if(..type(callback) == "string") {
+            var tmp = apiProto;
+            apiProto = callback;
+            callback = tmp;
+        }
+
+        this.apiProto = apiProto;
+
+        try {
+            this.dll = ..raw.loadDll(dllName);
+            this.hModule = this.dll.gethandle();
+        }
+        if(!this.hModule) {
+            error("找不到 " ++ ..tostring(dllName), 2);
+        }
+
+        this.pTargetFunction = GetProcAddress(this.hModule, apiName);
+        if(!this.pTargetFunction) {
+            this.pTargetFunction = GetProcAddress(this.hModule, apiName ++ "W");
+        }
+        if(!this.pTargetFunction) {
+            this.pTargetFunction = GetProcAddress(this.hModule, apiName ++ "A");
+        }
+        if(!this.pTargetFunction) {
+            error("找不到指定的函数!", 2);
+        }
+
+        if(..type(callback) == "function") {
+            this.callback_c = ..raw.tostdcall(callback, apiProto, this);
+            this.addrHookFunction = getPointerAddress(this.callback_c);
+        } else {
+            this.addrHookFunction = ..tonumber(callback);
+            if(!this.addrHookFunction) {
+                error("参数@4必须指定钩子函数", 2);
+            }
+        }
+
+        ..table.gc(this, "unInstall");
+    };
+
+    install = function() {
+        var isX64 = (..raw.sizeof("pointer") == 8);
+        var addrTargetFunction = ..tonumber(this.pTargetFunction);
+
+        if(!isX64) {
+            var jmpOpCodeLen = 5;
+            var threadCmpOpCodeLen = 20;
+
+            var oldProtect = prcsHook.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, jmpOpCodeLen * 3);
+            if(!oldProtect) error("修改内存属性失败!", 2);
+
+            var rawBytes = prcsHook.readString(addrTargetFunction, jmpOpCodeLen * 3);
+            var restoreOpCode;
+            this.restoreOpCodeSize, restoreOpCode = getHookSize(rawBytes, jmpOpCodeLen, false);
+            this.origBytes = restoreOpCode;
+            prcsHook.protect(addrTargetFunction, oldProtect, jmpOpCodeLen * 3);
+
+            this.addrTrampoline = prcsHook.malloc(this.restoreOpCodeSize + jmpOpCodeLen, 0x40/*_PAGE_EXECUTE_READWRITE*/);
+            this.addrThreadCheck = prcsHook.malloc(threadCmpOpCodeLen + jmpOpCodeLen, 0x40/*_PAGE_EXECUTE_READWRITE*/);
+
+            prcsHook.write(this.addrThreadCheck,
+                '\x50',
+                '\xB8', { INT getTid = getPointerAddress(GetCurrentThreadId) },
+                '\xFF\xD0',
+                '\x3D', { INT tid = ..thread.getId() },
+                '\x58',
+                '\x0F\x84', { int hookFunc = this.addrHookFunction - (this.addrThreadCheck + threadCmpOpCodeLen) },
+                '\xE9', { int orgFunc = this.addrTrampoline - (this.addrThreadCheck + threadCmpOpCodeLen + jmpOpCodeLen) }
+            );
+
+            prcsHook.write(this.addrTrampoline, restoreOpCode, '\xE9', {
+                int jmpAddr = addrTargetFunction + this.restoreOpCodeSize - (this.addrTrampoline + this.restoreOpCodeSize + jmpOpCodeLen);
+            });
+
+            this.callApi = ..raw.main.api(..topointer(this.addrTrampoline), this.apiProto);
+
+            var patchProt = prcsHook.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, this.restoreOpCodeSize);
+            prcsHook.write(addrTargetFunction, '\xE9', {
+                int jmpAddr = this.addrThreadCheck - (addrTargetFunction + jmpOpCodeLen);
+            });
+            prcsHook.protect(addrTargetFunction, patchProt, this.restoreOpCodeSize);
+            apiFlushInstructionCache(-1, ..topointer(addrTargetFunction), this.restoreOpCodeSize);
+        } else {
+            var pageAddr, isNear = allocNearExec(addrTargetFunction, 4096);
+            if(!pageAddr) error("分配钩子跳板内存失败!", 2);
+            var patchLen = isNear ? 5 : 14;
+
+            var oldProtect = prcsHook.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, 32);
+            if(!oldProtect) {
+                freeNearExec(pageAddr);
+                error("修改内存属性失败!", 2);
+            }
+
+            var rawBytes = prcsHook.readString(addrTargetFunction, 32);
+            var restoreOpCode;
+            this.restoreOpCodeSize, restoreOpCode = getHookSize(rawBytes, patchLen, true);
+            this.origBytes = restoreOpCode;
+            prcsHook.protect(addrTargetFunction, oldProtect, 32);
+
+            this.allocPage = pageAddr;
+            this.addrTrampoline = pageAddr;
+            this.addrThreadCheck = pageAddr + 256;
+
+            // Trampoline: RIP-relocated stolen bytes + FF 25 00000000 <retAddr>
+            var relocated = relocateX64(restoreOpCode, addrTargetFunction, this.addrTrampoline);
+            prcsHook.write(this.addrTrampoline, relocated,
+                '\xFF\x25\x00\x00\x00\x00',
+                { LONG retAddr = addrTargetFunction + this.restoreOpCodeSize }
+            );
+
+            // x64 thread-check stub:
+            // save RCX, RDX, R8, R9, R10, R11 (6*8 = 48 bytes; RSP was 8 mod 16 on entry -> sub rsp, 40 -> 16-byte aligned)
+            // mov rax, GetCurrentThreadId; call rax; cmp eax, tid;
+            // lea rsp, [rsp+40] (preserves ZF from cmp!); pop r11..rcx;
+            // jne +14 (skip abs jmp to hook);
+            // FF 25 00000000 <hookAddr>
+            // FF 25 00000000 <trampolineAddr>
+            prcsHook.write(this.addrThreadCheck,
+                '\x51\x52\x41\x50\x41\x51\x41\x52\x41\x53',
+                '\x48\x83\xEC\x28',
+                '\x48\xB8', { LONG getTid = getPointerAddress(GetCurrentThreadId) },
+                '\xFF\xD0',
+                '\x3D', { INT tid = ..thread.getId() },
+                '\x48\x8D\x64\x24\x28',
+                '\x41\x5B\x41\x5A\x41\x59\x41\x58\x5A\x59',
+                '\x75\x0E',
+                '\xFF\x25\x00\x00\x00\x00', { LONG hookAddr = this.addrHookFunction },
+                '\xFF\x25\x00\x00\x00\x00', { LONG orgAddr = this.addrTrampoline }
+            );
+
+            this.callApi = ..raw.main.api(..topointer(this.addrTrampoline), this.apiProto);
+
+            var patchProt = prcsHook.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, this.restoreOpCodeSize);
+            if(isNear) {
+                prcsHook.write(addrTargetFunction, '\xE9', {
+                    int jmpAddr = this.addrThreadCheck - (addrTargetFunction + 5)
+                });
+            } else {
+                prcsHook.write(addrTargetFunction,
+                    '\xFF\x25\x00\x00\x00\x00',
+                    { LONG targetStub = this.addrThreadCheck }
+                );
+            }
+            prcsHook.protect(addrTargetFunction, patchProt, this.restoreOpCodeSize);
+            apiFlushInstructionCache(-1, ..topointer(addrTargetFunction), this.restoreOpCodeSize);
+            apiFlushInstructionCache(-1, ..topointer(this.allocPage), 512);
+        }
+
+        return this;
+    };
+
+    unInstall = function() {
+        if(!this.addrTrampoline) return;
+
+        var addrTarget = ..tonumber(this.pTargetFunction);
+        var oldProt = prcsHook.protect(addrTarget, 0x40/*_PAGE_EXECUTE_READWRITE*/, this.restoreOpCodeSize);
+        if(oldProt) {
+            var origBytes = this.origBytes || prcsHook.readString(this.addrTrampoline, this.restoreOpCodeSize);
+            if(origBytes) {
+                prcsHook.writeString(addrTarget, origBytes, this.restoreOpCodeSize);
+            }
+            prcsHook.protect(addrTarget, oldProt, this.restoreOpCodeSize);
+            apiFlushInstructionCache(-1, ..topointer(addrTarget), this.restoreOpCodeSize);
+        }
+
+        if(this.allocPage) {
+            freeNearExec(this.allocPage);
+            this.allocPage = null;
+        } else {
+            prcsHook.mfree(this.addrTrampoline);
+            if(this.addrThreadCheck) prcsHook.mfree(this.addrThreadCheck);
+        }
+
+        this.origBytes = null;
+        this.addrTrampoline = null;
+        this.addrThreadCheck = null;
+    };
+}
+
+namespace apiHook {
+    prcsHook = ..process();
+
+    GetProcAddress = ::Kernel32.api("GetProcAddress", "pointer(pointer hModule, string lpProcName)");
+    GetCurrentThreadId = ::Kernel32.api("GetCurrentThreadId", "INT()");
+    apiFlushInstructionCache = ::Kernel32.api("FlushInstructionCache", "bool(addr hProcess, pointer lpBaseAddress, ADDR dwSize)");
+    apiVirtualQuery = ::Kernel32.api("VirtualQuery", "ADDR(pointer lpAddress, struct& lpBuffer, ADDR dwLength)");
+    apiVirtualAlloc = ::Kernel32.api("VirtualAlloc", "pointer(pointer lpAddress, ADDR dwSize, INT flAllocationType, INT flProtect)");
+    apiVirtualFree = ::Kernel32.api("VirtualFree", "bool(pointer lpAddress, ADDR dwSize, INT dwFreeType)");
+
+    getPointerAddress = function(p) {
+        return ..raw.convert({ pointer arg = p }, { addr ret }).ret;
+    };
+
+    allocNearExec = function(targetAddr, size) {
+        var allocSize = (size && size > 4096) ? size : 4096;
+        if(..raw.sizeof("pointer") == 8 && targetAddr) {
+            var base = targetAddr - (targetAddr % 0x10000);
+            var span = 0x40000000;
+            var minAddr = base > span ? (base - span) : 0x10000000;
+            var maxAddr = base + span;
+            var mbi = {
+                pointer BaseAddress;
+                pointer AllocationBase;
+                INT AllocationProtect;
+                INT __pad1;
+                ADDR RegionSize;
+                INT State;
+                INT Protect;
+                INT Type;
+                INT __pad2;
+            };
+            var mbiSize = ..raw.sizeof(mbi);
+
+            var cur = base + 0x10000;
+            while(cur < maxAddr) {
+                var r = apiVirtualQuery(..topointer(cur), mbi, mbiSize);
+                if(!r) break;
+                var regBase = getPointerAddress(mbi.BaseAddress);
+                var regSize = ..tonumber(mbi.RegionSize) : 0x10000;
+                if(mbi.State == 0x10000/*MEM_FREE*/) {
+                    var cand = regBase;
+                    var rem = cand % 0x10000;
+                    if(rem != 0) cand = cand + (0x10000 - rem);
+                    if(cand + allocSize <= regBase + regSize && cand < maxAddr) {
+                        var p = apiVirtualAlloc(..topointer(cand), allocSize, 0x3000/*MEM_COMMIT|MEM_RESERVE*/, 0x40/*PAGE_EXECUTE_READWRITE*/);
+                        if(p) return getPointerAddress(p), true;
+                    }
+                }
+                var nextCur = regBase + regSize;
+                if(nextCur <= cur) cur += 0x10000;
+                else cur = nextCur;
+            }
+
+            cur = base - 0x10000;
+            while(cur > minAddr) {
+                var r = apiVirtualQuery(..topointer(cur), mbi, mbiSize);
+                if(!r) break;
+                var regBase = getPointerAddress(mbi.BaseAddress);
+                var regSize = ..tonumber(mbi.RegionSize) : 0x10000;
+                if(mbi.State == 0x10000/*MEM_FREE*/) {
+                    var cand = regBase + regSize - 0x10000;
+                    cand = cand - (cand % 0x10000);
+                    if(cand >= regBase && cand >= minAddr) {
+                        var p = apiVirtualAlloc(..topointer(cand), allocSize, 0x3000, 0x40);
+                        if(p) return getPointerAddress(p), true;
+                    }
+                }
+                if(regBase <= 0x10000) break;
+                cur = regBase - 0x10000;
+            }
+        }
+        var p = apiVirtualAlloc(null, allocSize, 0x3000, 0x40);
+        return p ? getPointerAddress(p) : null, false;
+    };
+
+    freeNearExec = function(addr) {
+        if(!addr) return false;
+        return apiVirtualFree(..topointer(addr), 0, 0x8000/*MEM_RELEASE*/);
+    };
+
+    var tabOne = {
+        2048;2048;2048;2048;4096;4096;0;0;2048;2048;2048;2048;4096;4096;0;16384;2048;2048;2048;2048;4096;4096;0;0;2048;2048;2048;2048;4096;
+        4096;0;0;2048;2048;2048;2048;4096;4096;1;0;2048;2048;2048;2048;4096;4096;1;0;2048;2048;2048;2048;4096;4096;1;0;2048;2048;2048;2048;4096;
+        4096;1;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;2048;2048;1;1;3;5;8;2056;16;2064;0;0;0;0;16;16;16;16;16;16;16;
+        16;16;16;16;16;16;16;16;16;2064;2056;2064;2064;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;0;0;0;0;0;0;0;0;0;0;520;0;0;0;0;0;128;
+        128;128;128;0;0;0;0;16;8;0;0;0;0;0;0;16;16;16;16;16;16;16;16;8;8;8;8;8;8;8;8;2064;2064;32;0;2048;2048;2056;2056;48;0;32;0;0;80;0;0;2048;2048;2048;2048;
+        0;0;0;0;2048;2048;2048;2048;2048;2048;2048;2048;16;16;16;16;16;16;16;16;8;8;520;16;0;0;0;0;1;0;1;1;0;0;8192;8192;0;0;0;0;0;0;2048;2048
+    };
+
+    var tab0F = {
+        2048;2048;2048;2048;-1;-1;0;-1;0;0;0;0;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;
+        -1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;
+        -1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;8;8;8;8;8;8;8;8;8;8;8;8;8;8;8;8;
+        2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;2048;0;0;0;2048;2064;2048;-1;-1;0;0;0;2048;2064;2048;-1;2048;2048;
+        2048;2048;2048;2048;2048;2048;2048;-1;-1;2064;2048;2048;2048;2048;2048;2048;2048;-1;-1;-1;-1;-1;-1;0;0;0;0;0;0;0;0;-1;-1;-1;-1;-1;-1;-1;-1;-1;
+        -1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1;-1
+    };
+
+    var readInt32 = function(s, p) {
+        var b0 = s[p] : 0;
+        var b1 = s[p + 1] : 0;
+        var b2 = s[p + 2] : 0;
+        var b3 = s[p + 3] : 0;
+        var u = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+        if(u >= 0x80000000) u -= 0x100000000;
+        return u;
+    };
+
+    var readInt8 = function(s, p) {
+        var b = s[p] : 0;
+        if(b >= 128) b -= 256;
+        return b;
+    };
+
+    var packInt32 = function(v) {
+        var u = v;
+        if(u < 0) u += 0x100000000;
+        var b0 = u % 256; u = (u - b0) / 256;
+        var b1 = u % 256; u = (u - b1) / 256;
+        var b2 = u % 256; u = (u - b2) / 256;
+        var b3 = u % 256;
+        return ..string.pack(b0, b1, b2, b3);
+    };
+
+    // Decode a single x86/x64 instruction starting at 1-based idxBegin.
+    // Returns: len, disp32Off (1-based inside opCode for RIP-relative ModRM or rel32), rel8Kind (0=none, 1=EB, 2=7x), rel8Op
+    var decodeInst = function(opCode, idxBegin, isX64) {
+        var f = 0;
+        var rexW = false;
+        var idx = idxBegin;
+        var maxLen = #opCode;
+        var is0F = false;
+        var disp32Off = 0;
+        var rel8Kind = 0;
+        var rel8Op = 0;
+
+        while(idx <= maxLen) {
+            var b = opCode[idx];
+            idx += 1;
+
+            if(isX64 && b >= 0x40 && b <= 0x4F) {
+                if((b & 0x08) != 0) rexW = true;
+                continue;
+            }
+
+            f = f | tabOne[b + 1];
+
+            if((f & 0x2000) != 0) {
+                if(((opCode[idx] : 0) & 0x38) == 0) f = 0x800 + 0x1000;
+                else f = 0x800;
+            }
+
+            if((f & 0x4000) != 0) {
+                is0F = true;
+                b = opCode[idx] : 0;
+                idx += 1;
+                var f2 = tab0F[b + 1];
+                if(f2 == -1) return 1, 0, 0, 0;
+                f = (f & 6) | f2;
+            }
+
+            if(f == -1) return 1, 0, 0, 0;
+
+            if((f & 1) != 0) {
+                f = f & (~1);
+                continue;
+            }
+
+            if((f & 0x1000) != 0) {
+                if((b & 1) != 0) f = f | 8;
+                else f = f | 0x10;
+            }
+
+            var isRipRel = false;
+            if((f & 0x800) != 0) {
+                var modrm = opCode[idx] : 0;
+                idx += 1;
+                var mod = modrm & 0xC0;
+                var origRm = modrm & 0x07;
+                var rm = origRm;
+                if(mod != 0xC0) {
+                    if((f & 4) != 0) {
+                        if((mod == 0) && (rm == 6)) f = f | 0x200;
+                        if(mod == 0x40) f = f | 0x100;
+                        if(mod == 0x80) f = f | 0x200;
+                    } else {
+                        if(mod == 0x40) f = f | 0x100;
+                        if(mod == 0x80) f = f | 0x400;
+                        if(rm == 4) {
+                            rm = (opCode[idx] : 0) & 0x07;
+                            idx += 1;
+                        }
+                        if((rm == 5) && (mod == 0)) {
+                            f = f | 0x400;
+                            if(isX64 && origRm == 5) isRipRel = true;
+                        }
+                    }
+                }
+            }
+
+            if((f & 0x80) != 0) {
+                if(isX64) idx += 8;
+                elseif((f & 4) != 0) f = f | 0x200;
+                else f = f | 0x400;
+            }
+            if((f & 8) != 0) {
+                if(isX64 && rexW && !is0F && b >= 0xB8 && b <= 0xBF) idx += 8;
+                elseif((f & 2) != 0) f = f | 0x20;
+                else f = f | 0x40;
+            }
+
+            if((f & 0x100) != 0) idx += 1;
+            if((f & 0x200) != 0) idx += 2;
+            if((f & 0x400) != 0) {
+                if(isRipRel) disp32Off = idx;
+                idx += 4;
+            }
+
+            if((f & 0x10) != 0) {
+                if(isX64 && !is0F) {
+                    if(b == 0xEB) { rel8Kind = 1; rel8Op = b; }
+                    elseif(b >= 0x70 && b <= 0x7F) { rel8Kind = 2; rel8Op = b; }
+                }
+                idx += 1;
+            }
+            if((f & 0x20) != 0) idx += 2;
+            if((f & 0x40) != 0) {
+                if(isX64) {
+                    if(!is0F && (b == 0xE8 || b == 0xE9)) disp32Off = idx;
+                    elseif(is0F && b >= 0x80 && b <= 0x8F) disp32Off = idx;
+                }
+                idx += 4;
+            }
+
+            return idx - idxBegin, disp32Off, rel8Kind, rel8Op;
+        }
+        return 1, 0, 0, 0;
+    };
+
+    getHookSize = function(opCode, gt, isX64) {
+        var nSize = 0;
+        while(nSize < gt) {
+            var nLen = decodeInst(opCode, nSize + 1, isX64);
+            if(nLen <= 0) nLen = 1;
+            nSize += nLen;
+        }
+        return nSize, ..string.left(opCode, nSize);
+    };
+
+    // Relocate RIP-relative ModRM, call/jmp/jcc rel32, and short jmp/jcc rel8 instructions from origAddr to dstAddr.
+    relocateX64 = function(origBytes, origAddr, dstAddr) {
+        var total = #origBytes;
+        var inPos = 0;
+        var outChunks = {};
+        var outPos = 0;
+
+        while(inPos < total) {
+            var nLen, disp32Off, rel8Kind, rel8Op = decodeInst(origBytes, inPos + 1, true);
+            if(nLen <= 0) nLen = 1;
+            if(inPos + nLen > total) nLen = total - inPos;
+
+            var instBytes = ..string.slice(origBytes, inPos + 1, inPos + nLen);
+            var origNextIp = origAddr + inPos + nLen;
+
+            if(rel8Kind == 1 && nLen >= 2) {
+                var rel8 = readInt8(origBytes, inPos + nLen);
+                var target = origNextIp + rel8;
+                var newRel = target - (dstAddr + outPos + 5);
+                ..table.push(outChunks, '\xE9' ++ packInt32(newRel));
+                outPos += 5;
+            } elseif(rel8Kind == 2 && nLen >= 2) {
+                var rel8 = readInt8(origBytes, inPos + nLen);
+                var target = origNextIp + rel8;
+                var newRel = target - (dstAddr + outPos + 6);
+                ..table.push(outChunks, ..string.pack(0x0F, 0x80 | (rel8Op & 0x0F)) ++ packInt32(newRel));
+                outPos += 6;
+            } elseif(disp32Off > 0) {
+                var oldDisp = readInt32(origBytes, disp32Off);
+                var target = origNextIp + oldDisp;
+                var newDisp = target - (dstAddr + outPos + nLen);
+                var relInInst = disp32Off - inPos;
+                var prefix = (relInInst > 1) ? ..string.slice(instBytes, 1, relInInst - 1) : "";
+                var suffix = (relInInst + 4 <= nLen) ? ..string.slice(instBytes, relInInst + 4, nLen) : "";
+                ..table.push(outChunks, prefix ++ packInt32(newDisp) ++ suffix);
+                outPos += nLen;
+            } else {
+                ..table.push(outChunks, instBytes);
+                outPos += nLen;
+            }
+
+            inPos += nLen;
+        }
+
+        return ..string.join(outChunks);
+    };
+}

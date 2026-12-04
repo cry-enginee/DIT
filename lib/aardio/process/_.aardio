@@ -1,0 +1,1640 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process（x86/x64 统一实现）
+
+var __processTable__ = ..process;
+
+var _systemInfo;
+
+var escapeCmdArg = function(s) {
+    if(s === "") return '""';
+    if(..string.indexOf(s, '\0')) error("命令行参数不能包含 NUL 字符", 2);
+    var b = "";
+    var o = "";
+    var q = false;
+    var e = false;
+    for c in ..string.gmatch(s, ".") {
+        if(c == "\") {
+            b = b ++ "\";
+        } elseif(c == '"') {
+            o = o ++ b ++ b ++ '\\"';
+            b = "";
+            e = true;
+        } else {
+            if(c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '^' || c == '|' || c == '&') {
+                q = true;
+            }
+            o = o ++ b ++ c;
+            b = "";
+        }
+    }
+    if(#b > 0) o = o ++ b;
+    if(!q) return e ? o : s;
+    if(#b > 0) o = o ++ b;
+    return '"' ++ o ++ '"';
+};
+
+var joinCmdArgsEx;
+joinCmdArgsEx = function(dashCase, sep, booleanVal, cmdArgs, ...) {
+    var rest = { ... };
+    if(..table.next(rest)) {
+        cmdArgs = { cmdArgs; ... };
+    }
+
+    var out = cmdArgs;
+    if(type(cmdArgs) == "table") {
+        var m = cmdArgs@;
+        if(m) {
+            if(m._argsDashCase !== null) dashCase = m._argsDashCase;
+            if(m._argsBoolean !== null) booleanVal = m._argsBoolean;
+            if(m._argsSeparator !== null) sep = m._argsSeparator;
+        }
+        sep = sep || " ";
+        out = {};
+
+        for k, v in ..table.eachName(cmdArgs) {
+            if(k[1] == '-'# || k[1] == '/'#) {
+            } elseif(dashCase) {
+                k = "--" ++ ..string.replace(k, "[A-Z]", function(c) {
+                    return "-" ++ ..string.lower(c);
+                });
+            } else {
+                continue;
+            }
+
+            if((v === true) && booleanVal === false) {
+                ..table.push(out, k);
+            } else {
+                ..table.push(out, ..string.concat(k, sep, escapeCmdArg(tostring(v))));
+            }
+        }
+
+        var maxIdx = #cmdArgs;
+        for(k, v in cmdArgs) {
+            if(type(k) == "number" && k > maxIdx && k == ..math.floor(k)) {
+                maxIdx = k;
+            }
+        }
+        for(i = 1; maxIdx; 1) {
+            var v = cmdArgs[i];
+            if(v === null) continue;
+            if(type(v) == "table") {
+                v = joinCmdArgsEx(dashCase, sep, booleanVal, v);
+            } else {
+                v = escapeCmdArg(tostring(v));
+            }
+            ..table.push(out, v);
+        }
+
+        var e = cmdArgs[0];
+        out = ..string.join(out, " ");
+        if(e) {
+            e = tostring(e);
+            if(..string.find(e, "\s")) e = '"' ++ e ++ '"';
+            out = e ++ " " ++ out;
+        }
+    } elseif(cmdArgs !== null && type(cmdArgs) != "string") {
+        out = escapeCmdArg(tostring(cmdArgs));
+    }
+    return out;
+};
+
+var querySysInfo = function() {
+    if(_systemInfo) return _systemInfo;
+    var info = {
+        WORD wProcessorArchitecture;
+        WORD wReserved;
+        INT dwPageSize;
+        ADDR lpMinimumApplicationAddress;
+        ADDR lpMaximumApplicationAddress;
+        ADDR dwActiveProcessorMask;
+        INT dwNumberOfProcessors;
+        INT dwProcessorType;
+        INT dwAllocationGranularity;
+        WORD wProcessorLevel;
+        WORD wProcessorRevision;
+    };
+    if(::Kernel32) {
+        var fnNat = ::Kernel32.api("GetNativeSystemInfo", "void(struct& lpSystemInfo)");
+        if(fnNat) {
+            var out = fnNat(info);
+            if(out) info = out;
+        } else {
+            var fnSys = ::Kernel32.api("GetSystemInfo", "void(struct& lpSystemInfo)");
+            if(fnSys) {
+                var out = fnSys(info);
+                if(out) info = out;
+            }
+        }
+    }
+    _systemInfo = info;
+    return _systemInfo;
+};
+
+var devicePathToDosPath = function(devPath) {
+    if(!devPath || !::Kernel32) return devPath;
+    var fnDrives = ::Kernel32.api("GetLogicalDriveStringsW", "INT(INT len, pointer buf)");
+    var fnQuery  = ::Kernel32.api("QueryDosDeviceW", "INT(ustring deviceName, ustring& targetPath, INT ucchMax)");
+    if(!fnDrives || !fnQuery) return devPath;
+
+    var buf = ..raw.buffer(512);
+    var nChars = fnDrives(256, buf);
+    if(!nChars || nChars <= 0) return devPath;
+    var rawStr = ..string.fromUtf16(buf, 0, nChars);
+    var parts = ..string.split(rawStr, '\0');
+    for(i = 1; #parts; 1) {
+        var drv = parts[i];
+        if(#drv >= 2) {
+            var letter = ..string.slice(drv, 1, 2);
+            var qn, target = fnQuery(letter, 260, 260);
+            if(qn && qn > 0 && target) {
+                var tlen = #target;
+                if(..string.cmp(..string.slice(devPath, 1, tlen), target) == 0) {
+                    return letter ++ ..string.slice(devPath, tlen + 1);
+                }
+            }
+        }
+    }
+    return devPath;
+};
+
+class process {
+    ctor(pid, cmdArgs, startInfo, ...) {
+        var t = type(pid);
+        if(t == "number") {
+            var access = 0x1F0FFF; // _PROCESS_ALL_ACCESS
+            if(type(cmdArgs) == "number") access = cmdArgs;
+            if((access & 0xF000) && !QueryFullProcessImageName) {
+                access = access & ~0xF000;
+            }
+            this.handle = OpenProcess(access, false, pid);
+            if(!this.handle) {
+                if(cmdArgs === null) {
+                    this.handle = OpenProcess(0x100000, false, pid); // _SYNCHRONIZE
+                }
+            }
+            if(!this.handle) return null;
+            this.id = pid;
+            ..table.gc(this, "free");
+        } elseif(t == "pointer") {
+            this.id = GetProcessId(pid);
+            this.handle = pid;
+            if(cmdArgs !== false) {
+                ..table.gc(this, "free");
+            }
+        } elseif(pid || (cmdArgs && #cmdArgs > 0)) {
+            if(type(startInfo) == "string" || type(startInfo) == "number" || type(startInfo) == "boolean") {
+                cmdArgs = { cmdArgs; startInfo; ... };
+                startInfo = null;
+            }
+
+            if(cmdArgs === null) cmdArgs = "";
+            if(type(cmdArgs) == "table") {
+                cmdArgs = ..process.cmdArgs(cmdArgs);
+            } elseif(type(cmdArgs) == "number" || type(cmdArgs) == "boolean") {
+                cmdArgs = tostring(cmdArgs);
+            }
+
+            var sa = ..table.assign(STARTUPINFO(), startInfo);
+            sa.cbSize = ..raw.sizeof(STARTUPINFO());
+            if(sa.suspended) sa.creationFlag = (sa.creationFlag : 0) | 4; // _CREATE_SUSPENDED
+            if(!sa.workDir) sa.workDir = sa.workdir;
+
+            var pfile = pid ? ..io.exist(pid) : null;
+            if(pfile) {
+                if(!sa.workDir) sa.workDir = ..io.splitpath(pfile).dir;
+                var exe, shellpath = findExe(pfile);
+                if(!exe) {
+                    return null, "未找到关联应用程序";
+                }
+                if(shellpath && #shellpath > 0) {
+                    cmdArgs = ..string.concat('"' ++ exe ++ '" ', escapeArgument(shellpath), #cmdArgs > 0 ? (" " ++ cmdArgs) : null);
+                    pfile = exe;
+                } else {
+                    var p0 = '"' ++ pfile ++ '"';
+                    if(#cmdArgs > 0) cmdArgs = p0 ++ " " ++ cmdArgs;
+                    else cmdArgs = p0;
+                }
+            } elseif(pid && #pid > 0) {
+                cmdArgs = (#cmdArgs > 0) ? ..string.concat(pid, " ", cmdArgs) : pid;
+                pid = null;
+            } elseif(!cmdArgs || #cmdArgs == 0) {
+                error("路径参数错误", 2);
+            }
+
+            if(!sa.workDir) sa.workDir = self.workDir;
+            var pf = PROCESS_INFORMATION();
+            var ret;
+
+            var environment = sa.environment;
+            var envBuf = null;
+            if(type(environment) == "table") {
+                var env = {};
+                if(sa.inheritEnvironment !== false) {
+                    var over = {};
+                    for(k in environment) {
+                        if(type(k) == "string") over[..string.upper(k)] = true;
+                    }
+                    var curEnv = self.environment();
+                    if(curEnv) {
+                        var envEntries = ..string.splitLiteral(curEnv, '\0');
+                        for(i = 1; #envEntries; 1) {
+                            var entry = envEntries[i];
+                            var sep = ..string.indexOf(entry, "=", 2);
+                            if(!sep || !over[..string.upper(..string.slice(entry, 1, sep - 1, false))]) {
+                                if(#entry > 0) ..table.push(env, entry ++ '\0');
+                            }
+                        }
+                    }
+                }
+                for(k, v in environment) {
+                    if(type(k) == "string" && v !== null) {
+                        ..table.push(env, k ++ "=" ++ tostring(v) ++ '\0');
+                    }
+                }
+                if(#env > 0) {
+                    envBuf = ..raw.buffer(..string.toUtf16(..string.join(env) ++ '\0\0'));
+                }
+            } elseif(type(environment) == "string" && #environment > 0) {
+                var envStr = environment;
+                if(sa.inheritEnvironment !== false) {
+                    if(envStr[#envStr] != 0) envStr = envStr ++ '\0';
+                    var curEnv = self.environment();
+                    if(curEnv) envStr = ..string.concat(envStr, curEnv, '\0');
+                }
+                envStr = envStr ++ '\0\0';
+                envBuf = ..raw.buffer(..string.toUtf16(envStr));
+            }
+
+            sa.creationFlag = (sa.creationFlag : 0) | 0x400; // _CREATE_UNICODE_ENVIRONMENT
+            if(sa.createNoWindow) {
+                sa.creationFlag = sa.creationFlag | 0x8000000; // _CREATE_NO_WINDOW
+            }
+
+            var workDirFull = sa.workDir ? ..io.fullpath(sa.workDir) : null;
+            var pfOut;
+            if(!sa.username) {
+                ret, _, pfOut = CreateProcess(
+                    pfile, cmdArgs,
+                    sa.processAttributes,
+                    sa.threadAttributes,
+                    sa.inheritHandles ? true : false,
+                    sa.creationFlag,
+                    envBuf,
+                    workDirFull,
+                    sa,
+                    pf
+                );
+            } else {
+                if(sa.logonFlags === null) sa.logonFlags = 1; // _LOGON_WITH_PROFILE
+                ret, _, pfOut = CreateProcessWithLogonW(
+                    sa.username,
+                    sa.domain,
+                    sa.password,
+                    sa.logonFlags,
+                    pfile,
+                    cmdArgs,
+                    sa.creationFlag,
+                    envBuf,
+                    workDirFull,
+                    sa,
+                    pf
+                );
+            }
+            if(pfOut) pf = pfOut;
+
+            if(!ret || ret == 0) {
+                return null, ..lasterr();
+            } else {
+                if(!sa.suspended) {
+                    if(sa.waitInputTimeout === null || sa.waitInputTimeout) {
+                        WaitForInputIdle(pf.hProcess, sa.waitInputTimeout : 0xFFFFFFFF);
+                    }
+                }
+                this.handle  = pf.hProcess;
+                this.id      = pf.dwProcessId;
+                this.tid     = pf.dwThreadId;
+                this.thandle = pf.hThread;
+            }
+
+            ..table.gc(this, "free");
+        } else {
+            this.id     = getId();
+            this.handle = getHandle();
+        }
+
+        this._memory = {};
+
+        if(this.handle) {
+            var ok, pWow64 = IsWow64Process(this.handle, false);
+            this.__isWow64 = (ok && pWow64) ? true : false;
+            this.__isX64   = (_WIN_64 && !this.__isWow64) ? true : false;
+
+            if(this.__isX64 && _PTR_SIZE == 4 && ReadProcessMemory64) {
+                this.ReadProcessMemoryByString  = ReadProcessMemoryByString64;
+                this.ReadProcessMemory          = ReadProcessMemory64;
+                this.WriteProcessMemoryByString = WriteProcessMemoryByString64;
+                this.WriteProcessMemory         = WriteProcessMemory64;
+            } else {
+                this.ReadProcessMemoryByString  = ReadProcessMemoryByString;
+                this.ReadProcessMemory          = ReadProcessMemory;
+                this.WriteProcessMemoryByString = WriteProcessMemoryByString;
+                this.WriteProcessMemory         = WriteProcessMemory;
+            }
+        }
+    };
+
+    waitForInputIdle = function(timeout) {
+        if(!this.handle) return null;
+        return WaitForInputIdle(this.handle, timeout : 0xFFFFFFFF);
+    };
+
+    suspend = function() {
+        if(this.handle && NtSuspendProcess) {
+            return NtSuspendProcess(this.handle);
+        }
+    };
+
+    resume = function() {
+        if(this.handle && NtResumeProcess) {
+            return NtResumeProcess(this.handle);
+        }
+    };
+
+    terminate = function(exitcode = 0) {
+        if(this.handle) {
+            var r = TerminateProcess(this.handle, exitcode);
+            this.free();
+            return r;
+        }
+    };
+
+    kill = function(exitcode) {
+        this.suspend();
+        return this.terminate(exitcode);
+    };
+
+    ctrlEvent = function(event) {
+        var ev = event : 0;
+        if(_WIN_64 && !this.isWow64()) {
+            apiFreeConsole();
+            if(apiAttachConsole(this.id)) {
+                apiSetConsoleCtrlHandler(null, true);
+                apiGenerateConsoleCtrlEvent(ev, 0);
+                apiFreeConsole();
+                this.waitOne();
+                apiSetConsoleCtrlHandler(null, false);
+                return true;
+            }
+            return false;
+        } else {
+            var fn = this.remoteApi("bool(INT,INT)", "Kernel32.dll", "GenerateConsoleCtrlEvent");
+            return fn ? fn(ev, 0) : false;
+        }
+    };
+
+    sendCtrlC = function() {
+        return this.ctrlEvent(0);
+    };
+
+    getExitCode = function() {
+        if(!this.handle) return null;
+        var ok, code = GetExitCodeProcess(this.handle, 0);
+        if(ok) {
+            this.status = code;
+            return code, code != 0x103; // _STILL_ACTIVE
+        }
+    };
+
+    stillActive = function() {
+        if(!this.handle) return false;
+        var ok, code = GetExitCodeProcess(this.handle, 0);
+        return ok && code == 0x103;
+    };
+
+    getInfo = function(cls, struct) {
+        return self.getInfo(this.handle, cls, struct);
+    };
+
+    setInfo = function(cls, struct) {
+        if(SetProcessInformation && struct && struct[["_struct"]]) {
+            return SetProcessInformation(this.handle, cls, struct, ..raw.sizeof(struct));
+        }
+        return false;
+    };
+
+    getParentId = function() {
+        var info = self.getInfo(this.handle);
+        if(info) return tonumber(info.parentId);
+        return null;
+    };
+
+    getParent = function(...) {
+        var pid = this.getParentId();
+        if(pid) return ..process(pid, ...);
+    };
+
+    free = function() {
+        if(this.handle) {
+            for(p, v in this._memory) {
+                this.mfree(p);
+                this._memory[p] = null;
+            }
+            ..raw.closeHandle(this.handle);
+            if(this.thandle) ..raw.closeHandle(this.thandle);
+            this.handle  = null;
+            this.thandle = null;
+            this.id      = null;
+            this.tid     = null;
+        }
+    };
+
+    wait = function(timeout) {
+        if(!this.handle) return false;
+        var ret = ..thread.wait(this.handle, timeout);
+        ..sleep(10);
+        var exitcode;
+        if(ret) {
+            if(this.thandle) {
+                exitcode = ..thread.getExitCode(this.thandle);
+            } else {
+                exitcode = this.getExitCode();
+            }
+        }
+        return ret, exitcode;
+    };
+
+    waitOne = function(timeout) {
+        if(!this.handle) return false;
+        var ret = ..thread.waitOne(this.handle, timeout);
+        ..sleep(10);
+        var exitcode;
+        if(ret) {
+            if(this.thandle) {
+                exitcode = ..thread.getExitCode(this.thandle);
+            } else {
+                exitcode = this.getExitCode();
+            }
+        }
+        return ret, exitcode;
+    };
+
+    getUiInfo = function() {
+        if(!this.tid) return null;
+        var gti = {
+            INT cbSize = 48 + (_PTR_SIZE / 4 - 1) * 24;
+            INT flags;
+            addr hwndActive;
+            addr hwndFocus;
+            addr hwndCapture;
+            addr hwndMenuOwner;
+            addr hwndMoveSize;
+            addr hwndCaret;
+            struct rcCaret = ::RECT();
+        };
+        var ok, info = apiGetGUIThreadInfo(this.tid, gti);
+        if(ok) return info : gti;
+        return null;
+    };
+
+    remoteApi = function(proto, addr, func, cal) {
+        if(type(addr) == "string") addr = ..io.localpath(addr) : addr;
+        if(this.id == getId()) {
+            if(type(addr) == "number" || type(addr) == "pointer") {
+                cal = func;
+                return ..raw.module(cal).api(addr, proto, cal);
+            }
+            var dll = ..raw.loadDll(addr, null, cal);
+            if(dll) return dll.api(func, proto, cal);
+            return null;
+        }
+        return ..raw.remoteApi(this.handle, proto, addr, func, cal);
+    };
+
+    readNumber = function(baseAddr, datatype = "int") {
+        var st = { _struct = datatype ++ " result" };
+        var out = this.readStruct(baseAddr, st);
+        if(out) return out.result;
+        return null;
+    };
+
+    readString = function(baseAddr, len = 1) {
+        var result, buf, readNum = this.ReadProcessMemoryByString(this.handle, baseAddr, len, len, 0);
+        if(!result) return null, 0;
+        return buf, readNum;
+    };
+
+    readStringUtf16 = function(baseAddr, len = 1) {
+        var buf, readNum = this.readString(baseAddr, len * 2);
+        if(!buf) return null, 0;
+        return ..string.fromUtf16(buf), readNum;
+    };
+
+    readStruct = function(baseAddr, struct) {
+        assert(this.handle, "进程控制对象已关闭!");
+        var result, lpStruct, readNum = this.ReadProcessMemory(this.handle, baseAddr, struct, ..raw.sizeof(struct), 0);
+        if(!result) return null, 0;
+        return lpStruct : struct, readNum;
+    };
+
+    readPtr = function(baseAddr) {
+        var r;
+        if(this.__isX64) {
+            r = this.readStruct(baseAddr, { LONG v = ..math.size64() });
+        } else {
+            r = this.readStruct(baseAddr, { INT v });
+        }
+        if(r) return r.v;
+        return null;
+    };
+
+    readStringPtr = function(baseAddr, len) {
+        var ptr = this.readPtr(baseAddr);
+        if(ptr) return this.readString(ptr, len);
+    };
+
+    readStringUtf16Ptr = function(baseAddr, len) {
+        var ptr = this.readPtr(baseAddr);
+        if(ptr) return this.readStringUtf16(ptr, len);
+    };
+
+    readStructPtr = function(baseAddr, struct) {
+        var ptr = this.readPtr(baseAddr);
+        if(ptr) return this.readStruct(ptr, struct);
+    };
+
+    readNumberPtr = function(baseAddr, datatype) {
+        var ptr = this.readPtr(baseAddr);
+        if(ptr) return this.readNumber(ptr, datatype);
+    };
+
+    writeNumber = function(baseAddr, v, datatype = "int") {
+        var st = { _struct = datatype ++ " num"; num = v };
+        return this.writeStruct(baseAddr, st);
+    };
+
+    writeString = function(baseAddr, str, len) {
+        if(len === null) len = #str;
+        if(!baseAddr) baseAddr = this.malloc(len);
+        var result, writeNum = this.WriteProcessMemoryByString(this.handle, baseAddr, str, len, 0);
+        return baseAddr, writeNum;
+    };
+
+    writeStringUtf16 = function(baseAddr, str) {
+        str = ..string.toUtf16(str);
+        return this.writeString(baseAddr, str ++ '\0\0', #str + 2);
+    };
+
+    writeStruct = function(baseAddr, struct) {
+        var len = ..raw.sizeof(struct);
+        if(!baseAddr) baseAddr = this.malloc(len);
+        var result, writeNum = this.WriteProcessMemory(this.handle, baseAddr, struct, len, 0);
+        return baseAddr, writeNum;
+    };
+
+    write = function(baseAddr, d, ...) {
+        if(!baseAddr) return null;
+        var writeNum = 0;
+        var t = type(d);
+        if(t == "string" || t == "buffer") {
+            baseAddr, writeNum = this.writeString(baseAddr, d);
+        } elseif(t == "table" && d._struct) {
+            baseAddr, writeNum = this.writeStruct(baseAddr, d);
+        } elseif(t == "pointer") {
+            baseAddr, writeNum = this.writeStruct(baseAddr, { addr n = tonumber(d) });
+        } else {
+            return null;
+        }
+        if(!...) return baseAddr + writeNum;
+        return this.write(baseAddr + writeNum, ...);
+    };
+
+    protect = function(baseAddr, newProtect, size = 1) {
+        var ok, oldProtect = VirtualProtectEx(this.handle, baseAddr, size, newProtect, 0);
+        if(ok) return oldProtect;
+        return null;
+    };
+
+    eachQuery = function(addrBegin, size, pattern) {
+        if(!this.handle) error("进程控制对象已关闭", 2);
+        if(!(addrBegin && size)) {
+            var si = querySysInfo();
+            if(!addrBegin) addrBegin = tonumber(this.getModuleBaseAddress()) : si.lpMinimumApplicationAddress;
+            if(!size) size = si.lpMaximumApplicationAddress - si.lpMinimumApplicationAddress;
+        }
+
+        var addrEnd = addrBegin + size;
+        var mi = MEMORY_BASIC_INFORMATION();
+        var cbSize = ..raw.sizeof(mi);
+        var handle = this.handle;
+        var readStr = this.readString;
+        var findFn = ..string.find;
+
+        if(pattern && type(pattern) == "table" && pattern[["_struct"]]) {
+            pattern = "@" ++ ..raw.tostring(pattern);
+        }
+
+        return function() {
+            while(addrBegin < addrEnd) {
+                var rsz, outMi = VirtualQueryEx(handle, addrBegin, mi, cbSize);
+                if(rsz != cbSize) break;
+                if(outMi) mi = outMi;
+
+                var address = mi.BaseAddress;
+                var miSize  = mi.RegionSize;
+                addrBegin = address + miSize;
+
+                if(mi.State == 0x1000) { // _MEM_COMMIT
+                    var miProtect = mi.Protect;
+                    if((miProtect & 0xE6) != 0) {
+                        if(pattern) {
+                            var str = readStr(address, miSize);
+                            if(str) {
+                                var i, j = findFn(str, pattern);
+                                if(i) return address, miSize, str, i, j, addrEnd - (address + j);
+                            }
+                        } else {
+                            return address, miSize, null, null, null, addrEnd - address;
+                        }
+                    }
+                }
+            }
+        };
+    };
+
+    query = function(addrBegin, size, pattern) {
+        if(!this.handle) error("进程控制对象已关闭", 2);
+        return this.eachQuery(addrBegin, size, pattern)();
+    };
+
+    setAffinity = function(cpu = 1) {
+        return SetProcessAffinityMask(this.handle, cpu);
+    };
+
+    malloc = function(size, protect = 0x40, alloctype = 0x1000) {
+        var ptr = VirtualAllocEx(this.handle, 0, size, alloctype, protect);
+        if(ptr) this._memory[ptr] = 1;
+        return ptr;
+    };
+
+    mfree = function(ptr, size = 0, freetype = 0x8000) {
+        this._memory[ptr] = null;
+        return VirtualFreeEx(this.handle, ptr, size, freetype);
+    };
+
+    eachModule = function() {
+        return self.eachModule(this.id);
+    };
+
+    eachThread = function() {
+        return self.eachThread(this.id);
+    };
+
+    getPath = function(hModule) {
+        if(hModule && type(hModule) != "pointer") {
+            error("参数不是有效的模块句柄!", 2);
+        }
+
+        var len, path = GetModuleFileNameEx(this.handle, hModule, 0x208, 0x104);
+        if(len && len > 0 && path) return path;
+
+        if(QueryFullProcessImageName) {
+            var ok, exePath = QueryFullProcessImageName(this.handle, 0, 0x208, 0x104);
+            if(ok && exePath) return exePath;
+        }
+
+        if(GetProcessImageFileName) {
+            var n, devPath = GetProcessImageFileName(this.handle, 0x208, 0x104);
+            if(n && n > 0 && devPath) return devicePathToDosPath(devPath);
+        }
+        return null;
+    };
+
+    sendMessage = function(hwnd, message, wParam, lParam) {
+        if(type(lParam) == "table" && lParam[["_struct"]]) {
+            var p = this.writeStruct(null, lParam);
+            if(!p) return 0;
+            var ret = apiSendMessageW(hwnd, message, wParam : 0, p);
+            this.readStruct(p, lParam);
+            this.mfree(p);
+            return ret;
+        }
+        return apiSendMessageW(hwnd, message, wParam : 0, lParam : 0);
+    };
+
+    getMainWindow = function(cls, title) {
+        var hMain, idProcess;
+        var buf = ..raw.buffer(400);
+
+        var getText = function(hwnd) {
+            var ok, l = apiSendMessageTimeoutW(hwnd, 0xD, 200, buf, 2, 500, 0);
+            if(ok && l && l > 0) return ..string.fromUtf16(buf, 0, l);
+            return "";
+        };
+
+        var callback = ..raw.tostdcall(function(hwnd, subProcess) {
+            var tid, pidVal = apiGetWindowThreadProcessId(hwnd, 0);
+            if(tid && pidVal) {
+                if(pidVal !== this.id) {
+                    if(!subProcess) return true;
+                    var prcs = ..process(pidVal, 0x1400);
+                    if(!prcs) return true;
+                    var parentId = prcs.getParentId();
+                    prcs.free();
+                    if(parentId != this.id) return true;
+                }
+
+                if(cls || !apiGetWindow(hwnd, 4)) {
+                    if(title && #title > 0 && !..string.cmpMatch(getText(hwnd), title)) {
+                        return true;
+                    } elseif(cls && #cls > 0) {
+                        var clen, cname = apiGetClassNameW(hwnd, 100, 100);
+                        if(!clen || !..string.cmpMatch(cname, cls)) return true;
+                    } elseif(!apiIsWindowVisible(hwnd) && !(cls && title)) {
+                        return true;
+                    }
+
+                    hMain = hwnd;
+                    idProcess = pidVal;
+                    return false;
+                }
+            }
+            return true;
+        }, "bool(addr hwnd, ADDR lParam)");
+
+        apiEnumWindows(callback, 0);
+        if(!hMain) {
+            apiEnumWindows(callback, 1);
+        }
+        return hMain, idProcess;
+    };
+
+    waitMainWindow = function(waitCls, waitHwnd) {
+        var hwnd, idProcess;
+        while(true) {
+            hwnd, idProcess = this.getMainWindow(waitCls);
+            if(hwnd) break;
+            if(waitHwnd && !apiIsWindow(waitHwnd)) break;
+            if(!this.stillActive()) break;
+            ..thread.delay(10);
+        }
+        return hwnd, idProcess;
+    };
+
+    closeMainWindow = function() {
+        var hwnd = this.getMainWindow();
+        if(hwnd && ((apiGetWindowLong(hwnd, -16) & 0x8000000) == 0)) {
+            apiPostMessageW(hwnd, 0x10, 0, 0);
+        }
+    };
+
+    getModuleBaseAddress = function(name) {
+        if(!name && this.__isX64 && _PTR_SIZE == 4) {
+            var info = this.getInfo();
+            if(info && info.pebBaseAddress) {
+                var out = this.readStruct(info.pebBaseAddress + 16, { LONG v = ..math.size64() });
+                if(out) return out.v;
+            }
+            return null;
+        }
+
+        if(!name) {
+            var p = this.getPath();
+            if(p) name = ..io.splitpath(p).file;
+        }
+        if(!name) return null;
+
+        var addr;
+        for moduleEntry in this.eachModule() {
+            if(..string.cmp(name, moduleEntry.szModule) == 0) {
+                addr = moduleEntry.modBaseAddr;
+                break;
+            }
+        }
+        return addr;
+    };
+
+    getPriorityClass = function() {
+        return GetPriorityClass(this.handle);
+    };
+
+    setPriorityClass = function(p) {
+        return SetPriorityClass(this.handle, p);
+    };
+
+    assignToJobObject = function(job) {
+        var hJob = (type(job) == "table" && job.handle) ? job.handle : topointer(job);
+        if(!hJob || !this.handle) return false;
+        return AssignProcessToJobObject(hJob, this.handle);
+    };
+
+    killOnExit = function() {
+        return this.assignToJobObject(self.job.limitKill);
+    };
+
+    isX64 = function() {
+        return this.__isX64;
+    };
+
+    isWow64 = function() {
+        return this.__isWow64;
+    };
+
+    asm = function(bin, proto = "void()", k = "cdecl") {
+        var pfun;
+        var size = 0;
+
+        if(#bin == 1 && type(bin[1]) == "string") {
+            var asmCode = bin[1];
+            if(#asmCode > 0 && asmCode[1] <= 'F'#) {
+                var bin2 = {};
+                for line in ..string.each(asmCode, "\s*(<\x\x>< \x\x!\X>*)") {
+                    ..table.push(bin2, ..string.unhex(line, " "));
+                }
+                bin = bin2;
+            }
+        }
+
+        for(idx, v in bin) {
+            var tv = type(v);
+            if(tv == "string" || tv == "buffer") {
+                size += #v;
+            } elseif(tv == "table" && v._struct) {
+                size += ..raw.sizeof(v);
+            } elseif(tv == "pointer") {
+                size += _PTR_SIZE;
+            } else {
+                return null, "机器码参数@" ++ tostring(idx) ++ "类型错误";
+            }
+        }
+
+        if(this.freeMemorySize && this.freeMemorySize > size) {
+            this.freeMemorySize -= size;
+            this.freeMemory += size;
+            pfun = this.freeMemory;
+        } else {
+            var si = querySysInfo();
+            var ps = si.dwPageSize > 0 ? si.dwPageSize : 4096;
+            this.freeMemorySize = size + (ps - (size % ps));
+            pfun = this.malloc(this.freeMemorySize);
+            if(!pfun) return null, "分配内存失败";
+            this.freeMemorySize -= size;
+            this.freeMemory = pfun + size;
+        }
+
+        if(!pfun) return null, "分配内存失败";
+        this.write(pfun, ..table.unpack(bin));
+        return this.remoteApi(proto, pfun, k);
+    };
+
+    asmStdcall = function(proto, ...) {
+        return this.asm({ ... }, proto, "stdcall");
+    };
+
+    asmCdecl = function(proto, ...) {
+        return this.asm({ ... }, proto, "cdecl");
+    };
+
+    asmThiscall = function(proto, ...) {
+        return this.asm({ ... }, proto, "thiscall");
+    };
+
+    emptyWorkingSet = function() {
+        if(this.handle && EmptyWorkingSetApi) {
+            return !!EmptyWorkingSetApi(this.handle);
+        }
+        return false;
+    };
+
+    @_meta;
+}
+
+if(__processTable__) ..table.mix(process, __processTable__);
+
+namespace process {
+    _meta = {
+        _topointer = function() {
+            return owner.handle;
+        };
+        _get = function(k) {
+            if(k == "tid") return firstThreadId(owner.id);
+        };
+    };
+
+    is = function(v) {
+        return type(v) == "table" && v@ == _meta;
+    };
+
+    ::Psapi    := ..raw.loadDll("Psapi.dll");
+    ::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+    GetModuleFileNameEx = ::Psapi.api("GetModuleFileNameExW", "INT(pointer hProcess, pointer hModule, ustring& lpFilename, INT size)");
+    GetProcessImageFileName = ::Psapi.api("GetProcessImageFileNameW", "INT(pointer hProcess, ustring& lpImageFileName, INT size)");
+    EmptyWorkingSetApi = ::Psapi.api("EmptyWorkingSet", "bool(pointer hProcess)");
+
+    PROCESS_INFORMATION = class {
+        pointer hProcess;
+        pointer hThread;
+        INT dwProcessId;
+        INT dwThreadId;
+    };
+
+    STARTUPINFO = class {
+        INT cbSize = 68 + (..raw.sizeof("pointer") / 4 - 1) * 36;
+        ustring reserved;
+        ustring desktop;
+        ustring title;
+        INT x;
+        INT y;
+        INT xSize;
+        INT ySize;
+        INT xCountChars;
+        INT yCountChars;
+        INT fillAttribute;
+        INT flags;
+        WORD showWindow;
+        WORD cbReserved2;
+        pointer lpReserved2;
+        pointer stdInput;
+        pointer stdOutput;
+        pointer stdError;
+        creationFlag = 0;
+        inheritHandles;
+    };
+
+    CreateProcess = ::Kernel32.api("CreateProcessW", "int(ustring app, ustring& cmd, pointer processAttributes, pointer threadAttributes, bool inheritHandles, INT creationFlags, pointer environment, ustring lpCurrentDirectory, struct lpStartupInfo, struct& lpProcessInformation)");
+    CreateProcessWithLogonW = ::Advapi32.api("CreateProcessWithLogonW", "int(ustring user, ustring domain, ustring pwd, INT flags, ustring app, ustring& cmd, INT creationFlags, pointer environment, ustring lpCurrentDirectory, struct lpStartupInfo, struct& lpProcessInformation)");
+
+    OpenProcess        = ::Kernel32.api("OpenProcess", "pointer(INT desiredAccess, bool inherit, INT pid)");
+    TerminateProcess   = ::Kernel32.api("TerminateProcess", "bool(pointer hProcess, INT exitCode)");
+    WaitForInputIdle   = ::User32.api("WaitForInputIdle", "INT(pointer hProcess, INT dwMilliseconds)");
+    GetExitCodeProcess = ::Kernel32.api("GetExitCodeProcess", "bool(pointer hProcess, INT& code)");
+    IsWow64Process     = ::Kernel32.api("IsWow64Process", "bool(pointer hProcess, bool& Wow64Process)");
+    GetProcessId       = ::Kernel32.api("GetProcessId", "INT(pointer hProcess)");
+
+    SetProcessAffinityMask = ::Kernel32.api("SetProcessAffinityMask", "bool(pointer hProcess, ADDR dwProcessAffinityMask)");
+    SetPriorityClass       = ::Kernel32.api("SetPriorityClass", "bool(pointer hProcess, INT priorityClass)");
+    GetPriorityClass       = ::Kernel32.api("GetPriorityClass", "INT(pointer hProcess)");
+
+    VirtualAllocEx             = ::Kernel32.api("VirtualAllocEx", "addr(pointer hProcess, addr lpAddr, ADDR dwSize, INT flAllocationType, INT flProtect)");
+    VirtualFreeEx              = ::Kernel32.api("VirtualFreeEx", "bool(pointer hProcess, addr lpAddr, ADDR dwSize, INT dwFreeType)");
+    VirtualProtectEx           = ::Kernel32.api("VirtualProtectEx", "bool(pointer hProcess, addr lpAddr, ADDR dwSize, INT flNewProtect, INT& lpflOldProtect)");
+    ReadProcessMemory          = ::Kernel32.api("ReadProcessMemory", "bool(pointer hProcess, addr base, struct& buf, ADDR size, ADDR& retSize)");
+    ReadProcessMemoryByString  = ::Kernel32.api("ReadProcessMemory", "bool(pointer hProcess, addr base, string& buf, ADDR size, ADDR& retSize)");
+    WriteProcessMemory         = ::Kernel32.api("WriteProcessMemory", "bool(pointer hProcess, addr base, struct buf, ADDR size, ADDR& retSize)");
+    WriteProcessMemoryByString = ::Kernel32.api("WriteProcessMemory", "bool(pointer hProcess, addr base, string buf, ADDR size, ADDR& retSize)");
+
+    QueryFullProcessImageName = ::Kernel32.api("QueryFullProcessImageNameW", "bool(pointer hProcess, INT dwFlags, ustring& lpExeName, INT& lpdwSize)");
+    GetProcessInformation     = ::Kernel32.api("GetProcessInformation", "bool(pointer hProcess, int cls, struct& info, INT size)");
+    SetProcessInformation     = ::Kernel32.api("SetProcessInformation", "bool(pointer hProcess, int cls, struct info, INT size)");
+    AssignProcessToJobObject  = ::Kernel32.api("AssignProcessToJobObject", "bool(pointer hJob, pointer hProcess)");
+    CreateJobObjectW          = ::Kernel32.api("CreateJobObjectW", "pointer(pointer lpAttr, ustring lpName)");
+    SetInformationJobObject   = ::Kernel32.api("SetInformationJobObject", "bool(pointer hJob, int cls, struct info, INT size)");
+    TerminateJobObject        = ::Kernel32.api("TerminateJobObject", "bool(pointer hJob, INT exitCode)");
+    DuplicateHandleApi        = ::Kernel32.api("DuplicateHandle", "bool(pointer hSrcProc, pointer hSrc, pointer hDstProc, pointer& hDst, INT access, bool inherit, INT opts)");
+    GetEnvironmentStringsW    = ::Kernel32.api("GetEnvironmentStringsW", "pointer()");
+    FreeEnvironmentStringsW   = ::Kernel32.api("FreeEnvironmentStringsW", "bool(pointer env)");
+
+    NtSuspendProcess          = ::Ntdll.api("NtSuspendProcess", "int(pointer hProcess)");
+    NtResumeProcess           = ::Ntdll.api("NtResumeProcess", "int(pointer hProcess)");
+    NtQueryInformationProcess = ::Ntdll.api("NtQueryInformationProcess", "int(pointer hProcess, int infoClass, struct& info, INT infoLen, INT& retLen)");
+
+    apiFreeConsole              = ::Kernel32.api("FreeConsole", "bool()");
+    apiAttachConsole            = ::Kernel32.api("AttachConsole", "bool(INT pid)");
+    apiSetConsoleCtrlHandler    = ::Kernel32.api("SetConsoleCtrlHandler", "bool(pointer handler, bool add)");
+    apiGenerateConsoleCtrlEvent = ::Kernel32.api("GenerateConsoleCtrlEvent", "bool(INT event, INT groupId)");
+
+    apiSendMessageW             = ::User32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, ADDR lParam)");
+    apiSendMessageTimeoutW      = ::User32.api("SendMessageTimeoutW", "addr(addr hwnd, INT msg, ADDR wParam, pointer lParam, INT flags, INT timeout, ADDR& result)");
+    apiPostMessageW             = ::User32.api("PostMessageW", "bool(addr hwnd, INT msg, ADDR wParam, ADDR lParam)");
+    apiGetWindowThreadProcessId = ::User32.api("GetWindowThreadProcessId", "INT(addr hwnd, INT& pid)");
+    apiGetWindow                = ::User32.api("GetWindow", "addr(addr hwnd, INT cmd)");
+    apiGetClassNameW            = ::User32.api("GetClassNameW", "int(addr hwnd, ustring& cls, int max)");
+    apiIsWindowVisible          = ::User32.api("IsWindowVisible", "bool(addr hwnd)");
+    apiIsWindow                 = ::User32.api("IsWindow", "bool(addr hwnd)");
+    apiGetWindowLong            = ::User32.api("GetWindowLongW", "int(addr hwnd, int idx)");
+    apiEnumWindows              = ::User32.api("EnumWindows", "bool(pointer lpEnumFunc, ADDR lParam)");
+    apiGetGUIThreadInfo         = ::User32.api("GetGUIThreadInfo", "bool(INT tid, struct& info)");
+
+    if(_PTR_SIZE == 4 && _WIN_64) {
+        try {
+            ReadProcessMemory64          = ::Ntdll.api("NtWow64ReadVirtualMemory64", "int(pointer hProcess, LONG base, struct& buf, long size, long& retSize)");
+            ReadProcessMemoryByString64  = ::Ntdll.api("NtWow64ReadVirtualMemory64", "int(pointer hProcess, LONG base, string& buf, long size, long& retSize)");
+            WriteProcessMemory64         = ::Ntdll.api("NtWow64WriteVirtualMemory64", "int(pointer hProcess, LONG base, struct buf, long size, long& retSize)");
+            WriteProcessMemoryByString64 = ::Ntdll.api("NtWow64WriteVirtualMemory64", "int(pointer hProcess, LONG base, string buf, long size, long& retSize)");
+            NtWow64QueryInformationProcess64 = ::Ntdll.api("NtWow64QueryInformationProcess64", "int(pointer hProcess, int infoClass, struct& info, INT infoLen, INT& retLen)");
+        }
+    }
+
+    MEMORY_BASIC_INFORMATION = class {
+        addr BaseAddress;
+        addr AllocationBase;
+        INT AllocationProtect;
+        ADDR RegionSize;
+        INT State;
+        INT Protect;
+        INT Type;
+    };
+
+    VirtualQueryEx = ::Kernel32.api("VirtualQueryEx", "ADDR(pointer hProcess, addr lpAddr, struct& buf, ADDR dwLength)");
+    FindExecutable = ::Shell32.api("FindExecutableW", "addr(ustring file, ustring directory, ustring& result)");
+    ShellExecuteExW = ::Shell32.api("ShellExecuteExW", "bool(struct& pExecInfo)");
+
+    isExe = function(path) {
+        if(!path || !..io.exist(path)) return null;
+        var format, subsystem;
+        var f = ..io.file(path, "rb");
+        if(!f) return null;
+        if(f.read(2) == '\x4d\x5a' && f.seek("set", 60) == 60) {
+            var s = { INT n };
+            var pe = (f.read(s) && s.n
+                && (f.seek("set", s.n) == s.n)
+                && f.read(s) && (s.n == 0x4550));
+            if(pe) {
+                if(f.seek("cur", 20)) {
+                    var mStruct = { WORD n };
+                    var magic;
+                    if(f.read(mStruct)) magic = mStruct.n;
+                    var lst = { [0x10B] = "PE32"; [0x20B] = "PE64"; [0x107] = "ROM" };
+                    format = magic ? lst[magic] : null;
+                    if(format && f.seek("cur", 66)) {
+                        var subStruct = { WORD n };
+                        if(f.read(subStruct)) subsystem = subStruct.n;
+                    }
+                }
+            }
+        }
+        f.close();
+        return format, subsystem;
+    };
+
+    findExe = function(path) {
+        path = ..io.fullpath(path);
+        if(..string.endsWith(path, ".exe", true) || isExe(path)) {
+            return path;
+        }
+        var ret, exe = FindExecutable(path, null, 0x208);
+        if(ret && ret > 32 && exe) {
+            if(..string.match(exe, "\.\w+$") == ..string.match(path, "\.\w+$")) {
+                return exe;
+            }
+            return exe, path;
+        }
+        return null;
+    };
+
+    getId     = ::Kernel32.api("GetCurrentProcessId", "INT()");
+    getHandle = ::Kernel32.api("GetCurrentProcess", "pointer()");
+
+    emptyWorkingSet = function() {
+        collectgarbage("collect");
+        if(EmptyWorkingSetApi) return !!EmptyWorkingSetApi(getHandle());
+        return false;
+    };
+
+    getInfo = function(handle, cls, struct) {
+        if(!handle) return null;
+        if(cls !== null && type(struct) == "table" && struct[["_struct"]]) {
+            if(!GetProcessInformation) return null;
+            var ok, out = GetProcessInformation(handle, cls, struct, ..raw.sizeof(struct));
+            return ok ? (out : struct) : null;
+        }
+
+        var ok, pWow64 = IsWow64Process(handle, false);
+        if(_PTR_SIZE == 4 && _WIN_64 && !(ok && pWow64) && NtWow64QueryInformationProcess64) {
+            var info64 = {
+                INT exitStatus;
+                INT r1;
+                LONG pebBaseAddress;
+                LONG affinityMask;
+                INT basePriority;
+                INT r3;
+                LONG id;
+                LONG parentId;
+            };
+            var st, out64 = NtWow64QueryInformationProcess64(handle, 0, info64, ..raw.sizeof(info64), 0);
+            if(st == 0) {
+                var res64 = out64 : info64;
+                res64.id = tonumber(res64.id);
+                res64.parentId = tonumber(res64.parentId);
+                return res64;
+            }
+        } else {
+            var info = {
+                INT exitStatus;
+                ADDR pebBaseAddress;
+                ADDR affinityMask;
+                INT basePriority;
+                ADDR id;
+                ADDR parentId;
+            };
+            var st, out = NtQueryInformationProcess(handle, 0, info, ..raw.sizeof(info), 0);
+            if(st == 0) {
+                var res = out : info;
+                res.id = tonumber(res.id);
+                res.parentId = tonumber(res.parentId);
+                return res;
+            }
+        }
+        return null;
+    };
+
+    getParentId = function() {
+        var info = getInfo(getHandle());
+        if(info) return tonumber(info.parentId);
+        return null;
+    };
+
+    getParent = function(...) {
+        var pid = getParentId();
+        if(pid) return ..process(pid, ...);
+    };
+
+    dup = function(h, src, dst, inherit = true, opt = 3, access = 0) {
+        if(!h) return null;
+        var cur = getHandle();
+        var ok, outH = DuplicateHandleApi(src : cur, h, dst : cur, null, access : 0, inherit ? true : false, opt);
+        return ok ? outH : null;
+    };
+
+    kill = function(exefile, restart) {
+        if(type(exefile) == "string") {
+            if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+                var low = ..string.lower(exefile);
+                if(..string.find(low, "explorer") || ..string.find(low, "dwm") || ..string.find(low, "csrss") || ..string.find(low, "winlogon") || ..string.find(low, "lsass") || ..string.find(low, "sihost") || ..string.find(low, "shellexperience")) {
+                    return null;
+                }
+            }
+            var path;
+            var prcs = find(exefile);
+            var count = 0;
+            while(prcs) {
+                path = prcs.getPath();
+                prcs.kill();
+                prcs = find(exefile);
+                ..sleep(10);
+                count += 1;
+                if(count > 100) return null;
+            }
+            if(restart && path) {
+                ..process.execute(path);
+            }
+            return path;
+        } elseif(type(exefile) == "number") {
+            var prcs = ..process(exefile, 1); // _PROCESS_TERMINATE
+            if(prcs) return prcs.kill();
+        }
+    };
+
+    class SHELLEXECUTEINFO {
+        INT cbSize = 60 + (..raw.sizeof("pointer") / 4 - 1) * 52;
+        INT fMask;
+        addr hwnd;
+        ustring lpVerb;
+        ustring lpFile;
+        ustring lpParameters;
+        ustring lpDirectory;
+        int nShow;
+        addr hInstApp;
+        pointer lpIDList;
+        ustring lpClass = "";
+        addr hkeyClass;
+        INT dwHotKey;
+        union DUMMY = {
+            pointer hIcon;
+            pointer hMonitor;
+        };
+        pointer hProcess;
+    }
+
+    shell = function(file, cmdArgs, operation, showCmd, workDir, hwnd, fMask) {
+        if(fMask === null) fMask = 0x400; // _SEE_MASK_FLAG_NO_UI
+        var shInfo, errMsg, errCode = executeEx(file, cmdArgs, operation, showCmd, workDir, hwnd, fMask | 0x40);
+        if(!shInfo) return null, errMsg, errCode;
+        if(!shInfo.hProcess) return null;
+        return ..process(shInfo.hProcess);
+    };
+
+    shellAs = function(file, cmdArgs, showCmd, workDir, hwnd, fMask) {
+        return shell(file, cmdArgs, "runas", showCmd, workDir, hwnd, fMask);
+    };
+
+    executeEx = function(file, cmdArgs, operation, showCmd, workDir, hwnd, fMask) {
+        if(cmdArgs === null) cmdArgs = "";
+        if(operation === null) operation = "open";
+        if(showCmd === null) showCmd = 5;
+        if(hwnd === null) hwnd = 0;
+        if(type(cmdArgs) == "table") {
+            cmdArgs = ..process.cmdArgs(cmdArgs);
+        } elseif(type(cmdArgs) == "number" || type(cmdArgs) == "boolean") {
+            cmdArgs = tostring(cmdArgs);
+        }
+
+        var shInfo = SHELLEXECUTEINFO();
+        shInfo.cbSize = ..raw.sizeof(shInfo);
+        if(fMask === null) shInfo.fMask = 0x440;
+        else shInfo.fMask = fMask;
+
+        var tfile = type(file);
+        if(tfile == "string") {
+            file = ..io.localpath(file) : file;
+            if(!workDir || #workDir == 0) {
+                var fullPath = ..io.exist(file);
+                if(fullPath) {
+                    workDir = ..io.splitpath(fullPath).dir;
+                    file = fullPath;
+                } else {
+                    workDir = self.workDir;
+                }
+            }
+            shInfo.lpFile = file;
+        } elseif(tfile == "pointer") {
+            shInfo.lpIDList = file;
+            shInfo.fMask = shInfo.fMask | 4;
+        } else {
+            error("无效的文件路径", 2);
+        }
+
+        shInfo.hwnd         = hwnd;
+        shInfo.lpVerb       = operation;
+        shInfo.lpParameters = cmdArgs;
+        shInfo.lpDirectory  = workDir;
+        shInfo.nShow        = tonumber(showCmd) : 5;
+        shInfo.hInstApp     = 0;
+        shInfo.lpClass      = "";
+
+        if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+            shInfo.hInstApp = 42;
+            return shInfo;
+        }
+
+        var ret, outInfo = ShellExecuteExW(shInfo);
+        if(!ret) return null, ..lasterr();
+        return outInfo : shInfo;
+    };
+
+    self.execute = function(file, cmdArgs, operation, showCmd, workDir, hwnd, wait, waitTimeout) {
+        if(waitTimeout === null) waitTimeout = 0xFFFFFFFF;
+        var tfile = type(file);
+        if(tfile != "string" && tfile != "pointer") error("无效的文件路径", 2);
+
+        var shInfo, errMsg, errCode = executeEx(file, cmdArgs, operation, showCmd, workDir, hwnd, 0x440);
+        if(!shInfo) return null, errMsg, errCode;
+        if(!shInfo.hProcess) return !wait;
+
+        if(wait == "close") {
+            var w, err = ..thread.waitOne(shInfo.hProcess, waitTimeout);
+            if(!w) {
+                ..raw.closeHandle(shInfo.hProcess);
+                return null, err;
+            }
+        } elseif(wait == "input") {
+            var w = WaitForInputIdle(shInfo.hProcess, waitTimeout);
+            if(w) {
+                ..raw.closeHandle(shInfo.hProcess);
+                return null, (w == 0x102 ? "timeout" : "failed");
+            }
+        }
+
+        var pid = shInfo.hProcess ? GetProcessId(shInfo.hProcess) : null;
+        ..raw.closeHandle(shInfo.hProcess);
+        return pid;
+    };
+
+    executeWait = function(file, cmdArgs = "", operation = "open", showCmd, workDir = "", hwnd = 0) {
+        return ..process.execute(file, cmdArgs, operation, showCmd, workDir, hwnd, "close");
+    };
+    execute_wait = executeWait;
+
+    executeWaitInput = function(file, cmdArgs = "", operation = "open", showCmd, workDir = "", hwnd = 0) {
+        return ..process.execute(file, cmdArgs, operation, showCmd, workDir, hwnd, "input");
+    };
+    execute_waitInput = executeWaitInput;
+
+    exploreSelect = function(file) {
+        return explore(file, "/select");
+    };
+    explore_select = exploreSelect;
+
+    explore = ..raw.explore;
+
+    executeInvoke = function(...) {
+        ..thread.invoke(
+            function(...) {
+                import process;
+                process.execute(...);
+            }, ...
+        );
+    };
+
+    class openUrl {
+        ctor(...) {
+            ..thread.invoke(
+                function(...) {
+                    import process;
+                    process.execute(...);
+                }, ...
+            );
+        };
+    }
+
+    regAs = function(cmdline) {
+        return executeWait("reg", cmdline, "runas", 0);
+    };
+
+    CreateToolhelp32Snapshot = ::Kernel32.api("CreateToolhelp32Snapshot", "pointer(INT dwFlags, INT th32ProcessID)");
+
+    eachSnap = function(pid, snapCs, firstEntry, entryFirst, entryNext) {
+        firstEntry.dwSize = ..raw.sizeof(firstEntry);
+        var hsnap = CreateToolhelp32Snapshot(snapCs, pid);
+        if(!hsnap || hsnap == _INVALID_HANDLE_VALUE) {
+            return function() {}, function() {};
+        }
+
+        var freeItor = function() {
+            if(hsnap) {
+                ..raw.closeHandle(hsnap);
+                hsnap = null;
+            }
+        };
+
+        var gcSnap = ..gcdata({
+            _gc = freeItor;
+        });
+
+        return function(entry) {
+            var keepGc = gcSnap;
+            if(!hsnap) return null;
+            var ok, out;
+            if(entry) {
+                ok, out = entryNext(hsnap, entry);
+            } else {
+                ok, out = entryFirst(hsnap, firstEntry);
+            }
+            if(ok) {
+                return out : (entry : firstEntry);
+            }
+            freeItor();
+            return null;
+        }, freeItor;
+    };
+
+    class MODULEENTRY32 {
+        INT dwSize = 1064 + (..raw.sizeof("pointer") / 4 - 1) * 16;
+        INT th32ModuleID;
+        INT th32ProcessID;
+        INT GlblcntUsage;
+        INT ProccntUsage;
+        addr modBaseAddr;
+        INT modBaseSize;
+        pointer hModule;
+        WORD szModule[256];
+        WORD szExePath[0x104];
+    }
+
+    Module32First = ::Kernel32.api("Module32FirstW", "bool(pointer hsnap, struct& lpme)");
+    Module32Next  = ::Kernel32.api("Module32NextW", "bool(pointer hsnap, struct& lpme)");
+
+    eachModule = function(pid) {
+        var nextSnap, freeItor = eachSnap(pid : getId(), 0x18, MODULEENTRY32(), Module32First, Module32Next); // _TH32CS_SNAPMODULE | _TH32CS_SNAPMODULE32
+        return function(entry) {
+            return nextSnap(entry);
+        }, freeItor;
+    };
+
+    THREADENTRY32 = class {
+        INT dwSize = 28;
+        INT cntUsage;
+        INT th32ThreadID;
+        INT th32OwnerProcessID;
+        int tpBasePri;
+        int tpDeltaPri;
+        INT dwFlags;
+    };
+
+    Thread32First = ::Kernel32.api("Thread32First", "bool(pointer hsnap, struct& lpte)");
+    Thread32Next  = ::Kernel32.api("Thread32Next", "bool(pointer hsnap, struct& lpte)");
+
+    eachThread = function(pid) {
+        var nextSnap, freeItor = eachSnap(pid : getId(), 4, THREADENTRY32(), Thread32First, Thread32Next);
+        return function(entry) {
+            entry = nextSnap(entry);
+            while(entry) {
+                if(!pid || pid == entry.th32OwnerProcessID) {
+                    return entry;
+                }
+                entry = nextSnap(entry);
+            }
+            return null;
+        }, freeItor;
+    };
+
+    firstThreadId = function(pid) {
+        var id;
+        for t in eachThread(pid) {
+            id = t.th32ThreadID;
+            break;
+        }
+        return id;
+    };
+
+    class PROCESSENTRY32 {
+        INT dwSize = 556 + (..raw.sizeof("pointer") / 4 - 1) * 12;
+        INT cntUsage = 0;
+        INT th32ProcessID = 0;
+        addr th32DefaultHeapID = 0;
+        INT th32ModuleID = 0;
+        INT cntThreads = 0;
+        INT th32ParentProcessID = 0;
+        int pcPriClassBase = 0;
+        INT dwFlags = 0;
+        WORD szExeFile[260];
+    }
+
+    Process32First = ::Kernel32.api("Process32FirstW", "bool(pointer hsnap, struct& lppe)");
+    Process32Next  = ::Kernel32.api("Process32NextW", "bool(pointer hsnap, struct& lppe)");
+
+    each = function(exename) {
+        var nextSnap, freeItor = eachSnap(0, 2, PROCESSENTRY32(), Process32First, Process32Next);
+        var matchFilename;
+        if(exename && ..string.match(exename, "^\P+\.\P+$")) {
+            matchFilename = function(a, b) {
+                return ..string.cmp(a, b) === 0;
+            };
+        } else {
+            matchFilename = ..string.cmpMatch;
+        }
+
+        return function(entry) {
+            entry = nextSnap(entry);
+            while(entry) {
+                if(!exename) return entry;
+                if(matchFilename(entry.szExeFile, exename)) {
+                    return entry;
+                }
+                entry = nextSnap(entry);
+            }
+            return null;
+        }, freeItor;
+    };
+
+    eachWindow = function(exename, cls, title) {
+        var next, freeItor = each(exename);
+        var entry;
+        return function() {
+            entry = next(entry);
+            while(entry) {
+                var prcs = ..process(entry.th32ProcessID);
+                if(prcs) {
+                    var hwnd, pid = prcs.getMainWindow(cls, title);
+                    prcs.free();
+                    if(hwnd) return hwnd, pid;
+                }
+                entry = next(entry);
+            }
+        }, freeItor;
+    };
+
+    findWindow = function(exename, cls, title) {
+        var next, freeItor = eachWindow(exename, cls, title);
+        var hwnd, pid = next();
+        freeItor();
+        return hwnd, pid;
+    };
+
+    fromWindowHandle = function(hwnd) {
+        var tid, pidVal = apiGetWindowThreadProcessId(hwnd, 0);
+        if(!pidVal) return null;
+        var p = ..process(pidVal);
+        if(p) p.tid = tid;
+        return p;
+    };
+
+    findId = function(exename) {
+        var pid;
+        for entry in each(exename) {
+            pid = entry.th32ProcessID;
+            break;
+        }
+        return pid;
+    };
+
+    find = function(exename) {
+        var pid = findId(exename);
+        if(pid) return ..process(pid);
+    };
+
+    getPath = function(pid) {
+        assert(type(pid) == "number", "参数@1必须为进程ID");
+        var prcs = ..process(pid, 0x1400); // _PROCESS_QUERY_INFORMATION | _PROCESS_QUERY_LIMITED_INFORMATION
+        if(prcs) {
+            var p = prcs.getPath();
+            prcs.free();
+            return p;
+        }
+        return null;
+    };
+
+    environment = function() {
+        var e = GetEnvironmentStringsW();
+        if(!e) return null;
+        var entries = {};
+        var off = 0;
+        var wBox = { WORD ch };
+        while(true) {
+            var startOff = off;
+            while(true) {
+                ..raw.convert(topointer(e, off), wBox);
+                if(wBox.ch == 0) break;
+                off += 2;
+            }
+            var byteLen = off - startOff;
+            if(byteLen == 0) break;
+            var rawChunk = ..raw.tostring(topointer(e, startOff), 1, byteLen);
+            ..table.push(entries, ..string.fromUtf16(rawChunk));
+            off += 2;
+        }
+        FreeEnvironmentStringsW(e);
+        return ..string.join(entries, '\0');
+    };
+
+    workDir = ..io.fullpath("/");
+
+    escapeArgument = escapeCmdArg;
+    cmdArgs = function(cmdArgs, ...) {
+        return joinCmdArgsEx(false, " ", true, cmdArgs, ...);
+    };
+    joinArguments = cmdArgs;
+    open = self.execute;
+
+    // Built-in process.job.limitKill implementation (x86/x64 unified)
+    var createLimitKillJob = function(limitFlags) {
+        var hJob = CreateJobObjectW(null, null);
+        if(!hJob) return null, ..lasterr();
+        var limitInfo = {
+            struct BasicLimitInformation = {
+                LONG PerProcessUserTimeLimit;
+                LONG PerJobUserTimeLimit;
+                INT LimitFlags = 0x2000 | (limitFlags : 0); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                ADDR MinimumWorkingSetSize;
+                ADDR MaximumWorkingSetSize;
+                INT ActiveProcessLimit;
+                ADDR Affinity;
+                INT PriorityClass;
+                INT SchedulingClass;
+            };
+            struct IoInfo = {
+                LONG ReadOperationCount;
+                LONG WriteOperationCount;
+                LONG OtherOperationCount;
+                LONG ReadTransferCount;
+                LONG WriteTransferCount;
+                LONG OtherTransferCount;
+            };
+            ADDR ProcessMemoryLimit;
+            ADDR JobMemoryLimit;
+            ADDR PeakProcessMemoryUsed;
+            ADDR PeakJobMemoryUsed;
+        };
+        if(!SetInformationJobObject(hJob, 9, limitInfo, ..raw.sizeof(limitInfo))) {
+            var err, code = ..lasterr();
+            ..raw.closeHandle(hJob);
+            return null, err, code;
+        }
+        var jobObj = {
+            handle = hJob;
+            assignProcess = function(p) {
+                if(!owner.handle) return false;
+                var h = (type(p) == "table" && p.process) ? p.process.handle : ((type(p) == "table" && p.handle) ? p.handle : topointer(p));
+                if(!h) return false;
+                return AssignProcessToJobObject(owner.handle, h);
+            };
+            terminate = function(exitCode = 1) {
+                if(!owner.handle) return false;
+                return TerminateJobObject(owner.handle, exitCode);
+            };
+            close = function() {
+                if(owner.handle) {
+                    ..raw.closeHandle(owner.handle);
+                    owner.handle = null;
+                }
+                return true;
+            };
+        };
+        jobObj@ = {
+            _topointer = function() { return owner.handle; };
+            _call = function(flags) { return createLimitKillJob(flags); };
+            _gc = function() { owner.close(); };
+        };
+        return jobObj;
+    };
+
+    var _sharedLimitKill;
+    job = {};
+    job@ = {
+        _get = function(k) {
+            if(k == "limitKill") {
+                if(!_sharedLimitKill) _sharedLimitKill = createLimitKillJob(0);
+                return _sharedLimitKill;
+            }
+        };
+    };
+}

@@ -1,0 +1,363 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dotNet.sslTunnel.client（x86/x64 统一实现）
+import dotNet;
+
+if(..type(..global.dotNet) != "table" && ..type(..global.dotNet) != "class") {
+    ..global.dotNet = {};
+}
+if(..type(..global.dotNet.sslTunnel) != "table") {
+    ..global.dotNet.sslTunnel = {};
+}
+
+namespace ..dotNet.sslTunnel;
+
+var sslClientTunnelClass = null;
+
+var ensureClientTunnelClass = function() {
+    if(sslClientTunnelClass) return sslClientTunnelClass;
+    var compiler = ..dotNet.createCompiler("C#");
+    if(!compiler) ..error("无法创建 .NET C# 编译器", 2);
+    compiler.Parameters.CompilerOptions = "/optimize";
+    compiler.Reference("System.dll");
+    compiler.Reference("System.Core.dll");
+    compiler.Source = /*
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace aardio.dotNet
+{
+    public class SslClientTunnel : IDisposable
+    {
+        private TcpListener _listener;
+        private CancellationTokenSource _cts;
+        private string _remoteHost;
+        private int _remotePort;
+        private string _sslHost;
+        private bool _ignoreCertErrors;
+        private X509Certificate2 _clientCertificate;
+        private readonly ConcurrentQueue<string> _logs = new ConcurrentQueue<string>();
+        private readonly ConcurrentQueue<string> _errors = new ConcurrentQueue<string>();
+
+        public int LocalPort { get; private set; }
+        public string LastError { get; private set; }
+        public Action<string> OnLog;
+        public Action<string> OnError;
+
+        public void LoadClientCertificate(string pfxPath, string password)
+        {
+            if (string.IsNullOrEmpty(pfxPath) || !File.Exists(pfxPath))
+                throw new FileNotFoundException("Certificate file not found: " + pfxPath);
+
+            _clientCertificate = new X509Certificate2(
+                pfxPath,
+                password ?? string.Empty,
+                X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet);
+            Log("Client certificate loaded: " + _clientCertificate.Subject);
+        }
+
+        public void LoadClientCertificateFromBytes(byte[] pfxData, string password)
+        {
+            if (pfxData == null || pfxData.Length == 0)
+                throw new ArgumentException("Certificate data is empty.");
+
+            _clientCertificate = new X509Certificate2(
+                pfxData,
+                password ?? string.Empty,
+                X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet);
+            Log("Client certificate loaded: " + _clientCertificate.Subject);
+        }
+
+        public void LoadClientCertificateFromStore(string thumbprint, string storeName, string storeLocation)
+        {
+            if (string.IsNullOrEmpty(thumbprint))
+                throw new ArgumentException("Certificate thumbprint is empty.");
+
+            string name = string.IsNullOrEmpty(storeName) ? "My" : storeName;
+            StoreLocation location = string.Equals(storeLocation, "LocalMachine", StringComparison.OrdinalIgnoreCase)
+                ? StoreLocation.LocalMachine
+                : StoreLocation.CurrentUser;
+
+            using (var store = new X509Store(name, location))
+            {
+                store.Open(OpenFlags.ReadOnly);
+                var certs = store.Certificates.Find(
+                    X509FindType.FindByThumbprint,
+                    thumbprint.Replace(" ", "").ToUpperInvariant(),
+                    false);
+
+                if (certs.Count == 0)
+                    throw new Exception("Certificate not found in store with thumbprint: " + thumbprint);
+
+                _clientCertificate = certs[0];
+                Log("Client certificate loaded from store: " + _clientCertificate.Subject);
+            }
+        }
+
+        public void ClearClientCertificate()
+        {
+            if (_clientCertificate != null)
+            {
+                _clientCertificate.Dispose();
+                _clientCertificate = null;
+            }
+            Log("Client certificate cleared");
+        }
+
+        public void Start(string bindIp, int localPort, string remoteHost, int remotePort, string sslHost, bool ignoreCertErrors)
+        {
+            if (_listener != null) throw new InvalidOperationException("Tunnel already running.");
+            if (string.IsNullOrEmpty(remoteHost)) throw new ArgumentException("Remote host is required.");
+
+            _remoteHost = remoteHost;
+            _remotePort = remotePort;
+            _sslHost = string.IsNullOrEmpty(sslHost) ? remoteHost : sslHost;
+            _ignoreCertErrors = ignoreCertErrors;
+            _cts = new CancellationTokenSource();
+
+            string ipText = string.IsNullOrEmpty(bindIp) ? "127.0.0.1" : bindIp;
+            IPAddress localAddr = IPAddress.Parse(ipText);
+            _listener = new TcpListener(localAddr, localPort);
+            _listener.Start();
+            LocalPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+            Log("Tunnel listening on " + ipText + ":" + LocalPort);
+            if (_clientCertificate != null)
+                Log("Using client certificate for mutual TLS");
+            Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+
+        public void Stop()
+        {
+            if (_cts != null)
+            {
+                try { _cts.Cancel(); } catch {}
+                if (_listener != null)
+                {
+                    try { _listener.Stop(); } catch {}
+                    _listener = null;
+                }
+                _cts.Dispose();
+                _cts = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            if (_clientCertificate != null)
+            {
+                _clientCertificate.Dispose();
+                _clientCertificate = null;
+            }
+        }
+
+        public string DequeueLog()
+        {
+            string msg;
+            return _logs.TryDequeue(out msg) ? msg : null;
+        }
+
+        public string DequeueError()
+        {
+            string msg;
+            return _errors.TryDequeue(out msg) ? msg : null;
+        }
+
+        private void Log(string msg)
+        {
+            _logs.Enqueue(msg);
+            if (OnLog != null) OnLog(msg);
+        }
+
+        private void Error(string msg)
+        {
+            LastError = msg;
+            _errors.Enqueue(msg);
+            if (OnError != null) OnError(msg);
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    var listener = _listener;
+                    if (listener == null) break;
+                    var acceptTask = listener.AcceptTcpClientAsync();
+                    var completed = await Task.WhenAny(acceptTask, Task.Delay(-1, token));
+                    if (completed != acceptTask) break;
+                    var client = await acceptTask;
+                    var t = Task.Run(() => HandleClientAsync(client, token));
+                    if (t == null) break;
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        }
+
+        private bool ValidateServerCertificate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors)
+        {
+            if (_ignoreCertErrors) return true;
+            return sslPolicyErrors == SslPolicyErrors.None;
+        }
+
+        private async Task HandleClientAsync(TcpClient localClient, CancellationToken token)
+        {
+            using (localClient)
+            {
+                try
+                {
+                    using (var remoteClient = new TcpClient())
+                    {
+                        await remoteClient.ConnectAsync(_remoteHost, _remotePort);
+                        var callback = new RemoteCertificateValidationCallback(ValidateServerCertificate);
+
+                        using (var sslStream = new SslStream(remoteClient.GetStream(), false, callback, null))
+                        {
+                            const SslProtocols protocol = (SslProtocols)(3072 | 768);
+                            X509CertificateCollection clientCerts = null;
+                            if (_clientCertificate != null)
+                            {
+                                clientCerts = new X509CertificateCollection();
+                                clientCerts.Add(_clientCertificate);
+                            }
+
+                            await sslStream.AuthenticateAsClientAsync(_sslHost, clientCerts, protocol, false);
+
+                            using (var localStream = localClient.GetStream())
+                            {
+                                var t1 = localStream.CopyToAsync(sslStream, 81920, token);
+                                var t2 = sslStream.CopyToAsync(localStream, 81920, token);
+                                await Task.WhenAny(t1, t2);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Error(ex.Message);
+                }
+            }
+        }
+    }
+}
+*/;
+    var asm = compiler.CompileOrFail();
+    sslClientTunnelClass = asm[["import"]]("aardio.dotNet.SslClientTunnel");
+    return sslClientTunnelClass;
+};
+
+class client {
+    ctor() {
+        var tunnelCls = ensureClientTunnelClass();
+        this.$tunnel = tunnelCls();
+        this.localPort = 0;
+        ..table.gc(this, "close");
+    };
+
+    flushLogs = function() {
+        if(!this.$tunnel) return;
+        while(true) {
+            var msg = this.$tunnel.DequeueLog();
+            if(!msg) break;
+            if(this.onLog) this.onLog(msg);
+        }
+        while(true) {
+            var errMsg = this.$tunnel.DequeueError();
+            if(!errMsg) break;
+            if(this.onError) this.onError(errMsg);
+        }
+    };
+
+    loadCertificate = function(certPath, password) {
+        var certType = ..type(certPath);
+        if(certType == "string") {
+            if(..io.exists(certPath)) {
+                this.$tunnel.LoadClientCertificate(..io.fullpath(certPath), password : "");
+                this.flushLogs();
+                return;
+            } elseif(#certPath < 2000) {
+                var certBytes = ..string.loadBuffer(certPath);
+                if(certBytes) {
+                    this.$tunnel.LoadClientCertificateFromBytes(certBytes, password : "");
+                    this.flushLogs();
+                    return;
+                }
+                ..error("Certificate invalid: " ++ certPath, 2);
+            } else {
+                this.$tunnel.LoadClientCertificateFromBytes(..raw.buffer(certPath), password : "");
+                this.flushLogs();
+                return;
+            }
+        } elseif(certType == "buffer") {
+            this.$tunnel.LoadClientCertificateFromBytes(certPath, password : "");
+            this.flushLogs();
+            return;
+        }
+        ..error("Invalid certificate parameter", 2);
+    };
+
+    loadCertificateFromStore = function(thumbprint, storeName, storeLocation) {
+        this.$tunnel.LoadClientCertificateFromStore(
+            thumbprint,
+            storeName : "My",
+            storeLocation : "CurrentUser"
+        );
+        this.flushLogs();
+    };
+
+    clearCertificate = function() {
+        this.$tunnel.ClearClientCertificate();
+        this.flushLogs();
+    };
+
+    start = function(localPort, remoteHost, remotePort = 443, sslHost, bindIp, ignoreCert) {
+        var err = null;
+        try {
+            this.$tunnel.Start(
+                bindIp : "127.0.0.1",
+                localPort : 0,
+                remoteHost,
+                remotePort,
+                sslHost : "",
+                !!ignoreCert
+            );
+            this.localPort = this.$tunnel.LocalPort;
+            this.flushLogs();
+        } catch(e) {
+            err = e;
+            if(this.onError) this.onError(e);
+        }
+
+        if(err) return 0, err;
+        return this.localPort;
+    };
+
+    stop = function() {
+        if(this.$tunnel) {
+            this.$tunnel.Stop();
+            this.flushLogs();
+        }
+    };
+
+    close = function() {
+        this.stop();
+        if(this.$tunnel) {
+            this.$tunnel.Dispose();
+            this.$tunnel = null;
+        }
+    };
+
+    onLog = function(msg) { ..io.print("[ClientTunnel]", msg); };
+    onError = function(msg) { ..io.print("[ClientTunnel Error]", msg); };
+}

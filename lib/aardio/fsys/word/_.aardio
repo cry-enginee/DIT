@@ -1,0 +1,523 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.word（x86/x64 统一 Word 文档对象库，封装 docx/doc，支持审阅修订/批注/公式/表格/脚注）
+import fsys;
+import fsys.cfb;
+import fsys.doc;
+import fsys.openXml.docx;
+import fsys.openXml.docx.builder;
+import fsys.openXml.docx.editor;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+
+namespace ..fsys;
+
+var docxMod = ..fsys.openXml.docx;
+var docMod = ..fsys.doc;
+
+var detectFormatByExt = function(path) {
+    if(!path) return "docx";
+    var low = ..string.lower(..tostring(path));
+    if(..string.endWith(low, ".doc")) return "doc";
+    return "docx";
+};
+
+var detectFormat = function(path) {
+    if(!path || #..tostring(path) == 0) return null;
+    var full = ..io.fullpath(..tostring(path));
+    if(..io.exist(full)) {
+        var f = ..io.open(full, "rb");
+        if(f) {
+            var hdr = f.read(8);
+            f.close();
+            if(hdr && #hdr >= 4) {
+                if(hdr[1] == 0x50 && hdr[2] == 0x4B && hdr[3] == 0x03 && hdr[4] == 0x04) return "docx";
+                if(#hdr >= 8 && hdr[1] == 0xD0 && hdr[2] == 0xCF && hdr[3] == 0x11 && hdr[4] == 0xE0
+                    && hdr[5] == 0xA1 && hdr[6] == 0xB1 && hdr[7] == 0x1A && hdr[8] == 0xE1) return "doc";
+            }
+        }
+    }
+    var low = ..string.lower(full);
+    if(..string.endWith(low, ".doc")) return "doc";
+    if(..string.endWith(low, ".docx") || ..string.endWith(low, ".docm")) return "docx";
+    return null;
+};
+
+var buildDocumentObject = function(state) {
+    // state = { path, format, properties, trackRevisions, blocks, paragraphs, tables, comments, revisions, equations, footnotes, endnotes, header, footer, docxEditor, docxPassThrough, closed }
+    var doc = {};
+
+    var ensureDocxEditor = function() {
+        if(!state.docxPassThrough) return null;
+        if(state.docxEditor) return state.docxEditor;
+        if(!state.path || !..io.exist(state.path)) { state.docxPassThrough = false; return null; }
+        var ed = ..fsys.openXml.docx.editor.open(state.path);
+        if(!ed) { state.docxPassThrough = false; return null; }
+        state.docxEditor = ed;
+        return ed;
+    };
+
+    doc.paragraphs = function() { return state.paragraphs; };
+    doc.paragraph = function(idx) { return state.paragraphs[idx]; };
+    doc.tables = function() { return state.tables; };
+    doc.table = function(idx) { return state.tables[idx]; };
+    doc.comments = function() { return state.comments; };
+    doc.revisions = function() { return state.revisions; };
+    doc.equations = function() { return state.equations; };
+    doc.footnotes = function() { return state.footnotes; };
+    doc.endnotes = function() { return state.endnotes; };
+    doc.headers = function() { return state.header ? { { text = state.header } } : {}; };
+    doc.footers = function() { return state.footer ? { { text = state.footer } } : {}; };
+
+    doc.addParagraph = function(textOrSpec) {
+        if(state.closed) return null, "document closed";
+        var spec = ..type(textOrSpec) == "table" ? textOrSpec : { text = ..tostring(textOrSpec : "") };
+        var pIdx = #state.paragraphs + 1;
+        var po = {
+            index = pIdx;
+            text = spec.text : "";
+            style = spec.style || (spec.heading ? ("Heading" ++ ..tostring(spec.heading)) : "Normal");
+            heading = spec.heading;
+            align = spec.align;
+            list = spec.list;
+            level = spec.level;
+            runs = spec.runs;
+            bold = spec.bold;
+            italic = spec.italic;
+            color = spec.color;
+            size = spec.size;
+            hyperlink = spec.hyperlink;
+            bookmark = spec.bookmark;
+            comment = spec.comment;
+            revisions = spec.revisions;
+            equation = spec.equation;
+            display = spec.display;
+            footnote = spec.footnote;
+            endnote = spec.endnote;
+        };
+        if(spec.comment) {
+            var cm = ..type(spec.comment) == "table" ? spec.comment : { text = ..tostring(spec.comment) };
+            ..table.push(state.comments, { id = ..tostring(#state.comments); author = cm.author : "DIT"; date = cm.date; text = cm.text : ""; paragraphIndex = pIdx; });
+        }
+        if(spec.equation) {
+            ..table.push(state.equations, { paragraphIndex = pIdx; display = (spec.display !== false && !spec.text); expression = spec.equation; });
+            if(!po.text || #po.text == 0) po.text = spec.equation;
+        }
+        if(spec.revisions) {
+            for(i = 1; #spec.revisions; 1) {
+                var r = spec.revisions[i];
+                ..table.push(state.revisions, { kind = r.kind || r.revision; author = r.author : "DIT"; date = r.date; text = r.text : ""; paragraphIndex = pIdx; });
+            }
+        }
+        if(spec.runs) {
+            var ts = {};
+            for(i = 1; #spec.runs; 1) {
+                var r = spec.runs[i];
+                if(..type(r) == "string") ..table.push(ts, r);
+                elseif(..type(r) == "table") {
+                    if(r.revision == "delete" || r.revision == "del" || r.kind == "delete") {
+                        ..table.push(state.revisions, { kind = "delete"; author = r.author : "DIT"; date = r.date; text = r.text : ""; paragraphIndex = pIdx; });
+                    } elseif(r.revision == "insert" || r.revision == "ins" || r.kind == "insert") {
+                        ..table.push(state.revisions, { kind = "insert"; author = r.author : "DIT"; date = r.date; text = r.text : ""; paragraphIndex = pIdx; });
+                        ..table.push(ts, r.text : "");
+                    } elseif(r.equation) {
+                        ..table.push(state.equations, { paragraphIndex = pIdx; display = false; expression = r.equation; });
+                        ..table.push(ts, r.equation);
+                    } else {
+                        ..table.push(ts, r.text : "");
+                    }
+                    if(r.comment) {
+                        var cm = ..type(r.comment) == "table" ? r.comment : { text = ..tostring(r.comment) };
+                        ..table.push(state.comments, { id = ..tostring(#state.comments); author = cm.author : "DIT"; date = cm.date; text = cm.text : ""; paragraphIndex = pIdx; });
+                    }
+                }
+            }
+            po.text = ..string.join(ts, "");
+        }
+        if(spec.footnote) ..table.push(state.footnotes, { id = ..tostring(#state.footnotes + 1); text = ..tostring(spec.footnote); });
+        if(spec.endnote) ..table.push(state.endnotes, { id = ..tostring(#state.endnotes + 1); text = ..tostring(spec.endnote); });
+
+        ..table.push(state.paragraphs, po);
+        ..table.push(state.blocks, { kind = "paragraph"; index = pIdx; data = po; });
+
+        if(state.docxPassThrough) {
+            var isSimple = !spec.runs && !spec.revisions && !spec.list && !spec.comment && !spec.footnote && !spec.endnote && !spec.hyperlink;
+            if(isSimple) {
+                var ed = ensureDocxEditor();
+                if(ed) ed.appendParagraph(spec);
+            } else {
+                state.docxPassThrough = false;
+            }
+        }
+        return po;
+    };
+
+    doc.addHeading = function(text, level) {
+        return doc.addParagraph({ text = ..tostring(text : ""); heading = level : 1; });
+    };
+
+    doc.addList = function(items, kind) {
+        if(!items) return doc;
+        var k = kind : "bullet";
+        for(i = 1; #items; 1) {
+            var it = items[i];
+            if(..type(it) == "table") {
+                doc.addParagraph({ text = it.text : ""; list = k; level = it.level : 0; });
+            } else {
+                doc.addParagraph({ text = ..tostring(it); list = k; level = 0; });
+            }
+        }
+        return doc;
+    };
+
+    doc.addTable = function(rowsOrSpec) {
+        if(state.closed) return null, "document closed";
+        state.docxPassThrough = false;
+        var rows = (..type(rowsOrSpec) == "table" && rowsOrSpec.rows) ? rowsOrSpec.rows : rowsOrSpec;
+        var normRows = {};
+        for(ri = 1; #rows; 1) {
+            var r = rows[ri];
+            var cells = (..type(r) == "table" && r.cells) ? r.cells : r;
+            var cList = {};
+            var vals = {};
+            for(ci = 1; #cells; 1) {
+                var c = cells[ci];
+                var cObj = ..type(c) == "table" ? c : { text = ..tostring(c : "") };
+                ..table.push(cList, cObj);
+                ..table.push(vals, cObj.text : "");
+            }
+            ..table.push(normRows, { index = ri; cells = cList; values = vals; });
+        }
+        var isHeaderRow = true;
+        if(..type(rowsOrSpec) == "table" && rowsOrSpec.headerRow === false) isHeaderRow = false;
+        var tbl = {
+            index = #state.tables + 1;
+            rowCount = #normRows;
+            headerRow = isHeaderRow;
+            rows = normRows;
+        };
+        ..table.push(state.tables, tbl);
+        ..table.push(state.blocks, { kind = "table"; index = tbl.index; data = tbl; });
+        return tbl;
+    };
+
+    doc.addEquation = function(expr, display) {
+        var disp = (display !== false);
+        var po = doc.addParagraph({ equation = ..tostring(expr : ""); display = disp; });
+        return po;
+    };
+
+    doc.addComment = function(paraIndex, text, author, date) {
+        if(state.closed) return null, "document closed";
+        var target = state.paragraphs[paraIndex : #state.paragraphs];
+        if(!target) return null, "paragraph index out of range";
+        var cm = { id = ..tostring(#state.comments); author = author : "DIT"; date = date; text = ..tostring(text : ""); paragraphIndex = target.index; };
+        ..table.push(state.comments, cm);
+        target.comment = cm;
+        if(state.docxPassThrough) {
+            var ed = ensureDocxEditor();
+            if(ed) ed.addComment(target.index, cm);
+        }
+        return cm;
+    };
+
+    doc.replaceText = function(oldText, newText, opts) {
+        if(state.closed) return null, "document closed";
+        var o = opts : {};
+        var oldS = ..tostring(oldText : "");
+        var newS = ..tostring(newText : "");
+        if(#oldS == 0) return 0;
+        var asRev = (o.trackChange === true);
+        var author = o.author : "DIT";
+        var dt = o.date;
+        var cnt = 0;
+
+        for(i = 1; #state.paragraphs; 1) {
+            var p = state.paragraphs[i];
+            if(p.text && ..string.indexOf(p.text, oldS)) {
+                cnt += 1;
+                if(asRev) {
+                    var idx = ..string.indexOf(p.text, oldS);
+                    var before = idx > 1 ? ..string.sub(p.text, 1, idx - 1) : "";
+                    var after = (idx + #oldS <= #p.text) ? ..string.sub(p.text, idx + #oldS) : "";
+                    p.runs = {};
+                    if(#before > 0) ..table.push(p.runs, { text = before });
+                    ..table.push(p.runs, { revision = "delete"; text = oldS; author = author; date = dt; });
+                    if(#newS > 0) ..table.push(p.runs, { revision = "insert"; text = newS; author = author; date = dt; });
+                    if(#after > 0) ..table.push(p.runs, { text = after });
+                    p.text = before ++ newS ++ after;
+                    ..table.push(state.revisions, { kind = "delete"; author = author; date = dt; text = oldS; paragraphIndex = i; });
+                    if(#newS > 0) ..table.push(state.revisions, { kind = "insert"; author = author; date = dt; text = newS; paragraphIndex = i; });
+                } else {
+                    p.text = ..string.replace(p.text, "@" ++ oldS, newS);
+                    if(p.runs) {
+                        for(ri = 1; #p.runs; 1) {
+                            if(..type(p.runs[ri]) == "table" && p.runs[ri].text) {
+                                p.runs[ri].text = ..string.replace(p.runs[ri].text, "@" ++ oldS, newS);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(state.docxPassThrough) {
+            var ed = ensureDocxEditor();
+            if(ed) ed.replaceText(oldS, newS, o);
+        }
+        return cnt;
+    };
+
+    doc.acceptAllRevisions = function() {
+        var count = #state.revisions;
+        for(i = 1; #state.paragraphs; 1) {
+            var p = state.paragraphs[i];
+            if(p.runs) {
+                var kept = {};
+                var texts = {};
+                for(ri = 1; #p.runs; 1) {
+                    var r = p.runs[ri];
+                    if(..type(r) == "table" && (r.revision == "delete" || r.revision == "del" || r.kind == "delete")) continue;
+                    if(..type(r) == "table") { r.revision = null; r.kind = null; ..table.push(texts, r.text : ""); }
+                    else ..table.push(texts, ..tostring(r));
+                    ..table.push(kept, r);
+                }
+                p.runs = kept;
+                p.text = ..string.join(texts, "");
+            }
+            p.revisions = {};
+        }
+        state.revisions = {};
+        if(state.docxPassThrough) {
+            var ed = ensureDocxEditor();
+            if(ed) ed.acceptAllRevisions();
+        }
+        return count;
+    };
+
+    doc.rejectAllRevisions = function() {
+        var count = #state.revisions;
+        for(i = 1; #state.paragraphs; 1) {
+            var p = state.paragraphs[i];
+            if(p.runs) {
+                var kept = {};
+                var texts = {};
+                for(ri = 1; #p.runs; 1) {
+                    var r = p.runs[ri];
+                    if(..type(r) == "table" && (r.revision == "insert" || r.revision == "ins" || r.kind == "insert")) continue;
+                    if(..type(r) == "table") { r.revision = null; r.kind = null; ..table.push(texts, r.text : ""); }
+                    else ..table.push(texts, ..tostring(r));
+                    ..table.push(kept, r);
+                }
+                p.runs = kept;
+                p.text = ..string.join(texts, "");
+            }
+            p.revisions = {};
+        }
+        state.revisions = {};
+        if(state.docxPassThrough) {
+            var ed = ensureDocxEditor();
+            if(ed) ed.rejectAllRevisions();
+        }
+        return count;
+    };
+
+    doc.setTrackRevisions = function(enabled) {
+        state.trackRevisions = enabled ? true : false;
+        if(state.docxPassThrough) {
+            var ed = ensureDocxEditor();
+            if(ed) ed.setTrackRevisions(state.trackRevisions);
+        }
+        return doc;
+    };
+
+    doc.setHeader = function(text) {
+        state.header = ..tostring(text : "");
+        state.docxPassThrough = false;
+        return doc;
+    };
+
+    doc.setFooter = function(text) {
+        state.footer = ..tostring(text : "");
+        state.docxPassThrough = false;
+        return doc;
+    };
+
+    doc.addFootnote = function(text) {
+        var fn = { id = ..tostring(#state.footnotes + 1); text = ..tostring(text : ""); };
+        ..table.push(state.footnotes, fn);
+        state.docxPassThrough = false;
+        return fn;
+    };
+
+    doc.addEndnote = function(text) {
+        var en = { id = ..tostring(#state.endnotes + 1); text = ..tostring(text : ""); };
+        ..table.push(state.endnotes, en);
+        state.docxPassThrough = false;
+        return en;
+    };
+
+    doc.toText = function() {
+        var lines = {};
+        for(i = 1; #state.paragraphs; 1) ..table.push(lines, state.paragraphs[i].text : "");
+        return ..string.join(lines, '\r\n');
+    };
+
+    doc.save = function(outputPath, options) {
+        if(state.closed) return null, "document closed";
+        var o = options : {};
+        var target = outputPath ? ..io.fullpath(..tostring(outputPath)) : state.path;
+        if(!target || #target == 0) return null, "output path required";
+        var fmt = o.format ? ..string.lower(..tostring(o.format)) : detectFormatByExt(target);
+        var overwrite = (o.overwrite !== false);
+
+        if(fmt == "docx" && state.docxPassThrough && state.path) {
+            var ed = ensureDocxEditor();
+            if(ed) {
+                var sameFile = (..fsys.openXml.file.identity(target) == ..fsys.openXml.file.identity(state.path));
+                var outP, serr = ed.save(target, { overwrite = overwrite; allowOverwriteSource = sameFile ? true : (o.allowOverwriteSource === true); });
+                if(!outP) return null, serr;
+                return outP, null, { path = outP; format = "docx"; paragraphCount = #state.paragraphs; tableCount = #state.tables; };
+            }
+        }
+
+        var buildSpec = {
+            properties = state.properties;
+            trackRevisions = state.trackRevisions;
+            header = state.header;
+            footer = state.footer;
+            blocks = state.blocks;
+            comments = state.comments;
+            footnotes = state.footnotes;
+            endnotes = state.endnotes;
+        };
+
+        var outP, werr;
+        if(fmt == "doc") {
+            outP, werr = docMod.write(target, buildSpec, { overwrite = overwrite; });
+        } else {
+            outP, werr = ..fsys.openXml.docx.builder.write(target, buildSpec, { overwrite = overwrite; });
+        }
+        if(!outP) return null, werr;
+        if(!state.path) { state.path = outP; state.format = fmt; }
+        return outP, null, { path = outP; format = fmt; paragraphCount = #state.paragraphs; tableCount = #state.tables; };
+    };
+    doc.saveAs = doc.save;
+
+    doc.close = function() {
+        if(state.closed) return true;
+        state.closed = true;
+        if(state.docxEditor) { state.docxEditor.close(); state.docxEditor = null; }
+        return true;
+    };
+
+    doc@ = {
+        _get = function(k) {
+            if(k == "path") return state.path;
+            if(k == "format") return state.format;
+            if(k == "properties") return state.properties;
+            if(k == "title") return state.properties.title;
+            if(k == "author") return state.properties.creator || state.properties.author;
+            if(k == "trackRevisions") return state.trackRevisions;
+            if(k == "paragraphCount") return #state.paragraphs;
+            if(k == "tableCount") return #state.tables;
+            if(k == "commentCount") return #state.comments;
+            if(k == "revisionCount") return #state.revisions;
+            if(k == "equationCount") return #state.equations;
+            return null;
+        };
+    };
+
+    ..table.gc(doc, "close");
+    return doc;
+};
+
+var openWord = function(path, options) {
+    if(!path || #..tostring(path) == 0) return null, "word file path required";
+    var full = ..io.fullpath(..tostring(path));
+    if(!..io.exist(full)) return null, "word file not found: " ++ full;
+    var fmt = (options && options.format) ? ..string.lower(..tostring(options.format)) : detectFormat(full);
+    if(!fmt) return null, "unrecognized Word file format: " ++ full;
+
+    var parsed, err;
+    if(fmt == "docx") parsed, err = docxMod.readRich(full, options);
+    elseif(fmt == "doc") parsed, err = docMod.read(full, options);
+    else return null, "unsupported Word format: " ++ fmt;
+    if(!parsed) return null, err;
+
+    return buildDocumentObject({
+        path = full;
+        format = fmt;
+        properties = parsed.properties : {};
+        trackRevisions = parsed.trackRevisions ? true : false;
+        blocks = parsed.blocks : {};
+        paragraphs = parsed.paragraphs : {};
+        tables = parsed.tables : {};
+        comments = parsed.comments : {};
+        revisions = parsed.revisions : {};
+        equations = parsed.equations : {};
+        footnotes = parsed.footnotes : {};
+        endnotes = parsed.endnotes : {};
+        header = (parsed.headers && #parsed.headers > 0) ? parsed.headers[1].text : null;
+        footer = (parsed.footers && #parsed.footers > 0) ? parsed.footers[1].text : null;
+        docxPassThrough = (fmt == "docx");
+        docxEditor = null;
+        closed = false;
+    });
+};
+
+var createWord = function(options) {
+    var o = options : {};
+    var path = o.path ? ..io.fullpath(..tostring(o.path)) : null;
+    var fmt = o.format ? ..string.lower(..tostring(o.format)) : detectFormatByExt(path);
+    var props = o.properties : {};
+    if(o.title) props.title = o.title;
+    if(o.author || o.creator) props.creator = o.author || o.creator;
+    if(o.subject) props.subject = o.subject;
+
+    return buildDocumentObject({
+        path = path;
+        format = fmt;
+        properties = props;
+        trackRevisions = o.trackRevisions ? true : false;
+        blocks = {};
+        paragraphs = {};
+        tables = {};
+        comments = {};
+        revisions = {};
+        equations = {};
+        footnotes = {};
+        endnotes = {};
+        header = o.header;
+        footer = o.footer;
+        docxPassThrough = false;
+        docxEditor = null;
+        closed = false;
+    });
+};
+
+var wordModule = {
+    open = openWord;
+    create = createWord;
+    detectFormat = detectFormat;
+    read = openWord;
+    convert = function(srcPath, dstPath, options) {
+        var d, err = openWord(srcPath, options);
+        if(!d) return null, err;
+        var outP, serr, rep = d.save(dstPath, options);
+        d.close();
+        return outP, serr, rep;
+    };
+};
+
+wordModule@ = {
+    _call = function(path, options) {
+        if(!path) return createWord(options);
+        if(..type(path) == "table") return createWord(path);
+        var full = ..io.fullpath(..tostring(path));
+        if(..io.exist(full)) return openWord(full, options);
+        var opts = {};
+        if(..type(options) == "table") for(k, v in options) opts[k] = v;
+        opts.path = full;
+        return createWord(opts);
+    };
+};
+
+..global.fsys.word = wordModule;

@@ -1,0 +1,342 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：thread.works（x86/x64 统一实现）
+
+import thread.table;
+import thread.semaphore;
+
+namespace thread;
+
+var _rpcrt4;
+var apiUuidCreate;
+if(::Kernel32) {
+    _rpcrt4 = ..raw.loadDll("Rpcrt4.dll");
+    if(_rpcrt4) apiUuidCreate = _rpcrt4.api("UuidCreate", "int(struct& uuid)");
+}
+var _seq = 0;
+
+var makeGuid = function() {
+    if(apiUuidCreate) {
+        var g = {
+            INT d1;
+            WORD d2;
+            WORD d3;
+            BYTE d4[8];
+        };
+        var st, out = apiUuidCreate(g);
+        if(st == 0 || st == 1824) {
+            return ..string.format("%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                out.d1 >>> 0, out.d2, out.d3,
+                out.d4[1], out.d4[2], out.d4[3], out.d4[4],
+                out.d4[5], out.d4[6], out.d4[7], out.d4[8]);
+        }
+    }
+    _seq += 1;
+    var pid = ::Kernel32 ? ::Kernel32.GetCurrentProcessId() : 0;
+    return ..string.format("DIT-WORKS-%d-%d-%d-%d", pid, ..thread.getId(), ..time.tick(), _seq);
+};
+
+var doDelay = function(ms) {
+    if(..win && ..win.ui && ..win.delay) {
+        return ..win.delay(ms) !== false;
+    }
+    ..sleep(ms);
+    return true;
+};
+
+class works {
+    ctor(limit, func, waitTime, fInit, ...) {
+        if(!limit || limit < 1) limit = 1;
+        if(type(func) != "function") error("参数@2必须指定工作函数", 2);
+
+        this._guid = makeGuid();
+        var workKey = this._guid ++ "$working";
+        var argKey  = this._guid ++ "$arguments";
+        var resKey  = this._guid ++ "$result";
+        var signKey = this._guid ++ "$sign";
+        var semName = "Local\" ++ this._guid ++ "$sem";
+
+        this._workKey = workKey;
+        this._argKey  = argKey;
+        this._resKey  = resKey;
+        this._signKey = signKey;
+        this._semName = semName;
+
+        this._thrdWorking   = ..thread.var(workKey, 0);
+        this._thrdArguments = ..thread.table(argKey, true);
+        this._thrdResults   = ..thread.table(resKey, true);
+        this._thrdSign      = ..thread.var(signKey, true);
+        this._semaphore     = ..thread.semaphore(semName, limit, limit);
+
+        var pollMs = (waitTime !== null && waitTime >= 1) ? waitTime : 50;
+        var threads = {};
+
+        var workerProc = function(semName, maxLimit, func, fInit, waitMs, signKey, workKey, argKey, resKey, ...) {
+            import thread.table;
+            import thread.semaphore;
+
+            var sem = ..thread.semaphore(semName, maxLimit);
+            var thrdArguments = ..thread.table(argKey);
+            var thrdResults = ..thread.table(resKey);
+
+            if(fInit) fInit(...);
+
+            while(..thread.get(signKey)) {
+                if(thrdArguments.len() > 0) {
+                    ..thread.add(workKey, 1);
+                    var arg = thrdArguments.shift();
+                    if(arg !== null) {
+                        var ok, ret = pcall(func, arg, ...);
+                        if(ok && ret !== null) {
+                            thrdResults.unshift(ret);
+                        }
+                        ..thread.add(workKey, -1);
+                        if(sem) sem.release();
+                    } else {
+                        ..thread.add(workKey, -1);
+                    }
+                } else {
+                    var rem = waitMs;
+                    while(rem > 0 && ..thread.get(signKey) && thrdArguments.len() == 0) {
+                        var step = rem > 25 ? 25 : rem;
+                        ..sleep(step);
+                        rem -= step;
+                    }
+                }
+            }
+
+            if(sem) sem.close();
+        };
+
+        for(i = 1; limit; 1) {
+            var thrd = {};
+            thrd.handle, thrd.id = ..thread.create(
+                workerProc,
+                semName, limit, func, fInit, pollMs,
+                signKey, workKey, argKey, resKey,
+                ...
+            );
+            if(thrd.handle) {
+                ..table.push(threads, thrd);
+            }
+        }
+
+        ..table.gc(this, "quit");
+    };
+
+    each = function() {
+        this.suspend();
+        var snap = this._thrdArguments.slice();
+        var n = snap ? #snap : 0;
+        var idx = 0;
+        return function() {
+            idx += 1;
+            if(idx <= n) {
+                return idx, this._thrdArguments.get(idx);
+            }
+            return null;
+        }, function() {
+            this.resume();
+        };
+    };
+
+    update = function(idx, args) {
+        this._thrdArguments.set(idx, args);
+    };
+
+    push = function(...) {
+        if(#threads > 0) {
+            if(this._semaphore && this._semaphore.waitOne()) {
+                this._thrdArguments.push(...);
+                return true;
+            }
+            return false;
+        }
+        return null;
+    };
+
+    pushAsync = function(...) {
+        if(#threads > 0) {
+            this._thrdArguments.push(...);
+            return true;
+        }
+        return null;
+    };
+
+    pushAll = function(tasks) {
+        if(#threads > 0 && type(tasks) == "table") {
+            for(i = 1; #tasks; 1) {
+                if(tasks[i] !== null) {
+                    this._thrdArguments.push(tasks[i]);
+                }
+            }
+            return true;
+        }
+        return null;
+    };
+
+    peek = function(n) {
+        return this._thrdResults.len();
+    };
+
+    pop = function(n, wait) {
+        var count = (n === null || n < 1) ? 1 : n;
+        if(wait) {
+            while(this.busy()) {
+                if(this._thrdResults.len() >= count) {
+                    break;
+                }
+                if(!doDelay(10)) return null;
+            }
+        }
+
+        var avail = this._thrdResults.len();
+        if(avail > 0) {
+            if(count == 1) {
+                return this._thrdResults.pop(1);
+            }
+            var take = avail < count ? avail : count;
+            var out = {};
+            for(i = 1; take; 1) {
+                out[i] = this._thrdResults.pop(1);
+            }
+            return ..table.unpack(out, 1, take);
+        }
+        return null;
+    };
+
+    getHandleById = function(id) {
+        for(slot, thrd in threads) {
+            if(thrd.id == id) return thrd.handle;
+        }
+        return null;
+    };
+
+    getHandles = function() {
+        var handles = {};
+        for(slot, thrd in threads) {
+            if(thrd.handle) ..table.push(handles, thrd.handle);
+        }
+        return handles;
+    };
+
+    suspend = function(id) {
+        if(id) {
+            var handle = this.getHandleById(id);
+            if(handle) return ..thread.suspend(handle);
+            return null;
+        }
+        var handles = this.getHandles();
+        for(i, hdle in handles) {
+            ..thread.suspend(hdle);
+        }
+    };
+
+    resume = function(id) {
+        if(id) {
+            var handle = this.getHandleById(id);
+            if(handle) return ..thread.resume(handle);
+            return null;
+        }
+        var handles = this.getHandles();
+        for(i, hdle in handles) {
+            ..thread.resume(hdle);
+        }
+    };
+
+    clear = function() {
+        this._thrdArguments.clear();
+        doDelay(20);
+        while((this._thrdWorking.get() : 0) > 0) {
+            if(!doDelay(20)) break;
+        }
+        this._thrdWorking.set(0);
+        this._thrdResults.clear();
+    };
+
+    quit = function(timeout) {
+        if(#threads > 0) {
+            this._thrdSign.set(null);
+
+            var startTick = ..time.tick();
+            while((this._thrdWorking.get() : 0) > 0) {
+                ..thread.delay(15);
+                if((timeout !== null) && (..time.tick() - startTick > timeout)) {
+                    break;
+                }
+            }
+
+            var handles = this.getHandles();
+            var waitBudget = (timeout !== null) ? ..math.max(50, timeout - (..time.tick() - startTick)) : 3000;
+            if(#handles > 0) {
+                ..thread.waitAll(handles, waitBudget);
+                var stillActive = {};
+                for(i = 1; #handles; 1) {
+                    if(..thread.stillActive(handles[i])) {
+                        ..thread.terminate(handles[i], 0);
+                        ..table.push(stillActive, handles[i]);
+                    }
+                }
+                if(#stillActive > 0) {
+                    ..thread.waitAll(stillActive, 2000);
+                }
+                for(i = 1; #handles; 1) {
+                    ..raw.closeHandle(handles[i]);
+                }
+            }
+
+            this._thrdWorking.set(0);
+            this._thrdArguments.clear();
+            this._thrdResults.clear();
+            this._thrdWorking.release();
+            this._thrdSign.release();
+            this._thrdArguments.release();
+            this._thrdResults.release();
+            if(this._semaphore) {
+                this._semaphore.close();
+            }
+            threads = {};
+        }
+    };
+
+    queueCount = function() {
+        return this._thrdArguments.len();
+    };
+
+    busy = function() {
+        return (this._thrdArguments.len() > 0) || ((this._thrdWorking.get() : 0) > 0);
+    };
+
+    finished = function() {
+        return !this.busy() && (this._thrdResults.len() == 0);
+    };
+
+    wait = function(f) {
+        var r;
+        while(this.busy()) {
+            if(f) {
+                r = this.pop(1);
+                while(r !== null) {
+                    f(r);
+                    r = this.pop(1);
+                }
+            }
+            if(!doDelay(15)) {
+                return null;
+            }
+        }
+
+        if(f) {
+            r = this.pop(1);
+            while(r !== null) {
+                f(r);
+                r = this.pop(1);
+            }
+        }
+        return true;
+    };
+
+    waitClose = function(f) {
+        var r = this.wait(f);
+        this.quit();
+        return r;
+    };
+}

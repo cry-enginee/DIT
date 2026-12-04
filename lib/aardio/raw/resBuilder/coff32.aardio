@@ -1,0 +1,438 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：raw.resBuilder.coff32（x86/x64 统一实现）
+import raw.pack;
+import ustring;
+
+namespace ..raw.resBuilder.coff32;
+
+var machineI386 = 0x014C;
+var coffRelocDir32Nb = 0x0007;
+var errInvalidData = 87;
+var errWriteFailed = 5;
+
+var align4 = function(n) { return (n + 3) & (~3); };
+
+var packInto = function(buf, offset, format, ...) {
+    return ..raw.pack.into(format, buf, offset, ...);
+};
+
+var invalid = function(stage, message) {
+    return null, "coff32." ++ stage ++ ": " ++ message, errInvalidData;
+};
+
+var idKey = function(value, isName) {
+    if(isName) return "s:" ++ ..string.hex(..string.toUtf16(value));
+    return "n:" ++ tostring(value);
+};
+
+var parseIdentifier = function(bytes, pos, limit) {
+    if(pos + 2 > limit) return null, "identifier truncated";
+    var marker = ..raw.convert(bytes, { WORD marker }, pos).marker;
+    if(marker == 0xFFFF) {
+        if(pos + 4 > limit) return null, "ordinal identifier truncated";
+        var ordinal = ..raw.convert(bytes, { WORD marker; WORD value }, pos);
+        return { isName = false; value = ordinal.value; next = pos + 4 };
+    }
+
+    var rawBytes = ..string.slice(bytes, pos + 1, limit);
+    if((#rawBytes % 2) != 0) return null, "UTF-16 identifier has an odd byte length";
+    var maxCount = ..math.floor(#rawBytes / 2);
+    var count = ..ustring.len(rawBytes, maxCount);
+    if(count >= maxCount) return null, "string identifier has no UTF-16 NUL terminator";
+    var nameBytes = count * 2;
+    var nameData = (nameBytes > 0) ? ..string.slice(rawBytes, 1, nameBytes) : "";
+    return { isName = true; value = ..string.fromUtf16(nameData); next = pos + (count + 1) * 2 };
+};
+
+var parseRes = function(bytes) {
+    if(..type(bytes) != "string" || #bytes < 32) {
+        return invalid("res.read", "file is empty or shorter than the mandatory first record");
+    }
+    var records = {};
+    var seen = {};
+    var offset = 0;
+    var index = 0;
+
+    while(offset < #bytes) {
+        index += 1;
+        if(offset + 8 > #bytes) return invalid("res.read", "record header truncated at offset " ++ tostring(offset));
+        var header = ..raw.convert(bytes, { INT dataSize; INT headerSize }, offset);
+        var dataSize = header.dataSize;
+        var headerSize = header.headerSize;
+        if(headerSize < 32 || (headerSize % 4) != 0) {
+            return invalid("res.read", "invalid HeaderSize at offset " ++ tostring(offset));
+        }
+        if(offset + headerSize > #bytes) {
+            return invalid("res.read", "record header exceeds file at offset " ++ tostring(offset));
+        }
+
+        var typeInfo, err = parseIdentifier(bytes, offset + 8, offset + headerSize);
+        if(!typeInfo) return invalid("res.read", "type at offset " ++ tostring(offset) ++ ": " ++ err);
+        var nameInfo;
+        nameInfo, err = parseIdentifier(bytes, typeInfo.next, offset + headerSize);
+        if(!nameInfo) return invalid("res.read", "name at offset " ++ tostring(offset) ++ ": " ++ err);
+
+        var metadataStart = align4(nameInfo.next);
+        if(metadataStart + 16 != offset + headerSize) {
+            return invalid("res.read", "HeaderSize does not match identifiers at offset " ++ tostring(offset));
+        }
+
+        var dataStart = offset + headerSize;
+        var dataEnd = dataStart + dataSize;
+        if(dataEnd < dataStart || dataEnd > #bytes) {
+            return invalid("res.read", "resource data exceeds file at offset " ++ tostring(offset));
+        }
+
+        var recEnd = align4(dataEnd);
+        if(recEnd > #bytes) {
+            return invalid("res.read", "record alignment exceeds file at offset " ++ tostring(offset));
+        }
+        for(p = dataEnd + 1; recEnd; 1) {
+            if(bytes[p] != 0) return invalid("res.read", "nonzero record padding at offset " ++ tostring(offset));
+        }
+
+        var data = (dataSize > 0) ? ..string.slice(bytes, dataStart + 1, dataEnd) : "";
+        var metadata = ..raw.convert(bytes, {
+            INT dataVersion;
+            WORD memoryFlags;
+            WORD language;
+            INT version;
+            INT characteristics;
+        }, metadataStart);
+
+        var sentinel = (index == 1 && dataSize == 0
+            && !typeInfo.isName && typeInfo.value == 0
+            && !nameInfo.isName && nameInfo.value == 0
+            && metadata.dataVersion == 0 && metadata.memoryFlags == 0
+            && metadata.language == 0 && metadata.version == 0
+            && metadata.characteristics == 0);
+        if(index == 1 && !sentinel) {
+            return invalid("res.read", "first resource record is not the required empty sentinel");
+        }
+
+        if(!sentinel) {
+            var key = idKey(typeInfo.value, typeInfo.isName) ++ "/" ++ idKey(nameInfo.value, nameInfo.isName) ++ "/" ++ tostring(metadata.language);
+            if(seen[key] !== null) return invalid("res.read", "duplicate resource key at offset " ++ tostring(offset));
+            seen[key] = true;
+            ..table.push(records, {
+                type = typeInfo.value;
+                typeIsName = typeInfo.isName;
+                name = nameInfo.value;
+                nameIsName = nameInfo.isName;
+                language = metadata.language;
+                data = data;
+                dataVersion = metadata.dataVersion;
+                memoryFlags = metadata.memoryFlags;
+                version = metadata.version;
+                characteristics = metadata.characteristics;
+                offset = offset;
+            });
+        }
+        offset = recEnd;
+    }
+
+    return records;
+};
+
+var newDir = function() { return { entries = {}; map = {} }; };
+
+var validateIdentifier = function(value, label) {
+    var t = ..type(value);
+    if(t == "number") {
+        if(value < 0 || value > 65535 || (value % 1) != 0) {
+            return invalid("normalize", label ++ " ordinal is outside 0..65535");
+        }
+        return { value = value; isName = false };
+    }
+    if(t == "string") {
+        if(#value == 0 || ..string.indexOf(value, '\0')) {
+            return invalid("normalize", label ++ " name is empty or contains NUL");
+        }
+        var wide = ..string.toUtf16(value);
+        if(..ustring.len(wide) > 65535) {
+            return invalid("normalize", label ++ " name exceeds 65535 UTF-16 code units");
+        }
+        return { value = value; isName = true };
+    }
+    return invalid("normalize", label ++ " must be an ordinal or string");
+};
+
+var normalizeResources = function(resources) {
+    if(..type(resources) != "table") return invalid("normalize", "resources must be an array/table");
+    var out = {};
+    var seen = {};
+    for(i = 1; #resources; 1) {
+        var record = resources[i];
+        var ti, err, code = validateIdentifier(record[["type"]], "type");
+        if(!ti) return null, err, code;
+        var ni;
+        ni, err, code = validateIdentifier(record[["name"]], "name");
+        if(!ni) return null, err, code;
+
+        var lang = record[["language"]];
+        if(lang === null) lang = 0x0409;
+        if(..type(lang) != "number" || lang < 0 || lang > 65535 || (lang % 1) != 0) {
+            return invalid("normalize", "language must be an integer in 0..65535");
+        }
+
+        var data = record[["data"]];
+        if(..type(data) != "string" && ..type(data) != "buffer") {
+            return invalid("normalize", "data must be string or buffer");
+        }
+
+        var key = idKey(ti.value, ti.isName) ++ "/" ++ idKey(ni.value, ni.isName) ++ "/" ++ tostring(lang);
+        if(seen[key] !== null) return invalid("normalize", "duplicate resource key " ++ key);
+        seen[key] = true;
+
+        ..table.push(out, {
+            type = ti.value;
+            typeIsName = ti.isName;
+            name = ni.value;
+            nameIsName = ni.isName;
+            language = lang;
+            data = data;
+            dataVersion = record[["dataVersion"]] : 0;
+            memoryFlags = record[["memoryFlags"]] : 0;
+            version = record[["version"]] : 0;
+            characteristics = record[["characteristics"]] : 0;
+        });
+    }
+    return out;
+};
+
+var findChild = function(node, value, isName) {
+    var key = idKey(value, isName);
+    var item = node.map[key];
+    if(item) return item.child;
+    item = { value = value; isName = isName; child = newDir() };
+    ..table.push(node.entries, item);
+    node.map[key] = item;
+    return item.child;
+};
+
+var buildTree = function(records) {
+    var root = newDir();
+    for(i = 1; #records; 1) {
+        var record = records[i];
+        var typeDir = findChild(root, record.type, record.typeIsName);
+        var nameDir = findChild(typeDir, record.name, record.nameIsName);
+        var langKey = idKey(record.language, false);
+        var langItem = nameDir.map[langKey];
+        if(langItem) return invalid("tree", "duplicate language node");
+        langItem = { value = record.language; isName = false; leaf = record };
+        ..table.push(nameDir.entries, langItem);
+        nameDir.map[langKey] = langItem;
+    }
+    return root;
+};
+
+var sortEntries = function(node) {
+    var items = {};
+    for(i = 1; #node.entries; 1) {
+        var item = node.entries[i];
+        if(item.isName && !item.wide) item.wide = ..string.toUtf16(item.value);
+        ..table.push(items, item);
+    }
+    ..table.sort(items, function(next) {
+        if(owner.isName != next.isName) return owner.isName;
+        if(owner.isName) return ..ustring.cmp(owner.wide, next.wide, false) < 0;
+        return owner.value < next.value;
+    });
+    node.sorted = items;
+};
+
+var layoutDirs;
+layoutDirs = function(node, cursor) {
+    sortEntries(node);
+    node.offset = cursor;
+    cursor += 16 + #node.sorted * 8;
+    for(i = 1; #node.sorted; 1) {
+        var item = node.sorted[i];
+        if(item.child) cursor = layoutDirs(item.child, cursor);
+    }
+    return cursor;
+};
+
+var collectNames;
+collectNames = function(node, names) {
+    for(i = 1; #node.sorted; 1) {
+        var item = node.sorted[i];
+        if(item.isName) ..table.push(names, item);
+        if(item.child) collectNames(item.child, names);
+    }
+};
+
+var layoutNames = function(names, cursor) {
+    for(i = 1; #names; 1) {
+        var item = names[i];
+        item.nameOffset = cursor;
+        cursor += align4(2 + ..ustring.len(item.wide) * 2);
+    }
+    return cursor;
+};
+
+var collectLeavesAndLayout;
+collectLeavesAndLayout = function(node, leaves, cursor) {
+    for(i = 1; #node.sorted; 1) {
+        var item = node.sorted[i];
+        if(item.child) {
+            cursor = collectLeavesAndLayout(item.child, leaves, cursor);
+        } else {
+            item.leaf.dataEntryOffset = cursor;
+            cursor += 16;
+            item.leaf.payloadOffset = cursor;
+            cursor += align4(#item.leaf.data);
+            ..table.push(leaves, item.leaf);
+        }
+    }
+    return cursor;
+};
+
+var writeDirs;
+writeDirs = function(node, buf) {
+    var named = 0;
+    for(i = 1; #node.sorted; 1) {
+        if(node.sorted[i].isName) named += 1;
+    }
+    packInto(buf, node.offset + 12, "<HH", named, #node.sorted - named);
+    for(i = 1; #node.sorted; 1) {
+        var item = node.sorted[i];
+        var p = node.offset + 16 + (i - 1) * 8;
+        var idField = item.isName ? (0x80000000 + item.nameOffset) : item.value;
+        var subField = item.child ? (0x80000000 + item.child.offset) : item.leaf.dataEntryOffset;
+        packInto(buf, p, "<II", idField, subField);
+        if(item.child) writeDirs(item.child, buf);
+    }
+};
+
+var writeNames = function(names, buf) {
+    for(i = 1; #names; 1) {
+        var item = names[i];
+        var charCount = ..ustring.len(item.wide);
+        var nameBytes = charCount * 2;
+        packInto(buf, item.nameOffset, "<H", charCount);
+        if(nameBytes > 0) ..raw.copy2(buf, item.nameOffset + 2, item.wide, 0, nameBytes);
+    }
+};
+
+var writeLeaves;
+writeLeaves = function(node, buf) {
+    for(i = 1; #node.sorted; 1) {
+        var item = node.sorted[i];
+        if(item.child) {
+            writeLeaves(item.child, buf);
+        } else {
+            var leaf = item.leaf;
+            packInto(buf, leaf.dataEntryOffset, "<IIII", leaf.payloadOffset, #leaf.data, 0, 0);
+            if(#leaf.data > 0) ..raw.copy2(buf, leaf.payloadOffset, leaf.data, 0, #leaf.data);
+        }
+    }
+};
+
+var buildResourceSection = function(records) {
+    var root, err, code = buildTree(records);
+    if(!root) return null, err, code;
+    var cursor = layoutDirs(root, 0);
+    var names = {};
+    collectNames(root, names);
+    cursor = layoutNames(names, cursor);
+    var leaves = {};
+    cursor = collectLeavesAndLayout(root, leaves, cursor);
+    var tree = ..raw.buffer(cursor);
+    writeDirs(root, tree);
+    writeNames(names, tree);
+    writeLeaves(root, tree);
+    return tree, leaves;
+};
+
+var resolveSectionName = function(options) {
+    var secName = options ? options[["sectionName"]] : null;
+    if(secName === null) return ".rsrc";
+    if(..type(secName) != "string" || #secName == 0 || #secName > 8 || ..string.indexOf(secName, '\0')) {
+        return invalid("options", "sectionName must be 1..8 ASCII bytes without NUL");
+    }
+    for(i = 1; #secName; 1) {
+        if(secName[i] > 127) return invalid("options", "sectionName must contain ASCII bytes only");
+    }
+    return secName;
+};
+
+var buildObject = function(resources, options) {
+    var secName, secErr, secCode = resolveSectionName(options);
+    if(!secName) return null, secErr, secCode;
+    var records, err, code = normalizeResources(resources);
+    if(!records) return null, err, code;
+    var section, leaves = buildResourceSection(records);
+    if(!section) return null, leaves, errInvalidData;
+    if(#leaves > 65535) return invalid("coff", "relocation count exceeds 65535");
+
+    var rawSize = #section;
+    var rawPtr = 20 + 40;
+    var relocPtr = rawPtr + rawSize;
+    var symbolPtr = relocPtr + #leaves * 10;
+    var stringPtr = symbolPtr + 18;
+    var total = stringPtr + 4;
+    var obj = ..raw.buffer(total);
+
+    packInto(obj, 0, "<HHIIIHH", machineI386, 1, 0, symbolPtr, 1, 0, 0x0104);
+    packInto(obj, 20, "<8sIIIIIIHHI", secName, 0, 0, rawSize, rawPtr, (#leaves > 0) ? relocPtr : 0, 0, #leaves, 0, 0x40000040);
+    if(rawSize > 0) ..raw.copy2(obj, rawPtr, section, 0, rawSize);
+    for(i = 1; #leaves; 1) {
+        var p = relocPtr + (i - 1) * 10;
+        packInto(obj, p, "<IIH", leaves[i].dataEntryOffset, 0, coffRelocDir32Nb);
+    }
+    packInto(obj, symbolPtr, "<8sIHHBB", secName, 0, 1, 0, 3, 0);
+    packInto(obj, stringPtr, "<I", 4);
+
+    return obj, {
+        records = records;
+        resourceBytes = rawSize;
+        relocations = #leaves;
+        machine = machineI386;
+        sectionName = secName;
+    };
+};
+
+var makeResult = function(path, obj, meta, options) {
+    var result = {
+        ok = true;
+        path = ..io.fullpath(path);
+        bytes = #obj;
+        resources = #meta.records;
+        machine = machineI386;
+        sectionBytes = meta.resourceBytes;
+        relocations = meta.relocations;
+        sectionName = meta.sectionName;
+    };
+    if(options && options[["dryRun"]]) {
+        result.dryRun = true;
+        result.data = ..raw.tostring(obj);
+    }
+    return result;
+};
+
+supportsDryRun = true;
+
+convert = function(resPath, objectPath, options) {
+    if(..type(resPath) != "string" || #resPath == 0) return invalid("res.read", "resPath is required");
+    if(..type(objectPath) != "string" || #objectPath == 0) return invalid("object.write", "objectPath is required");
+    var bytes, readErr = ..string.load(resPath);
+    if(!bytes) return null, "coff32.res.read: " ++ (readErr : "cannot read input"), errInvalidData;
+    var records, err, code = parseRes(bytes);
+    if(!records) return null, err, code;
+    var obj, meta = buildObject(records, options);
+    if(!obj) return null, meta, errInvalidData;
+    if(options && options[["dryRun"]]) return makeResult(objectPath, obj, meta, options);
+    var ok, writeErr = ..string.save(objectPath, obj);
+    if(!ok) return null, "coff32.object.write: " ++ (writeErr : "cannot write output"), errWriteFailed;
+    return makeResult(objectPath, obj, meta, options);
+};
+
+write = function(objectPath, resources, options) {
+    if(..type(objectPath) != "string" || #objectPath == 0) return invalid("object.write", "objectPath is required");
+    var obj, meta = buildObject(resources, options);
+    if(!obj) return null, meta, errInvalidData;
+    if(options && options[["dryRun"]]) return makeResult(objectPath, obj, meta, options);
+    var ok, writeErr = ..string.save(objectPath, obj);
+    if(!ok) return null, "coff32.object.write: " ++ (writeErr : "cannot write output"), errWriteFailed;
+    return makeResult(objectPath, obj, meta, options);
+};

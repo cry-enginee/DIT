@@ -1,0 +1,497 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：winex.editor（x86/x64 统一实现）
+
+import win;
+import winex;
+import win.clip;
+import win.clip.bitmap;
+import key;
+import winex.selection;
+import win.ui.ctrl.richedit;
+import win.ui.ctrl.edit;
+import process;
+
+namespace winex;
+
+class editor {
+    ctor(hwnd) {
+        if(!hwnd) {
+            hwnd = ..winex.getFocus();
+        }
+        if(!hwnd) return;
+
+        var cls = ..win.getClass(hwnd) : "";
+        if(..string.find(cls, "@@richedit")) {
+            this = ..win.ui.ctrl.richedit();
+        } else {
+            this = ..win.ui.ctrl.edit();
+        }
+
+        this.hwnd = hwnd;
+    };
+}
+
+namespace editor;
+
+var apiGetAsyncKeyState = ::User32.api("GetAsyncKeyState", "word(int vKey)");
+var apiOpenClipboard = ::User32.api("OpenClipboard", "bool(addr hwnd)");
+var apiEmptyClipboard = ::User32.api("EmptyClipboard", "bool()");
+var apiCloseClipboard = ::User32.api("CloseClipboard", "bool()");
+var apiRegisterClipboardFormatW = ::User32.api("RegisterClipboardFormatW", "INT(ustring lpszFormat)");
+var apiGetClipboardData = ::User32.api("GetClipboardData", "pointer(INT uFormat)");
+var apiSetClipboardData = ::User32.api("SetClipboardData", "pointer(INT uFormat, pointer hMem)");
+var apiGlobalAlloc = ::Kernel32.api("GlobalAlloc", "pointer(INT uFlags, ADDR dwBytes)");
+var apiGlobalLock = ::Kernel32.api("GlobalLock", "pointer(pointer hMem)");
+var apiGlobalUnlock = ::Kernel32.api("GlobalUnlock", "bool(pointer hMem)");
+var apiGlobalSize = ::Kernel32.api("GlobalSize", "ADDR(pointer hMem)");
+var apiGlobalFree = ::Kernel32.api("GlobalFree", "pointer(pointer hMem)");
+
+var makeClipFormat = function(fmtName) {
+    var fmtId = apiRegisterClipboardFormatW(fmtName);
+    return {
+        read = function() {
+            if(!fmtId || !apiOpenClipboard(0)) return null;
+            var data = null;
+            var hMem = apiGetClipboardData(fmtId);
+            if(hMem) {
+                var sz = apiGlobalSize(hMem);
+                var p = apiGlobalLock(hMem);
+                if(p && sz && sz > 0) {
+                    data = ..raw.tostring(p, 1, sz);
+                }
+                if(p) apiGlobalUnlock(hMem);
+            }
+            apiCloseClipboard();
+            return data;
+        };
+        write = function(data, emptyFirst) {
+            if(!fmtId || !data || !#data) return false;
+            if(!apiOpenClipboard(0)) return false;
+            if(emptyFirst) apiEmptyClipboard();
+            var hMem = apiGlobalAlloc(0x2/*_GMEM_MOVEABLE*/, #data);
+            var ok = false;
+            if(hMem) {
+                var p = apiGlobalLock(hMem);
+                if(p) {
+                    ..raw.copy(p, data, #data);
+                    apiGlobalUnlock(hMem);
+                    if(apiSetClipboardData(fmtId, hMem)) {
+                        ok = true;
+                    } else {
+                        apiGlobalFree(hMem);
+                    }
+                } else {
+                    apiGlobalFree(hMem);
+                }
+            }
+            apiCloseClipboard();
+            return ok;
+        };
+    };
+};
+
+var cbHtml = makeClipFormat("HTML Format");
+var cbRtf = makeClipFormat("RTF");
+var cbPng = makeClipFormat("PNG");
+
+var clipBackup = function() {
+    var orig = ..win.clip.read();
+    var origBmp = ..win.clip.readBitmap ? ..win.clip.readBitmap() : null;
+    var origHtml = cbHtml.read();
+    var origRtf = cbRtf.read();
+    var origPng = cbPng.read();
+
+    if(!apiOpenClipboard(0)) return null;
+    apiEmptyClipboard();
+    apiCloseClipboard();
+
+    return function() {
+        ..win.clip.write(orig : "");
+        if(origBmp && ..win.clip.writeBitmap) ..win.clip.writeBitmap(origBmp, true, false);
+        if(origHtml) cbHtml.write(origHtml, false);
+        if(origRtf) cbRtf.write(origRtf, false);
+        if(origPng) cbPng.write(origPng, false);
+    };
+};
+
+sendStringByClip = function(text) {
+    var clipRestore = clipBackup();
+    if(!clipRestore) return;
+
+    if(..key.getState("CTRL")) ..key.up("CTRL");
+    if(..key.getState("ALT")) ..key.up("ALT");
+
+    ..win.clip.write(text : "");
+    ..key.combine("SHIFT", "INSERT");
+    ..thread.delay(10);
+
+    clipRestore();
+};
+
+var editCtrl = ..win.ui.ctrl.edit();
+var richeditCtrl = ..win.ui.ctrl.richedit();
+
+uiaEditClasses = {
+    ["RichEditD2DPT"] = true;
+};
+
+win32EditClasses = {
+    ["aardioCodeEditor"] = true;
+};
+
+uiaNoCaretPositionClasses = {
+    ["WeChatMainWndForPC"] = true;
+    ["WpfTextView"] = true;
+};
+
+sendStringByClipExe = {
+    ["Notepad--.exe"] = 1;
+};
+
+var isWin32EditClass = function(className) {
+    if(!className || !#className) return false;
+    if(className == "Edit" || ..string.cmpMatch(className, "aardioCodeEditor")) return true;
+    for(p in win32EditClasses) {
+        if(..string.cmpMatch(className, p)) return true;
+    }
+    return false;
+};
+
+getText = function(hwnd) {
+    var className;
+    var text, caretPosition;
+
+    var auto3 = (..System && ..System[["Windows"]] && ..System.Windows[["Automation"]])
+        ? ..System.Windows.Automation[["3"]] : null;
+
+    if(auto3 && auto3[["AutomationElement"]]) {
+        var editEle;
+        try { editEle = auto3.AutomationElement.RootElement.FocusedElement; }
+
+        if(editEle) {
+            var textPattern;
+            try {
+                textPattern = editEle.GetCurrentPattern(auto3.TextPattern.Pattern);
+                if(textPattern) {
+                    var documentRange = textPattern.DocumentRange;
+                    if(documentRange) {
+                        var textElement = documentRange.GetEnclosingElement();
+                        if(textElement) {
+                            var currentProperties = textElement.Current;
+                            className = currentProperties.ClassName;
+
+                            if(currentProperties.ControlType == ..System.Windows.Automation.ControlType.Edit
+                                || uiaEditClasses[className || ""]) {
+                                text = documentRange.GetText(-1);
+
+                                var selections = textPattern.GetSelection();
+                                if(selections) {
+                                    if(selections.Length > 0) {
+                                        var cursorRange = selections[1];
+                                        cursorRange.ExpandToEnclosingUnit(0);
+                                        caretPosition = cursorRange.CompareEndpoints(0, documentRange, 0);
+                                        if(!caretPosition && (!text || !#text)) {
+                                            text = null;
+                                        }
+                                    } else {
+                                        text = null;
+                                    }
+                                    ..com.Release(selections);
+                                } else {
+                                    text = null;
+                                }
+
+                                if(!className || !#className) {
+                                    if(!hwnd) hwnd = ..winex.getFocus();
+                                    className = hwnd ? ..win.getClass(hwnd) : "";
+                                }
+
+                                if(className && caretPosition == 1 && uiaNoCaretPositionClasses[className]) {
+                                    caretPosition = null;
+                                }
+
+                                ..com.Release(currentProperties);
+                            }
+                            ..com.Release(textElement);
+                        }
+                    }
+                    ..com.Release(textPattern);
+                }
+            } catch(e) {
+                if(textPattern) ..com.Release(textPattern);
+            }
+            ..com.Release(editEle);
+        }
+    }
+
+    if(text !== null) {
+        return text, caretPosition, className || "";
+    }
+
+    if(!hwnd) hwnd = ..winex.getFocus();
+    if(!hwnd) return;
+
+    className = ..win.getClass(hwnd) : "";
+    if(isWin32EditClass(className)) {
+        editCtrl.hwnd = hwnd;
+        return editCtrl.text, editCtrl.caretPos, className;
+    } elseif(..string.find(className, "@@richedit")) {
+        richeditCtrl.hwnd = hwnd;
+        return richeditCtrl.text, richeditCtrl.caretPos, className;
+    } elseif(..string.startsWith(className, "SunAwt") && ..java && ..java[["accessBridge"]]) {
+        var jText, jPos = ..java.accessBridge.getText(hwnd);
+        return jText, jPos, className;
+    }
+};
+
+caretText = function(pattern, selText) {
+    if(apiGetAsyncKeyState(1/*_VK_LBUTTON*/) < 0) return;
+
+    var retText = ..winex.selection.get(false);
+
+    if(!retText || !#retText) {
+        var txt, caretPos = self.getText();
+        if(txt !== null) {
+            if(caretPos) {
+                txt = ..string.left(txt, caretPos);
+                if(txt) {
+                    retText = ..string.match(txt, "\N+$");
+                    if(pattern && retText) {
+                        retText = ..string.match(retText, pattern);
+                    }
+                    if(selText) {
+                        ..key.combine("SHIFT", "HOME");
+                    }
+                    return retText;
+                }
+            }
+            return;
+        }
+
+        var clipRestore = clipBackup();
+        if(!clipRestore) return;
+
+        var ctrl = ..key.getStateX("CTRL");
+        if(..key.getStateX("SHIFT")) ..key.up("SHIFT");
+        if(..key.getStateX("ALT")) ..key.up("ALT");
+        if(..key.getStateX("CTRL")) ..key.up("CTRL");
+
+        ..key.combine("SHIFT", "HOME");
+        ..thread.delay(50);
+        ..key.combine("CTRL", "INSERT");
+        ..thread.delay(200);
+
+        retText = ..win.clip.read();
+
+        if(retText && #retText && ..string.endsWith(retText, '\r\n')) {
+            retText = "";
+        }
+
+        if(retText && #retText && !selText) {
+            ..key.press("RIGHT");
+        }
+        ..key.up("SHIFT");
+
+        if(!ctrl) ..key.up("CTRL");
+        else ..key.down("CTRL");
+
+        clipRestore();
+        ..thread.delay(10);
+    }
+
+    if(pattern && retText && #retText) {
+        return ..string.match(retText, pattern);
+    }
+    return retText;
+};
+
+getTitle = function(hwnd) {
+    var hwndMain;
+    var hwndFocus = ..winex.getFocus(hwnd);
+    if(hwndFocus) {
+        hwndMain = ..win.getRoot(hwndFocus);
+    } else {
+        hwndMain = hwnd || ..win.getForeground();
+    }
+    return hwndMain ? (..win.getText(hwndMain) : "") : "";
+};
+
+getText2 = function() {
+    if(apiGetAsyncKeyState(1/*_VK_LBUTTON*/) < 0) return;
+
+    var rawText, caretPos, className = self.getText();
+    if(rawText !== null && caretPos) {
+        var leftText = ..string.left(rawText, caretPos, true);
+        var rightText = ..string.right(rawText, -(caretPos + 1), true) : null;
+        return leftText, rightText, className;
+    }
+
+    var clipRestore = clipBackup();
+    if(!clipRestore) return;
+
+    var ctrl = ..key.getStateX("CTRL");
+    if(..key.getStateX("SHIFT")) ..key.up("SHIFT");
+    if(..key.getStateX("ALT")) ..key.up("ALT");
+
+    var leftText, rightText;
+    ..key.combine("CTRL", "SHIFT", "END");
+    ..thread.delay(50);
+    ..key.combine("CTRL", "INSERT");
+    ..thread.delay(200);
+
+    rightText = ..win.clip.read() || "";
+    if(rawText && #rawText && (!#rightText || ..string.endsWith(rawText, rightText))) {
+        ..key.press("LEFT");
+        ..thread.delay(50);
+
+        if(#rightText) {
+            if(rightText === rawText) {
+                ..key.combine("CTRL", "SHIFT", "END");
+                ..thread.delay(50);
+                ..key.combine("CTRL", "INSERT");
+                ..thread.delay(200);
+
+                var leftChar = ..win.clip.read() || "";
+                if(..string.len(leftChar) == 1 && leftChar != rightText) {
+                    leftText = rightText;
+                    rightText = "";
+                    ..key.press("RIGHT");
+                } else {
+                    leftText = "";
+                }
+            } else {
+                leftText = ..string.left(rawText, -(#rightText + 1));
+            }
+        } else {
+            leftText = rawText;
+        }
+    } elseif(apiOpenClipboard(0)) {
+        apiEmptyClipboard();
+        apiCloseClipboard();
+        ..key.combine("CTRL", "SHIFT", "HOME");
+        ..thread.delay(50);
+        ..key.combine("CTRL", "INSERT");
+        ..thread.delay(200);
+
+        leftText = ..win.clip.read() || "";
+
+        if(#leftText && #rightText) {
+            if(leftText == rightText) {
+                ..key.press("RIGHT");
+                ..thread.delay(50);
+                ..key.combine("CTRL", "SHIFT", "HOME");
+                ..thread.delay(50);
+                ..key.combine("CTRL", "INSERT");
+                ..thread.delay(200);
+
+                var rightChar = ..win.clip.read() || "";
+                if(..string.len(rightChar) == 1 && rightChar != leftText) {
+                    leftText = "";
+                    ..key.press("LEFT");
+                } else {
+                    rightText = "";
+                }
+            } elseif(#rightText > 2
+                && ..string.endsWith(rightText, '\r\n')
+                && ..string.endsWith(leftText, ..string.left(rightText, -3))) {
+                rightText = "";
+            } elseif(#leftText > 2
+                && ..string.endsWith(leftText, '\r\n')
+                && ..string.startsWith(rightText, leftText)) {
+                leftText = "";
+            } elseif(..string.endsWith(leftText, rightText)) {
+                rightText = "";
+            } elseif(..string.startsWith(rightText, leftText)) {
+                leftText = "";
+            }
+        }
+
+        if(#leftText) {
+            ..key.press("RIGHT");
+        }
+    } elseif(#rightText) {
+        ..key.press("LEFT");
+    }
+
+    if(!ctrl) ..key.up("CTRL");
+    clipRestore();
+    ..thread.delay(10);
+    return leftText, rightText;
+};
+
+matchClass = function(pattern) {
+    var hwnd = ..winex.getFocus();
+    if(hwnd) {
+        var className = ..win.getClass(hwnd);
+        if(className) {
+            return ..string.cmpMatch(className, pattern);
+        }
+    }
+};
+
+selectAll = function() {
+    var hwnd = ..winex.getFocus();
+    var className = hwnd ? (..win.getClass(hwnd) : "") : "";
+
+    if(isWin32EditClass(className)) {
+        editCtrl.hwnd = hwnd;
+        editCtrl.selectAll();
+    } elseif(..string.find(className, "@@richedit") && !uiaEditClasses[className]) {
+        richeditCtrl.hwnd = hwnd;
+        richeditCtrl.selectAll();
+    } else {
+        ..key.combine("CTRL", "A");
+    }
+};
+
+var thinkingTrimmed = null;
+sendString = function(str) {
+    if(!str) return;
+
+    if(#str >= 2 && str[1] == '\n'# && str[2] == '\n'# && ..winex[["loading"]] && ..winex.loading[["isThinking"]]) {
+        if(..winex.loading.isThinking()) {
+            if(!thinkingTrimmed) {
+                str = ..string.right(str, -3);
+                thinkingTrimmed = true;
+            }
+        } else {
+            thinkingTrimmed = null;
+        }
+    }
+
+    if(!#str) return;
+
+    var hwnd = ..winex.getFocus();
+    var className = hwnd ? (..win.getClass(hwnd) : "") : "";
+
+    if(isWin32EditClass(className)) {
+        editCtrl.hwnd = hwnd;
+        editCtrl.selText = str;
+    } elseif(..string.find(className, "@@richedit") && !uiaEditClasses[className]) {
+        richeditCtrl.hwnd = hwnd;
+        richeditCtrl.selText = str;
+    } else {
+        if(hwnd) {
+            var tid, pid = ..win.getThreadProcessId(hwnd);
+            var path = pid ? ..process.getPath(pid) : null;
+            if(path) {
+                var file = ..io.splitpath(path).file;
+                if(sendStringByClipExe[file]) {
+                    self.sendStringByClip(str);
+                    return;
+                }
+            }
+        }
+        ..key.sendString(str);
+    }
+};
+
+getPath = function(hFocus) {
+    if(!hFocus) hFocus = ..winex.getFocus();
+    if(!hFocus) return;
+
+    var tid, pid = ..win.getThreadProcessId(hFocus);
+    var exePath = pid ? ..process.getPath(pid) : null;
+    if(exePath) {
+        return ..io.splitpath(exePath).file, exePath;
+    }
+};

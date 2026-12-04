@@ -1,0 +1,580 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：string.markdown.toDocx（x86/x64 统一实现）
+import string.markdown;
+import string.html;
+import string.xml;
+import fsys.openXml.writer;
+import fsys.openXml.xml;
+
+namespace ..string.markdown;
+
+var push = ..table.push;
+var join = ..string.join;
+var round = ..math.round;
+var xmlEsc = ..fsys.openXml.xml.escape;
+
+var hexColor = function(c, fallback) {
+    if(..type(c) == "number") {
+        return ..string.format("%06X", c & 0xFFFFFF);
+    }
+    if(..type(c) == "string") {
+        var s = ..string.trimLeft(c, "#");
+        if(#s == 6) return ..string.upper(s);
+    }
+    return fallback : "000000";
+};
+
+var deepCopy;
+deepCopy = function(src) {
+    if(..type(src) != "table") return src;
+    var dst = {};
+    for(k, v in src) {
+        dst[k] = deepCopy(v);
+    }
+    return dst;
+};
+
+var mergeDeep;
+mergeDeep = function(dst, src) {
+    if(..type(src) != "table") return dst;
+    for(k, v in src) {
+        if(..type(v) == "table" && ..type(dst[k]) == "table") {
+            mergeDeep(dst[k], v);
+        } else {
+            dst[k] = deepCopy(v);
+        }
+    }
+    return dst;
+};
+
+var tagOf = function(n) {
+    if(!n || !n.tagName) return "";
+    return ..string.lower(n.tagName);
+};
+
+var rawText;
+rawText = function(n) {
+    if(!n) return "";
+    if(n.text !== null) return ..tostring(n.text);
+    if(n.cdata !== null) return ..tostring(n.cdata);
+    if(tagOf(n) == "br") return '\n';
+    var a = {};
+    for(i = 1; #n; 1) push(a, rawText(n[i]));
+    return join(a);
+};
+
+var getAlignment = function(n) {
+    var a = ..string.lower(n.align : "");
+    if(#a == 0 && n.style) {
+        a = ..string.match(..string.lower(n.style), "text-align\s*\:\s*(\a+)") : "";
+    }
+    if(a == "justify") return "both";
+    if(a == "left" || a == "center" || a == "right") return a;
+    return null;
+};
+
+var sanitizeXmlText = function(text) {
+    if(text === null) return "";
+    var s = ..tostring(text);
+    var out = {};
+    var n = #s;
+    for(i = 1; n; 1) {
+        var b = s[i];
+        if(b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) continue;
+        push(out, ..string.slice(s, i, i));
+    }
+    return xmlEsc(join(out));
+};
+
+var makeDocxDefaults = function() {
+    return {
+        font = "Microsoft YaHei";
+        monoFont = "Consolas";
+        symbolFont = "Segoe UI Symbol";
+        fontSize = 10.5;
+        codeFontSize = 9.5;
+        lineSpacing = 1.25;
+        pageWidth = 11906;
+        pageHeight = 16838;
+        landscape = false;
+        margins = { top = 1440; right = 1440; bottom = 1440; left = 1440; };
+        checkboxStyle = "unicode";
+        wideTable = "stack";
+        tableMinColumnWidth = 720;
+        title = "";
+        author = "";
+        overwrite = false;
+        colors = {
+            text = 0x24292E;
+            heading = 0x1F2328;
+            link = 0x0969DA;
+            code = 0x24292E;
+            codeBackground = 0xF6F8FA;
+            quoteText = 0x57606A;
+            quoteBorder = 0xD0D7DE;
+            tableBorder = 0xD0D7DE;
+            tableHeaderBg = 0xF6F8FA;
+            rule = 0xD0D7DE;
+        };
+    };
+};
+
+var buildDocxParts = function(markdown, options, baseDefaults) {
+    if(markdown === null) markdown = "";
+    if(..type(markdown) != "string") return null, "markdown 必须是字符串";
+    if(options !== null && ..type(options) != "table") return null, "options 必须是表";
+
+    var opt = deepCopy(baseDefaults);
+    if(options) mergeDeep(opt, options);
+
+    var pageW = opt.landscape ? opt.pageHeight : opt.pageWidth;
+    var pageH = opt.landscape ? opt.pageWidth : opt.pageHeight;
+    var mTop = opt.margins.top : 1440;
+    var mRight = opt.margins.right : 1440;
+    var mBottom = opt.margins.bottom : 1440;
+    var mLeft = opt.margins.left : 1440;
+    var contentW = pageW - mLeft - mRight;
+    if(contentW < 1440) contentW = 1440;
+
+    var report = {
+        warnings = {};
+        paragraphCount = 0;
+        tableCount = 0;
+        listCount = 0;
+    };
+    var warned = {};
+    var addWarn = function(code, msg) {
+        if(!warned[code]) {
+            warned[code] = true;
+            push(report.warnings, { code = code; message = msg; });
+        }
+    };
+
+    var html = ..string.markdown(markdown);
+    var root = ..string.html(html, true);
+
+    var rels = {};
+    var nextRelId = 10;
+    var registerLink = function(href) {
+        nextRelId += 1;
+        var rid = "rId" ++ ..tostring(nextRelId);
+        push(rels, { id = rid; target = href; });
+        return rid;
+    };
+
+    var bodyXml = {};
+    var baseHalfPt = round((opt.fontSize : 10.5) * 2);
+    var codeHalfPt = round((opt.codeFontSize : 9.5) * 2);
+    var lineTwips = round(240 * (opt.lineSpacing : 1.25));
+    var colText = hexColor(opt.colors.text, "24292E");
+    var colHeading = hexColor(opt.colors.heading, "1F2328");
+    var colLink = hexColor(opt.colors.link, "0969DA");
+    var colCode = hexColor(opt.colors.code, "24292E");
+    var colCodeBg = hexColor(opt.colors.codeBackground, "F6F8FA");
+    var colQuoteText = hexColor(opt.colors.quoteText, "57606A");
+    var colQuoteBorder = hexColor(opt.colors.quoteBorder, "D0D7DE");
+    var colTableBorder = hexColor(opt.colors.tableBorder, "D0D7DE");
+    var colTableHeaderBg = hexColor(opt.colors.tableHeaderBg, "F6F8FA");
+    var colRule = hexColor(opt.colors.rule, "D0D7DE");
+
+    var makeRunXml = function(text, style) {
+        if(text === null || #text == 0) return "";
+        var rPr = {};
+        var fn = style.mono ? opt.monoFont : opt.font;
+        push(rPr, '<w:rFonts w:ascii="' ++ xmlEsc(fn) ++ '" w:hAnsi="' ++ xmlEsc(fn) ++ '" w:eastAsia="' ++ xmlEsc(fn) ++ '"/>');
+        var sz = style.size : (style.mono ? codeHalfPt : baseHalfPt);
+        push(rPr, '<w:sz w:val="' ++ ..tostring(sz) ++ '"/><w:szCs w:val="' ++ ..tostring(sz) ++ '"/>');
+        if(style.bold) push(rPr, '<w:b/>');
+        if(style.italic) push(rPr, '<w:i/>');
+        if(style.strike) push(rPr, '<w:strike/>');
+        if(style.underline || style.link) push(rPr, '<w:u w:val="single"/>');
+        var color = style.color;
+        if(!color) {
+            if(style.link) color = colLink;
+            elseif(style.mono) color = colCode;
+            elseif(style.quote) color = colQuoteText;
+            else color = colText;
+        }
+        push(rPr, '<w:color w:val="' ++ color ++ '"/>');
+        if(style.inlineCode) {
+            push(rPr, '<w:shd w:val="clear" w:color="auto" w:fill="' ++ colCodeBg ++ '"/>');
+        }
+
+        var pieces = {};
+        var lines = ..string.split(..string.replace(text, '\r\n', '\n'), '\n');
+        for(i = 1; #lines; 1) {
+            if(i > 1) push(pieces, '<w:br/>');
+            var seg = lines[i];
+            if(#seg > 0) {
+                push(pieces, '<w:t xml:space="preserve">' ++ sanitizeXmlText(seg) ++ '</w:t>');
+            }
+        }
+        var runStr = '<w:r><w:rPr>' ++ join(rPr) ++ '</w:rPr>' ++ join(pieces) ++ '</w:r>';
+        if(style.href && #style.href > 0 && style.href[1] != 0x23) {
+            var rid = registerLink(style.href);
+            return '<w:hyperlink r:id="' ++ rid ++ '">' ++ runStr ++ '</w:hyperlink>';
+        }
+        return runStr;
+    };
+
+    var collectInlineRuns;
+    collectInlineRuns = function(node, st, outRuns) {
+        if(!node) return;
+        if(node.text !== null) {
+            var txt = ..tostring(node.text);
+            if(#txt > 0) {
+                if(!st.pre) txt = ..string.replace(txt, "[\r\n]+", " ");
+                push(outRuns, makeRunXml(txt, st));
+            }
+            return;
+        }
+        if(node.cdata !== null) {
+            push(outRuns, makeRunXml(..tostring(node.cdata), st));
+            return;
+        }
+
+        var tag = tagOf(node);
+        if(tag == "br") {
+            push(outRuns, '<w:r><w:br/></w:r>');
+            return;
+        }
+        if(tag == "img") {
+            addWarn("image-fallback", "图片未自动下载，已保留替代文字与链接地址。");
+            var alt = node.alt ? ..string.xml.unescape(node.alt) : "";
+            var src = node.src ? ..string.xml.unescape(node.src) : "";
+            var label = #alt > 0 ? ("[图片: " ++ alt ++ "]") : "[图片]";
+            if(#src > 0) label = label ++ " (" ++ src ++ ")";
+            var imgSt = deepCopy(st);
+            imgSt.italic = true;
+            push(outRuns, makeRunXml(label, imgSt));
+            return;
+        }
+        if(tag == "input" && ..string.lower(node["type"] : "") == "checkbox") {
+            var checked = (node.checked !== null && node.checked !== false);
+            var mark = (opt.checkboxStyle == "ascii") ? (checked ? "[x] " : "[ ] ") : (checked ? "☑ " : "☐ ");
+            push(outRuns, makeRunXml(mark, st));
+            return;
+        }
+
+        var nextSt = deepCopy(st);
+        if(tag == "strong" || tag == "b") nextSt.bold = true;
+        elseif(tag == "em" || tag == "i") nextSt.italic = true;
+        elseif(tag == "del" || tag == "s" || tag == "strike") nextSt.strike = true;
+        elseif(tag == "u" || tag == "ins") nextSt.underline = true;
+        elseif(tag == "code" || tag == "kbd" || tag == "samp" || tag == "tt") {
+            nextSt.mono = true;
+            nextSt.inlineCode = !st.pre;
+        } elseif(tag == "a") {
+            nextSt.link = true;
+            if(node.href) nextSt.href = ..string.xml.unescape(node.href);
+        }
+
+        for(i = 1; #node; 1) {
+            collectInlineRuns(node[i], nextSt, outRuns);
+        }
+    };
+
+    var emitParagraph = function(runsXml, pOpts) {
+        var pPr = {};
+        if(pOpts.styleId) push(pPr, '<w:pStyle w:val="' ++ pOpts.styleId ++ '"/>');
+        var before = pOpts.before !== null ? pOpts.before : 60;
+        var after = pOpts.after !== null ? pOpts.after : 120;
+        push(pPr, '<w:spacing w:before="' ++ ..tostring(before) ++ '" w:after="' ++ ..tostring(after) ++ '" w:line="' ++ ..tostring(lineTwips) ++ '" w:lineRule="auto"/>');
+        if(pOpts.indentLeft && pOpts.indentLeft > 0) {
+            push(pPr, '<w:ind w:left="' ++ ..tostring(pOpts.indentLeft) ++ '"/>');
+        }
+        if(pOpts.align) {
+            push(pPr, '<w:jc w:val="' ++ pOpts.align ++ '"/>');
+        }
+        if(pOpts.quote) {
+            push(pPr, '<w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="' ++ colQuoteBorder ++ '"/></w:pBdr>');
+        }
+        if(pOpts.codeBlock) {
+            push(pPr, '<w:shd w:val="clear" w:color="auto" w:fill="' ++ colCodeBg ++ '"/>');
+            push(pPr, '<w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="' ++ colTableBorder ++ '"/><w:left w:val="single" w:sz="4" w:space="6" w:color="' ++ colTableBorder ++ '"/><w:bottom w:val="single" w:sz="4" w:space="4" w:color="' ++ colTableBorder ++ '"/><w:right w:val="single" w:sz="4" w:space="6" w:color="' ++ colTableBorder ++ '"/></w:pBdr>');
+        }
+        if(pOpts.rule) {
+            push(pPr, '<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="' ++ colRule ++ '"/></w:pBdr>');
+        }
+        report.paragraphCount += 1;
+        return '<w:p><w:pPr>' ++ join(pPr) ++ '</w:pPr>' ++ runsXml ++ '</w:p>';
+    };
+
+    var emitTable = function(tableNode) {
+        var rows = {};
+        var collectRows;
+        collectRows = function(n) {
+            for(i = 1; #n; 1) {
+                var child = n[i];
+                var t = tagOf(child);
+                if(t == "tr") push(rows, child);
+                elseif(t == "thead" || t == "tbody" || t == "tfoot") collectRows(child);
+            }
+        };
+        collectRows(tableNode);
+        if(#rows == 0) return "";
+
+        var colCount = 0;
+        for(r = 1; #rows; 1) {
+            var c = 0;
+            for(j = 1; #rows[r]; 1) {
+                var t = tagOf(rows[r][j]);
+                if(t == "td" || t == "th") c += 1;
+            }
+            if(c > colCount) colCount = c;
+        }
+        if(colCount == 0) return "";
+
+        var colW = ..math.floor(contentW / colCount);
+        if(colW < opt.tableMinColumnWidth) colW = opt.tableMinColumnWidth;
+
+        var tblGrid = {};
+        for(c = 1; colCount; 1) push(tblGrid, '<w:gridCol w:w="' ++ ..tostring(colW) ++ '"/>');
+
+        var rowsXml = {};
+        for(r = 1; #rows; 1) {
+            var tr = rows[r];
+            var cellsXml = {};
+            var isHeaderRow = false;
+            for(j = 1; #tr; 1) {
+                var cell = tr[j];
+                var ct = tagOf(cell);
+                if(ct != "td" && ct != "th") continue;
+                var isTh = (ct == "th");
+                if(isTh) isHeaderRow = true;
+
+                var cellRuns = {};
+                collectInlineRuns(cell, { bold = isTh; }, cellRuns);
+                var align = getAlignment(cell);
+                var cellP = emitParagraph(join(cellRuns), { before = 40; after = 40; align = align; });
+                var tcPr = '<w:tcPr><w:tcW w:w="' ++ ..tostring(colW) ++ '" w:type="dxa"/>';
+                if(isTh) tcPr = tcPr ++ '<w:shd w:val="clear" w:color="auto" w:fill="' ++ colTableHeaderBg ++ '"/>';
+                tcPr = tcPr ++ '<w:tcMar><w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>';
+                push(cellsXml, '<w:tc>' ++ tcPr ++ cellP ++ '</w:tc>');
+            }
+            var trPr = isHeaderRow ? '<w:trPr><w:tblHeader/></w:trPr>' : '';
+            push(rowsXml, '<w:tr>' ++ trPr ++ join(cellsXml) ++ '</w:tr>');
+        }
+
+        report.tableCount += 1;
+        var tblBorders = '<w:tblBorders>'
+            ++ '<w:top w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '<w:left w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '<w:right w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="' ++ colTableBorder ++ '"/>'
+            ++ '</w:tblBorders>';
+        return '<w:tbl><w:tblPr><w:tblW w:w="' ++ ..tostring(colW * colCount) ++ '" w:type="dxa"/>' ++ tblBorders ++ '</w:tblPr><w:tblGrid>' ++ join(tblGrid) ++ '</w:tblGrid>' ++ join(rowsXml) ++ '</w:tbl>';
+    };
+
+    var headingSizes = { h1 = 36; h2 = 30; h3 = 26; h4 = 23; h5 = 21; h6 = 20; };
+
+    var walkBlocks;
+    walkBlocks = function(node, env) {
+        if(!node) return;
+        for(i = 1; #node; 1) {
+            var child = node[i];
+            if(child.text !== null) {
+                var trimmed = ..string.trim(..tostring(child.text));
+                if(#trimmed > 0) {
+                    push(bodyXml, emitParagraph(makeRunXml(trimmed, { quote = env.quote; }), {
+                        indentLeft = env.indentLeft;
+                        quote = env.quote;
+                    }));
+                }
+                continue;
+            }
+            var tag = tagOf(child);
+            if(tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6") {
+                var runs = {};
+                collectInlineRuns(child, { bold = true; size = headingSizes[tag]; color = colHeading; }, runs);
+                var lvl = ..string.slice(tag, 2, 2);
+                push(bodyXml, emitParagraph(join(runs), {
+                    styleId = "Heading" ++ lvl;
+                    before = 200;
+                    after = 100;
+                    indentLeft = env.indentLeft;
+                    align = getAlignment(child);
+                }));
+            } elseif(tag == "p") {
+                var runs = {};
+                collectInlineRuns(child, { quote = env.quote; }, runs);
+                push(bodyXml, emitParagraph(join(runs), {
+                    indentLeft = env.indentLeft;
+                    quote = env.quote;
+                    align = getAlignment(child);
+                }));
+            } elseif(tag == "pre") {
+                var codeText = rawText(child);
+                codeText = ..string.replace(codeText, '\r\n', '\n');
+                if(#codeText > 0 && codeText[#codeText] == 0x0A) {
+                    codeText = ..string.slice(codeText, 1, #codeText - 1);
+                }
+                var run = makeRunXml(codeText, { mono = true; pre = true; size = codeHalfPt; color = colCode; });
+                push(bodyXml, emitParagraph(run, {
+                    before = 100;
+                    after = 120;
+                    indentLeft = (env.indentLeft : 0) + 120;
+                    codeBlock = true;
+                }));
+            } elseif(tag == "blockquote") {
+                var subEnv = deepCopy(env);
+                subEnv.quote = true;
+                subEnv.indentLeft = (env.indentLeft : 0) + 360;
+                walkBlocks(child, subEnv);
+            } elseif(tag == "ul" || tag == "ol") {
+                report.listCount += 1;
+                var ordered = (tag == "ol");
+                var idx = ..tonumber(child.start : "1") : 1;
+                for(li = 1; #child; 1) {
+                    var item = child[li];
+                    if(tagOf(item) != "li") continue;
+                    var marker = ordered ? (..tostring(idx) ++ ". ") : "• ";
+                    idx += 1;
+
+                    var inlineRuns = {};
+                    var subLists = {};
+                    push(inlineRuns, makeRunXml(marker, { bold = false; quote = env.quote; }));
+                    for(k = 1; #item; 1) {
+                        var sub = item[k];
+                        var st = tagOf(sub);
+                        if(st == "ul" || st == "ol") {
+                            push(subLists, sub);
+                        } else {
+                            collectInlineRuns(sub, { quote = env.quote; }, inlineRuns);
+                        }
+                    }
+                    push(bodyXml, emitParagraph(join(inlineRuns), {
+                        before = 40;
+                        after = 60;
+                        indentLeft = (env.indentLeft : 0) + 360;
+                        quote = env.quote;
+                    }));
+                    if(#subLists > 0) {
+                        var nestedEnv = deepCopy(env);
+                        nestedEnv.indentLeft = (env.indentLeft : 0) + 360;
+                        for(s = 1; #subLists; 1) {
+                            walkBlocks({ subLists[s] }, nestedEnv);
+                        }
+                    }
+                }
+            } elseif(tag == "hr") {
+                push(bodyXml, emitParagraph("", { before = 120; after = 120; rule = true; }));
+            } elseif(tag == "table") {
+                var tXml = emitTable(child);
+                if(#tXml > 0) push(bodyXml, tXml);
+            } else {
+                walkBlocks(child, env);
+            }
+        }
+    };
+
+    walkBlocks(root, { indentLeft = 0; quote = false; });
+
+    var orientAttr = opt.landscape ? ' w:orient="landscape"' : '';
+    var sectPr = '<w:sectPr>'
+        ++ '<w:pgSz w:w="' ++ ..tostring(pageW) ++ '" w:h="' ++ ..tostring(pageH) ++ '"' ++ orientAttr ++ '/>'
+        ++ '<w:pgMar w:top="' ++ ..tostring(mTop) ++ '" w:right="' ++ ..tostring(mRight) ++ '" w:bottom="' ++ ..tostring(mBottom) ++ '" w:left="' ++ ..tostring(mLeft) ++ '" w:header="720" w:footer="720" w:gutter="0"/>'
+        ++ '</w:sectPr>';
+
+    var docXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        ++ 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        ++ '<w:body>' ++ join(bodyXml) ++ sectPr ++ '</w:body></w:document>';
+
+    var relItems = {
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>';
+    };
+    for(i = 1; #rels; 1) {
+        push(relItems, '<Relationship Id="' ++ rels[i].id ++ '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' ++ xmlEsc(rels[i].target) ++ '" TargetMode="External"/>');
+    }
+    var docRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        ++ join(relItems) ++ '</Relationships>';
+
+    var stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        ++ '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading4"><w:name w:val="heading 4"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="3"/></w:pPr></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="4"/></w:pPr></w:style>'
+        ++ '<w:style w:type="paragraph" w:styleId="Heading6"><w:name w:val="heading 6"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="5"/></w:pPr></w:style>'
+        ++ '</w:styles>';
+
+    var contentTypesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        ++ '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        ++ '<Default Extension="xml" ContentType="application/xml"/>'
+        ++ '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        ++ '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        ++ '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+        ++ '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
+        ++ '</Types>';
+
+    var rootRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        ++ '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        ++ '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+        ++ '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>'
+        ++ '</Relationships>';
+
+    var coreXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+        ++ 'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        ++ '<dc:title>' ++ sanitizeXmlText(opt.title : "") ++ '</dc:title>'
+        ++ '<dc:creator>' ++ sanitizeXmlText(opt.author : "") ++ '</dc:creator>'
+        ++ '</cp:coreProperties>';
+
+    var appXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        ++ '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+        ++ '<Application>DIT string.markdown.toDocx</Application>'
+        ++ '</Properties>';
+
+    var parts = {
+        { name = "[Content_Types].xml"; data = contentTypesXml; };
+        { name = "_rels/.rels"; data = rootRelsXml; };
+        { name = "docProps/core.xml"; data = coreXml; };
+        { name = "docProps/app.xml"; data = appXml; };
+        { name = "word/styles.xml"; data = stylesXml; };
+        { name = "word/_rels/document.xml.rels"; data = docRelsXml; };
+        { name = "word/document.xml"; data = docXml; };
+    };
+
+    return parts, null, report, opt;
+};
+
+var tempSeq = 0;
+
+class toDocx {
+    ctor(markdown, options) {
+        var parts, err, report, opt = buildDocxParts(markdown, options, defaults);
+        if(!parts) return null, err;
+
+        tempSeq += 1;
+        var tmpDir = ..io.tmpname ? null : null;
+        var tmpPath = ..io.fullpath("dit_md2docx_" ++ ..tostring(..time.tick()) ++ "_" ++ ..tostring(tempSeq) ++ ".docx");
+        var outPath, werr = ..fsys.openXml.writer.write(tmpPath, parts, { overwrite = true; });
+        if(!outPath) return null, werr, report;
+
+        var data = ..string.load(outPath);
+        ..io.remove(outPath);
+        if(data === null) return null, "读取生成的 DOCX 临时文件失败", report;
+        return data, null, report;
+    };
+}
+
+namespace toDocx {
+    defaults = makeDocxDefaults();
+
+    save = function(path, markdown, options) {
+        if(!path || #..tostring(path) == 0) return null, "输出路径不能为空";
+        var parts, err, report, opt = buildDocxParts(markdown, options, defaults);
+        if(!parts) return null, err;
+
+        var outPath, werr = ..fsys.openXml.writer.write(path, parts, { overwrite = !!opt.overwrite; });
+        if(!outPath) return null, werr, report;
+        return outPath, null, report;
+    };
+}

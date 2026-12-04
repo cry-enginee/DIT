@@ -1,0 +1,297 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.video.flicker（x86/x64 统一实现）
+
+import av.video;
+import av.video.kernel;
+
+namespace av.video;
+
+class flicker {
+    ctor(width, height, opt) {
+        opt = opt : {};
+        var n = opt.grid : 36;
+        var cell = ..math.min(width, height) / n;
+        this.width = width;
+        this.height = height;
+        this.cols = ..math.max(1, ..math.round(width / cell));
+        this.rows = ..math.max(1, ..math.round(height / cell));
+        this.windows = opt.windows : { { 3; 20 }; { 4; 14 }; { 6; 7 }; { 6; 10; "mean" }; { 9; 6; "mean" } };
+        this.threshold = opt.threshold : 1;
+        this.frames = 0;
+        this.events = {};
+        this.motion = {};
+        this.motionCandidates = {};
+        this.top = {};
+        this.ring = {};
+        this.m = this.cols * this.rows;
+        this.sd = ..raw.buffer(this.m * 4);
+        this.mean = ..raw.buffer(this.m * 4);
+        this.step = opt.step : ..math.max(1, ..math.floor(cell / 15));
+
+        var tcell = ..math.min(width, height) / 135;
+        this.tcols = ..math.max(1, ..math.round(width / tcell));
+        this.trows = ..math.max(1, ..math.round(height / tcell));
+        this.tstep = ..math.max(1, ..math.floor(tcell / 2));
+        this.tsearch = ..math.max(2, ..math.ceil(0.09 * ..math.min(width, height) / (height / this.trows)));
+        this.verify = opt.verify !== false;
+    };
+
+    add = function(buf, stride, exclude) {
+        var kernel = ..av.video.kernel;
+        stride = stride : (this.width * 4);
+        kernel.lumaStats(buf, this.width, this.height, stride, this.cols, this.rows, this.mean, this.sd, this.step);
+        var boxes = {};
+        for(i = 1; #this.windows; 1) {
+            var w = this.windows[i];
+            var win = w[1];
+            var bw = this.cols - win + 1;
+            var bh = this.rows - win + 1;
+            if(bw < 1 || bh < 1) continue;
+            var out = ..raw.buffer(bw * bh * 4);
+            kernel.boxMean(w[3] == "mean" ? this.mean : this.sd, this.cols, this.rows, win, out);
+            boxes[i] = out;
+        }
+        var thumb = null;
+        if(this.verify) {
+            if(#this.ring >= 5) thumb = this.ring[1].thumb;
+            if(!thumb) thumb = ..raw.buffer(this.tcols * this.trows * 4);
+            kernel.lumaStats(buf, this.width, this.height, stride, this.tcols, this.trows, thumb, null, this.tstep);
+        }
+        ..table.push(this.ring, { index = this.frames; boxes = boxes; exclude = exclude; thumb = thumb });
+        this.frames = this.frames + 1;
+        if(#this.ring > 5) ..table.remove(this.ring, 1);
+        if(#this.ring == 5) this.evaluate();
+    };
+
+    checkMotion = function(ev) {
+        var r = this.ring;
+        for(i = 1; 5; 1) {
+            if(!r[i] || !r[i].thumb) return null;
+        }
+        var kernel = ..av.video.kernel;
+        var cols = this.tcols;
+        var rows = this.trows;
+        var sRad = this.tsearch;
+        var tcw = this.width / cols;
+        var tch = this.height / rows;
+        var m = 2;
+        var x0 = ..math.floor(ev.x / tcw) - m;
+        var y0 = ..math.floor(ev.y / tch) - m;
+        var x1 = ..math.ceil((ev.x + ev.width) / tcw) - 1 + m;
+        var y1 = ..math.ceil((ev.y + ev.height) / tch) - 1 + m;
+
+        var mc = kernel.motionCheck(r[2].thumb, r[3].thumb, r[4].thumb, cols, rows, x0, y0, x1, y1, sRad);
+        if(mc.e0 <= 0) return null;
+        var ratio = mc.emc / mc.e0;
+        var vecLen = function(x, y) { return ..math.sqrt(x * x + y * y); };
+        var mv = ..math.max(vecLen(mc.d1x, mc.d1y), vecLen(mc.d2x, mc.d2y));
+        var explained = (mv >= 0.5) && (ratio <= 0.35 || (ratio <= 0.45 && mv >= 1));
+        var res = { ratio = ..math.round(ratio, 3); speed = ..math.round(mv * tcw, 1) };
+        if(explained) {
+            var dx = ..math.round(mc.d1x);
+            var dy = ..math.round(mc.d1y);
+            var before = kernel.motionCheck(r[1].thumb, r[2].thumb, r[3].thumb, cols, rows, x0 - dx, y0 - dy, x1 - dx, y1 - dy, sRad);
+            dx = ..math.round(mc.d2x);
+            dy = ..math.round(mc.d2y);
+            var after = kernel.motionCheck(r[3].thumb, r[4].thumb, r[5].thumb, cols, rows, x0 + dx, y0 + dy, x1 + dx, y1 + dy, sRad);
+            var outer = 0;
+            if(before.n > 0) outer = vecLen(before.d1x, before.d1y);
+            if(after.n > 0) outer = ..math.max(outer, vecLen(after.d2x, after.d2y));
+            if(before.n == 0 && after.n == 0) outer = mv;
+            res.outer = ..math.round(outer * tcw, 1);
+            if(outer < 0.5 * mv) explained = false;
+        }
+        res.explained = explained;
+        return res;
+    };
+
+    evaluate = function() {
+        var kernel = ..av.video.kernel;
+        var r = this.ring;
+        var mid = r[3];
+        var ex = mid.exclude;
+        if(ex === true) return;
+        var cols = this.cols;
+        var rows = this.rows;
+        var mask = null;
+        if(..type(ex) == "table" && #ex > 0) {
+            mask = ..raw.buffer(this.m);
+            for(i = 1; #ex; 1) {
+                var rc = ex[i];
+                var x0, y0, x1, y1;
+                if(rc.x0 !== null) {
+                    x0 = rc.x0; y0 = rc.y0; x1 = rc.x1; y1 = rc.y1;
+                } else {
+                    x0 = rc[1]; y0 = rc[2]; x1 = rc[3]; y1 = rc[4];
+                }
+                var c0 = ..math.max(0, ..math.floor(x0 / this.width * cols));
+                var c1 = ..math.min(cols - 1, ..math.floor(x1 / this.width * cols));
+                var r0 = ..math.max(0, ..math.floor(y0 / this.height * rows));
+                var r1 = ..math.min(rows - 1, ..math.floor(y1 / this.height * rows));
+                for(y = r0; r1; 1) {
+                    for(x = c0; c1; 1) mask[y * cols + x + 1] = 1;
+                }
+            }
+        }
+        var cw = this.width / cols;
+        var ch = this.height / rows;
+
+        for(round = 1; 6; 1) {
+            var best = 0;
+            var bi = null;
+            var barg = 0;
+            var bsgn = 0;
+            for(i = 1; #this.windows; 1) {
+                var w = this.windows[i];
+                if(!mid.boxes[i]) continue;
+                var s, arg, sgn = kernel.flickerScore(r[1].boxes[i], r[2].boxes[i], mid.boxes[i], r[4].boxes[i], r[5].boxes[i], cols, rows, w[1], w[2], mask);
+                if(s > best) {
+                    best = s;
+                    bi = i;
+                    barg = arg;
+                    bsgn = sgn;
+                }
+            }
+            if(best <= 0 || !bi) return;
+            var win = this.windows[bi][1];
+            var bw = cols - win + 1;
+            var gx = barg % bw;
+            var gy = ..math.floor(barg / bw);
+            var ev = {
+                frame = mid.index;
+                score = ..math.round(best, 2);
+                sign = bsgn;
+                window = win;
+                channel = this.windows[bi][3] : "sd";
+                x = ..math.round(gx * cw);
+                y = ..math.round(gy * ch);
+                width = ..math.round(win * cw);
+                height = ..math.round(win * ch);
+            };
+            var above = best >= this.threshold;
+            if(above && this.verify) {
+                var mv = this.checkMotion(ev);
+                if(mv) {
+                    ev.motionRatio = mv.ratio;
+                    if(mv.explained) {
+                        ev.motion = mv.speed;
+                    } else {
+                        ev.motionSpeed = mv.speed;
+                        if(mv.outer !== null) ev.motionOuter = mv.outer;
+                    }
+                }
+            }
+            if(round == 1 || above) {
+                var top = this.top;
+                ..table.push(top, ev);
+                if(#top > 16) {
+                    ..table.sort(top, function(b) { return owner.score > b.score; });
+                    ..table.pop(top);
+                }
+            }
+            if(!above) return;
+            if(!ev.motion) {
+                ..table.push(this.events, ev);
+                return;
+            }
+            ..table.push(this.motionCandidates, ev);
+            if(!mask) mask = ..raw.buffer(this.m);
+            var pad = ..math.ceil(win / 2);
+            for(y = ..math.max(0, gy - pad); ..math.min(rows - 1, gy + win - 1 + pad); 1) {
+                for(x = ..math.max(0, gx - pad); ..math.min(cols - 1, gx + win - 1 + pad); 1) {
+                    mask[y * cols + x + 1] = 1;
+                }
+            }
+        }
+    };
+
+    finish = function() {
+        var near = function(a, b) {
+            var ax0 = a.x - a.width;
+            var ay0 = a.y - a.height;
+            var ax1 = a.x + a.width * 2;
+            var ay1 = a.y + a.height * 2;
+            return !(ax1 <= b.x || b.x + b.width <= ax0 || ay1 <= b.y || b.y + b.height <= ay0);
+        };
+        var merged = {};
+        for(i = 1; #this.events; 1) {
+            var ev = this.events[i];
+            var hit = null;
+            for(j = #merged; 1; -1) {
+                var m = merged[j];
+                if(ev.frame - m.frame > 2) break;
+                if(near(ev, m)) {
+                    hit = j;
+                    break;
+                }
+            }
+            if(!hit) ..table.push(merged, ev);
+            elseif(ev.score > merged[hit].score) merged[hit] = ev;
+        }
+        this.events = merged;
+
+        var segs = {};
+        for(i = 1; #this.motionCandidates; 1) {
+            var ev = this.motionCandidates[i];
+            var last = segs[#segs];
+            if(last && ev.frame - last.to <= 3) {
+                last.to = ev.frame;
+                last.frames = last.frames + 1;
+                if(ev.score > last.maxScore) {
+                    last.maxScore = ev.score;
+                    last.x = ev.x;
+                    last.y = ev.y;
+                    last.width = ev.width;
+                    last.height = ev.height;
+                }
+                if(ev.motion > last.speed) last.speed = ev.motion;
+            } else {
+                ..table.push(segs, {
+                    from = ev.frame;
+                    to = ev.frame;
+                    frames = 1;
+                    maxScore = ev.score;
+                    speed = ev.motion;
+                    x = ev.x;
+                    y = ev.y;
+                    width = ev.width;
+                    height = ev.height;
+                });
+            }
+        }
+        this.motion = segs;
+        ..table.sort(this.top, function(b) { return owner.score > b.score; });
+        return merged;
+    };
+}
+
+namespace flicker {
+    scanFile = function(path, exclude, opt) {
+        import sys.mediaFoundation.reader;
+        var reader, err = ..sys.mediaFoundation.reader(..io.fullpath(path));
+        if(!reader) return null, err;
+        var info = reader.info ? reader.info.video : null;
+        if(!info) {
+            reader.close();
+            return null, "没有视频轨";
+        }
+        var det = ..av.video.flicker(info.width, info.height, opt);
+        var times = {};
+        for(bmp, t, idx in reader.eachFrame()) {
+            var bd = bmp.lockMemory(null, 0xE200B/*_GdipPixelFormat32bppPARGB*/);
+            var scanPtr = bd.Scan0 || bd.scan0;
+            var strideVal = bd.Stride || bd.stride || (info.width * 4);
+            det.add(scanPtr, strideVal, exclude ? exclude(det.frames, t) : null);
+            bmp.unlockMemory(bd);
+            ..table.push(times, t);
+        }
+        reader.close();
+        var events = det.finish();
+        for(i = 1; #events; 1) events[i].time = times[events[i].frame + 1];
+        for(i = 1; #det.top; 1) det.top[i].time = times[det.top[i].frame + 1];
+        for(i = 1; #det.motion; 1) {
+            det.motion[i].fromTime = times[det.motion[i].from + 1];
+            det.motion[i].toTime = times[det.motion[i].to + 1];
+        }
+        return events, det;
+    };
+}

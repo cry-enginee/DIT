@@ -1,0 +1,316 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：thread.command（x86/x64 统一实现）
+import win.ui;
+import thread.table;
+
+namespace thread;
+
+class command {
+    ctor(winform) {
+        if(!winform) {
+            winform = ..win.form({});
+            winform.messageOnly();
+        }
+        this._form = winform;
+        this.hwnd = winform.hwnd;
+        this._commands = {};
+
+        if(winform.__onThreadCommand) {
+            error("目标窗口已绑定线程命令,禁止重复绑定!", 2);
+        }
+
+        var selfCmd = this;
+        winform.__onThreadCommand = function(cmdId) {
+            return receive(selfCmd._commands, cmdId);
+        };
+
+        ..table.gc(this, function() {
+            for(name in selfCmd._commands) {
+                selfCmd[name] = null;
+            }
+        });
+    };
+
+    subscribe = function(k, f) {
+        if(..type(f) != "function") error("参数@2必须是函数对象", 2);
+        if(..type(k) != "string") error("参数@1必须是字符串", 2);
+
+        var list = this._commands[k];
+        var tl = ..type(list);
+        if(tl == "function") {
+            list = { list };
+        } elseif(tl != "table") {
+            list = {};
+        }
+
+        if(..table.find(list, f)) return;
+        ..table.push(list, f);
+
+        this[k] = f;
+        this._commands[k] = list;
+    };
+
+    unsubscribe = function(k, f) {
+        if(..type(f) != "function") error("参数@2必须是函数对象", 2);
+        if(..type(k) != "string") error("参数@1必须是字符串", 2);
+
+        var list = this._commands[k];
+        var tl = ..type(list);
+        if(tl == "table") {
+            var idx = ..table.find(list, f);
+            if(idx) ..table.remove(list, idx);
+            if(#list == 0) this[k] = null;
+        } elseif(list == f) {
+            this[k] = null;
+        }
+    };
+
+    invoke = function(tfunc, ...) {
+        ..thread.invoke(tfunc, this._form.hwnd, ...);
+    };
+
+    @_meta;
+}
+
+namespace command {
+    ::User32 := ..raw.loadDll("User32.dll");
+    var apiSendMessage = ::User32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+    var apiPostMessage = ::User32.api("PostMessageW", "bool(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+
+    var commandTable = ..thread.table("{3EA9E65D-B101-42AF-93D7-08522F8841CD}.commands");
+    var commandRet   = ..thread.table("{89ACA2D9-FC21-4834-8C70-0FDFD267EB27}.return");
+
+    var setSubscribe = function(methodName, hwnd, enabled) {
+        ..thread.lock("{3EA9E65D-B101-42AF-93D7-08522F8841CD}.subLock", function() {
+            var subAll = commandTable.get("subscribeMap");
+            if(..type(subAll) != "table") subAll = {};
+            var subMethod = subAll[methodName];
+            if(..type(subMethod) != "table") subMethod = {};
+            subMethod[hwnd] = enabled ? true : null;
+            subAll[methodName] = subMethod;
+            commandTable.set("subscribeMap", subAll);
+        });
+    };
+
+    var getSubscribers = function(methodName) {
+        var subAll = commandTable.get("subscribeMap");
+        if(..type(subAll) != "table") return null;
+        return subAll[methodName];
+    };
+
+    _meta = {
+        _set = function(k, v) {
+            setSubscribe(k, owner._form.hwnd, v ? true : false);
+            owner._commands[k] = v;
+        };
+        _get = function(k, ownerCall) {
+            if(ownerCall) {
+                var targetHwnd = owner._form.hwnd;
+                if(..type(k) == "string" && #k > 0 && k[1] == '$'#) {
+                    return function(...) {
+                        return ..thread.command.post(targetHwnd, k, ...);
+                    };
+                }
+                return function(...) {
+                    return ..thread.command.send(targetHwnd, k, ...);
+                };
+            }
+        };
+        _serialize = function(kernelCall) {
+            if(kernelCall) {
+                return ..string.format("global.import('thread.command') : ..thread.command.bind(%d)", owner._form.hwnd);
+            }
+        };
+    };
+
+    receive = function(methodTable, wParam) {
+        var args = commandTable.get(wParam);
+        commandTable.set(wParam, null);
+        if(!args) {
+            error("错误的递归触发线程命令被中止,请检查是否在线程命令中调用了消息分发函数", 2);
+        }
+
+        var method = methodTable[args[1]];
+        var tm = ..type(method);
+        var _, argc = ..table.range(args);
+        if(tm == "function") {
+            var ret = invoke(method, methodTable, ..table.unpack(args, 2, argc));
+            if(ret !== null) return commandRet.push(ret);
+        } elseif(tm == "table") {
+            for(i = 1; #method; 1) {
+                var ret = invoke(method[i], methodTable, ..table.unpack(args, 2, argc));
+                if(ret !== null) return commandRet.push(ret);
+            }
+        }
+    };
+
+    send = function(hwnd, method, ...) {
+        var t = ..type(hwnd);
+        var bindargs = null;
+        if(t == "table") {
+            bindargs = hwnd;
+            hwnd = bindargs[1];
+            t = ..type(hwnd);
+            if(t != "number") error("绑定的线程命令参数第一个参数必须是窗口句柄", 2);
+        }
+
+        if(t == "string") {
+            var sendTable = { hwnd; method; ... };
+            method = hwnd;
+            var subscribers = getSubscribers(method);
+            if(subscribers) {
+                for(subHwnd in subscribers) {
+                    var id = commandTable.push(sendTable);
+                    var ret = apiSendMessage(subHwnd, 0xACCC/*_WM_THREAD_COMMAND*/, id, 0);
+                    if(ret && ret != 0) {
+                        var r = commandRet.get(ret);
+                        commandRet.set(ret, null);
+                        return r;
+                    }
+                }
+            }
+        } elseif(t == "number") {
+            var sendTable = { method; ... };
+            if(bindargs && #bindargs > 1) {
+                ..table.spliceArgs(sendTable, 2, 0, bindargs, 2);
+            }
+            var id = commandTable.push(sendTable);
+            var ret = apiSendMessage(hwnd, 0xACCC/*_WM_THREAD_COMMAND*/, id, 0);
+            if(ret && ret != 0) {
+                var r = commandRet.get(ret);
+                commandRet.set(ret, null);
+                return r;
+            }
+        }
+    };
+
+    post = function(hwnd, method, ...) {
+        var t = ..type(hwnd);
+        var bindargs = null;
+        if(t == "table") {
+            bindargs = hwnd;
+            hwnd = bindargs[1];
+            t = ..type(hwnd);
+        }
+
+        if(t == "string") {
+            var sendTable = { hwnd; method; ... };
+            method = hwnd;
+            var subscribers = getSubscribers(method);
+            if(subscribers) {
+                for(subHwnd in subscribers) {
+                    var id = commandTable.push(sendTable);
+                    if(!apiPostMessage(subHwnd, 0xACCC/*_WM_THREAD_COMMAND*/, id, 0)) {
+                        commandTable.set(id, null);
+                    }
+                }
+            }
+        } elseif(t == "number") {
+            var sendTable = { method; ... };
+            if(bindargs && #bindargs > 1) {
+                ..table.spliceArgs(sendTable, 2, 0, bindargs, 2);
+            }
+            var id = commandTable.push(sendTable);
+            if(!apiPostMessage(hwnd, 0xACCC/*_WM_THREAD_COMMAND*/, id, 0)) {
+                commandTable.set(id, null);
+                return false;
+            }
+            return true;
+        }
+    };
+
+    var tickIdle = 0;
+    var timeTick = ..time.tick;
+
+    sendIdle = function(delay, ...) {
+        var tick = timeTick();
+        if(tick - tickIdle > delay) {
+            tickIdle = tick;
+            return send(...);
+        }
+    };
+
+    postIdle = function(delay, ...) {
+        var tick = timeTick();
+        if(tick - tickIdle > delay) {
+            tickIdle = tick;
+            return post(...);
+        }
+    };
+
+    self.invoke = function(id, f, ...) {
+        ..raw.closeHandle(..thread.create(
+            function(cmdId, fn, ...) {
+                import thread.command;
+                thread.command.post(cmdId, fn(...));
+            },
+            id, f, ...
+        ));
+    };
+
+    sendInvoke = function(hwnd, method, ...) {
+        return ..thread.invokeAndWait(
+            function(h, m, ...) {
+                import thread.command;
+                return thread.command.send(h, m, ...);
+            },
+            hwnd, method, ...
+        );
+    };
+
+    instance = function() {
+        if(!self[["_instance"]]) {
+            self[["_instance"]] = ..thread.command();
+        }
+        return self[["_instance"]];
+    };
+
+    bind = function(hwndListener, ...) {
+        if(..type(hwndListener) != "number") {
+            error("参数@1必须指定命令处理窗口句柄", 2);
+        }
+
+        if(... !== null) {
+            hwndListener = { hwndListener; ... };
+        }
+
+        return {
+            send = function(...) {
+                return ..thread.command.send(hwndListener, ...);
+            };
+            post = function(...) {
+                return ..thread.command.post(hwndListener, ...);
+            };
+            sendIdle = function(delay, ...) {
+                return ..thread.command.sendIdle(delay, hwndListener, ...);
+            };
+            postIdle = function(delay, ...) {
+                return ..thread.command.postIdle(delay, hwndListener, ...);
+            };
+            @{
+                _get = function(k) {
+                    if(..type(k) == "string" && #k > 0 && k[1] == '$'#) {
+                        return function(...) {
+                            return ..thread.command.post(hwndListener, k, ...);
+                        };
+                    }
+                    return function(...) {
+                        return ..thread.command.send(hwndListener, k, ...);
+                    };
+                };
+            };
+        };
+    };
+
+    self@ = {
+        _get = function(k) {
+            if(..type(k) == "string" && #k > 0 && k[1] == '$'#) {
+                return function(...) {
+                    return owner.post(k, ...);
+                };
+            }
+            return function(...) {
+                return owner.send(k, ...);
+            };
+        };
+    };
+}

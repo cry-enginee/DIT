@@ -1,0 +1,832 @@
+// DIT 标准库 [第 3 阶段目标：高层生态集成层]：web.view（x86/x64 统一实现）
+
+if(.._OS == "macos" && ..macos && ..macos.available && ..macos.available()) {
+    import win.backend.macos.webview;
+    return;
+}
+
+import win;
+import JSON;
+
+namespace web;
+
+var _win      = ..win;
+var _json     = ..JSON;
+var _ptrSize  = .._PTR_SIZE;
+var _is64Proc = (_ptrSize == 8);
+var _ole32    = ::Ole32;
+var _adv32    = ::Advapi32;
+
+// Lazy COM, Registry & TempPath bindings
+var apiCoInitializeEx, apiCoTaskMemFree;
+var apiRegOpenKeyExW, apiRegQueryValueExW, apiRegCloseKey;
+var apiGetTempPathW;
+var ebDll = null;
+var apiCreateEnvInternal = null;
+
+var bindSys = function() {
+    if(apiCoInitializeEx) return;
+    apiCoInitializeEx   = _ole32.api("CoInitializeEx", "int(pointer reserved, INT coInit)");
+    apiCoTaskMemFree    = _ole32.api("CoTaskMemFree", "void(pointer pv)");
+    apiRegOpenKeyExW    = _adv32.api("RegOpenKeyExW", "int(addr hKey, ustring subKey, INT opt, INT sam, addr& outKey)");
+    apiRegQueryValueExW = _adv32.api("RegQueryValueExW", "int(addr hKey, ustring valName, pointer res, INT& valType, pointer data, INT& cbData)");
+    apiRegCloseKey      = _adv32.api("RegCloseKey", "int(addr hKey)");
+    apiGetTempPathW     = ::Kernel32.api("GetTempPathW", "INT(INT len, ustring& buf)");
+};
+
+var getTempDir = function() {
+    bindSys();
+    if(apiGetTempPathW) {
+        var n, buf = apiGetTempPathW(520, 520);
+        if(n && n > 0 && buf) return buf;
+    }
+    return ..string.getenv("TEMP") || ..string.getenv("TMP") || ".";
+};
+
+var regReadStr = function(rootKey, subKey, valName) {
+    bindSys();
+    var rc, hKey = apiRegOpenKeyExW(rootKey, subKey, 0, 0x20019, 0);
+    if(rc != 0 || !hKey) return null;
+    var vtype = 0;
+    var cb = 1024;
+    var buf = ..raw.buffer(cb);
+    var rc2;
+    rc2, vtype, cb = apiRegQueryValueExW(hKey, valName, null, vtype, buf, cb);
+    apiRegCloseKey(hKey);
+    if(rc2 != 0 || cb < 2) return null;
+    return ..string.fromUtf16(buf, 65001, -1);
+};
+
+var parseRegPath = function(path) {
+    if(type(path) != "string") return null, null;
+    var rootName, subKey = ..string.match(path, "^([^\\\/]+)[\\\/]+(.+)$");
+    if(!rootName || !subKey) return null, null;
+    var u = ..string.upper(rootName);
+    var rootKey = null;
+    if(u == "HKEY_LOCAL_MACHINE" || u == "HKLM") rootKey = 0x80000002;
+    elseif(u == "HKEY_CURRENT_USER" || u == "HKCU") rootKey = 0x80000001;
+    elseif(u == "HKEY_CLASSES_ROOT" || u == "HKCR") rootKey = 0x80000000;
+    elseif(u == "HKEY_USERS" || u == "HKU") rootKey = 0x80000003;
+    return rootKey, subKey;
+};
+
+// Locate Microsoft Edge WebView2 Runtime matching CURRENT process bitness (`_PTR_SIZE`)
+var findWebView2Runtime = function(regPath) {
+    bindSys();
+    var archDir = _is64Proc ? "x64" : "x86";
+    if(type(regPath) == "string" && #regPath > 0) {
+        var rk, sub = parseRegPath(regPath);
+        if(!rk) return null;
+        var pv = regReadStr(rk, sub, "pv");
+        var loc = regReadStr(rk, sub, "location");
+        if(pv && #pv > 0 && pv != "0.0.0.0" && loc && #loc > 0) {
+            var dllPath = ..io.joinpath(loc, pv, "EBWebView", archDir, "EmbeddedBrowserWebView.dll");
+            return { version = pv; location = loc; dllPath = dllPath; arch = archDir };
+        }
+        return null;
+    }
+
+    var HKEY_CURRENT_USER  = 0x80000001;
+    var HKEY_LOCAL_MACHINE = 0x80000002;
+    var clientIds = {
+        "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+        "{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}";
+    };
+    var roots = {
+        { HKEY_LOCAL_MACHINE; "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\" };
+        { HKEY_CURRENT_USER;  "SOFTWARE\Microsoft\EdgeUpdate\Clients\" };
+        { HKEY_LOCAL_MACHINE; "SOFTWARE\Microsoft\EdgeUpdate\Clients\" };
+    };
+    for(ci = 1; #clientIds; 1) {
+        var cid = clientIds[ci];
+        for(ri = 1; #roots; 1) {
+            var rk = roots[ri][1];
+            var sub = roots[ri][2] ++ cid;
+            var pv = regReadStr(rk, sub, "pv");
+            var loc = regReadStr(rk, sub, "location");
+            if(pv && #pv > 0 && pv != "0.0.0.0" && loc && #loc > 0) {
+                var dllPath = ..io.joinpath(loc, pv, "EBWebView", archDir, "EmbeddedBrowserWebView.dll");
+                if(..io.exist(dllPath)) {
+                    return { version = pv; location = loc; dllPath = dllPath; arch = archDir };
+                }
+            }
+        }
+    }
+    return null;
+};
+
+var ensureWebView2Loader = function() {
+    bindSys();
+    apiCoInitializeEx(null, 2); // STA required by WebView2
+    if(apiCreateEnvInternal) return true;
+    var info = findWebView2Runtime();
+    if(!info) error("web.view: Microsoft Edge WebView2 Runtime not found", 3);
+    ebDll = ..raw.loadDll(info.dllPath);
+    if(!ebDll) error("web.view: failed to load " ++ info.dllPath, 3);
+    ..web.view[["_dll"]] = ebDll;
+    apiCreateEnvInternal = ebDll.api(
+        "CreateWebViewEnvironmentWithOptionsInternal",
+        "int(bool checkRunning, int runtimeType, ustring userDataFolder, pointer envOptions, pointer completedHandler)"
+    );
+    return true;
+};
+
+var makeComHandler = function(invokeFn, invokeProto) {
+    var cbQI      = ..raw.tostdcall(function(thisPtr, riid, ppv) { if(ppv) ..raw.writePtr(ppv, thisPtr, 0); return 0; }, "int(pointer thisPtr, pointer riid, pointer ppv)");
+    var cbAddRef  = ..raw.tostdcall(function(thisPtr) { return 1; }, "INT(pointer thisPtr)");
+    var cbRelease = ..raw.tostdcall(function(thisPtr) { return 1; }, "INT(pointer thisPtr)");
+    var cbInvoke  = ..raw.tostdcall(invokeFn, invokeProto);
+
+    var vtbl = ..raw.buffer(4 * _ptrSize);
+    var vtblPtr = ..raw.toPointer(vtbl);
+    ..raw.writePtr(vtblPtr, topointer(tonumber(cbQI)),      0 * _ptrSize);
+    ..raw.writePtr(vtblPtr, topointer(tonumber(cbAddRef)),  1 * _ptrSize);
+    ..raw.writePtr(vtblPtr, topointer(tonumber(cbRelease)), 2 * _ptrSize);
+    ..raw.writePtr(vtblPtr, topointer(tonumber(cbInvoke)),  3 * _ptrSize);
+
+    var obj = ..raw.buffer(_ptrSize);
+    var objPtr = ..raw.toPointer(obj);
+    ..raw.writePtr(objPtr, vtblPtr, 0);
+
+    return { ptr = objPtr; refs = { obj; vtbl; cbQI; cbAddRef; cbRelease; cbInvoke } };
+};
+
+var readAndFreeWstr = function(lpwsz) {
+    if(!lpwsz) return null;
+    var s = ..string.fromUtf16(lpwsz, 65001, -1);
+    apiCoTaskMemFree(lpwsz);
+    return s;
+};
+
+var comRelease = function(p) {
+    if(!p) return;
+    var rel = ..raw.vtableFn(p, 2, "INT()");
+    rel();
+};
+
+var bridgeScript = '
+(function(){
+  if (window.__ditBridgeReady) return;
+  window.__ditBridgeReady = true;
+  let seq = 0;
+  const pending = new Map();
+  window.__ditResolve = function(id, ok, payload) {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    if (ok) p.resolve(payload);
+    else p.reject(new Error(String(payload)));
+  };
+  window.__ditExportCall = function(method, args) {
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      window.chrome.webview.postMessage(JSON.stringify({ __ditExport: 1, id, method, args }));
+    });
+  };
+  window.aardio = new Proxy({}, {
+    get: function(_target, prop) {
+      if (typeof prop !== "string" || prop === "then") return undefined;
+      return function(...args) {
+        const id = ++seq;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          window.chrome.webview.postMessage(JSON.stringify({ __ditRpc: 1, id, method: prop, args }));
+        });
+      };
+    }
+  });
+})();
+';
+
+// Shared metatable & method definitions (`web.view._metaProperty`)
+var viewMetaProperty = {};
+
+viewMetaProperty._type = "web.view";
+viewMetaProperty._serialize = ..thread._callableSerialize;
+
+viewMetaProperty.adjust = function() {
+    if(owner._applyBounds) owner._applyBounds();
+};
+
+viewMetaProperty.notifyPositionChanged = function() {
+    if(owner._fnNotifyPos) owner._fnNotifyPos();
+};
+
+viewMetaProperty.focus = function() {
+    if(owner._fnMoveFocus) owner._fnMoveFocus(0);
+};
+
+viewMetaProperty.show = function(v) {
+    owner.isVisibleFlag = v !== false;
+    if(owner._fnPutVisible) owner._fnPutVisible(owner.isVisibleFlag);
+};
+
+viewMetaProperty.visible = {
+    _get = function() { return owner.isVisibleFlag ? true : false; };
+    _set = function(v) { owner.show(v); };
+};
+viewMetaProperty.isVisible = viewMetaProperty.visible;
+
+viewMetaProperty.preloadScript = {
+    _set = function(js) {
+        if(owner && owner._fnAddInitScript && js) {
+            owner._fnAddInitScript(tostring(js), null);
+        }
+    };
+    _get = function() {
+        return viewMetaProperty.preloadScript._set;
+    };
+};
+
+viewMetaProperty.go = function(url) {
+    if(!owner._fnNavigate) return;
+    owner.navDone = false;
+    owner._fnNavigate(tostring(url : "about:blank"));
+};
+
+viewMetaProperty.reload    = function() { if(owner._fnReload) owner._fnReload(); };
+viewMetaProperty.goBack    = function() { if(owner._fnGoBack) owner._fnGoBack(); };
+viewMetaProperty.goForward = function() { if(owner._fnGoForward) owner._fnGoForward(); };
+viewMetaProperty.stop      = function() { if(owner._fnStop) owner._fnStop(); };
+
+viewMetaProperty.openDevToolsWindow = function() {
+    if(owner._fnOpenDevTools) return owner._fnOpenDevTools() == 0;
+    return false;
+};
+viewMetaProperty.showDevTools = viewMetaProperty.openDevToolsWindow;
+
+viewMetaProperty.enableDevTools = function(enabled) {
+    if(owner._fnPutDevTools) return owner._fnPutDevTools(enabled !== false) == 0;
+    return false;
+};
+
+viewMetaProperty.enableStatusBar = function(enabled) {
+    if(owner._fnPutStatusBar) return owner._fnPutStatusBar(enabled ? true : false) == 0;
+    return false;
+};
+
+viewMetaProperty.enableDefaultContextMenus = function(enabled) {
+    if(owner._fnPutContextMenus) return owner._fnPutContextMenus(enabled !== false) == 0;
+    return false;
+};
+
+viewMetaProperty.export = function(name, callback) {
+    if(!owner.pWeb) return;
+    if(type(name) == "table") {
+        for(k, v in name) {
+            if(type(k) == "string" && (type(v) == "function" || type(v) == "class")) {
+                owner.export(k, v);
+            }
+        }
+        return;
+    }
+    if(type(name) != "string") error("web.view.export: parameter @1 must be a string or table", 2);
+    if(type(callback) != "function" && type(callback) != "class") error("web.view.export: parameter @2 must be a function", 2);
+
+    owner._exports[name] = callback;
+    var qName = _json.stringify(name);
+    var stubJs = "window[" ++ qName ++ "] = function(...args){ return window.__ditExportCall(" ++ qName ++ ", args); };";
+    if(owner._fnAddInitScript) owner._fnAddInitScript(stubJs, null);
+    if(owner._fnExecScript) owner._fnExecScript(stubJs, null);
+};
+viewMetaProperty.addHostObject = viewMetaProperty.export;
+
+viewMetaProperty.doScript = function(js, callback, cbOwner) {
+    if(!owner._fnExecScript) return;
+    if(type(callback) == "function") {
+        var hExec = makeComHandler(function(thisPtr, hr, lpwsz) {
+            var r = (hr == 0 && lpwsz) ? _json.tryParse(..string.fromUtf16(lpwsz, 65001, -1)) : null;
+            if(cbOwner !== null) call(callback, cbOwner, r, hr);
+            else callback(r, hr);
+            return 0;
+        }, "int(pointer thisPtr, int hr, pointer resultPtr)");
+        ..table.push(owner.pinned, hExec);
+        owner._fnExecScript(tostring(js : ""), hExec.ptr);
+        return;
+    }
+    owner._fnExecScript(tostring(js : ""), null);
+};
+
+viewMetaProperty.invoke = function(fnName, ...) {
+    if(type(fnName) == "function") {
+        var ok, r = call(fnName, owner, ...);
+        if(!ok) error(r, 2);
+        return r;
+    }
+    var args = { ... };
+    var encoded = {};
+    for(i = 1; #args; 1) ..table.push(encoded, _json.stringify(args[i]));
+    var js = "(" ++ tostring(fnName) ++ ")(" ++ ..string.join(encoded, ",") ++ ");";
+    owner.doScript(js);
+};
+
+viewMetaProperty.eval = function(js, callback, ...) {
+    if(!owner._fnExecScript) return null;
+    if(type(callback) == "function") {
+        owner.doScript(js, callback);
+        return true;
+    }
+    if(callback !== null) {
+        js = ..string.format(tostring(js), callback, ...);
+    }
+    var done = false;
+    var resultJson = null;
+    var hExec = makeComHandler(function(thisPtr, hr, lpwsz) {
+        if(hr == 0 && lpwsz) resultJson = ..string.fromUtf16(lpwsz, 65001, -1);
+        done = true;
+        return 0;
+    }, "int(pointer thisPtr, int hr, pointer resultPtr)");
+    ..table.push(owner.pinned, hExec);
+    if(owner._fnExecScript(tostring(js : ""), hExec.ptr) != 0) return null;
+    var dl = ..time.tick() + 5000;
+    while(!done && ..time.tick() < dl) {
+        if(!_win.pumpMessage()) break;
+        sleep(5);
+    }
+    if(resultJson === null) return null;
+    return _json.tryParse(resultJson);
+};
+
+viewMetaProperty.xcall = function(fnName, ...) {
+    var args = { ... };
+    var cb = null;
+    if(#args > 0 && type(args[#args]) == "function") {
+        cb = ..table.pop(args);
+    }
+    var encoded = {};
+    for(i = 1; #args; 1) ..table.push(encoded, _json.stringify(args[i]));
+    var js = "(" ++ tostring(fnName) ++ ")(" ++ ..string.join(encoded, ",") ++ ")";
+    if(cb) {
+        owner.doScript(js, cb);
+        return true;
+    }
+    return owner.eval(js);
+};
+
+viewMetaProperty.cdp = function(methodName, param, callback) {
+    if(!owner._fnCallCdp) return null, -1;
+    var paramJson = type(param) == "string" ? param : (param ? _json.stringify(param) : "{}");
+    if(type(callback) == "function") {
+        var hCdp = makeComHandler(function(thisPtr, hr, lpwsz) {
+            var r = (hr == 0 && lpwsz) ? _json.tryParse(..string.fromUtf16(lpwsz, 65001, -1)) : null;
+            callback(r, hr);
+            return 0;
+        }, "int(pointer thisPtr, int hr, pointer resultPtr)");
+        ..table.push(owner.pinned, hCdp);
+        var hrCall = owner._fnCallCdp(tostring(methodName), paramJson, hCdp.ptr);
+        if(hrCall != 0) return null, hrCall;
+        return true;
+    }
+    var done = false;
+    var cdpHr = 0;
+    var resultJson = null;
+    var hCdp = makeComHandler(function(thisPtr, hr, lpwsz) {
+        cdpHr = hr;
+        if(hr == 0 && lpwsz) resultJson = ..string.fromUtf16(lpwsz, 65001, -1);
+        done = true;
+        return 0;
+    }, "int(pointer thisPtr, int hr, pointer resultPtr)");
+    ..table.push(owner.pinned, hCdp);
+    var hrStart = owner._fnCallCdp(tostring(methodName), paramJson, hCdp.ptr);
+    if(hrStart != 0) return null, hrStart;
+    var dl = ..time.tick() + 5000;
+    while(!done && ..time.tick() < dl) {
+        if(!_win.pumpMessage()) break;
+        sleep(5);
+    }
+    if(cdpHr != 0) return null, cdpHr;
+    return resultJson !== null ? _json.tryParse(resultJson) : {};
+};
+
+viewMetaProperty.waitDoc = function(p, timeoutMs) {
+    var dl = ..time.tick() + (timeoutMs : 10000);
+    while(..time.tick() < dl) {
+        if(owner.navDone) {
+            if(!p) return true;
+            var loc = owner.location : "";
+            if(..string.find(loc, p)) return true;
+        }
+        if(!_win.pumpMessage()) break;
+        sleep(5);
+    }
+    return false;
+};
+viewMetaProperty.wait = viewMetaProperty.waitDoc;
+
+viewMetaProperty.setTimeout = function(fn, ms, ...) {
+    if(owner._form && type(owner._form.setTimeout) == "function") {
+        return owner._form.setTimeout(fn, ms, ...);
+    }
+    return null;
+};
+
+viewMetaProperty.close = function() {
+    if(owner._fnCtrlClose && owner.pCtrl) { owner._fnCtrlClose(); }
+    if(owner.pSettings) { comRelease(owner.pSettings); owner.pSettings = null; }
+    if(owner.pWeb)  { comRelease(owner.pWeb);  owner.pWeb  = null; }
+    if(owner.pCtrl) { comRelease(owner.pCtrl); owner.pCtrl = null; }
+    if(owner.pEnv)  { comRelease(owner.pEnv);  owner.pEnv  = null; }
+    return true;
+};
+
+viewMetaProperty.closeAndWait = function() {
+    owner.close();
+    if(owner._form && owner._ownsForm && type(owner._form.close) == "function") {
+        owner._form.close();
+    }
+    _win.delay(100);
+    return true;
+};
+
+viewMetaProperty._get = function(k) {
+    if(k == "valid") return owner.pWeb != null;
+    if(k == "visible" || k == "isVisible") return owner.isVisibleFlag ? true : false;
+    if(k == "html") return owner.lastHtml;
+    if(k == "location") {
+        if(!owner._fnGetSource || !owner.pWeb) return "";
+        var hr, lpwsz = owner._fnGetSource(null);
+        return (hr == 0 && lpwsz) ? readAndFreeWstr(lpwsz) : "";
+    }
+    var m = viewMetaProperty[[k]];
+    if(type(m) == "table" && type(m._get) == "function") {
+        var ok, v = call(m._get, owner);
+        return ok ? v : null;
+    }
+    return m;
+};
+
+viewMetaProperty._set = function(k, v) {
+    if(k == "html") {
+        owner.lastHtml = tostring(v : "");
+        owner.navDone = false;
+        if(owner._fnNavigateToString) owner._fnNavigateToString(owner.lastHtml);
+    } elseif(k == "location") {
+        owner.go(v);
+    } elseif(k == "visible" || k == "isVisible") {
+        owner.show(v);
+    } elseif(k == "preloadScript") {
+        if(owner._fnAddInitScript && v) owner._fnAddInitScript(tostring(v), null);
+    } elseif(k == "script") {
+        owner.doScript(v);
+    } else {
+        owner[[k]] = v;
+    }
+};
+
+// web.view constructor
+var createView = function(winform, createBrowserOptions) {
+    ensureWebView2Loader();
+
+    var ownsForm = false;
+    if(!winform) {
+        if(!..win.form) global.import("win.ui");
+        winform = ..win.form({ text = ""; right = 1; bottom = 1 }).messageOnly();
+        ownsForm = true;
+    } elseif(type(winform) == "table" && !winform.hwnd) {
+        if(!..win.form) global.import("win.ui");
+        winform = ..win.form(winform);
+        ownsForm = true;
+    }
+
+    var hwnd = type(winform) == "table" ? winform.hwnd : winform;
+    if(!hwnd) error("web.view: valid win.form or hwnd required", 2);
+
+    var explicitDataDir = false;
+    var dataDir = null;
+    if(type(createBrowserOptions) == "string") { dataDir = createBrowserOptions; explicitDataDir = true; }
+    elseif(type(createBrowserOptions) == "table" && createBrowserOptions.userDataDir) { dataDir = createBrowserOptions.userDataDir; explicitDataDir = true; }
+    if(!dataDir || #dataDir == 0) {
+        dataDir = ..web.view.defaultUserDataDir;
+    } elseif(!..string.indexAny(dataDir, "\/")) {
+        dataDir = ..io.joinpath(..web.view.defaultUserDataDir, "~" ++ dataDir);
+    }
+    ..io.createDir(dataDir);
+
+    var wb = {
+        hwnd = hwnd;
+        _form = type(winform) == "table" ? winform : null;
+        _ownsForm = ownsForm;
+        userDataDir = dataDir;
+        external = null;
+        _exports = {};
+        pEnv = null;
+        pCtrl = null;
+        pWeb = null;
+        pSettings = null;
+        ready = false;
+        initErr = null;
+        navDone = false;
+        isVisibleFlag = true;
+        lastHtml = "";
+        onDocumentComplete = null;
+        onLoad = null;
+        pinned = {};
+    };
+
+    var applyBounds = function() {
+        if(!wb.pCtrl || !wb._fnPutBounds || !wb.hwnd) return;
+        var rc = _win.getClientRect(wb.hwnd);
+        if(_is64Proc) wb._fnPutBounds(rc);
+        else wb._fnPutBounds(rc.left, rc.top, rc.right, rc.bottom);
+    };
+    wb._applyBounds = applyBounds;
+
+    var onWebMessage = function(thisPtr, senderPtr, argsPtr) {
+        if(!argsPtr) return 0;
+        var fnGetStr = ..raw.vtableFn(argsPtr, 5, "int(pointer& outStr)");
+        var hr, lpwsz = fnGetStr(null);
+        var rawMsg = (hr == 0 && lpwsz) ? readAndFreeWstr(lpwsz) : null;
+        if(!rawMsg) {
+            var fnGetJson = ..raw.vtableFn(argsPtr, 4, "int(pointer& outStr)");
+            hr, lpwsz = fnGetJson(null);
+            rawMsg = (hr == 0 && lpwsz) ? readAndFreeWstr(lpwsz) : null;
+        }
+        if(!rawMsg) return 0;
+
+        var req = _json.tryParse(rawMsg);
+        if(type(req) == "table" && req.__ditRpc == 1 && req.id !== null) {
+            var ext = wb.external;
+            var fn = (type(ext) == "table") ? ext[req.method] : null;
+            var ok = false;
+            var res = "Method not found: " ++ tostring(req.method);
+            if(type(fn) == "function") {
+                var callArgs = type(req.args) == "table" ? req.args : {};
+                ok, res = call(fn, ext, ..table.unpack(callArgs));
+            }
+            var jsReply = "window.__ditResolve(" ++ tostring(req.id) ++ "," ++ (ok ? "true" : "false") ++ "," ++ _json.stringify(res) ++ ");";
+            if(wb._fnExecScript) wb._fnExecScript(jsReply, null);
+        } elseif(type(req) == "table" && req.__ditExport == 1 && req.id !== null) {
+            var fn = wb._exports[req.method];
+            var ok = false;
+            var res = "Exported function not found: " ++ tostring(req.method);
+            if(type(fn) == "function" || type(fn) == "class") {
+                var callArgs = type(req.args) == "table" ? req.args : {};
+                ok, res = call(fn, wb, ..table.unpack(callArgs));
+            }
+            var jsReply = "window.__ditResolve(" ++ tostring(req.id) ++ "," ++ (ok ? "true" : "false") ++ "," ++ _json.stringify(res) ++ ");";
+            if(wb._fnExecScript) wb._fnExecScript(jsReply, null);
+        } elseif(type(wb.onMessage) == "function") {
+            wb.onMessage(rawMsg);
+        }
+        return 0;
+    };
+
+    var onNavCompleted = function(thisPtr, senderPtr, argsPtr) {
+        wb.navDone = true;
+        var curUrl = wb.location;
+        if(type(wb.onDocumentComplete) == "function") wb.onDocumentComplete(curUrl);
+        if(type(wb.onLoad) == "function") wb.onLoad(curUrl);
+        return 0;
+    };
+
+    var onControllerCreated = function(thisPtr, hr, pCtrl) {
+        if(hr != 0 || !pCtrl) {
+            wb.initErr = "CreateCoreWebView2Controller failed: " ++ tostring(hr);
+            wb.ready = true;
+            return 0;
+        }
+        wb.pCtrl = pCtrl;
+        (..raw.vtableFn(pCtrl, 1, "INT()"))();
+
+        wb._fnPutVisible = ..raw.vtableFn(pCtrl, 4, "int(bool vis)");
+        wb._fnPutBounds  = _is64Proc
+            ? ..raw.vtableFn(pCtrl, 6, "int(struct& rc)")
+            : ..raw.vtableFn(pCtrl, 6, "int(int l, int t, int r, int b)");
+        wb._fnMoveFocus  = ..raw.vtableFn(pCtrl, 12, "int(int reason)");
+        wb._fnNotifyPos  = ..raw.vtableFn(pCtrl, 23, "int()");
+        wb._fnCtrlClose  = ..raw.vtableFn(pCtrl, 24, "int()");
+        var fnGetCore = ..raw.vtableFn(pCtrl, 25, "int(pointer& outWeb)");
+
+        var hr2, pWeb = fnGetCore(null);
+        if(hr2 != 0 || !pWeb) {
+            wb.initErr = "get_CoreWebView2 failed: " ++ tostring(hr2);
+            wb.ready = true;
+            return 0;
+        }
+        wb.pWeb = pWeb;
+        (..raw.vtableFn(pWeb, 1, "INT()"))();
+
+        // Bind ICoreWebView2Settings for DevTools/StatusBar/ContextMenus toggles
+        var fnGetSettings = ..raw.vtableFn(pWeb, 3, "int(pointer& outSettings)");
+        var hrSet, pSettings = fnGetSettings(null);
+        if(hrSet == 0 && pSettings) {
+            wb.pSettings = pSettings;
+            wb._fnPutStatusBar    = ..raw.vtableFn(pSettings, 10, "int(bool)");
+            wb._fnPutDevTools     = ..raw.vtableFn(pSettings, 12, "int(bool)");
+            wb._fnPutContextMenus = ..raw.vtableFn(pSettings, 14, "int(bool)");
+            wb._fnPutStatusBar(false);
+        }
+
+        wb._fnGetSource        = ..raw.vtableFn(pWeb, 4,  "int(pointer& uri)");
+        wb._fnNavigate         = ..raw.vtableFn(pWeb, 5,  "int(ustring uri)");
+        wb._fnNavigateToString = ..raw.vtableFn(pWeb, 6,  "int(ustring html)");
+        wb._fnAddNavDone       = ..raw.vtableFn(pWeb, 15, "int(pointer handler, LONG64& token)");
+        wb._fnAddInitScript    = ..raw.vtableFn(pWeb, 27, "int(ustring js, pointer handler)");
+        wb._fnExecScript       = ..raw.vtableFn(pWeb, 29, "int(ustring js, pointer handler)");
+        wb._fnReload           = ..raw.vtableFn(pWeb, 31, "int()");
+        wb._fnAddWebMsg        = ..raw.vtableFn(pWeb, 34, "int(pointer handler, LONG64& token)");
+        wb._fnCallCdp          = ..raw.vtableFn(pWeb, 36, "int(ustring method, ustring paramsJson, pointer handler)");
+        wb._fnGoBack           = ..raw.vtableFn(pWeb, 40, "int()");
+        wb._fnGoForward        = ..raw.vtableFn(pWeb, 41, "int()");
+        wb._fnStop             = ..raw.vtableFn(pWeb, 43, "int()");
+        wb._fnOpenDevTools     = ..raw.vtableFn(pWeb, 51, "int()");
+
+        var hMsg = makeComHandler(onWebMessage, "int(pointer thisPtr, pointer sender, pointer args)");
+        ..table.push(wb.pinned, hMsg);
+        wb._fnAddWebMsg(hMsg.ptr, 0);
+
+        var hNav = makeComHandler(onNavCompleted, "int(pointer thisPtr, pointer sender, pointer args)");
+        ..table.push(wb.pinned, hNav);
+        wb._fnAddNavDone(hNav.ptr, 0);
+
+        wb._fnAddInitScript(bridgeScript, null);
+        applyBounds();
+        wb._fnPutVisible(true);
+        wb.ready = true;
+        return 0;
+    };
+
+    var onEnvCreated = function(thisPtr, hr, pEnv) {
+        if(hr != 0 || !pEnv) {
+            wb.initErr = "CreateWebViewEnvironment failed: " ++ tostring(hr);
+            wb.ready = true;
+            return 0;
+        }
+        wb.pEnv = pEnv;
+        (..raw.vtableFn(pEnv, 1, "INT()"))();
+
+        var hCtrl = makeComHandler(onControllerCreated, "int(pointer thisPtr, int hr, pointer ctrl)");
+        ..table.push(wb.pinned, hCtrl);
+        var fnCreateCtrl = ..raw.vtableFn(pEnv, 3, "int(addr parentHwnd, pointer handler)");
+        var hr2 = fnCreateCtrl(wb.hwnd, hCtrl.ptr);
+        if(hr2 != 0) {
+            wb.initErr = "CreateCoreWebView2Controller call failed: " ++ tostring(hr2);
+            wb.ready = true;
+        }
+        return 0;
+    };
+
+    var hEnv = makeComHandler(onEnvCreated, "int(pointer thisPtr, int hr, pointer env)");
+    ..table.push(wb.pinned, hEnv);
+
+    var hrStart = apiCreateEnvInternal(true, 0, dataDir, null, hEnv.ptr);
+    if(hrStart != 0) error("web.view: CreateWebViewEnvironmentWithOptionsInternal failed: " ++ tostring(hrStart), 2);
+
+    var deadline = ..time.tick() + 15000;
+    while(!wb.ready && ..time.tick() < deadline) {
+        if(!_win.pumpMessage()) break;
+        sleep(5);
+    }
+    if(wb.initErr && !explicitDataDir && ..string.indexOf(wb.initErr, "-2147024726")) {
+        var fallbackDir = dataDir ++ "_" ++ tostring(..time.tick());
+        ..io.createDir(fallbackDir);
+        wb.userDataDir = fallbackDir;
+        wb.ready = false;
+        wb.initErr = null;
+        wb.pEnv = null;
+        wb.pCtrl = null;
+        wb.pWeb = null;
+        var hEnv2 = makeComHandler(onEnvCreated, "int(pointer thisPtr, int hr, pointer env)");
+        ..table.push(wb.pinned, hEnv2);
+        var hrStart2 = apiCreateEnvInternal(true, 0, fallbackDir, null, hEnv2.ptr);
+        if(hrStart2 == 0) {
+            var deadline2 = ..time.tick() + 15000;
+            while(!wb.ready && ..time.tick() < deadline2) {
+                if(!_win.pumpMessage()) break;
+                sleep(5);
+            }
+        }
+    }
+    if(wb.initErr) error("web.view: " ++ wb.initErr, 2);
+    if(!wb.pWeb) error("web.view: initialization timed out", 2);
+
+    wb.hwndChrome = _win.getChild(wb.hwnd);
+
+    if(wb._form && type(wb._form.resizeHooks) == "table") {
+        ..table.push(wb._form.resizeHooks, function() { applyBounds(); });
+        if(type(wb._form.destroyHooks) == "table") {
+            ..table.push(wb._form.destroyHooks, function() { wb.close(); });
+        } elseif(wb._form._onDestroy === null) {
+            wb._form._onDestroy = function() { wb.close(); };
+        }
+    }
+
+    wb@ = viewMetaProperty;
+    return wb;
+};
+
+var _defaultDataDir = null;
+try {
+    _defaultDataDir = ..io.appData("/dit/webview2/user-data/" ++ (..io._exefile : "dit"));
+} catch(e) {}
+if(!_defaultDataDir || #_defaultDataDir == 0) {
+    _defaultDataDir = ..io.joinpath(getTempDir(), "dit_webview2_data");
+}
+
+var _sharedViews = {};
+
+view = {
+    _dll = null;
+    _metaProperty = viewMetaProperty;
+    defaultUserDataDir = _defaultDataDir;
+    jsonTryParse = ..JSON.tryParse;
+
+    getRuntimeInfo = function(path) {
+        return findWebView2Runtime(path);
+    };
+
+    installRuntime = function(winform) {
+        if(!.._WIN10_LATER) return false;
+        var downloadUrl = "https://go.microsoft.com/fwlink/?linkid=" ++ (.._WIN_64 ? "2124701" : "2099617");
+        var installerPath = ..io.joinpath(getTempDir(), "MicrosoftEdgeWebview2Setup.exe");
+        var urlmon = null;
+        try { urlmon = ..raw.loadDll("Urlmon.dll"); } catch(e) {}
+        if(!urlmon) return false;
+        var apiDownload = urlmon.api("URLDownloadToFileW", "int(pointer pCaller, ustring url, ustring fileName, INT reserved, pointer cb)");
+        if(!apiDownload) return false;
+        var hr = apiDownload(null, downloadUrl, installerPath, 0, null);
+        if(hr != 0 || !..io.exist(installerPath)) return false;
+
+        var hwndOwner = type(winform) == "table" ? (winform.hwnd : 0) : (winform : 0);
+        if(::Shell32) {
+            var apiShellExecExW = ::Shell32.api("ShellExecuteExW", "bool(struct& sei)");
+            var apiWaitSingle   = ::Kernel32.api("WaitForSingleObject", "INT(pointer hObj, INT ms)");
+            var sei = {
+                INT     cbSize;
+                INT     fMask = 0x00000040; // SEE_MASK_NOCLOSEPROCESS
+                addr    hwnd  = hwndOwner;
+                ustring lpVerb       = "open";
+                ustring lpFile       = installerPath;
+                ustring lpParameters = "/silent /install";
+                ustring lpDirectory;
+                int     nShow        = 0;
+                pointer hInstApp;
+                pointer lpIDList;
+                ustring lpClass;
+                pointer hkeyClass;
+                INT     dwHotKey;
+                pointer hIconOrMonitor;
+                pointer hProcess;
+            };
+            sei.cbSize = ..raw.sizeof(sei);
+            var ok;
+            ok, sei = apiShellExecExW(sei);
+            if(ok && sei.hProcess) {
+                apiWaitSingle(sei.hProcess, 300000);
+                ..raw.closehandle(sei.hProcess);
+            }
+        }
+        try { ..io.remove(installerPath); } catch(e) {}
+        return findWebView2Runtime() != null;
+    };
+
+    checkRuntime = function(winform) {
+        if(findWebView2Runtime() != null) return true;
+        if(winform !== null) return ..web.view.installRuntime(winform);
+        return false;
+    };
+
+    loadPreferences = function(userDataDir) {
+        userDataDir = userDataDir || ..web.view.defaultUserDataDir;
+        var prefPath = ..io.joinpath(userDataDir, "EBWebView\Default\Preferences");
+        if(!..io.exist(prefPath)) {
+            var wbTest = createView(null, { userDataDir = userDataDir });
+            wbTest.closeAndWait();
+        }
+        var content = ..string.load(prefPath);
+        var prefs = content ? (_json.tryParse(content) || {}) : {};
+        return prefs, prefPath;
+    };
+
+    shared = function(params, createBrowserOptions) {
+        var formParams = type(params) == "table" ? ..table.assign({}, params) : {};
+        if(formParams.text === null) formParams.text = "WebView";
+        var opts = type(createBrowserOptions) == "table" ? ..table.assign({}, createBrowserOptions) : {};
+        if(opts.userDataDir === null) opts.userDataDir = "shared";
+
+        var key = "(web.view._sharedInstance)text=" ++ tostring(formParams.text) ++ ";";
+        var existing = _sharedViews[key];
+        if(existing && existing.valid) {
+            if(formParams.visible !== null) existing.visible = formParams.visible;
+            else existing.show(true);
+            return existing;
+        }
+
+        var showFlag = formParams.visible;
+        var wb = createView(formParams, opts);
+        wb[["__dit_callable_key"]] = key;
+        _sharedViews[key] = wb;
+        if(wb._form) {
+            if(showFlag === false) wb._form.show(false);
+            else wb._form.show(true);
+        }
+        return wb;
+    };
+};
+
+view@ = {
+    _call = function(winform, createBrowserOptions) {
+        return createView(winform, createBrowserOptions);
+    };
+};

@@ -1,0 +1,232 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.multipartFormData（x86/x64 统一实现）
+namespace fsys;
+
+var apiRtlZeroMemory = null;
+if(::Ntdll) {
+	apiRtlZeroMemory = ::Ntdll.api("RtlZeroMemory", "void(pointer dst, ADDR len)");
+}
+
+var zeroBuffer = function(buf, size) {
+	if(apiRtlZeroMemory) {
+		apiRtlZeroMemory(buf, size);
+	} else {
+		for(i = 1; size; 1) buf[i] = 0;
+	}
+};
+
+class multipartFormData {
+
+	ctor(path, boundary, blockSize) {
+		var file, err = ..io.file(path, "rb");
+		if(!file) return null, err;
+
+		var srcPath = path;
+		blockSize = blockSize : 0x100000;
+		this.getPath = function() {
+			return srcPath;
+		};
+
+		var current;
+		var multipart = {};
+		var outBuffer = ..raw.buffer(blockSize);
+		var readSize = file.readBuffer(outBuffer);
+		if(!readSize) {
+			file.close();
+			return null, "空文件";
+		}
+
+		if(!boundary) {
+			boundary = ..string.match(outBuffer, "^--([^\r\n]+)");
+			if(!boundary) {
+				file.close();
+				return null, "未找到分隔符";
+			}
+		}
+
+		var nextboundary = '\r\n--' ++ boundary ++ '\r\n';
+		var endboundary = '\r\n--' ++ boundary ++ '--';
+		var boundarylen = #nextboundary;
+		var bound, boundEnd = ..string.indexOf(outBuffer, '--' ++ boundary ++ '\r\n');
+
+		while(readSize) {
+			if(!(bound && ((bound + boundarylen) <= readSize))) {
+				if(!current) {
+					file.close();
+					return;
+				}
+
+				if(readSize < blockSize) {
+					if(readSize < boundarylen + 2) {
+						file.close();
+						return;
+					}
+				}
+
+				bound = ..string.indexOf(outBuffer, endboundary);
+				if(bound && ((bound + #endboundary - 1) <= readSize)) {
+					current.length = ((file.seek() - readSize) + (bound - 1)) - current.offset;
+					if(bound - 1 >= current.length) {
+						current["contentValue"] = ..string.slice(outBuffer, bound - current.length, bound - 1);
+					}
+					break;
+				}
+
+				if(!file.read(0)) {
+					file.close();
+					return;
+				}
+
+				file.seek("cur", -(boundarylen + 2));
+
+				zeroBuffer(outBuffer, blockSize);
+				readSize = file.readBuffer(outBuffer);
+				bound, boundEnd = ..string.indexOf(outBuffer, nextboundary);
+				continue;
+			}
+
+			if(current) {
+				current.length = ((file.seek() - readSize) + (bound - 1)) - current.offset;
+				if(bound - 1 >= current.length) {
+					current["contentValue"] = ..string.slice(outBuffer, bound - current.length, bound - 1);
+				}
+			}
+			current = {};
+
+			boundEnd += 1;
+			var offset = ..string.indexOf(outBuffer, '\r\n\r\n', boundEnd);
+			if(!offset) {
+				var right = ..math.min(4, readSize - boundEnd);
+				if(readSize - right > boundEnd) {
+					current.header = ..string.slice(outBuffer, boundEnd, readSize - right);
+				}
+
+				file.seek("cur", -right);
+				zeroBuffer(outBuffer, blockSize);
+				readSize = file.readBuffer(outBuffer);
+				if(!readSize) {
+					file.close();
+					return null;
+				}
+
+				boundEnd = 1;
+				offset = ..string.indexOf(outBuffer, '\r\n\r\n');
+				if(!offset) {
+					file.close();
+					return;
+				}
+			}
+
+			current.header = ..string.concat(current.header, ..string.slice(outBuffer, boundEnd, offset - 1));
+			file.seek("cur", -(readSize - (offset + 3)));
+			current.offset = file.seek();
+			..table.push(multipart, current);
+
+			zeroBuffer(outBuffer, blockSize);
+			readSize = file.readBuffer(outBuffer);
+			bound, boundEnd = ..string.indexOf(outBuffer, nextboundary);
+		}
+
+		for(k, part in multipart) {
+			var formData = {};
+
+			for(line in ..string.lines(part.header)) {
+				var nv = ..string.split(line, ":", 2);
+				if(nv[2]) {
+					formData[..string.trim(..string.lower(nv[1]))] = ..string.trim(nv[2]);
+				}
+			}
+
+			var dp = formData["content-disposition"];
+			if(!dp) continue;
+
+			for(fk, fv in ..string.gmatch(dp, `([^=;\s]+)\s*=\s*(<"[^"]+">|<[^;]+>)`)) {
+				fk = ..string.lower(fk);
+				formData[fk] = ..string.trim(fv, `'"`);
+			}
+
+			if(!formData.name) continue;
+
+			formData["contentType"] = formData["content-type"];
+			formData["contentOffset"] = part.offset;
+			formData["contentLength"] = part.length;
+			formData["contentValue"] = part["contentValue"];
+
+			formData.value = function() {
+				if(owner["contentValue"] === null) {
+					var f, ferr = ..io.file(this.getPath(), "rb");
+					if(!f) return null, ferr;
+
+					f.seek("set", owner["contentOffset"]);
+					owner["contentValue"] = f.read(owner["contentLength"]);
+					f.close();
+				}
+				return owner["contentValue"];
+			};
+
+			formData.save = function(savePath) {
+				if(owner["contentValue"] !== null) {
+					..string.save(savePath, owner["contentValue"]);
+					return true;
+				}
+				var fileR, errR = ..io.file(this.getPath(), "rb");
+				if(!fileR) return null, errR;
+
+				var fileW, errW = ..io.file(savePath, "w+b");
+				if(!fileW) {
+					fileR.close();
+					return null, errW;
+				}
+
+				fileR.seek("set", owner["contentOffset"]);
+
+				var len = owner["contentLength"];
+				var copyBuf = ..raw.buffer(blockSize);
+				var nRead = fileR.readBuffer(copyBuf, ..math.min(len, blockSize));
+				while(nRead) {
+					fileW.writeBuffer(copyBuf, nRead);
+					len = len - nRead;
+					if(len <= 0) break;
+					nRead = fileR.readBuffer(copyBuf, ..math.min(len, blockSize));
+				}
+				fileR.close();
+				fileW.close();
+				return true;
+			};
+
+			if(!this[formData.name]) {
+				this[formData.name] = formData;
+			} else {
+				if(!#this[formData.name]) {
+					this[formData.name] = { this[formData.name]; formData; name = formData.name };
+					this[formData.name].value = function() {
+						if(owner["contentValue"]) {
+							return owner["contentValue"];
+						}
+
+						var items = owner;
+						var result = {};
+						for(i = 1; #items; 1) {
+							..table.push(result, items[i].value());
+						}
+						owner["contentValue"] = result;
+						return result;
+					};
+				} else {
+					..table.push(this[formData.name], formData);
+				}
+
+				if(formData.filename && formData.contentType) {
+					this[formData.name].filename = formData.filename;
+					var lastItem = formData;
+					this[formData.name].save = function(...) {
+						return lastItem.save(...);
+					};
+				}
+			}
+		}
+
+		file.close();
+		outBuffer = null;
+		return this;
+	};
+}

@@ -1,0 +1,219 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.dav.fileSystem（x86/x64 统一实现）
+import fsys;
+import fsys.file;
+import fsys.mime;
+import web.server.etag;
+import crypt;
+
+namespace web.dav;
+
+class fileSystem {
+    ctor(rootPath) {
+        this.rootPath = ..io.fullpath(rootPath : "/");
+    };
+
+    resolve = function(path) {
+        path = ..string.replace(path : "/", "\.\.", "");
+        return ..io.fullpath(..io.joinpath(this.rootPath, path));
+    };
+
+    exists = function(path) {
+        return ..io.exists(this.resolve(path));
+    };
+
+    isCollection = function(path) {
+        var fullPath = this.resolve(path);
+        return ..fsys.isDir(fullPath);
+    };
+
+    getInfo = function(path) {
+        var fullPath = this.resolve(path);
+        if(!..io.exists(fullPath)) return null;
+
+        var isDir = this.isCollection(path);
+        var info = {
+            path = path;
+            fullPath = fullPath;
+            isCollection = isDir;
+            displayName = ..io.splitpath(path).file : "/";
+        };
+
+        var fileTimes = ..fsys.getTime(fullPath);
+        if(fileTimes) {
+            if(fileTimes.creation) info.creationTime = fileTimes.creation;
+            if(fileTimes.write) info.lastModified = fileTimes.write;
+        }
+
+        if(!isDir) {
+            info.contentLength = ..io.getSize(fullPath) : 0;
+            info.contentType = ..fsys.mime.fromFile(fullPath) : "application/octet-stream";
+            info.etag = this._computeEtag(fullPath, info.lastModified, info.contentLength);
+        }
+
+        return info;
+    };
+
+    enum = function(path, callback) {
+        var fullPath = this.resolve(path);
+        if(!this.isCollection(path)) return;
+
+        ..fsys.enum(fullPath, "*.*", function(dirname, filename, fullpath, findData) {
+            var creationTime = null;
+            var lastModified = null;
+            if(findData && findData.ftCreationTime && ::Kernel32 && ::Kernel32.FileTimeToSystemTime) {
+                creationTime = ..time.utc();
+                ::Kernel32.FileTimeToSystemTime(findData.ftCreationTime, creationTime);
+                lastModified = ..time.utc();
+                ::Kernel32.FileTimeToSystemTime(findData.ftLastWriteTime, lastModified);
+            } else {
+                var ft = ..fsys.getTime(fullpath);
+                if(ft) {
+                    creationTime = ft.creation;
+                    lastModified = ft.write;
+                }
+            }
+
+            if(filename) {
+                var childPath = ..io.joinpath(path, filename);
+                childPath = ..string.replace(childPath, "\\", "/");
+
+                var size = 0;
+                if(findData && findData.nFileSizeLow !== null && findData.nFileSizeHigh !== null) {
+                    size = tonumber(..math.size64(findData.nFileSizeLow, findData.nFileSizeHigh));
+                } else {
+                    size = ..io.getSize(fullpath) : 0;
+                }
+
+                var info = {
+                    path = childPath;
+                    fullPath = fullpath;
+                    isCollection = false;
+                    displayName = filename;
+                    creationTime = creationTime;
+                    lastModified = lastModified;
+                    contentLength = size;
+                    contentType = ..fsys.mime.fromFile(filename) : "application/octet-stream";
+                };
+                info.etag = this._computeEtag(fullpath, info.lastModified, info.contentLength);
+                callback(info);
+            } else {
+                var childPath = ..io.joinpath(path, dirname);
+                childPath = ..string.replace(childPath, "\\", "/");
+
+                callback({
+                    path = childPath;
+                    fullPath = fullpath;
+                    isCollection = true;
+                    displayName = dirname;
+                    creationTime = creationTime;
+                    lastModified = lastModified;
+                });
+            }
+        }, false);
+    };
+
+    createCollection = function(path) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..fsys.getParentDir(fullPath);
+        if(!..io.exists(parentPath, 0)) {
+            return false, 409;
+        }
+        if(..io.exists(fullPath)) {
+            return false, 405;
+        }
+        if(..io.createDir(fullPath)) {
+            return true, 201;
+        }
+        return false, 507;
+    };
+
+    write = function(path, data) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..io.splitpath(fullPath).dir;
+        if(!..io.exists(parentPath, 0)) {
+            return false, 409;
+        }
+        var existed = ..io.exists(fullPath);
+        if(..string.save(fullPath, data : "")) {
+            return true, existed ? 204 : 201;
+        }
+        return false, 507;
+    };
+
+    read = function(path) {
+        var fullPath = this.resolve(path);
+        return ..string.load(fullPath);
+    };
+
+    open = function(path, mode) {
+        var fullPath = this.resolve(path);
+        var parentPath = ..io.splitpath(fullPath).dir;
+        if(!..io.exists(parentPath, 0)) {
+            return false, 409;
+        }
+        var existed = ..io.exists(fullPath);
+        var file, err = ..io.file(fullPath, mode);
+        if(!file) {
+            return false, 507, err;
+        }
+        return file, existed ? 204 : 201;
+    };
+
+    ["delete"] = function(path) {
+        var fullPath = this.resolve(path);
+        if(!..io.exists(fullPath)) {
+            return false, 404;
+        }
+        var success;
+        if(this.isCollection(path)) {
+            success = ..fsys.delete(fullPath);
+        } else {
+            success = ..io.remove(fullPath);
+        }
+        if(success) {
+            return true, 204;
+        }
+        return false, 403;
+    };
+
+    copy = function(srcPath, destPath, overwrite) {
+        var srcFull = this.resolve(srcPath);
+        var destFull = this.resolve(destPath);
+        if(!..io.exists(srcFull)) {
+            return false, 404;
+        }
+        var existed = ..io.exists(destFull);
+        if(existed && !overwrite) {
+            return false, 412;
+        }
+        if(..fsys.copy(srcFull, destFull)) {
+            return true, existed ? 204 : 201;
+        }
+        return false, 500;
+    };
+
+    move = function(srcPath, destPath, overwrite) {
+        var srcFull = this.resolve(srcPath);
+        var destFull = this.resolve(destPath);
+        if(!..io.exists(srcFull)) {
+            return false, 404;
+        }
+        var existed = ..io.exists(destFull);
+        if(existed && !overwrite) {
+            return false, 412;
+        }
+        if(..fsys.move(srcFull, destFull)) {
+            return true, existed ? 204 : 201;
+        }
+        return false, 500;
+    };
+
+    _computeEtag = function(fullPath, lastModified, size) {
+        return _computeEtag(fullPath, lastModified, size);
+    };
+}
+
+namespace fileSystem {
+    libNamespace = "web.dav.fileSystem";
+    _computeEtag = ..web.server.etag.compute;
+}

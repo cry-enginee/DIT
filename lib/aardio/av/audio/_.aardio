@@ -1,0 +1,1091 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.audio（x86/x64 统一实现）
+
+import av.audio.dsp;
+
+namespace av.audio;
+
+sampleRate = 48000;
+
+var dsp = ..av.audio.dsp;
+
+dbToAmp = function(db) {
+    return 10 ** (db / 20);
+};
+
+ampToDb = function(a) {
+    if(a > 1e-10) return 20 * ..math.log10(a);
+    return -200;
+};
+
+var noteBase = { C = 0; D = 2; E = 4; F = 5; G = 7; A = 9; B = 11 };
+
+midi = function(note) {
+    if(..type(note) == "number") return note;
+    var l, acc, oct = ..string.match(tostring(note), "^\s*([A-Ga-g])([#b]?)(-?\d+)\s*$");
+    if(!l) ..error("无效的音名：" ++ tostring(note), 2);
+    var n = noteBase[..string.upper(l)];
+    if(acc == "#") n = n + 1;
+    elseif(acc == "b") n = n - 1;
+    return (tonumber(oct) + 1) * 12 + n;
+};
+
+mtof = function(m) {
+    return 440 * (2 ** ((m - 69) / 12));
+};
+
+freq = function(note) {
+    if(..type(note) == "number") return note;
+    return mtof(midi(note));
+};
+
+adsr = function(a, d, s, r, dur) {
+    if(a === null) a = 0.005;
+    if(d === null) d = 0.1;
+    if(r === null) r = 0.2;
+    if(s === null) s = 0.7;
+    if(dur === null) return { { 0; 0 }; { a; 1 }; { a + d; s; -4 } };
+    var hold = ..math.max(a + d, dur - r);
+    return { { 0; 0 }; { a; 1 }; { a + d; s; -4 }; { hold; s }; { hold + r; 0; -4 } };
+};
+
+perc = function(a, d, c) {
+    if(a === null) a = 0.002;
+    if(d === null) d = 0.3;
+    if(c === null) c = -4;
+    return { { 0; 0 }; { a; 1 }; { a + d; 0; c } };
+};
+
+lfo = function(rate, depth, center, phase) {
+    if(depth === null) depth = 0.5;
+    if(center === null) center = 1;
+    phase = phase : 0;
+    return function(t) {
+        return center + depth * ..math.sin(2 * ..math.pi * (rate * t + phase));
+    };
+};
+
+var shapeCodes = { lin = 0; linear = 0; exp = 1; hold = 2; step = 2; sine = 3; smooth = 3 };
+
+var packCurve = function(points, map) {
+    var arr = {};
+    for(i = 1; #points; 1) {
+        var p = points[i];
+        var sh = p[3];
+        var code = 0;
+        var cv = 0;
+        if(..type(sh) == "number") {
+            cv = sh;
+        } elseif(sh !== null) {
+            code = shapeCodes[sh];
+            if(code === null) ..error("未知的曲线形状：" ++ tostring(sh), 3);
+        }
+        var v = p[2];
+        if(map) v = map(v);
+        arr[#arr + 1] = p[1];
+        arr[#arr + 1] = v;
+        arr[#arr + 1] = code;
+        arr[#arr + 1] = cv;
+    }
+    return ..raw.buffer({ double v[] = arr }), #points;
+};
+
+var ctlStep = 32;
+
+control = function(v, n, sr, t0, map) {
+    t0 = t0 : 0;
+    var tv = ..type(v);
+    if(tv == "table") {
+        if(!#v) ..error("曲线至少需要一个点", 2);
+        var pts, np = packCurve(v, map);
+        var buf = ..raw.buffer(n * 4 + 4);
+        dsp.curve(buf, n, pts, np, sr, t0);
+        return buf;
+    }
+    if(tv == "function") {
+        var m = ..math.floor(n / ctlStep) + 2;
+        var arr = {};
+        for(i = 1; m; 1) {
+            var x = v(t0 + (i - 1) * ctlStep / sr);
+            if(map) x = map(x);
+            arr[i] = x;
+        }
+        var ctl = ..raw.buffer({ float v[] = arr });
+        var buf = ..raw.buffer(n * 4 + 4);
+        dsp.interp(buf, n, ctl, m, ctlStep);
+        return buf;
+    }
+    if(tv != "number" && tv != "string") ..error("参数必须是数值、曲线点表或函数", 2);
+};
+
+var hash01 = function(a, b, c) {
+    var h = (((a : 0) * 7919 + (b : 0) * 104729 + (c : 0) * 1299709) % 2147483647);
+    if(h < 0) h = -h;
+    h = h + 1;
+    for(i = 1; 3; 1) h = (h * 48271) % 2147483647;
+    return h / 2147483647;
+};
+random01 = hash01;
+
+var tpTaps = 16;
+var tpCoef = (function() {
+    var arr = {};
+    var h = tpTaps / 2;
+    var pi = ..math.pi;
+    for(p = 1; 3; 1) {
+        var frac = p / 4;
+        var row = {};
+        var s = 0;
+        for(k = 0; tpTaps - 1; 1) {
+            var d = (k - h + 1) - frac;
+            var sinc = 1;
+            if(d != 0) sinc = ..math.sin(pi * d) / (pi * d);
+            var w = (d + h) / (2 * h);
+            var win = 0.35875 - 0.48829 * ..math.cos(2 * pi * w) + 0.14128 * ..math.cos(4 * pi * w) - 0.01168 * ..math.cos(6 * pi * w);
+            row[k + 1] = sinc * win;
+            s = s + row[k + 1];
+        }
+        for(k = 1; tpTaps; 1) arr[#arr + 1] = row[k] / s;
+    }
+    return ..raw.buffer({ double v[] = arr });
+})();
+
+var kCache = {};
+kweighting = function(sr) {
+    var c = kCache[sr];
+    if(c) return c;
+    var pi = ..math.pi;
+    var gainDb = 3.999843853973347;
+    var f0 = 1681.974450955533;
+    var q = 0.7071752369554196;
+    var kVal = ..math.tan(pi * f0 / sr);
+    var vh = 10 ** (gainDb / 20);
+    var vb = vh ** 0.4996667741545416;
+    var a0 = 1 + kVal / q + kVal * kVal;
+    var s1 = {
+        (vh + vb * kVal / q + kVal * kVal) / a0;
+        2 * (kVal * kVal - vh) / a0;
+        (vh - vb * kVal / q + kVal * kVal) / a0;
+        2 * (kVal * kVal - 1) / a0;
+        (1 - kVal / q + kVal * kVal) / a0;
+    };
+    f0 = 38.13547087602444;
+    q = 0.5003270373238773;
+    kVal = ..math.tan(pi * f0 / sr);
+    var d = 1 + kVal / q + kVal * kVal;
+    var s2 = { 1; -2; 1; 2 * (kVal * kVal - 1) / d; (1 - kVal / q + kVal * kVal) / d };
+    c = { s1; s2 };
+    kCache[sr] = c;
+    return c;
+};
+
+var lk = function(z) {
+    if(z > 1e-20) return -0.691 + 10 * ..math.log10(z);
+    return -200;
+};
+
+class clip {
+    ctor(duration, channels, sr, frames) {
+        this.sampleRate = sr : ..av.audio.sampleRate;
+        this.channels = channels : 1;
+        if(this.channels != 1 && this.channels != 2) ..error("声道数只能是 1 或 2", 2);
+        if(frames === null) frames = ..math.round((duration : 0) * this.sampleRate);
+        if(frames < 0) frames = 0;
+        this.frames = frames;
+        this.buf = {};
+        for(c = 1; this.channels; 1) this.buf[c] = ..raw.buffer(frames * 4 + 4);
+        this.anchor = 0;
+    };
+    @_meta;
+}
+
+namespace clip {
+    var raw = ..raw;
+    var math = ..math;
+    var waveCodes = { sine = 0; tri = 1; triangle = 1; saw = 2; square = 3; pulse = 3 };
+    var noiseCodes = { white = 0; pink = 1; brown = 2 };
+    var shapeTypes = { tanh = 0; clip = 1; fold = 2; tube = 3 };
+
+    var ptr = function(c, ch, off) {
+        return raw.toPointer(c.buf[ch], (off : 0) * 4);
+    };
+
+    var range = function(c, opt) {
+        var sr = c.sampleRate;
+        var s = 0;
+        var n = c.frames;
+        if(opt) {
+            if(opt.start) s = math.round(opt.start * sr);
+            if(opt.dur !== null) n = math.round(opt.dur * sr);
+            else n = c.frames - s;
+        }
+        if(s < 0) {
+            n = n + s;
+            s = 0;
+        }
+        if(s + n > c.frames) n = c.frames - s;
+        if(n < 0) n = 0;
+        return s, n;
+    };
+
+    var numOr = function(v, def) {
+        if(v === null) return def;
+        return v;
+    };
+
+    var mixFrames = function(dst, src, start, srcOff, n, g, panVal, pbuf) {
+        if(dst.channels == 2) {
+            if(src.channels == 1) {
+                dsp.panMix(ptr(dst, 1, start), ptr(dst, 2, start), ptr(src, 1, srcOff), n, panVal : 0, pbuf, g);
+            } else {
+                var gl = g;
+                var gr = g;
+                if(panVal && panVal > 0) gl = g * (1 - math.min(1, panVal));
+                elseif(panVal && panVal < 0) gr = g * (1 + math.max(-1, panVal));
+                dsp.mix(ptr(dst, 1, start), ptr(src, 1, srcOff), n, gl);
+                dsp.mix(ptr(dst, 2, start), ptr(src, 2, srcOff), n, gr);
+            }
+        } else {
+            if(src.channels == 1) {
+                dsp.mix(ptr(dst, 1, start), ptr(src, 1, srcOff), n, g);
+            } else {
+                dsp.mix(ptr(dst, 1, start), ptr(src, 1, srcOff), n, g * 0.5);
+                dsp.mix(ptr(dst, 1, start), ptr(src, 2, srcOff), n, g * 0.5);
+            }
+        }
+    };
+
+    var methods = {
+        osc = function(wave, freqVal, opt) {
+            opt = opt : {};
+            var w = waveCodes[wave];
+            if(w === null) ..error("未知的波形：" ++ tostring(wave), 2);
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var sr = owner.sampleRate;
+            var fbuf = ..av.audio.control(freqVal, n, sr, 0, ..av.audio.freq);
+            var f0 = 0;
+            if(!fbuf) f0 = ..av.audio.freq(freqVal);
+            var a = numOr(opt.amp, 1);
+            var abuf = ..av.audio.control(a, n, sr);
+            if(abuf) a = 1;
+            var voices = opt.unison : 1;
+            var spread = numOr(opt.spread, 12);
+            var detune = opt.detune : 0;
+            var pw = opt.pw : 0.5;
+            var seed = numOr(opt.seed, 1);
+            var g = a / math.sqrt(voices);
+            for(ch = 1; owner.channels; 1) {
+                var p = ptr(owner, ch, off);
+                for(v = 1; voices; 1) {
+                    var cents = detune;
+                    var phase = opt.phase : 0;
+                    if(voices > 1) {
+                        cents = cents + spread * (2 * (v - 1) / (voices - 1) - 1);
+                        phase = hash01(seed, ch, v);
+                    }
+                    dsp.osc(p, n, w, f0, fbuf, 2 ** (cents / 1200), phase, pw, g, abuf, sr);
+                }
+            }
+            return owner;
+        };
+
+        noise = function(color, opt) {
+            opt = opt : {};
+            var code = noiseCodes[color : "white"];
+            if(code === null) ..error("未知的噪声类型：" ++ tostring(color), 2);
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var a = numOr(opt.amp, 1);
+            var abuf = ..av.audio.control(a, n, owner.sampleRate);
+            if(abuf) a = 1;
+            var seed = numOr(opt.seed, 1);
+            for(ch = 1; owner.channels; 1) {
+                var s = seed;
+                if(ch == 2 && !opt.mono) s = seed + 7919;
+                dsp.noise(ptr(owner, ch, off), n, code, s, a, abuf);
+            }
+            return owner;
+        };
+
+        fm = function(freqVal, opt) {
+            opt = opt : {};
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var sr = owner.sampleRate;
+            var fbuf = ..av.audio.control(freqVal, n, sr, 0, ..av.audio.freq);
+            var f0 = 0;
+            if(!fbuf) f0 = ..av.audio.freq(freqVal);
+            var idx = numOr(opt.index, 2);
+            var ibuf = ..av.audio.control(idx, n, sr);
+            if(ibuf) idx = 0;
+            var a = numOr(opt.amp, 1);
+            var abuf = ..av.audio.control(a, n, sr);
+            if(abuf) a = 1;
+            for(ch = 1; owner.channels; 1) {
+                dsp.fm(ptr(owner, ch, off), n, f0, fbuf, numOr(opt.ratio, 1), idx, ibuf, opt.feedback : 0, a, abuf, sr);
+            }
+            return owner;
+        };
+
+        pluck = function(freqVal, opt) {
+            opt = opt : {};
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var seed = numOr(opt.seed, 1);
+            for(ch = 1; owner.channels; 1) {
+                var s = seed;
+                if(ch == 2 && !opt.mono) s = seed + 101;
+                dsp.pluck(ptr(owner, ch, off), n, ..av.audio.freq(freqVal), opt.decay : 1.5, numOr(opt.bright, 0.5), s, numOr(opt.amp, 1), owner.sampleRate);
+            }
+            return owner;
+        };
+
+        modal = function(freqVal, partials, opt) {
+            opt = opt : {};
+            var off, n = range(owner, opt);
+            if(n <= 0 || !partials || #partials == 0) return owner;
+            var f = ..av.audio.freq(freqVal);
+            var dm = opt.decay : 1;
+            var arr = {};
+            for(i = 1; #partials; 1) {
+                var p = partials[i];
+                arr[#arr + 1] = f * p[1];
+                arr[#arr + 1] = numOr(p[2], 1);
+                arr[#arr + 1] = numOr(p[3], 1) * dm;
+            }
+            var mb = raw.buffer({ double v[] = arr });
+            for(ch = 1; owner.channels; 1) {
+                dsp.modal(ptr(owner, ch, off), n, mb, #partials, numOr(opt.amp, 1), owner.sampleRate);
+            }
+            return owner;
+        };
+
+        dust = function(density, opt) {
+            opt = opt : {};
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var seed = numOr(opt.seed, 1);
+            for(ch = 1; owner.channels; 1) {
+                var s = seed;
+                if(ch == 2 && !opt.mono) s = seed + 31;
+                dsp.dust(ptr(owner, ch, off), n, density, s, numOr(opt.amp, 1), owner.sampleRate);
+            }
+            return owner;
+        };
+
+        amp = function(v, opt) {
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var b = ..av.audio.control(v, n, owner.sampleRate);
+            for(ch = 1; owner.channels; 1) {
+                if(b) dsp.mul(ptr(owner, ch, off), b, n);
+                else dsp.scale(ptr(owner, ch, off), n, v);
+            }
+            return owner;
+        };
+
+        gain = function(db, opt) {
+            if(..type(db) == "number") return owner.amp(..av.audio.dbToAmp(db), opt);
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var b = ..av.audio.control(db, n, owner.sampleRate, 0, ..av.audio.dbToAmp);
+            for(ch = 1; owner.channels; 1) dsp.mul(ptr(owner, ch, off), b, n);
+            return owner;
+        };
+
+        fade = function(fin, fout) {
+            var sr = owner.sampleRate;
+            if(fin && fin > 0) {
+                var n = math.min(owner.frames, math.round(fin * sr));
+                if(n > 0) {
+                    var b = ..av.audio.control({ { 0; 0 }; { fin; 1; "sine" } }, n, sr);
+                    for(ch = 1; owner.channels; 1) dsp.mul(ptr(owner, ch, 0), b, n);
+                }
+            }
+            if(fout && fout > 0) {
+                var n = math.min(owner.frames, math.round(fout * sr));
+                if(n > 0) {
+                    var b = ..av.audio.control({ { 0; 1 }; { fout; 0; "sine" } }, n, sr);
+                    for(ch = 1; owner.channels; 1) dsp.mul(ptr(owner, ch, owner.frames - n), b, n);
+                }
+            }
+            return owner;
+        };
+
+        normalize = function(target, mode) {
+            mode = mode : "peak";
+            var cur;
+            if(mode == "peak") {
+                if(target === null) target = -1;
+                cur = owner.peak();
+            } else {
+                if(target === null) target = -16;
+                var lufsI, lufsM = owner.loudness();
+                cur = lufsM;
+                if(mode == "lufs") cur = lufsI;
+            }
+            if(cur > -150) owner.gain(target - cur);
+            return owner;
+        };
+
+        filter = function(mode, freqVal, q, gainDb, opt) {
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            var sr = owner.sampleRate;
+            var fbuf = ..av.audio.control(freqVal, n, sr, 0, ..av.audio.freq);
+            var f0 = 1000;
+            if(!fbuf) f0 = ..av.audio.freq(freqVal);
+            for(ch = 1; owner.channels; 1) dsp.svf(ptr(owner, ch, off), n, mode, f0, fbuf, q, gainDb : 0, sr);
+            return owner;
+        };
+
+        lp = function(freqVal, q, opt) { return owner.filter(0, freqVal, q : 0.7071, 0, opt); };
+        hp = function(freqVal, q, opt) { return owner.filter(1, freqVal, q : 0.7071, 0, opt); };
+        bp = function(freqVal, q, opt) { return owner.filter(2, freqVal, q : 1, 0, opt); };
+        notch = function(freqVal, q, opt) { return owner.filter(3, freqVal, q : 1, 0, opt); };
+        eq = function(freqVal, db, q, opt) { return owner.filter(4, freqVal, q : 1, db, opt); };
+        lowShelf = function(freqVal, db, opt) { return owner.filter(6, freqVal, 0.7071, db, opt); };
+        highShelf = function(freqVal, db, opt) { return owner.filter(7, freqVal, 0.7071, db, opt); };
+
+        drive = function(amount, typ, mixVal, opt) {
+            var t = shapeTypes[typ : "tanh"];
+            if(t === null) ..error("未知的失真类型：" ++ tostring(typ), 2);
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            for(ch = 1; owner.channels; 1) dsp.shape(ptr(owner, ch, off), n, t, amount : 2, numOr(mixVal, 1));
+            return owner;
+        };
+
+        crush = function(bits, hold, opt) {
+            var off, n = range(owner, opt);
+            if(n <= 0) return owner;
+            for(ch = 1; owner.channels; 1) dsp.crush(ptr(owner, ch, off), n, bits : 8, hold : 1);
+            return owner;
+        };
+
+        pan = function(pos) {
+            pos = pos : 0;
+            var n = owner.frames;
+            if(owner.channels == 1) {
+                var leftBuf = raw.buffer(n * 4 + 4);
+                var rightBuf = raw.buffer(n * 4 + 4);
+                var pbuf = ..av.audio.control(pos, n, owner.sampleRate);
+                var pc = 0;
+                if(!pbuf) pc = pos;
+                dsp.panMix(leftBuf, rightBuf, owner.buf[1], n, pc, pbuf, 1);
+                owner.buf = { leftBuf; rightBuf };
+                owner.channels = 2;
+            } else {
+                if(..type(pos) != "number") ..error("立体声片段的声像只支持数值", 2);
+                if(pos > 0) dsp.scale(owner.buf[1], n, 1 - math.min(1, pos));
+                elseif(pos < 0) dsp.scale(owner.buf[2], n, 1 + math.max(-1, pos));
+            }
+            return owner;
+        };
+
+        stereo = function() {
+            if(owner.channels == 1) owner.pan(0);
+            return owner;
+        };
+
+        mono = function() {
+            if(owner.channels == 2) {
+                dsp.mix(owner.buf[1], owner.buf[2], owner.frames, 1);
+                dsp.scale(owner.buf[1], owner.frames, 0.5);
+                owner.buf = { owner.buf[1] };
+                owner.channels = 1;
+            }
+            return owner;
+        };
+
+        width = function(w) {
+            if(owner.channels == 2) dsp.width(owner.buf[1], owner.buf[2], owner.frames, w);
+            return owner;
+        };
+
+        delay = function(timeSec, opt) {
+            opt = opt : {};
+            var sr = owner.sampleRate;
+            var fb = numOr(opt.feedback, 0.35);
+            var wet = numOr(opt.mix, 0.35);
+            var damp = numOr(opt.damp, 0.3);
+            var pingpong = opt.pingpong;
+            if(pingpong === null) pingpong = true;
+            var tail = opt.tail;
+            if(tail === null) {
+                tail = timeSec;
+                if(fb > 0.001) tail = math.min(8, timeSec * (-3 / math.log10(math.min(fb, 0.99))));
+            }
+            if(pingpong) owner.stereo();
+            owner.extend(tail);
+            var rightBuf = null;
+            var pp = 0;
+            if(owner.channels == 2) {
+                rightBuf = owner.buf[2];
+                if(pingpong) pp = 1;
+            }
+            dsp.delay(owner.buf[1], rightBuf, owner.frames, math.max(1, math.round(timeSec * sr)), fb, wet, damp, pp);
+            return owner;
+        };
+
+        reverb = function(opt) {
+            opt = opt : {};
+            var sr = owner.sampleRate;
+            var mixVal = numOr(opt.mix, 0.25);
+            var room = numOr(opt.room, 0.75);
+            var damp = numOr(opt.damp, 0.5);
+            var pre = numOr(opt.predelay, 0.012);
+            var fb = 0.28 * room + 0.7;
+            var tail = opt.tail;
+            if(tail === null) tail = math.min(8, 0.1 + 0.1 / -math.log10(math.min(fb, 0.995)));
+            owner.stereo();
+            owner.extend(tail + pre);
+            var wet = owner.copy();
+            dsp.freeverb(wet.buf[1], wet.buf[2], wet.frames, room, damp, 1, 0, numOr(opt.width, 1), sr);
+            var lc = numOr(opt.lowcut, 150);
+            var hc = numOr(opt.highcut, 10000);
+            if(lc > 0) wet.hp(lc);
+            if(hc > 0) wet.lp(hc);
+            var s = math.round(pre * sr);
+            if(s < owner.frames) mixFrames(owner, wet, s, 0, owner.frames - s, mixVal, 0);
+            return owner;
+        };
+
+        chorus = function(opt) {
+            opt = opt : {};
+            owner.stereo();
+            dsp.chorus(owner.buf[1], owner.buf[2], owner.frames, numOr(opt.rate, 0.8), numOr(opt.depth, 3), numOr(opt.base, 12), numOr(opt.mix, 0.5), owner.sampleRate);
+            return owner;
+        };
+
+        compress = function(opt) {
+            opt = opt : {};
+            var n = owner.frames;
+            var sL = null;
+            var sR = null;
+            var sc = opt.sidechain;
+            if(sc) {
+                if(sc.sampleRate != owner.sampleRate) ..error("侧链采样率不一致", 2);
+                if(sc.frames < n) sc = sc.copy().resize(n);
+                sL = sc.buf[1];
+                if(sc.channels == 2) sR = sc.buf[2];
+            }
+            var rightBuf = owner.channels == 2 ? owner.buf[2] : null;
+            owner.gainReduction = dsp.compress(owner.buf[1], rightBuf, n, sL, sR, numOr(opt.threshold, -18), numOr(opt.ratio, 3), numOr(opt.knee, 6), numOr(opt.attack, 0.01), numOr(opt.release, 0.15), opt.makeup : 0, owner.sampleRate);
+            return owner;
+        };
+
+        limit = function(opt) {
+            opt = opt : {};
+            var n = owner.frames;
+            var sr = owner.sampleRate;
+            var ceiling = ..av.audio.dbToAmp(numOr(opt.ceiling, -1));
+            var rightBuf = owner.channels == 2 ? owner.buf[2] : null;
+            var det = null;
+            if(opt.truePeak !== false) {
+                det = raw.buffer(n * 4 + 4);
+                dsp.tpEnv(owner.buf[1], rightBuf, n, det, tpCoef, tpTaps, ceiling * 0.5);
+            }
+            var la = math.max(1, math.round(numOr(opt.lookahead, 0.003) * sr));
+            var g = dsp.limit(owner.buf[1], rightBuf, n, det, ceiling, la, numOr(opt.release, 0.08), sr);
+            owner.gainReduction = -..av.audio.ampToDb(g);
+            return owner;
+        };
+
+        mix = function(src, at, opt) {
+            opt = opt : {};
+            if(src.sampleRate != owner.sampleRate) ..error("采样率不一致：" ++ src.sampleRate ++ " / " ++ owner.sampleRate, 2);
+            var sr = owner.sampleRate;
+            var start = math.round(((at : 0) - src.anchor) * sr);
+            var srcOff = 0;
+            var n = src.frames;
+            if(start < 0) {
+                srcOff = -start;
+                n = n - srcOff;
+                start = 0;
+            }
+            if(start + n > owner.frames) n = owner.frames - start;
+            if(n <= 0) return owner;
+            var g = ..av.audio.dbToAmp(opt.gain : 0);
+            var panVal = opt.pan;
+            var pbuf = null;
+            if(..type(panVal) == "table" || ..type(panVal) == "function") {
+                if(src.channels == 2 || owner.channels == 1) ..error("声像曲线只用于单声道片段混入立体声", 2);
+                pbuf = ..av.audio.control(panVal, n, sr, srcOff / sr);
+                panVal = 0;
+            }
+            mixFrames(owner, src, start, srcOff, n, g, panVal, pbuf);
+            return owner;
+        };
+
+        resize = function(frames) {
+            frames = math.max(0, math.round(frames));
+            if(frames == owner.frames) return owner;
+            var m = math.min(frames, owner.frames);
+            for(ch = 1; owner.channels; 1) {
+                var nb = raw.buffer(frames * 4 + 4);
+                if(m > 0) dsp.copy(nb, owner.buf[ch], m);
+                owner.buf[ch] = nb;
+            }
+            owner.frames = frames;
+            return owner;
+        };
+
+        extend = function(sec) {
+            return owner.resize(owner.frames + math.round(sec * owner.sampleRate));
+        };
+
+        pad = function(before, after) {
+            var sr = owner.sampleRate;
+            var b = math.max(0, math.round((before : 0) * sr));
+            var total = owner.frames + b + math.max(0, math.round((after : 0) * sr));
+            for(ch = 1; owner.channels; 1) {
+                var nb = raw.buffer(total * 4 + 4);
+                if(owner.frames > 0) dsp.copy(raw.toPointer(nb, b * 4), owner.buf[ch], owner.frames);
+                owner.buf[ch] = nb;
+            }
+            owner.frames = total;
+            owner.anchor = owner.anchor + b / sr;
+            return owner;
+        };
+
+        trim = function(thresholdDb) {
+            var lim = ..av.audio.dbToAmp(thresholdDb : -70);
+            var first = owner.frames;
+            var last = -1;
+            for(ch = 1; owner.channels; 1) {
+                var f = dsp.firstOver(owner.buf[ch], owner.frames, lim);
+                if(f >= 0 && f < first) first = f;
+                var l = dsp.lastOver(owner.buf[ch], owner.frames, lim);
+                if(l > last) last = l;
+            }
+            if(last < 0) return owner.resize(0);
+            var c = owner.slice(first / owner.sampleRate, (last + 1) / owner.sampleRate);
+            owner.buf = c.buf;
+            owner.frames = c.frames;
+            owner.anchor = math.max(0, owner.anchor - first / owner.sampleRate);
+            return owner;
+        };
+
+        copy = function() {
+            var c = ..av.audio.clip(0, owner.channels, owner.sampleRate, owner.frames);
+            for(ch = 1; owner.channels; 1) {
+                if(owner.frames > 0) dsp.copy(c.buf[ch], owner.buf[ch], owner.frames);
+            }
+            c.anchor = owner.anchor;
+            return c;
+        };
+
+        slice = function(t0, t1) {
+            var sr = owner.sampleRate;
+            var s = math.max(0, math.round((t0 : 0) * sr));
+            var e = owner.frames;
+            if(t1 !== null) e = math.min(owner.frames, math.round(t1 * sr));
+            var n = math.max(0, e - s);
+            var c = ..av.audio.clip(0, owner.channels, sr, n);
+            for(ch = 1; owner.channels; 1) {
+                if(n > 0) dsp.copy(c.buf[ch], ptr(owner, ch, s), n);
+            }
+            return c;
+        };
+
+        reverse = function() {
+            for(ch = 1; owner.channels; 1) dsp.reverse(owner.buf[ch], owner.frames);
+            owner.anchor = math.max(0, owner.frames / owner.sampleRate - owner.anchor);
+            return owner;
+        };
+
+        clear = function() {
+            for(ch = 1; owner.channels; 1) dsp.fill(owner.buf[ch], owner.frames, 0);
+            return owner;
+        };
+
+        pcm16 = function(first, count, opt) {
+            opt = opt : {};
+            first = first : 0;
+            if(count === null) count = owner.frames - first;
+            var ch = opt.channels : owner.channels;
+            if(count <= 0) return "";
+            var out = raw.buffer(count * ch * 2);
+            var s = math.max(0, first);
+            var e = math.min(owner.frames, first + count);
+            if(e > s) {
+                var rightPtr = owner.channels == 2 ? ptr(owner, 2, s) : null;
+                var dither = opt.dither ? 1 : 0;
+                dsp.toPcm16(ptr(owner, 1, s), rightPtr, e - s, raw.toPointer(out, (s - first) * ch * 2), ch, dither, s + 1);
+            }
+            return out;
+        };
+
+        saveWav = function(path, opt) {
+            opt = opt : {};
+            var bits = opt.bits : 16;
+            var ch = owner.channels;
+            var n = owner.frames;
+            var data = null;
+            if(bits == 32) {
+                if(n > 0) {
+                    data = raw.buffer(n * ch * 4);
+                    var rightBuf = ch == 2 ? owner.buf[2] : null;
+                    dsp.toF32(owner.buf[1], rightBuf, n, data, ch);
+                }
+            } elseif(bits == 16) {
+                data = owner.pcm16(0, n, { dither = opt.dither });
+            } else {
+                ..error("只支持 16 位整数或 32 位浮点", 2);
+            }
+            var bytes = n * ch * bits / 8;
+            var hdr = {
+                BYTE riff[4] = "RIFF";
+                INT size = 36 + bytes;
+                BYTE wave[4] = "WAVE";
+                BYTE fmt[4] = "fmt ";
+                INT fmtSize = 16;
+                WORD format = bits == 32 ? 3 : 1;
+                WORD channels = ch;
+                INT sampleRate = owner.sampleRate;
+                INT byteRate = owner.sampleRate * ch * bits / 8;
+                WORD blockAlign = ch * bits / 8;
+                WORD bits = bits;
+                BYTE data[4] = "data";
+                INT dataSize = bytes;
+            };
+            path = ..io.fullpath(path);
+            ..io.createDir(..io.splitpath(path).dir);
+            var f, err = ..io.file(path, "w+b");
+            if(!f) return null, err;
+            f.write(hdr);
+            if(bytes > 0 && data) f.write(data);
+            f.close();
+            return path;
+        };
+
+        peak = function() {
+            var pk = 0;
+            for(ch = 1; owner.channels; 1) pk = math.max(pk, dsp.peak(owner.buf[ch], owner.frames));
+            return ..av.audio.ampToDb(pk);
+        };
+
+        truePeak = function() {
+            var n = owner.frames;
+            if(n <= 0) return -200;
+            var env = raw.buffer(n * 4 + 4);
+            var rightBuf = owner.channels == 2 ? owner.buf[2] : null;
+            var pk = 0;
+            for(ch = 1; owner.channels; 1) pk = math.max(pk, dsp.peak(owner.buf[ch], n));
+            dsp.tpEnv(owner.buf[1], rightBuf, n, env, tpCoef, tpTaps, pk * 0.5);
+            return ..av.audio.ampToDb(dsp.peak(env, n));
+        };
+
+        rms = function() {
+            var n = owner.frames;
+            if(n <= 0) return -200;
+            var s = 0;
+            for(ch = 1; owner.channels; 1) s = s + dsp.sumsq(owner.buf[ch], n);
+            return ..av.audio.ampToDb(math.sqrt(s / (n * owner.channels)));
+        };
+
+        loudness = function() {
+            var sr = owner.sampleRate;
+            var n = owner.frames;
+            if(n <= 0) return -200, -200, -200;
+            var hop = math.round(sr * 0.1);
+            var nh = math.floor(n / hop);
+            var kc = ..av.audio.kweighting(sr);
+            var chw = owner.channels == 1 ? 2 : 1;
+            var hz = {};
+            for(j = 1; nh; 1) hz[j] = 0;
+            var total = 0;
+            for(ch = 1; owner.channels; 1) {
+                var tmp = raw.buffer(n * 4 + 4);
+                dsp.copy(tmp, owner.buf[ch], n);
+                var s1 = kc[1];
+                var s2 = kc[2];
+                dsp.biquad(tmp, n, s1[1], s1[2], s1[3], s1[4], s1[5]);
+                dsp.biquad(tmp, n, s2[1], s2[2], s2[3], s2[4], s2[5]);
+                total = total + dsp.sumsq(tmp, n);
+                if(nh > 0) {
+                    var out = raw.buffer(nh * 8);
+                    dsp.hopSumsq(tmp, n, hop, out, nh);
+                    var v = raw.convert(out, { double v[] = { length = nh } }).v;
+                    for(j = 1; nh; 1) hz[j] = hz[j] + v[j];
+                }
+            }
+            if(nh < 4) {
+                var l = lk(total * chw / n);
+                return l, l, l;
+            }
+            var blocks = {};
+            var mMax = -200;
+            for(j = 1; nh - 3; 1) {
+                var z = (hz[j] + hz[j + 1] + hz[j + 2] + hz[j + 3]) * chw / (4 * hop);
+                blocks[j] = z;
+                var l = lk(z);
+                if(l > mMax) mMax = l;
+            }
+            var sumVal = 0;
+            var cnt = 0;
+            for(j = 1; #blocks; 1) {
+                if(lk(blocks[j]) > -70) {
+                    sumVal = sumVal + blocks[j];
+                    cnt = cnt + 1;
+                }
+            }
+            var integrated = -200;
+            if(cnt > 0) {
+                var rel = lk(sumVal / cnt) - 10;
+                var s2Val = 0;
+                var c2 = 0;
+                for(j = 1; #blocks; 1) {
+                    var l = lk(blocks[j]);
+                    if(l > -70 && l > rel) {
+                        s2Val = s2Val + blocks[j];
+                        c2 = c2 + 1;
+                    }
+                }
+                if(c2 > 0) integrated = lk(s2Val / c2);
+            }
+            var sMax = -200;
+            if(nh >= 30) {
+                var acc = 0;
+                for(j = 1; nh; 1) {
+                    acc = acc + hz[j];
+                    if(j > 30) acc = acc - hz[j - 30];
+                    if(j >= 30) {
+                        var l = lk(acc * chw / (30 * hop));
+                        if(l > sMax) sMax = l;
+                    }
+                }
+            } else {
+                var acc = 0;
+                for(j = 1; nh; 1) acc = acc + hz[j];
+                sMax = lk(acc * chw / (nh * hop));
+            }
+            return integrated, mMax, sMax;
+        };
+
+        bands = function() {
+            var n = owner.frames;
+            var sr = owner.sampleRate;
+            var e = { low = 0; mid = 0; high = 0; air = 0 };
+            if(n <= 0) return { low = 0; mid = 0; high = 0; air = 0; centroid = 0 };
+            var m = raw.buffer(n * 4 + 4);
+            dsp.copy(m, owner.buf[1], n);
+            if(owner.channels == 2) {
+                dsp.mix(m, owner.buf[2], n, 1);
+                dsp.scale(m, n, 0.5);
+            }
+            var band = function(lo, hi) {
+                var t = raw.buffer(n * 4 + 4);
+                dsp.copy(t, m, n);
+                if(lo) {
+                    dsp.svf(t, n, 1, lo, null, 0.7071, 0, sr);
+                    dsp.svf(t, n, 1, lo, null, 0.7071, 0, sr);
+                }
+                if(hi) {
+                    dsp.svf(t, n, 0, hi, null, 0.7071, 0, sr);
+                    dsp.svf(t, n, 0, hi, null, 0.7071, 0, sr);
+                }
+                return dsp.sumsq(t, n);
+            };
+            e.low = band(null, 200);
+            e.mid = band(200, 2000);
+            e.high = band(2000, 8000);
+            e.air = band(8000, null);
+            var total = e.low + e.mid + e.high + e.air;
+            if(total <= 0) return { low = 0; mid = 0; high = 0; air = 0; centroid = 0 };
+            var r = {};
+            for(k, v in e) r[k] = math.round(v / total * 1000) / 10;
+            r.centroid = math.round((e.low * 100 + e.mid * 632 + e.high * 4000 + e.air * 12000) / total);
+            return r;
+        };
+
+        onsets = function(opt) {
+            opt = opt : {};
+            var sr = owner.sampleRate;
+            var n = owner.frames;
+            var result = {};
+            var hop = math.round(sr * 0.0025);
+            var nh = math.floor(n / hop);
+            if(nh < 3) return result;
+            var m = raw.buffer(n * 4 + 4);
+            dsp.copy(m, owner.buf[1], n);
+            if(owner.channels == 2) {
+                dsp.mix(m, owner.buf[2], n, 1);
+                dsp.scale(m, n, 0.5);
+            }
+            var hpf = numOr(opt.highpass, 300);
+            dsp.svf(m, n, 1, hpf, null, 0.7071, 0, sr);
+            dsp.svf(m, n, 1, hpf, null, 0.7071, 0, sr);
+            var out = raw.buffer(nh * 8);
+            dsp.hopSumsq(m, n, hop, out, nh);
+            var h = raw.convert(out, { double v[] = { length = nh } }).v;
+            var e = {};
+            for(j = 1; nh; 1) {
+                var s = h[j];
+                if(j > 1) s = s + h[j - 1];
+                e[j] = ..av.audio.ampToDb(math.sqrt(s / (2 * hop)));
+            }
+            var rise = numOr(opt.rise, 15);
+            var riseMax = numOr(opt.riseOverMax, 6);
+            var floorVal = numOr(opt.floor, -50);
+            var gap = math.round(numOr(opt.gap, 0.08) * sr / hop);
+            var look = 20;
+            var last = -1e9;
+            for(j = 3; nh; 1) {
+                if(e[j] > floorVal && j - last >= gap) {
+                    var mn = e[j - 2];
+                    var mx = e[j - 2];
+                    for(k = math.max(1, j - look); j - 2; 1) {
+                        if(e[k] < mn) mn = e[k];
+                        if(e[k] > mx) mx = e[k];
+                    }
+                    if(e[j] - mn >= rise && e[j] - mx >= riseMax) {
+                        var s0 = math.max(0, (j - 3) * hop);
+                        var s1 = math.min(n, (j + 4) * hop);
+                        var p = raw.toPointer(m, s0 * 4);
+                        var pk = dsp.peak(p, s1 - s0);
+                        var f = dsp.firstOver(p, s1 - s0, pk * 0.25);
+                        if(f < 0) f = 0;
+                        ..table.push(result, (s0 + f) / sr);
+                        last = j;
+                    }
+                }
+            }
+            return result;
+        };
+
+        analyze = function() {
+            var n = owner.frames;
+            var sr = owner.sampleRate;
+            var r = { duration = n / sr; channels = owner.channels; sampleRate = sr };
+            r.peak = owner.peak();
+            r.truePeak = owner.truePeak();
+            r.rms = owner.rms();
+            r.lufs, r.momentaryMax, r.shortTermMax = owner.loudness();
+            var dc = 0;
+            var clipped = 0;
+            var first = n;
+            var last = -1;
+            var lim = ..av.audio.dbToAmp(-60);
+            for(ch = 1; owner.channels; 1) {
+                if(n > 0) dc = math.max(dc, math.abs(dsp.sum(owner.buf[ch], n) / n));
+                clipped = clipped + dsp.countOver(owner.buf[ch], n, 32767 / 32768);
+                var f = dsp.firstOver(owner.buf[ch], n, lim);
+                if(f >= 0 && f < first) first = f;
+                var l = dsp.lastOver(owner.buf[ch], n, lim);
+                if(l > last) last = l;
+            }
+            r.dc = dc;
+            r.clipped = clipped;
+            if(last >= 0) {
+                r.start = first / sr;
+                r["end"] = (last + 1) / sr;
+            }
+            for(k, v in r) {
+                if(..type(v) == "number" && k != "dc" && k != "clipped" && k != "channels" && k != "sampleRate") {
+                    r[k] = math.round(v * 1000) / 1000;
+                }
+            }
+            return r;
+        };
+    };
+
+    _meta = {
+        _get = function(k) {
+            if(k === "duration") return owner.frames / owner.sampleRate;
+            return methods[k];
+        };
+    };
+}
+
+var parseWav = function(data, sr) {
+    var pos = 13;
+    var fmt = null;
+    var dataOff = null;
+    var dataSize = 0;
+    while(pos + 7 <= #data) {
+        var id = ..string.slice(data, pos, pos + 3);
+        var size = ..raw.convert(data, { INT v = 0 }, pos + 3).v;
+        if(id == "fmt ") {
+            fmt = ..raw.convert(data, { WORD format = 0; WORD channels = 0; INT sampleRate = 0; INT byteRate = 0; WORD blockAlign = 0; WORD bits = 0 }, pos + 7);
+            if(fmt.format == 0xFFFE && size >= 26) {
+                fmt.format = ..raw.convert(data, { WORD v = 0 }, pos + 7 + 24).v;
+            }
+        } elseif(id == "data") {
+            dataOff = pos + 7;
+            dataSize = ..math.min(size, #data - dataOff);
+            break;
+        }
+        pos = pos + 8 + size + (size % 2);
+    }
+    if(!fmt || !dataOff) return null, "WAV 文件缺少 fmt 或 data 块";
+    var code = null;
+    if(fmt.format == 1) {
+        code = ({ [8] = 5; [16] = 1; [24] = 2; [32] = 3 })[fmt.bits];
+    } elseif(fmt.format == 3 && fmt.bits == 32) {
+        code = 4;
+    }
+    if(!code) return null, "不支持的 WAV 格式：format=" ++ tostring(fmt.format) ++ " bits=" ++ tostring(fmt.bits), true;
+    if(fmt.sampleRate != sr) return null, "采样率 " ++ tostring(fmt.sampleRate), true;
+    var fileCh = fmt.channels;
+    var frames = ..math.floor(dataSize / (fmt.bits / 8 * fileCh));
+    var c = ..av.audio.clip(0, fileCh > 1 ? 2 : 1, fmt.sampleRate, frames);
+    if(frames > 0) {
+        var rightBuf = c.channels == 2 ? c.buf[2] : null;
+        var dataBuf = ..raw.buffer(dataSize, ..string.slice(data, dataOff + 1, dataOff + dataSize));
+        dsp.fromPcm(dataBuf, frames, fileCh, code, c.buf[1], rightBuf);
+    }
+    return c;
+};
+
+var decodeFile = function(path, sr, seconds) {
+    import sys.mediaFoundation.reader;
+    var rd, err = ..sys.mediaFoundation.reader(path, { sampleRate = sr });
+    if(!rd) return null, err;
+    if(!rd.info || !rd.info.audio) {
+        rd.close();
+        return null, "文件里没有音频：" ++ path;
+    }
+    var pcm, t0 = rd.readAudio(seconds);
+    var a = rd.info.audio;
+    rd.close();
+    if(!pcm) return null, t0 : ("没有解码出音频：" ++ path);
+    if(a.sampleRate != sr) return null, "系统解码器无法输出 " ++ tostring(sr) ++ "Hz";
+    return ..av.audio.fromPcm16(pcm, a.channels, sr);
+};
+
+load = function(path, seconds) {
+    if(..type(path) != "string" || #path == 0) return null, "请指定音频文件路径";
+    if(seconds !== null && !(..type(seconds) == "number" && seconds > 0)) return null, "seconds 应为正数";
+    var full = ..io.exists(path);
+    if(!full) return null, "找不到文件：" ++ path;
+    var sr = ..av.audio.sampleRate;
+    var head = ..io.file.read(full, 12);
+    if(head && #head == 12 && ..string.left(head, 4) == "RIFF" && ..string.slice(head, 9, 12) == "WAVE") {
+        var data = ..string.load(full);
+        if(!data) return null, "无法读取文件：" ++ path;
+        var c, err, other = parseWav(data, sr);
+        if(c) {
+            if(seconds && c.duration > seconds) c = c.slice(0, seconds);
+            return c;
+        }
+        if(!other) return null, err;
+    }
+    var c, err = decodeFile(full, sr, seconds);
+    if(c && seconds && c.duration > seconds) c = c.slice(0, seconds);
+    return c, err;
+};
+
+fromPcm16 = function(pcm, channels, sr) {
+    channels = channels : 2;
+    var frames = ..math.floor(#pcm / (2 * channels));
+    var ch = channels > 1 ? 2 : 1;
+    var c = ..av.audio.clip(0, ch, sr, frames);
+    if(frames > 0) {
+        var rightBuf = ch == 2 ? c.buf[2] : null;
+        var srcBuf = ..type(pcm) == "buffer" ? pcm : ..raw.buffer(#pcm, pcm);
+        dsp.fromPcm(srcBuf, frames, channels, 1, c.buf[1], rightBuf);
+    }
+    return c;
+};

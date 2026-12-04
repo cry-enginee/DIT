@@ -1,0 +1,642 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：gdip.bitmap（x86/x64 统一实现）
+
+import gdi;
+import gdip.image;
+import gdip.imageAttributes;
+
+namespace gdip;
+
+var _gplus = ::Gdiplus;
+
+var releaseIStream = function(pStream) {
+    if(!pStream) return;
+    if(..com && ..com.Release) {
+        ..com.Release(pStream);
+    } else {
+        var rel = ..raw.vtableFn(pStream, 2, "INT()");
+        if(rel) rel();
+    }
+};
+
+// Explicit typed Bitmap flat API bindings (unified x86/x64)
+CreateBitmapFromFile     = _gplus.api("GdipCreateBitmapFromFile", "int(ustring FileName, pointer& Bitmap)");
+CreateBitmapFromStream   = _gplus.api("GdipCreateBitmapFromStream", "int(pointer stream, pointer& Bitmap)");
+CreateBitmapFromGraphics = _gplus.api("GdipCreateBitmapFromGraphics", "int(int width, int height, pointer Graphics, pointer& Bitmap)");
+CreateBitmapFromHBITMAP  = _gplus.api("GdipCreateBitmapFromHBITMAP", "int(ptr hbm, ptr hpal, pointer& Bitmap)");
+CreateHBITMAPFromBitmap  = _gplus.api("GdipCreateHBITMAPFromBitmap", "int(pointer Bitmap, ptr& hbmReturn, INT background)");
+CreateHICONFromBitmap    = _gplus.api("GdipCreateHICONFromBitmap", "int(pointer Bitmap, ptr& hiconReturn)");
+CreateBitmapFromHICON    = _gplus.api("GdipCreateBitmapFromHICON", "int(ptr hicon, pointer& Bitmap)");
+CreateBitmapFromScan0    = _gplus.api("GdipCreateBitmapFromScan0", "int(int width, int height, int stride, int pixelFormat, pointer scan0, pointer& Bitmap)");
+BitmapLockBits           = _gplus.api("GdipBitmapLockBits", "int(pointer Bitmap, struct rect, INT flags, int pixelFormat, struct& lockedBitmapData)");
+BitmapUnlockBits         = _gplus.api("GdipBitmapUnlockBits", "int(pointer Bitmap, struct lockedBitmapData)");
+BitmapGetPixel           = _gplus.api("GdipBitmapGetPixel", "int(pointer Bitmap, int x, int y, INT& color)");
+BitmapSetPixel           = _gplus.api("GdipBitmapSetPixel", "int(pointer Bitmap, int x, int y, INT color)");
+CloneBitmapArea          = _gplus.api("GdipCloneBitmapArea", "int(float x, float y, float cx, float cy, int pixFormat, pointer bmp, pointer& bmp2)");
+BitmapSetResolution      = _gplus.api("GdipBitmapSetResolution", "int(pointer Bitmap, float xdpi, float ydpi)");
+
+// Unified x86/x64 GDI+ BitmapData struct (UINT_PTR Reserved -> ADDR)
+var _bitmapDataMeta = {
+    _get = function(k) {
+        if(..type(k) == "string") {
+            var low = ..string.replace(k, "^[A-Z]", ..string.lower);
+            if(low != k) return owner[[low]];
+        }
+        return null;
+    };
+};
+
+class BitmapData {
+    int     width;
+    int     height;
+    int     stride;
+    int     pixelFormat;
+    pointer scan0;
+    ADDR    reserved;
+    @_bitmapDataMeta;
+}
+BitmapData._meta = _bitmapDataMeta;
+
+loadBitmapFromString = function(bin, len) {
+    if(!bin) return 2, null;
+    if(len === null) len = #bin;
+    if(!len || len <= 0) return 2, null;
+
+    var hMem = ::GlobalAlloc(0x2, len); // GMEM_MOVEABLE
+    if(!hMem) return 3, null;
+    var pMem = ::GlobalLock(hMem);
+    if(!pMem) {
+        ::GlobalFree(hMem);
+        return 3, null;
+    }
+    ::CopyMemory(pMem, bin, len);
+    ::GlobalUnlock(hMem);
+
+    var hr, pStream = ::CreateStreamOnHGlobal(hMem, true, null);
+    if(hr != 0 || !pStream) {
+        ::GlobalFree(hMem);
+        return 1, null;
+    }
+    var re, bmp = CreateBitmapFromStream(pStream, null);
+    releaseIStream(pStream);
+    return re, bmp;
+};
+
+createBitmapFromHandle = function(h, t) {
+    if(!h) return 2, null;
+    if(t === null || t === false || t == 0) {
+        return CreateBitmapFromHBITMAP(h, null, null);
+    } elseif(t == 1) { // IMAGE_ICON
+        var iInfo = ..gdi.getIconInfo(h);
+        if(!iInfo) return CreateBitmapFromHICON(h, null);
+
+        var clrInfo = iInfo.hbmColor ? ..gdi.getBitmapInfo(iInfo.hbmColor) : null;
+        if(iInfo.hbmMask && iInfo.hbmColor && clrInfo && clrInfo.bmBitsPixel == 32) {
+            var mInfo = ..gdi.getBitmapInfo(iInfo.hbmMask);
+            var mBits = mInfo ? ..gdi.getBitmapBits(iInfo.hbmMask, mInfo.bmWidthBytes * mInfo.bmHeight) : null;
+            var clrBmp = ..gdip.bitmap(iInfo.hbmColor);
+            if(clrBmp && mBits) {
+                var clrData = clrBmp.lockData();
+                clrBmp.unlockData(clrData);
+
+                var rows = clrData.bits.rows;
+                var hasAlpha = false;
+                for(y = 1; clrData.height; 1) {
+                    var shift = 0;
+                    var maskIdx = (y - 1) * mInfo.bmWidthBytes + 1;
+                    var bytes = rows[y].bytes;
+                    for(x = 1; clrData.width; 1) {
+                        if(!(((mBits[maskIdx] << shift) & 0x80) != 0)) {
+                            if(bytes[x * 4] != 0) {
+                                hasAlpha = true;
+                                break 2;
+                            } else {
+                                bytes[x * 4] = 0xFF;
+                            }
+                        }
+                        shift = shift + 1;
+                        if(shift % 8 == 0) {
+                            shift = 0;
+                            maskIdx = maskIdx + 1;
+                        }
+                    }
+                }
+                if(hasAlpha) {
+                    var clrBmp2 = ..gdip.bitmap(iInfo.hbmColor);
+                    clrData = clrBmp2.lockData();
+                    clrBmp2.unlockData(clrData);
+                    clrBmp2.delete();
+                }
+                clrBmp.delete();
+                if(iInfo.hbmColor) ::DeleteObject(iInfo.hbmColor);
+                if(iInfo.hbmMask) ::DeleteObject(iInfo.hbmMask);
+
+                var pixelBuf = ..raw.buffer(clrData.stride * clrData.height);
+                for(y = 1; clrData.height; 1) {
+                    var rowBytes = clrData.bits.rows[y].bytes;
+                    var rowBase = (y - 1) * clrData.stride;
+                    for(b = 1; clrData.stride; 1) {
+                        pixelBuf[rowBase + b] = rowBytes[b];
+                    }
+                }
+                var st, pOut = CreateBitmapFromScan0(clrData.width, clrData.height, clrData.stride, 0x26200A, pixelBuf, null);
+                if(st == 0 && pOut) {
+                    // Deep copy so returned GpBitmap does not depend on local pixelBuf
+                    var st2, pCopy = CloneBitmapArea(0, 0, clrData.width, clrData.height, 0x26200A, pOut, null);
+                    DisposeImage(pOut);
+                    return st2, pCopy;
+                }
+                return st, pOut;
+            }
+            if(clrBmp) clrBmp.delete();
+        }
+
+        if(iInfo.hbmColor) ::DeleteObject(iInfo.hbmColor);
+        if(iInfo.hbmMask) ::DeleteObject(iInfo.hbmMask);
+        return CreateBitmapFromHICON(h, null);
+    }
+    return 2, null;
+};
+
+__bmpCache = { @{ _weak = "kv" } };
+
+var _gdip = ..gdip;
+
+class bitmap {
+    ctor(arg, ...) {
+        _gdip._ensureStartup();
+        var tArg = ..type(arg);
+        if(tArg == "string") {
+            var len = #arg;
+            if(len <= 2048) {
+                if(..string.startWith(arg, "http", true) && ..string.match(arg, "^\w+\:") && ..inet && ..inet[["http"]]) {
+                    arg = ..inet.http.get(arg);
+                    if(!arg) return null, "Failed to download image URL";
+                } elseif(len <= 0x410) {
+                    if(!len) error("Parameter @1 cannot be empty string", 2);
+                    var existing = ..io.exist(arg);
+                    if(existing) {
+                        this.path = existing;
+                        var e, pbmp = _gdip.CreateBitmapFromFile(existing, null);
+                        if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromFile failed";
+                        this.pBitmap = pbmp;
+                    }
+                }
+            }
+            if(!this.pBitmap) {
+                var e, pbmp = _gdip.loadBitmapFromString(arg);
+                if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromStream failed";
+                this.pBitmap = pbmp;
+            }
+        } elseif(tArg == "buffer") {
+            var e, pbmp = _gdip.loadBitmapFromString(arg);
+            if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromStream failed";
+            this.pBitmap = pbmp;
+        } elseif(tArg == "table") {
+            if(arg.pGraphics) {
+                var w, h = ...;
+                var e, pbmp = _gdip.CreateBitmapFromGraphics(..math.floor(w), ..math.floor(h), arg.pGraphics, null);
+                if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromGraphics failed";
+                this.pBitmap = pbmp;
+            } elseif(arg.getBitmap) {
+                return arg.getBitmap();
+            } elseif(arg[["pImage"]]) {
+                var w = arg.width;
+                var h = arg.height;
+                var pf = arg.getPixelFormat ? (arg.getPixelFormat() : 0x26200A) : 0x26200A;
+                var bmp = ..gdip.bitmap(w, h, pf);
+                if(!bmp) return null, "Failed to allocate bitmap copy";
+                var g = bmp.getGraphics();
+                if(g) {
+                    g.drawImageStretch(arg, ::RECT(0, 0, w, h));
+                    g.delete();
+                }
+                return bmp;
+            } elseif(..string.builder && ..string.builder.is && ..string.builder.is(arg)) {
+                var e, pbmp = _gdip.loadBitmapFromString(arg, arg.size());
+                if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromStream failed";
+                this.pBitmap = pbmp;
+            } else {
+                return null, "Unsupported table argument for gdip.bitmap";
+            }
+        } elseif(tArg == "pointer") {
+            var e, pbmp = _gdip.createBitmapFromHandle(arg, ...);
+            if(e || !pbmp) return null, _gdip.errMsg[e] : "createBitmapFromHandle failed";
+            this.pBitmap = pbmp;
+        } elseif(tArg == "number") {
+            var height, pixelFormat, scan0, stride = ...;
+            if(..type(height) != "number") {
+                return null, "gdip.bitmap(width, height): height must be a number";
+            }
+            var width = arg;
+            if(!pixelFormat) pixelFormat = 0x26200A; // PixelFormat32bppARGB
+            if(stride === null) stride = 0;
+            var e, pbmp = _gdip.CreateBitmapFromScan0(..math.floor(width), ..math.floor(height), stride, pixelFormat, scan0, null);
+            if(e || !pbmp) return null, _gdip.errMsg[e] : "GdipCreateBitmapFromScan0 failed";
+            this.pBitmap = pbmp;
+            this._initScan0 = scan0;
+        } elseif(tArg == "cdata") {
+            var _, sub = ..type(arg);
+            if(sub == "com.IPicture") {
+                var imgType = null;
+                if(arg.Type == 0x3) imgType = 1;
+                elseif(arg.Type == 0x1) imgType = 0;
+                if(imgType !== null) {
+                    var e, pbmp = _gdip.createBitmapFromHandle(topointer(arg.Handle), imgType);
+                    if(e || !pbmp) return null, _gdip.errMsg[e];
+                    this.pBitmap = pbmp;
+                }
+            } elseif(..type(...) == "number") {
+                return ..gdip.bitmap(..raw.toPointer(arg), ...);
+            }
+        } else {
+            return null, "Invalid argument type for gdip.bitmap: " ++ tostring(tArg);
+        }
+
+        if(!this.pBitmap) return null, ..lasterr();
+        this.activeFrame = 1;
+        this.pImage = this.pBitmap;
+        ..table.gc(this, "delete");
+    };
+    @_metaProperty;
+}
+
+namespace bitmap {
+    self.gdip = ..gdip;
+    var gdip = ..gdip;
+
+    var mapSplit = function(args) {
+        var m = {};
+        for(k, v in args) m[k] = owner[v];
+        return m;
+    };
+
+    _metaProperty = gdip._makeMetaProperty({
+        getPixel = function(x, y) {
+            if(!owner[["pBitmap"]]) return null;
+            var e, clr = gdip.BitmapGetPixel(owner[["pBitmap"]], x, y, 0);
+            if(!e) return clr;
+            return null;
+        };
+
+        setPixel = function(x, y, argb) {
+            if(!owner[["pBitmap"]]) return null, "bitmap disposed";
+            var e = gdip.BitmapSetPixel(owner[["pBitmap"]], x, y, argb);
+            if(e) return null, gdip.errMsg[e];
+            return true;
+        };
+
+        lockMemory = function(rc, format, flags, pixelBytes) {
+            if(!owner[["pBitmap"]]) return null, "bitmap disposed";
+            if(flags === null) flags = 1 | 2; // ImageLockModeRead | ImageLockModeWrite
+            if(format === null) format = owner.getPixelFormat() : 0x26200A;
+            if(!pixelBytes) pixelBytes = 4;
+
+            var w = owner.width;
+            var h = owner.height;
+            var lockRc = rc || ::RECT(0, 0, w, h);
+            var rw = lockRc.right - lockRc.left;
+            var rh = lockRc.bottom - lockRc.top;
+
+            var bmpData = gdip.BitmapData();
+            bmpData.width = rw;
+            bmpData.height = rh;
+            var stride = pixelBytes * rw;
+            if(stride % 4 != 0) stride = stride - (stride % 4) + 4;
+            bmpData.stride = stride;
+            bmpData.pixelFormat = format;
+
+            var scanBuf = ..raw.buffer(stride * rh);
+            bmpData.scan0 = ..raw.toPointer(scanBuf);
+            bmpData._scanBuf = scanBuf;
+
+            var e;
+            e, bmpData = gdip.BitmapLockBits(owner[["pBitmap"]], lockRc, 4 | flags, format, bmpData);
+            if(e) return null, gdip.errMsg[e];
+
+            bmpData._scanBuf = scanBuf;
+            bmpData.scan0 = scanBuf;
+            bmpData.flags = flags;
+            return bmpData;
+        };
+
+        unlockMemory = function(bmpData) {
+            if(!owner[["pBitmap"]]) return null, "bitmap disposed";
+            if(..type(bmpData) != "table") error("Invalid BitmapData argument", 2);
+            var nativeData = gdip.BitmapData();
+            nativeData.width = bmpData.width;
+            nativeData.height = bmpData.height;
+            nativeData.stride = bmpData.stride;
+            nativeData.pixelFormat = bmpData.pixelFormat;
+            nativeData.scan0 = ..type(bmpData.scan0) == "buffer" ? ..raw.toPointer(bmpData.scan0) : bmpData.scan0;
+            nativeData.reserved = bmpData.reserved : 0;
+
+            var e = gdip.BitmapUnlockBits(owner[["pBitmap"]], nativeData);
+            if(e) return null, gdip.errMsg[e];
+            return true;
+        };
+
+        lockData = function(rc, format, flags) {
+            var bmpData, err = owner.lockMemory(rc, format, flags);
+            if(!bmpData) return null, err;
+
+            var buf = bmpData.scan0;
+            var rows = {};
+            for(y = 1; bmpData.height; 1) {
+                var row = {};
+                var base = (y - 1) * bmpData.stride;
+                for(b = 1; bmpData.stride; 1) {
+                    row[b] = buf[base + b];
+                }
+                rows[y] = { bytes = row };
+            }
+            bmpData.bits = { rows = rows };
+            return bmpData;
+        };
+
+        unlockData = function(bmpData) {
+            if(..type(bmpData) != "table" || !bmpData.bits) error("Invalid BitmapData argument", 2);
+            if(bmpData.flags && (bmpData.flags & 2)) {
+                var buf = bmpData._scanBuf || ..raw.buffer(bmpData.stride * bmpData.height);
+                var rows = bmpData.bits.rows;
+                for(y = 1; bmpData.height; 1) {
+                    var row = rows[y];
+                    var base = (y - 1) * bmpData.stride;
+                    if(row.bytes) {
+                        var bytes = row.bytes;
+                        for(b = 1; bmpData.stride; 1) {
+                            buf[base + b] = bytes[b] : 0;
+                        }
+                    } elseif(row.pixels) {
+                        var px = row.pixels;
+                        for(x = 1; bmpData.width; 1) {
+                            var c = px[x] : 0;
+                            var off = base + (x - 1) * 4;
+                            buf[off + 1] = c & 0xFF;
+                            buf[off + 2] = (c >> 8) & 0xFF;
+                            buf[off + 3] = (c >> 16) & 0xFF;
+                            buf[off + 4] = (c >>> 24) & 0xFF;
+                        }
+                    }
+                }
+                bmpData.scan0 = buf;
+            }
+            return owner.unlockMemory(bmpData);
+        };
+
+        lockData32 = function(rc, format, flags) {
+            if(format === null) format = 0x26200A; // PixelFormat32bppARGB
+            if(format != 0x22009 && format != 0x26200A && format != 0xE200B) {
+                return null;
+            }
+            var bmpData, err = owner.lockMemory(rc, format, flags, 4);
+            if(!bmpData) return null, err;
+
+            var buf = bmpData.scan0;
+            var rows = {};
+            for(y = 1; bmpData.height; 1) {
+                var pixels = {};
+                var base = (y - 1) * bmpData.stride;
+                for(x = 1; bmpData.width; 1) {
+                    var off = base + (x - 1) * 4;
+                    var b0 = buf[off + 1] : 0;
+                    var b1 = buf[off + 2] : 0;
+                    var b2 = buf[off + 3] : 0;
+                    var b3 = buf[off + 4] : 0;
+                    pixels[x] = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+                }
+                rows[y] = { pixels = pixels };
+            }
+            bmpData.bits = { rows = rows };
+            return bmpData;
+        };
+
+        expandBitmap = function(cx, cy, t, r, b, l) {
+            if(!cx) error("Parameter @1 width must be positive", 2);
+            if(!cy) error("Parameter @2 height must be positive", 2);
+            var bmpExpand, err = ..gdip.bitmap(cx, cy);
+            if(!bmpExpand) error(err, 2);
+            var g = bmpExpand.getGraphics();
+            g.drawImageExpand(owner, ::RECT(0, 0, cx, cy), t : 0, r : 0, b : 0, l : 0);
+            g.delete();
+            return bmpExpand;
+        };
+
+        setResolution = function(xdpi, ydpi) {
+            if(!owner[["pBitmap"]]) return null, "bitmap disposed";
+            var e = gdip.BitmapSetResolution(owner[["pBitmap"]], xdpi, ydpi);
+            if(e) return null, gdip.errMsg[e];
+            return true;
+        };
+
+        copyHandle = function(width, height) {
+            if(!owner[["pBitmap"]]) return null;
+            if(width == "icon") {
+                var e, hIcon = gdip.CreateHICONFromBitmap(owner[["pBitmap"]], null);
+                if(e) error(gdip.errMsg[e] : "GdipCreateHICONFromBitmap failed", 2);
+                return hIcon;
+            }
+            var e, hbmp = gdip.CreateHBITMAPFromBitmap(owner[["pBitmap"]], null, 0x808080);
+            if(e) error(gdip.errMsg[e] : "GdipCreateHBITMAPFromBitmap failed", 2);
+            if((width && width != 0) || (height && height != 0)) {
+                var hbmp2 = ::CopyImage(hbmp, 0, width : 0, height : 0, 4 | 8);
+                ::DeleteObject(hbmp);
+                return hbmp2;
+            }
+            return hbmp;
+        };
+
+        copy = function(imgAttr) {
+            var bmp = ..gdip.bitmap(owner.width, owner.height);
+            if(!bmp) return null;
+            var g = bmp.getGraphics();
+            g.drawImage(owner, 0, 0, imgAttr);
+            g.delete();
+            return bmp;
+        };
+
+        clone = function(x, y, cx, cy, pixelFormat) {
+            if(!owner[["pBitmap"]]) return null, "bitmap disposed";
+            if(owner._initScan0) {
+                error("Cannot call shallow clone() on a scan0-backed bitmap; use deepClone() or copy()", 2);
+            }
+            if(x === null) x = 0;
+            if(y === null) y = 0;
+            if(!cx) cx = owner.width;
+            if(!cy) cy = owner.height;
+            if(!pixelFormat) pixelFormat = 0x26200A;
+
+            var e, pOut = gdip.CloneBitmapArea(..math.floor(x), ..math.floor(y), cx, cy, pixelFormat, owner[["pBitmap"]], null);
+            if(e) return null, gdip.errMsg[e];
+            if(!pOut) return null;
+            return ..table.gc({
+                pBitmap = pOut;
+                pImage = pOut;
+                activeFrame = 1;
+                @owner@;
+            }, "delete");
+        };
+
+        deepClone = function() {
+            var pf = owner.getPixelFormat() : 0x26200A;
+            var bmpNew = ..gdip.bitmap(owner.width, owner.height, pf);
+            if(!bmpNew) return null;
+            var memNew = bmpNew.lockMemory(null, pf, 2);
+            var memOld = owner.lockMemory(null, pf, 1);
+            if(memNew && memOld) {
+                ..raw.copy(memNew.scan0, memOld.scan0, #memOld.scan0);
+            }
+            if(memNew) bmpNew.unlockMemory(memNew);
+            if(memOld) owner.unlockMemory(memOld);
+            return bmpNew;
+        };
+
+        resize = function(cx, cy, mode, ...) {
+            var pf = owner.getPixelFormat() : 0x26200A;
+            var bmp = ..gdip.bitmap(cx, cy, pf);
+            if(!bmp) return null;
+            var g = bmp.getGraphics();
+            if(g.drawBackground) {
+                g.drawBackground(owner, mode || "scale", ::RECT(0, 0, cx, cy), ...);
+            } else {
+                g.interpolationMode = 7;
+                g.drawImageRect(owner, 0, 0, cx, cy);
+            }
+            g.delete();
+            return bmp;
+        };
+
+        getThumbnail = function(cx, cy, constRatio) {
+            var img = owner.getThumbnailImage(cx, cy, constRatio);
+            if(!img) return null;
+            var bmp = ..gdip.bitmap(img);
+            img.delete();
+            return bmp;
+        };
+
+        saveToIcon = function(size, path, ...) {
+            var d = owner.resize(size, size, ...);
+            if(!d) return null;
+            var png = d.saveToBuffer("*.png");
+            d.delete();
+            if(!png) return null;
+
+            var header = ..raw.buffer({
+                WORD idRsv = 0;
+                WORD idType = 1;
+                WORD idCount = 1;
+                BYTE w = size >= 256 ? 0 : size;
+                BYTE h = size >= 256 ? 0 : size;
+                BYTE colorCount = 0;
+                BYTE rsv = 0;
+                WORD planes = 1;
+                WORD bitCount = 32;
+                INT  size = #png;
+                INT  imgOffset = 22;
+                _struct_aligned = 2;
+            });
+            var out = ..raw.buffer(22 + #png);
+            ..raw.copy(out, header, 22);
+            ..raw.copy(topointer(out, 22), png, #png);
+            if(path) return ..string.save(path, out);
+            return out;
+        };
+
+        split = function(cols, rows, t, r, b, l) {
+            if(cols === null) cols = 1;
+            if(rows === null) rows = 1;
+            t = t : 0;
+            r = r : 0;
+            b = b : 0;
+            l = l : 0;
+            var w = owner.width / cols;
+            var h = owner.height / rows;
+            var imgs = {};
+            for(row = 1; rows; 1) {
+                for(col = 1; cols; 1) {
+                    var x = (col - 1) * w + l;
+                    var y = (row - 1) * h + t;
+                    var cx = w - l - r;
+                    var cy = h - t - b;
+                    ..table.push(imgs, owner.clone(x, y, cx, cy));
+                }
+            }
+            imgs.map = mapSplit;
+            return imgs;
+        };
+
+        isCached = function() {
+            return !!owner[["__cached"]];
+        };
+
+        delete = function() {
+            var p = owner[["pBitmap"]];
+            if(p) {
+                ..gdip.__bmpCache[p] = null;
+                if(owner.graphics__) {
+                    owner.graphics__.delete();
+                    owner.graphics__ = null;
+                }
+                gdip.DisposeImage(p);
+                owner[["pBitmap"]] = null;
+                owner[["pImage"]] = null;
+            }
+        };
+
+        _topointer = function() {
+            return owner[["pBitmap"]];
+        };
+    }, ..gdip.image._metaProperty);
+
+    _metaProperty.lockdata = function() {
+        var bmpData, err = owner.lockData32(null, 0x26200A);
+        if(!bmpData) return null, err;
+        var arrRows = {};
+        for(y = 1; bmpData.height; 1) {
+            arrRows[y] = { array = bmpData.bits.rows[y].pixels };
+        }
+        bmpData.bits.array = arrRows;
+        return bmpData;
+    };
+    _metaProperty.unlockData32 = _metaProperty.unlockData;
+    _metaProperty.unlockdata   = _metaProperty.unlockData;
+    _metaProperty.lockPixels   = _metaProperty.lockMemory;
+    _metaProperty.unlockPixels = _metaProperty.unlockMemory;
+    _metaProperty.lockBits     = _metaProperty.lockMemory;
+    _metaProperty.unlockBits   = _metaProperty.unlockMemory;
+    _metaProperty.dispose      = _metaProperty.delete;
+
+    // Inherit gdip.image methods onto gdip.bitmap._metaProperty
+    ..table.mix(_metaProperty, ..gdip.image._metaProperty);
+    // Keep gdip.bitmap's own _get/_set dispatch clean by attaching _proto fallback if needed
+    for(k, v in ..gdip.image._metaProperty) {
+        if(k != "_get" && k != "_set" && _metaProperty[[k]] === null) {
+            _metaProperty[[k]] = v;
+        }
+    }
+
+    is = function(bmp) {
+        return ..type(bmp) == "table" && bmp@ == _metaProperty;
+    };
+}
+
+loadCachedBitmap = function(path, cacheKey) {
+    if(..type(path) == "table" && path[["pBitmap"]]) return path;
+    if(cacheKey === false) return bitmap(path);
+
+    if(cacheKey === null && ..type(path) == "string" && #path < 0x410) {
+        cacheKey = path;
+    }
+
+    if(..type(cacheKey) == "string") {
+        var bmp = __bmpCache[cacheKey];
+        if(bmp && bmp.isValid() && bmp.totalFrames <= 1) return bmp;
+        bmp = bitmap(path);
+        if(bmp && bmp.totalFrames <= 1) {
+            __bmpCache[cacheKey] = bmp;
+            bmp[["__cached"]] = true;
+        }
+        return bmp;
+    }
+
+    return bitmap(path);
+};

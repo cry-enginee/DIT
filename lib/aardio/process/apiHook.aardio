@@ -1,0 +1,157 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.apiHook（x86/x64 统一实现）
+
+import process;
+import raw.apiHook;
+
+namespace process;
+
+var apiFlushInstructionCache = ::Kernel32.api("FlushInstructionCache", "bool(pointer hProcess, addr lpBaseAddress, ADDR dwSize)");
+
+class apiHook {
+    ctor(...) {
+        var prcs, err = ..process(...);
+        if(!prcs) return null, err;
+
+        this.process = prcs;
+        this.loadLibrary = prcs.remoteApi("addr(ustring libName)", "kernel32.dll", "LoadLibraryW", "stdcall");
+        this.freeLibrary = prcs.remoteApi("bool(addr hModule)", "kernel32.dll", "FreeLibrary", "stdcall");
+        this.getProcAddress = prcs.remoteApi("addr(addr hModule, string lpProcName)", "kernel32.dll", "GetProcAddress", "stdcall");
+        this._hookfunc = {};
+
+        ..table.gc(this, "unInstallAll");
+    };
+
+    install = function(dllName, apiName, jmpDllName, jmpApiName) {
+        var hookInfo = {};
+        var addrTargetFunction = dllName;
+        var hookTarget = jmpDllName;
+        var hookApi = jmpApiName;
+
+        if(type(dllName) == type.string) {
+            dllName = ..io.localpath(dllName) : dllName;
+            var hModule = this.loadLibrary(dllName);
+            if(!hModule) {
+                return null, "LoadLibrary('" ++ dllName ++ "') failed!";
+            }
+            addrTargetFunction = this.getProcAddress(hModule, apiName);
+            if(!addrTargetFunction) {
+                return null, "GetProcAddress('" ++ apiName ++ "') failed!";
+            }
+            hookInfo.hModule = hModule;
+        } else {
+            hookTarget = apiName;
+            hookApi = jmpDllName;
+        }
+
+        var addrHookFunction = hookTarget;
+        if(type(hookTarget) == type.string) {
+            hookTarget = ..io.localpath(hookTarget) : hookTarget;
+            var hModule = this.loadLibrary(hookTarget);
+            if(!hModule) {
+                return null, "LoadLibrary('" ++ hookTarget ++ "') failed!";
+            }
+            addrHookFunction = this.getProcAddress(hModule, hookApi);
+            if(!addrHookFunction) {
+                return null, "GetProcAddress('" ++ hookApi ++ "') failed!";
+            }
+            hookInfo.hHookModule = hModule;
+        }
+
+        var targetIsX64 = this.process.isX64();
+        var jmpOpCodeLen = targetIsX64 ? 14 : 5;
+        var probeLen = targetIsX64 ? 32 : 10;
+
+        var addrProtect = this.process.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, probeLen);
+        if(!addrProtect) {
+            error("修改内存属性失败!", 2);
+        }
+
+        var rawOpCode = this.process.readString(addrTargetFunction, probeLen);
+        var restoreOpCode;
+        hookInfo.restoreOpCodeSize, restoreOpCode = getHookSize(rawOpCode, jmpOpCodeLen, targetIsX64);
+
+        var addrTrampoline = this.process.malloc(hookInfo.restoreOpCodeSize + jmpOpCodeLen, 0x40/*_PAGE_EXECUTE_READWRITE*/);
+        if(!addrTrampoline) {
+            this.process.protect(addrTargetFunction, addrProtect, probeLen);
+            return null, "在目标进程分配跳板内存失败";
+        }
+
+        if(targetIsX64) {
+            this.process.write(
+                addrTrampoline,
+                restoreOpCode,
+                '\xFF\x25\x00\x00\x00\x00',
+                { LONG retAddr = addrTargetFunction + hookInfo.restoreOpCodeSize }
+            );
+            this.process.write(
+                addrTargetFunction,
+                '\xFF\x25\x00\x00\x00\x00',
+                { LONG hookAddr = addrHookFunction }
+            );
+        } else {
+            this.process.write(
+                addrTrampoline,
+                restoreOpCode,
+                '\xE9',
+                { int jmpAddr = addrTargetFunction + hookInfo.restoreOpCodeSize - (addrTrampoline + hookInfo.restoreOpCodeSize + jmpOpCodeLen) }
+            );
+            this.process.write(
+                addrTargetFunction,
+                '\xE9',
+                { int jmpAddr = addrHookFunction - (addrTargetFunction + jmpOpCodeLen) }
+            );
+        }
+
+        apiFlushInstructionCache(this.process.handle, addrTrampoline, hookInfo.restoreOpCodeSize + jmpOpCodeLen);
+        apiFlushInstructionCache(this.process.handle, addrTargetFunction, hookInfo.restoreOpCodeSize);
+
+        ..table.assign(hookInfo, {
+            addrProtect = addrProtect;
+            addrTrampoline = addrTrampoline;
+            addrHookFunction = addrHookFunction;
+            addrTargetFunction = addrTargetFunction;
+        });
+
+        this._hookfunc[addrTargetFunction] = hookInfo;
+        return hookInfo;
+    };
+
+    unInstall = function(hookInfo) {
+        if(!hookInfo || !hookInfo.addrTargetFunction) {
+            return;
+        }
+
+        if(this.process.stillActive()) {
+            this.process.suspend();
+            var restoreCode = this.process.readString(hookInfo.addrTrampoline, hookInfo.restoreOpCodeSize);
+            if(restoreCode) {
+                this.process.writeString(hookInfo.addrTargetFunction, restoreCode);
+            }
+
+            this.process.protect(hookInfo.addrTargetFunction, hookInfo.addrProtect, hookInfo.restoreOpCodeSize);
+            apiFlushInstructionCache(this.process.handle, hookInfo.addrTargetFunction, hookInfo.restoreOpCodeSize);
+            this.process.mfree(hookInfo.addrTrampoline);
+
+            if(hookInfo.hModule) this.freeLibrary(hookInfo.hModule);
+            if(hookInfo.hHookModule) this.freeLibrary(hookInfo.hHookModule);
+
+            this.process.resume();
+        }
+
+        this._hookfunc[hookInfo.addrTargetFunction] = null;
+    };
+
+    unInstallAll = function() {
+        for(k, hookInfo in this._hookfunc) {
+            this.unInstall(hookInfo);
+        }
+    };
+
+    resume = function() {
+        return this.process.resume();
+    };
+}
+
+namespace apiHook {
+    getHookSize = ..raw.apiHook.getHookSize;
+}

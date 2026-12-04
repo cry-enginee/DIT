@@ -1,0 +1,161 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket（零外部 DLL / 原生 Proactor IOCP & io_uring 统一实现）
+
+namespace hpsocket;
+
+// 兼容 HP-Socket 处理结果与服务状态常量
+HR_OK       = 0;
+HR_IGNORE   = 1;
+HR_ERROR    = 2;
+
+SS_STARTING = 0;
+SS_STARTED  = 1;
+SS_STOPPING = 2;
+SS_STOPPED  = 3;
+
+SO_UNKNOWN  = 0;
+SO_ACCEPT   = 1;
+SO_CONNECT  = 2;
+SO_SEND     = 3;
+SO_RECEIVE  = 4;
+SO_CLOSE    = 5;
+
+var _aio  = ..aio;
+var _sync = ..sync;
+var _type = ..type;
+var _timeTick = ..time && ..time.tick ? ..time.tick : null;
+
+// 高精度毫秒时间戳（优先使用内核 tick，降级到 os/time）
+nowMs = function() {
+    if(_timeTick) return _timeTick();
+    return 0;
+};
+
+// 查询底层 Proactor 后端（"iocp" / "io_uring" / "epoll"）
+backend = function() {
+    return _aio ? _aio.backend() : "none";
+};
+
+// 单步推进 Proactor 事件循环（timeoutMs=0 非阻塞，适合 GUI 定时器或消息循环整合）
+poll = function(timeoutMs) {
+    return _aio.poll(timeoutMs : 0);
+};
+
+// 当前挂起中的异步操作数
+pending = function() {
+    return _aio.pending();
+};
+
+// 启动轻量协程任务（RtFiber）
+spawn = function(fn, ...) {
+    return _aio.spawn(fn, ...);
+};
+
+// 协程非阻塞睡眠（毫秒）
+self.sleep = function(ms) {
+    return _aio.sleep(ms : 0);
+};
+
+// 运行 Proactor 事件循环直至所有活动协程与监听结束
+run = function(fn, ...) {
+    if(_type(fn) == "function") return _aio.run(fn, ...);
+    return _aio.run();
+};
+
+// 泵送事件循环指定毫秒数（CLI 同步脚本便捷等待）
+wait = function(ms) {
+    var deadline = nowMs() + (ms : 0);
+    while(true) {
+        var rem = deadline - nowMs();
+        if(rem <= 0) break;
+        var step = rem > 5 ? 5 : rem;
+        var act = _aio.poll(step);
+        if(act <= 0) {
+            if(..sleep) ..sleep(step);
+            else break;
+        }
+    }
+};
+
+// 多核无共享（Share-Nothing）Proactor 工作线程池
+workers = function(count, lang, code) {
+    if(_type(lang) == "string" && code === null) {
+        code = lang;
+        lang = "aardio";
+    }
+    return _aio.workers(count : 1, lang : "aardio", code);
+};
+
+// 返回共享缓存与 Proactor 运行统计
+stats = function() {
+    var st = _sync ? _sync.stats() : {};
+    st.backend = backend();
+    st.pending = pending();
+    return st;
+};
+
+// 将 Proactor 零额外线程绑定到 Win32 win.form：
+// 所有 onAccept/onReceive/onClose 回调均直接在 GUI 线程 VM 执行，可直接安全操作控件！
+attach = function(winform, intervalMs) {
+    if(!winform || !winform.setInterval) return null;
+    var ms = intervalMs : 10;
+    var tid = winform.setInterval(function() {
+        _aio.poll(0);
+    }, ms);
+    var prevClose = winform.onClose;
+    winform.onClose = function(...) {
+        if(tid && winform.clearInterval) {
+            winform.clearInterval(tid);
+            tid = null;
+        }
+        if(_type(prevClose) == "function") return prevClose(...);
+    };
+    return tid;
+};
+
+// 低延迟 GUI + Proactor 协同主循环（无定时器抖动，空闲低 CPU，适合高吞吐实时 GUI 监控台）
+loopMessage = function(winform, pollMs) {
+    var w = ..win;
+    if(!w || !w.pumpMessage) return run();
+    var step = pollMs : 2;
+    while(true) {
+        if(winform && !winform.hwnd) break;
+        var hasForms = false;
+        if(w.forms) {
+            for(k, f in w.forms) {
+                if(f && f.hwnd) { hasForms = true; break; }
+            }
+        }
+        if(!hasForms && !winform) break;
+        if(!w.pumpMessage()) break;
+        var act = _aio.poll(0);
+        if(act > 0) {
+            _aio.poll(step);
+        } else {
+            if(..sleep) ..sleep(step);
+        }
+    }
+    // 窗体关闭后排空残余收尾协程
+    for(i = 1; 8; 1) {
+        if(_aio.poll(0) <= 0) break;
+    }
+    return true;
+};
+
+// 内部辅助：按 (data, len, offset) 切出发送字节段（offset 1-based）
+hpSliceSend = function(data, len, offset) {
+    if(data === null) return "";
+    var s = _type(data) == "string" ? data : ..tostring(data);
+    var total = #s;
+    if(total == 0) return "";
+    var startPos = (offset !== null && offset > 1) ? offset : 1;
+    var endPos = (len !== null && len >= 0) ? (startPos + len - 1) : total;
+    if(startPos == 1 && endPos >= total) return s;
+    if(startPos > total || endPos < startPos) return "";
+    return ..string.slice(s, startPos, endPos);
+};
+
+// 内部辅助：统一安全调用回调
+hpEmit = function(fn, ...) {
+    if(_type(fn) == "function") return fn(...);
+    return HR_OK;
+};

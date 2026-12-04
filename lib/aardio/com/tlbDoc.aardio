@@ -1,0 +1,248 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.tlbDoc（x86/x64 统一实现）
+import com;
+
+namespace com;
+
+class tlbDoc {
+    ctor(...) {
+        return getDoc(null, ...);
+    };
+}
+
+namespace tlbDoc {
+    ::OleAut32 := ..raw.loadDll("OleAut32.dll");
+    var apiLoadTypeLibEx = ::OleAut32.api("LoadTypeLibEx", "int(ustring szFile, int regkind, pointer& pptlib)");
+    var apiSysFreeString = ::OleAut32.api("SysFreeString", "void(pointer bstr)");
+
+    var readBstr = function(bstrPtr) {
+        if(!bstrPtr) return null;
+        var s = ..string.fromUtf16(bstrPtr, 65001, -1);
+        apiSysFreeString(bstrPtr);
+        return s;
+    };
+
+    var wrapNativeTypeLib = function(path) {
+        var full = ..io.fullpath(path);
+        var hr, pTlib = apiLoadTypeLibEx(full, 2/*REGKIND_NONE*/, null);
+        if(hr < 0 || !pTlib) return null;
+
+        var fnReleaseLib  = ..raw.vtableFn(pTlib, 2, "INT()");
+        var fnGetCount    = ..raw.vtableFn(pTlib, 3, "INT()");
+        var fnGetTypeInfo = ..raw.vtableFn(pTlib, 4, "int(INT index, pointer& ppTInfo)");
+        var fnGetLibDoc   = ..raw.vtableFn(pTlib, 9, "int(int index, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+
+        return {
+            GetDocumentation = function() {
+                var hrDoc, pName, pDoc, _, pHelp = fnGetLibDoc(-1, null, null, 0, null);
+                if(hrDoc < 0) return {};
+                var name = readBstr(pName);
+                var doc = readBstr(pDoc);
+                readBstr(pHelp);
+                return { name = name; description = doc };
+            };
+            GetTypeInfoCount = function() {
+                return fnGetCount();
+            };
+            GetTypeInfo = function(idx) {
+                var hrInfo, pInfo = fnGetTypeInfo(idx - 1, null);
+                if(hrInfo < 0 || !pInfo) return null;
+                var fnRelInfo   = ..raw.vtableFn(pInfo, 2, "INT()");
+                var fnGetAttr   = ..raw.vtableFn(pInfo, 3, "int(pointer& ppTypeAttr)");
+                var fnGetDoc    = ..raw.vtableFn(pInfo, 12, "int(int memid, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+                var fnRelAttr   = ..raw.vtableFn(pInfo, 19, "void(pointer pTypeAttr)");
+                return {
+                    GetDocumentation = function() {
+                        var hrD, pN, pD, _, pH = fnGetDoc(-1, null, null, 0, null);
+                        if(hrD < 0) return { name = "" };
+                        var n = readBstr(pN) : "";
+                        var d = readBstr(pD) : "";
+                        readBstr(pH);
+                        return { name = n; description = d };
+                    };
+                    GetTypeAttr = function() {
+                        var hrA, pA = fnGetAttr(null);
+                        if(hrA < 0 || !pA) return { Funcs = 0 };
+                        // TYPEATTR: GUID(16), lcid(4), dwReserved(4), memidConstructor(4), memidDestructor(4),
+                        // lpstrSchema(ptr), cbSizeInstance(4), typekind(4), cFuncs(WORD), cVars(WORD)...
+                        var ptrSize = ..raw.sizeof("pointer");
+                        var offFuncs = (ptrSize == 8) ? 48 : 44;
+                        var buf = ..raw.buffer(2);
+                        ..raw.copy(buf, ..topointer(..tonumber(pA) + offFuncs), 2);
+                        var cFuncs = ..raw.convert(buf, { WORD v }).v;
+                        fnRelAttr(pA);
+                        return { Funcs = cFuncs };
+                    };
+                    GetFuncDesc = function(fidx) {
+                        return null;
+                    };
+                    _release = function() {
+                        fnRelInfo();
+                    };
+                };
+            };
+            _release = function() {
+                fnReleaseLib();
+            };
+        };
+    };
+
+    getDoc = function(log, ...) {
+        var firstArg = ...;
+        var tlb = null;
+        if(..com.IsObject(firstArg)) {
+            var ti = ..com.GetTypeInfo(firstArg);
+            if(ti) {
+                tlb = {
+                    GetDocumentation = function() { return {}; };
+                    GetTypeInfoCount = function() { return 1; };
+                    GetTypeInfo = function() { return ti; };
+                };
+            }
+        } else {
+            if(..com[["LoadTypeLibrary"]]) {
+                tlb = ..com.LoadTypeLibrary(...);
+            } elseif(..type(firstArg) == "string") {
+                tlb = wrapNativeTypeLib(firstArg);
+            }
+        }
+
+        if(!tlb) return;
+
+        var push = ..table.push;
+        var output = {};
+
+        var libDoc = tlb.GetDocumentation ? tlb.GetDocumentation() : null;
+        var libraryName = (libDoc && libDoc[["name"]]) ? libDoc[["name"]] : "";
+        if(#libraryName) {
+            libraryName = libraryName ++ ".";
+        }
+
+        var count = tlb.GetTypeInfoCount();
+        for(i = 1; count; 1) {
+            var typeinfo = tlb.GetTypeInfo(i);
+            if(!typeinfo) continue;
+            var typeattr = typeinfo.GetTypeAttr();
+            if(!typeattr || !typeattr.Funcs) {
+                if(typeinfo[["_release"]]) typeinfo._release();
+                continue;
+            }
+
+            var tiDoc = typeinfo.GetDocumentation();
+            var tiName = tiDoc ? (tiDoc.name : "") : "";
+            if(!log) {
+                push(output, libraryName ++ tiName, '\n');
+                push(output, '________________________________________________________________\n\n');
+            }
+
+            for(j = 1; typeattr.Funcs; 1) {
+                var func = typeinfo.GetFuncDesc(j);
+                if(!func) continue;
+                if(!func.type) func.type = "";
+                if(!func.parameters) func.parameters = {};
+
+                if(func.invkind == "_get") {
+                    push(output, "DISPID: ", func.memid, (func.memid == 0) ? ' 默认属性\n' : '\n');
+                    if(#func.parameters) {
+                        push(output, "读属性函数: " ++ getFunction(func), '\n');
+                        if(#func.description) push(output, "描述: ", func.description, '\n');
+                        push(output, getParameters(func), '\n');
+                    } else {
+                        push(output, "读属性名: " ++ func.name ++ " 返回类型:" ++ func.type, '\n');
+                        if(#func.description) push(output, "描述: ", func.description, '\n');
+                    }
+                } elseif(func.invkind == "_set") {
+                    push(output, "DISPID: ", func.memid, (func.memid == 0) ? ' 默认属性\n' : '\n');
+                    if(#func.parameters) {
+                        push(output, "写属性函数: " ++ getFunction(func), '\n');
+                        if(#func.description) push(output, "描述: ", func.description, '\n');
+                        push(output, getParameters(func), '\n');
+                    } else {
+                        push(output, "写属性名: " ++ func.name ++ " 写入类型:" ++ func.type, '\n');
+                        if(#func.description) push(output, "描述: ", func.description, '\n');
+                    }
+                } elseif(func.invkind == "function") {
+                    push(output, "DISPID: ", func.memid, (func.memid == 0) ? ' 默认方法\n' : '\n');
+                    push(output, "函数: " ++ getFunction(func), '\n');
+                    if(#func.description) push(output, "描述: ", func.description, '\n');
+                    push(output, getParameters(func), '\n');
+                }
+
+                push(output, '\n');
+            }
+
+            if(log) {
+                push(output, '________________________________________________________________\n\n');
+                push(output, tiName, ' 完成\n');
+                log(..string.join(output, ''), count);
+                output = {};
+            }
+
+            if(typeinfo[["_release"]]) typeinfo._release();
+            typeinfo = null;
+        }
+
+        if(tlb[["_release"]]) tlb._release();
+        tlb = null;
+        collectgarbage("collect");
+
+        if(!log) return ..string.join(output, '');
+    };
+
+    getFunction = function(func) {
+        var output = func.name : "";
+        if(func.invkind == "_set") {
+            output = "set" ++ output;
+        } elseif(func.invkind == "_get") {
+            output = "get" ++ output;
+        }
+
+        output = output ++ "(";
+
+        var params = func.parameters : {};
+        var len = #params;
+        for(i = 1; len; 1) {
+            var p = params[i];
+            if(i > 1) output = output ++ ",";
+
+            var t = p.type : "unknown";
+            if(t == "pointer/*VARIANT*/") t = "variant";
+            elseif(t == "pointer/*VARIANT*/[]") t = "variant[]";
+            else t = ..string.replace(t, "/\*.+\*/", "");
+
+            if((i == len) && (func.ParamsOpt == -1)) {
+                t = ..string.replace(t, "\[\]", "");
+                output = output ++ t ++ " " ++ (p.name : "") ++ "...";
+            } else {
+                output = output ++ t ++ " " ++ (p.name : "");
+            }
+        }
+
+        output = output ++ ")";
+        return output;
+    };
+
+    getParameters = function(func) {
+        var output = '\t返回值类型: ' ++ (func.type : "");
+        var params = func.parameters : {};
+        var len = #params;
+        for(i = 1; len; 1) {
+            var p = params[i];
+            output = output ++ '\r\n\t参数名:' ++ (p.name : "") ++ " 参数类型:" ++ (p.type : "unknown");
+            if(p.in) output = output ++ " 输入参数";
+            if(p.out) output = output ++ " 输出参数";
+            if(p.opt) output = output ++ " 可选参数";
+            if((i == len) && (func.ParamsOpt == -1)) output = output ++ " 不定个数参数";
+        }
+        return output;
+    };
+
+    dump = function(...) {
+        if(..global[["_STUDIO_INVOKED"]]) ..global.import("console");
+        if(..console) {
+            getDoc(function(docText, count) {
+                ..console.log(docText);
+                if(count > 1 && ..console[["more"]]) ..console.more();
+            }, ...);
+        }
+    };
+}

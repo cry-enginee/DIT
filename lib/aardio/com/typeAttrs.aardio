@@ -1,0 +1,289 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.typeAttrs（x86/x64 统一实现）
+import com;
+import win.guid;
+import win.reg;
+
+namespace com.typeAttrs;
+
+::OleAut32 := ..raw.loadDll("OleAut32.dll");
+var apiLoadTypeLibEx = ::OleAut32.api("LoadTypeLibEx", "int(ustring szFile, int regkind, pointer& pptlib)");
+var apiSysFreeString = ::OleAut32.api("SysFreeString", "void(pointer bstr)");
+
+var typeKindNames = {
+    [0] = "enumeration";
+    [1] = "record";
+    [2] = "module";
+    [3] = "interface";
+    [4] = "dispinterface";
+    [5] = "coclass";
+    [6] = "alias";
+    [7] = "union";
+};
+
+class NativeTypeAttr {
+    struct guid = ..win.guid();
+    INT lcid;
+    INT dwReserved;
+    int memidConstructor;
+    int memidDestructor;
+    pointer lpstrSchema;
+    INT cbSizeInstance;
+    int typekind;
+    WORD cFuncs;
+    WORD cVars;
+    WORD cImplTypes;
+    WORD cbSizeVft;
+    WORD cbAlignment;
+    WORD wTypeFlags;
+    WORD wMajorVerNum;
+    WORD wMinorVerNum;
+}
+
+var readBstr = function(bstrPtr) {
+    if(!bstrPtr) return null;
+    var s = ..string.fromUtf16(bstrPtr, 65001, -1);
+    apiSysFreeString(bstrPtr);
+    return s;
+};
+
+var decodeTypeFlags = function(wFlags) {
+    return {
+        appobject     = !!(wFlags & 0x0001);
+        cancreate     = !!(wFlags & 0x0002);
+        licensed      = !!(wFlags & 0x0004);
+        predeclid     = !!(wFlags & 0x0008);
+        hidden        = !!(wFlags & 0x0010);
+        control       = !!(wFlags & 0x0020);
+        dual          = !!(wFlags & 0x0040);
+        nonextensible = !!(wFlags & 0x0080);
+        oleautomation = !!(wFlags & 0x0100);
+        restricted    = !!(wFlags & 0x0200);
+        aggregatable  = !!(wFlags & 0x0400);
+        replaceable   = !!(wFlags & 0x0800);
+        dispatchable  = !!(wFlags & 0x1000);
+        reversebind   = !!(wFlags & 0x2000);
+        proxy         = !!(wFlags & 0x4000);
+    };
+};
+
+var wrapNativeTypeLib = function(pTlib) {
+    if(!pTlib) return null;
+
+    var fnReleaseLib  = ..raw.vtableFn(pTlib, 2, "INT()");
+    var fnGetCount    = ..raw.vtableFn(pTlib, 3, "INT()");
+    var fnGetTypeInfo = ..raw.vtableFn(pTlib, 4, "int(INT index, pointer& ppTInfo)");
+    var fnGetLibDoc   = ..raw.vtableFn(pTlib, 9, "int(int index, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+
+    return {
+        GetDocumentation = function() {
+            var hrDoc, pName, pDoc, _, pHelp = fnGetLibDoc(-1, null, null, 0, null);
+            if(hrDoc < 0) return {};
+            var name = readBstr(pName) : "";
+            var help = readBstr(pDoc) : "";
+            readBstr(pHelp);
+            return { name = name; helpstring = help };
+        };
+        GetTypeInfoCount = function() {
+            return fnGetCount();
+        };
+        GetTypeInfo = function(idx) {
+            var hrInfo, pInfo = fnGetTypeInfo(idx - 1, null);
+            if(hrInfo < 0 || !pInfo) return null;
+
+            var fnRelInfo = ..raw.vtableFn(pInfo, 2, "INT()");
+            var fnGetAttr = ..raw.vtableFn(pInfo, 3, "int(pointer& ppTypeAttr)");
+            var fnGetDoc  = ..raw.vtableFn(pInfo, 12, "int(int memid, pointer& pBstrName, pointer& pBstrDoc, INT& pdwHelp, pointer& pBstrHelp)");
+            var fnRelAttr = ..raw.vtableFn(pInfo, 19, "void(pointer pTypeAttr)");
+
+            return {
+                GetDocumentation = function() {
+                    var hrD, pN, pD, _, pH = fnGetDoc(-1, null, null, 0, null);
+                    if(hrD < 0) return { name = ""; helpstring = "" };
+                    var n = readBstr(pN) : "";
+                    var d = readBstr(pD) : "";
+                    readBstr(pH);
+                    return { name = n; helpstring = d };
+                };
+                GetTypeAttr = function() {
+                    var hrA, pA = fnGetAttr(null);
+                    if(hrA < 0 || !pA) return null;
+
+                    var rawAttr = NativeTypeAttr();
+                    var attrSize = ..raw.sizeof(rawAttr);
+                    var buf = ..raw.buffer(attrSize);
+                    ..raw.copy(buf, pA, attrSize);
+                    rawAttr = ..raw.convert(buf, NativeTypeAttr());
+                    fnRelAttr(pA);
+
+                    return {
+                        GUID         = rawAttr.guid.toString(false, true);
+                        lcid         = rawAttr.lcid;
+                        typekind     = typeKindNames[rawAttr.typekind] : "unknown";
+                        Funcs        = rawAttr.cFuncs;
+                        Vars         = rawAttr.cVars;
+                        ImplTypes    = rawAttr.cImplTypes;
+                        cbSizeInstance = rawAttr.cbSizeInstance;
+                        cbSizeVft    = rawAttr.cbSizeVft;
+                        cbAlignment  = rawAttr.cbAlignment;
+                        MajorVerNum  = rawAttr.wMajorVerNum;
+                        MinorVerNum  = rawAttr.wMinorVerNum;
+                        flags        = decodeTypeFlags(rawAttr.wTypeFlags);
+                    };
+                };
+                _release = function() {
+                    fnRelInfo();
+                };
+            };
+        };
+        _release = function() {
+            fnReleaseLib();
+        };
+    };
+};
+
+var resolveClsidToServerPath = function(clsidOrProgId) {
+    var g = ..win.guid.fromString(clsidOrProgId);
+    if(!g) return null;
+    var clsidStr = g.toString(false, true);
+    var p = ..win.reg.query("HKEY_CLASSES_ROOT\CLSID\" ++ clsidStr ++ "\InprocServer32", "");
+    if(p && #p) return p;
+    p = ..win.reg.query("HKEY_CLASSES_ROOT\CLSID\" ++ clsidStr ++ "\LocalServer32", "");
+    if(p && #p) return p;
+    return null;
+};
+
+var openTypeLib = function(path) {
+    if(path === null) return null;
+
+    if(..com[["LoadTypeLibrary"]]) {
+        var ok, tlb = pcall(..com.LoadTypeLibrary, path);
+        if(ok && tlb) return tlb;
+    }
+
+    if(..type(path) == "string" && #path > 0) {
+        var hr, pTlib = apiLoadTypeLibEx(path, 2/*REGKIND_NONE*/, null);
+        if(hr >= 0 && pTlib) return wrapNativeTypeLib(pTlib);
+
+        var full = ..io.fullpath(path);
+        if(full && full != path) {
+            hr, pTlib = apiLoadTypeLibEx(full, 2/*REGKIND_NONE*/, null);
+            if(hr >= 0 && pTlib) return wrapNativeTypeLib(pTlib);
+        }
+
+        var serverPath = resolveClsidToServerPath(path);
+        if(serverPath) {
+            hr, pTlib = apiLoadTypeLibEx(serverPath, 2/*REGKIND_NONE*/, null);
+            if(hr >= 0 && pTlib) return wrapNativeTypeLib(pTlib);
+        }
+    } elseif(..com.IsObject(path)) {
+        var iidDisp = ..win.guid.fromString("{00020400-0000-0000-C000-000000000046}");
+        var unk = ..com.GetIUnknown(path, iidDisp);
+        var pDisp = unk ? ..topointer(unk) : null;
+        if(pDisp) {
+            var fnGetTI = ..raw.vtableFn(pDisp, 4, "int(INT iTInfo, INT lcid, pointer& ppTInfo)");
+            var hrTI, pTI = fnGetTI(0, 0, null);
+            if(hrTI >= 0 && pTI) {
+                var fnRelTI = ..raw.vtableFn(pTI, 2, "INT()");
+                var fnGetLib = ..raw.vtableFn(pTI, 18, "int(pointer& ppTLib, INT& pIndex)");
+                var hrL, pTLib = fnGetLib(null, 0);
+                fnRelTI();
+                if(hrL >= 0 && pTLib) {
+                    return wrapNativeTypeLib(pTLib);
+                }
+            }
+        }
+    }
+
+    return null;
+};
+
+load = function(path, typekind) {
+    var tlb = openTypeLib(path);
+    if(!tlb) return null;
+
+    var r = {};
+    var libDoc = tlb.GetDocumentation ? tlb.GetDocumentation() : {};
+    var libraryName = (libDoc && libDoc[["name"]]) ? libDoc[["name"]] : "";
+    if(#libraryName) libraryName = libraryName ++ ".";
+
+    var count = tlb.GetTypeInfoCount();
+    for(i = 1; count; 1) {
+        var info = tlb.GetTypeInfo(i);
+        var attr = info ? info.GetTypeAttr() : null;
+        if(attr) {
+            if(!typekind || typekind == attr.typekind) {
+                var doc = info.GetDocumentation() : {};
+                attr.name = libraryName ++ (doc[["name"]] : "");
+                attr.helpstring = doc[["helpstring"]];
+                ..table.push(r, attr);
+            }
+        }
+        if(info && info[["_release"]]) info._release();
+        info = null;
+    }
+
+    if(tlb[["_release"]]) tlb._release();
+    tlb = null;
+    collectgarbage("collect");
+
+    return r;
+};
+
+firstCoClass = function(path) {
+    var list = load(path, "coclass");
+    return list ? list[1] : null;
+};
+
+summary = function(path) {
+    var tlb = openTypeLib(path);
+    if(!tlb) return null;
+
+    var libDoc = tlb.GetDocumentation ? (tlb.GetDocumentation() : {}) : {};
+    var result = {
+        name = libDoc.name;
+        helpstring = libDoc.helpstring;
+        coclasses = {};
+        interfaces = {};
+        enums = {};
+    };
+
+    var count = tlb.GetTypeInfoCount();
+    for(i = 1; count; 1) {
+        var info = tlb.GetTypeInfo(i);
+        var attr = info ? info.GetTypeAttr() : null;
+        if(attr) {
+            var doc = info.GetDocumentation() : {};
+            var kind = attr.typekind;
+            if(kind == "coclass") {
+                ..table.push(result.coclasses, {
+                    name = doc.name;
+                    GUID = attr.GUID;
+                    helpstring = (doc.helpstring && #doc.helpstring) ? doc.helpstring : null;
+                    control = attr.flags ? attr.flags[["control"]] : null;
+                    cancreate = attr.flags ? attr.flags[["cancreate"]] : null;
+                });
+            } elseif(kind == "dispinterface" || kind == "interface") {
+                ..table.push(result.interfaces, {
+                    name = doc.name;
+                    GUID = attr.GUID;
+                    typekind = kind;
+                    Funcs = attr.Funcs;
+                    Vars = attr.Vars;
+                });
+            } elseif(kind == "enumeration") {
+                ..table.push(result.enums, {
+                    name = doc.name;
+                    Vars = attr.Vars;
+                });
+            }
+        }
+        if(info && info[["_release"]]) info._release();
+        info = null;
+    }
+
+    if(tlb[["_release"]]) tlb._release();
+    tlb = null;
+    collectgarbage("collect");
+
+    return result;
+};

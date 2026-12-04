@@ -1,0 +1,690 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：chrome.app（x86/x64 统一实现）
+
+import process;
+import process.cache;
+import win;
+import win.reg;
+import win.ui;
+import wsock;
+import web.socket.server;
+import web.socket.jsonServer;
+import web.rpc.jsonServer;
+import winex;
+import key;
+import fsys.environment;
+import fsys.lnk;
+import inet.url;
+import gdi;
+import JSON;
+
+namespace chrome;
+
+var findBrowserPath = function(chromeFirst) {
+    var list;
+    if(chromeFirst) {
+        list = { "chrome.exe", "msedge.exe", "2345Explorer.exe", "360chrome.exe" };
+    } else {
+        list = { "msedge.exe", "chrome.exe", "2345Explorer.exe", "360chrome.exe" };
+    }
+    for(i = 1; #list; 1) {
+        var filename = list[i];
+        var p = null;
+        var reg = ..win.reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" ++ filename, true);
+        if(reg) {
+            p = reg.queryValue("");
+            reg.close();
+        }
+        if(!p || !#p) {
+            var reg2 = ..win.reg("HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\" ++ filename, true);
+            if(reg2) {
+                p = reg2.queryValue("");
+                reg2.close();
+            }
+        }
+        if(p && #p && ..io.exist(p)) return p;
+    }
+    for(i = 1; #list; 1) {
+        var filename = list[i];
+        var p = ..process.cache.find(filename, null, false);
+        if(!p && ..fsys.lnk && ..fsys.lnk.searchInDesktop) {
+            p = ..fsys.lnk.searchInDesktop(filename);
+        }
+        if(p && #p && ..io.exist(p)) return p;
+    }
+    var fallbacks = {
+        "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        "C:\Program Files\Supermium\chrome.exe",
+        "C:\Program Files (x86)\Supermium\chrome.exe"
+    };
+    for(i = 1; #fallbacks; 1) {
+        if(..io.exist(fallbacks[i])) return fallbacks[i];
+    }
+    return null;
+};
+
+var buildAasdlNode;
+buildAasdlNode = function(obj, depth) {
+    if(depth > 6) return {};
+    var out = {};
+    if(type(obj) != "table") return out;
+    for(k, v in obj) {
+        if(type(k) == "string" && !..string.startsWith(k, "_")) {
+            var vt = type(v);
+            if(vt == "function") {
+                out[k] = "function";
+            } elseif(vt == "table") {
+                out[k] = buildAasdlNode(v, depth + 1);
+            }
+        }
+    }
+    return out;
+};
+
+var buildAasdlJson = function(external) {
+    return ..JSON.stringify(buildAasdlNode(external, 0));
+};
+
+var aardioBridgeJsTemplate = /**
+(function(name, definition){
+  if (typeof define === "function") { define(definition); }
+  else if (typeof module !== "undefined" && module.exports) { module.exports = definition(); }
+  else { this[name] = definition(); }
+})("aardio", function(){
+  var aardio = { rpc: true, browser: typeof window !== "undefined" };
+  var rpcNotifications = {};
+  var rpchttpServerUrl = "";
+  var ws = null;
+  function urlQuery(variable){
+    var q = (window.location.search || "").slice(1).split("&");
+    for (var i = 0; i < q.length; i++){
+      var p = q[i].split("=");
+      if (p[0] === variable) return p[1];
+    }
+    return false;
+  }
+  function off(method, notify){
+    if (!rpcNotifications[method]) return aardio;
+    if (notify) {
+      rpcNotifications[method] = rpcNotifications[method].filter(function(fn){ return fn !== notify; });
+      if (!rpcNotifications[method].length) delete rpcNotifications[method];
+    } else {
+      delete rpcNotifications[method];
+    }
+    return aardio;
+  }
+  function on(method, notify){
+    if (!rpcNotifications[method]) rpcNotifications[method] = [];
+    rpcNotifications[method].push(notify);
+    return { off: function(){ off(method, notify); } };
+  }
+  function emit(method){
+    var args = Array.prototype.slice.call(arguments, 1);
+    var res;
+    if (rpcNotifications[method]) {
+      rpcNotifications[method].forEach(function(fn){ res = fn.apply(aardio, args); });
+    }
+    return res;
+  }
+  on("doScript", function(js){
+    (0, eval)("(()=>{" + js + "})()");
+  });
+  function rpcReady(cb){
+    if (aardio.rpcClientId) cb();
+    else on("rpcReady", cb);
+  }
+  function xcall(method){
+    var args = Array.prototype.slice.call(arguments, 1);
+    var reqData = JSON.stringify({ method: method, id: method, jsonrpc: "2.0", params: args });
+    return new Promise(function(resolve, reject){
+      rpcReady(function(){
+        fetch(rpchttpServerUrl, {
+          method: "POST",
+          mode: "cors",
+          cache: "no-cache",
+          headers: { "Content-Type": "application/json", "Rpc-Client-Id": String(aardio.rpcClientId) },
+          body: reqData
+        }).then(function(r){ return r.json(); }).then(function(j){
+          if (j.error) reject(j.error); else resolve(j.result);
+        }).catch(reject);
+      });
+    });
+  }
+  function aasdlParse(obj, ex, pk){
+    for (var k in obj){
+      var method = typeof pk === "string" ? (pk + "." + k) : k;
+      if (typeof pk !== "string" && ex[k]) continue;
+      if (typeof obj[k] === "object" && obj[k] !== null){
+        ex[k] = {};
+        aasdlParse(obj[k], ex[k], method);
+      } else {
+        (function(m){
+          ex[m.split(".").pop()] = function(){
+            var a = Array.prototype.slice.call(arguments);
+            a.unshift(m);
+            return xcall.apply(ex, a);
+          };
+        })(method);
+      }
+    }
+  }
+  function initRpcClient(){
+    var onUrlReady = function(){
+      aardio.isReady = true;
+      emit("ready");
+      off("ready");
+      xcall("$onUrlReady", document.location.href);
+    };
+    if (document.readyState === "complete" || document.readyState !== "loading") {
+      window.setTimeout(onUrlReady, 0);
+    } else {
+      document.addEventListener("DOMContentLoaded", onUrlReady, { once: true });
+    }
+  }
+  var rpcAasdl = '{{{$rpcAasdl}}}';
+  if (rpcAasdl === "{{{$rpc" + "Aasdl}}}") {
+    rpcAasdl = urlQuery("rpcAasdl");
+    if (typeof rpcAasdl === "string") {
+      rpcAasdl = decodeURIComponent(rpcAasdl);
+      sessionStorage.setItem("rpcAasdl", rpcAasdl);
+    } else {
+      rpcAasdl = sessionStorage.getItem("rpcAasdl");
+    }
+  }
+  if (rpcAasdl) {
+    try { aasdlParse(JSON.parse(rpcAasdl), aardio); rpcAasdl = true; } catch (e) { rpcAasdl = false; }
+  }
+  on("rpcClientId", function(id){
+    aardio.rpcClientId = id;
+    emit("rpcReady");
+    off("rpcReady");
+    if (rpcAasdl) initRpcClient();
+    else xcall("?").then(function(a){ aasdlParse(JSON.parse(a), aardio); initRpcClient(); });
+  });
+  aardio.isConnected = function(){ return !!aardio.rpcClientId; };
+  aardio.xcall = xcall;
+  aardio.on = on;
+  aardio.off = off;
+  aardio.ready = function(cb){ if (aardio.isReady) cb(); else on("ready", cb); };
+  aardio.open = function(rpcServerPort){
+    return new Promise(function(resolve, reject){
+      if (aardio.rpcClientId) return resolve(true);
+      if (!rpcServerPort){
+        rpcServerPort = "{{{$rpcServerPort}}}";
+        if (rpcServerPort === "{{{$rpc" + "ServerPort}}}") {
+          rpcServerPort = urlQuery("rpcServerPort") || sessionStorage.getItem("rpcServerPort");
+        }
+      }
+      if (!rpcServerPort) return reject("The port number is missing.");
+      sessionStorage.setItem("rpcServerPort", rpcServerPort);
+      rpchttpServerUrl = "http://127.0.0.1:" + rpcServerPort + "/rpc/http";
+      ws = new WebSocket("ws://127.0.0.1:" + rpcServerPort + "/rpc/ws");
+      ws.onopen = function(){ aardio.ready(function(){ resolve(true); }); };
+      ws.onclose = function(){ delete aardio.rpcClientId; emit("close"); };
+      ws.onerror = function(){ delete aardio.rpcClientId; reject("WebSocket Error"); };
+      ws.onmessage = function(e){
+        var rep = JSON.parse(e.data);
+        if (typeof rep.method === "string" && rpcNotifications[rep.method]){
+          var args = [rep.method].concat(rep.params || []);
+          var res = emit.apply(null, args);
+          if (rep.id) ws.send(JSON.stringify({ id: rep.id, jsonrpc: "2.0", result: res }));
+        }
+      };
+    });
+  };
+  aardio.open();
+  return aardio;
+});
+**/;
+
+class app {
+    ctor(winform, chromePath) {
+        if(.._WINE) winform = null;
+        this._form = winform;
+        if(this._form) {
+            if(this._form.isForm && this._form.onEraseBkgnd === null) {
+                this._form.onEraseBkgnd = function(hwnd, message, wParam, lParam) {
+                    return 0;
+                };
+            } elseif(this._form.modifyStyle) {
+                this._form.modifyStyle(0x20, 0x2000000);
+            }
+        }
+
+        this.ws = ..web.socket.server();
+        this.ws.heartbeatInterval = 10;
+        this.rpc = ..web.socket.jsonServer(this.ws);
+        this.http = this.ws.httpServer;
+
+        this.ws.onUpgradeToWebsocket = function(hSocket, request, response, protocol, origin) {
+            if(request.pathInfo == "/rpc/ws") {
+                return this.rpc.start(hSocket);
+            }
+            response.close();
+        };
+
+        this.ws._onClientClosed = function(hSocket) {};
+
+        this.ws.onOpen = function(hSocket) {
+            this.rpc.notify(hSocket, "rpcClientId", tonumber(hSocket));
+        };
+
+        this.ws.onError = function(hSocket, err) {
+            if(this.onError) {
+                return this.onError(hSocket, err);
+            }
+            ..io.stderr.write("chrome/rpc error: ", tostring(err), '\n');
+        };
+
+        this.ws.onClose = function(hSocket, err) {
+            if(this.hwndChrome && (!..win.isWindow(this.hwndChrome))) {
+                if(this._form) this._form.close();
+                this.onQuit();
+            }
+            if(this.onClose) {
+                return this.onClose(hSocket, err);
+            }
+        };
+
+        this.httpHandler = {
+            ["/aardio.js"] = function(response, request) {
+                var ip, port = this.ws.getLocalIp();
+                var js = ..string.replace(aardioBridgeJsTemplate, "@{{{$rpcServerPort}}}", tostring(port));
+                js = ..string.replace(js, "@{{{$rpcAasdl}}}", this.$aasdl : "{}");
+                response.contentType = "text/javascript";
+                response.write(js);
+            };
+            ["/favicon.ico"] = function(response, request) {
+                if(this.favicon && ..io.exist(this.favicon)) {
+                    response.contentType = "image/x-icon";
+                    response.write(..string.loadBuffer(this.favicon));
+                }
+            };
+            ["/rpc/http"] = function(response, request) {
+                var jsonServer = ..web.rpc.jsonServer();
+                jsonServer.rpc.external = this.rpc.external;
+                jsonServer.rpc.onError = this.onHttpRpcError;
+
+                var rpcSocket = topointer(tonumber(request.headers["rpc-client-id"]));
+                if(rpcSocket) {
+                    this.hActiveSocket = rpcSocket;
+                    jsonServer.rpc.run(rpcSocket);
+                } else {
+                    response.errorStatus(400, "请求头缺少：rpc-client-id");
+                }
+            };
+        };
+
+        this.http.run(function(response, request, session) {
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Rpc-Client-Id, *";
+            if(type(this.accessControlAllowOrigin) == "string") {
+                response.headers["Access-Control-Allow-Origin"] = this.accessControlAllowOrigin;
+            } elseif(type(this.accessControlAllowOrigin) == "table") {
+                var origin = request.headers["origin"];
+                if(origin && this.accessControlAllowOrigin[[origin]]) {
+                    response.headers["Access-Control-Allow-Origin"] = origin;
+                    response.headers["Vary"] = "Origin";
+                }
+            }
+
+            if(request.method != "OPTIONS") {
+                var handler = this.httpHandler[request.pathInfo];
+                if(handler) {
+                    if(type(handler) == "string") return response.write(handler);
+                    return handler(response, request, session);
+                }
+                response.loadcode(request.path);
+            } else {
+                if(this.accessControlRequestPrivateNetwork) {
+                    response.headers["Access-Control-Request-Private-Network"] = this.accessControlRequestPrivateNetwork;
+                }
+                response.status = "204 No Content";
+            }
+        });
+
+        this.serverIp = "127.0.0.1";
+        this.serverPort = null;
+
+        if(!chromePath) {
+            if(!self.path) {
+                self.path = findBrowserPath(false);
+                if(!self.path) {
+                    return null, "系统未安装chrome";
+                }
+            }
+            chromePath = self.path;
+        }
+
+        this.chromePath = chromePath;
+        this.$indexReadyCallbacks = {};
+        this.accessControlRequestPrivateNetwork = "true";
+        this.accessControlAllowOrigin = "*";
+    };
+
+    publish = function(...) {
+        this.rpc.publish(...);
+    };
+
+    survey = function(...) {
+        this.rpc.survey(...);
+    };
+
+    xcall = function(sock, method, ...) {
+        if(type(sock) == "string") return this.rpc.xcall(this.getActiveSocket(), sock, method, ...);
+        return this.rpc.xcall(sock : this.getActiveSocket(), method, ...);
+    };
+
+    notify = function(sock, method, ...) {
+        if(type(sock) == "string") return this.rpc.notify(this.getActiveSocket(), sock, method, ...);
+        return this.rpc.notify(sock : this.getActiveSocket(), method, ...);
+    };
+
+    doScript = function(sock, js, ...) {
+        if(... !== null) js = ..string.format(js, ...);
+        return this.notify(sock, "doScript", js);
+    };
+
+    callback = function(name, func) {
+        if(type(name) != "string") ..error("参数@1必须是字符串", 2);
+        if(func !== null && type(func) != "function") ..error("参数@2必须是函数对象", 2);
+        this.rpc.xcallback[name] = func;
+    };
+
+    getActiveSocket = function() {
+        return this.hActiveSocket;
+    };
+
+    msgbox = function(str, title, style) {
+        return ..win.msgbox(str, title, style, this.hwndChrome);
+    };
+
+    msgboxTest = function(str, title) {
+        return ..win.msgboxTest(str, title, this.hwndChrome);
+    };
+
+    msgboxErr = function(str, title) {
+        return ..win.msgboxErr(str, title, this.hwndChrome);
+    };
+
+    setPos = function(x, y, cx, cy, ...) {
+        if(this.hwndChrome) {
+            var dx, dy = ..gdi.getDpiScale(null, this.hwndChrome);
+            if(x !== null) x = x * dx;
+            if(y !== null) y = y * dy;
+            if(cx !== null) cx = cx * dx;
+            if(cy !== null) cy = cy * dy;
+            ..win.setPos(this.hwndChrome, x, y, cx, cy, ...);
+        } else {
+            this.$position = { x, y, cx, cy, ... };
+        }
+    };
+
+    center = function(target) {
+        if(this.hwndChrome) ..win.center(this.hwndChrome, target);
+        else this.$position = "center";
+    };
+
+    addArguments = function(...) {
+        if(!this.chromeArguments) this.chromeArguments = {};
+        if(type(...) == "table") ..table.append(this.chromeArguments, ...);
+        else ..table.push(this.chromeArguments, ...);
+    };
+
+    getUrl = function(url) {
+        return this.http.getUrl(url);
+    };
+
+    close = function() {
+        var hwnd = this.hwndChrome;
+        if(!hwnd) {
+            if(this.process && (!.._WINE)) {
+                var w = ..win.wait(function() { return this.hwndChrome; });
+                if(w) return ..win.close(w);
+            }
+        } else {
+            ..win.close(this.hwndChrome);
+        }
+    };
+
+    onQuit = function() {
+        if(!this._form) {
+            ..win.quitMessage();
+        }
+    };
+
+    indexReady = function(proc) {
+        if(this.$indexReadySocket) {
+            proc(this.$indexReadySocket);
+        } else {
+            ..table.push(this.$indexReadyCallbacks, proc);
+        }
+    };
+
+    start = function(indexUrl, launcher, timeout) {
+        if(type(launcher) == "number") {
+            launcher = null;
+        }
+
+        var sendKeyToChrome = function(modKey, mainKey) {
+            if(!this.hwndChrome) return;
+            ..win.setForeground(this.hwndChrome);
+            if(modKey) ..key.combine(modKey, mainKey);
+            else ..key.press(mainKey);
+        };
+
+        this.external = ..table.mix(this.external || {}, {
+            ["$onUrlReady"] = function(sock, url) {
+                if(!this.$indexReadySocket) {
+                    if(this.hwndChrome && this._form) {
+                        var rc = this._form.getRect(true);
+                        ..win.setRect(this.hwndChrome, rc, true);
+                    }
+                    this.$indexReadySocket = sock;
+                    if(this.onIndexReady) this.onIndexReady();
+                    var cbs = this.$indexReadyCallbacks;
+                    for(i = 1; #cbs; 1) {
+                        cbs[i](sock);
+                    }
+                    this.$indexReadyCallbacks = {};
+                }
+                if(this.onUrlReady) this.onUrlReady(sock, url);
+            };
+            quit = function() {
+                if(this.hwndChrome) {
+                    var hwnd = ..win.getRoot(this.hwndChrome);
+                    if(hwnd) ::PostMessage(hwnd, 0x10, 0, 0);
+                }
+                this.onQuit();
+            };
+            hitClose = function() {
+                if(this.hwndChrome) {
+                    var hwnd = ..win.getRoot(this.hwndChrome);
+                    if(hwnd) ::PostMessage(hwnd, 0x10, 0, 0);
+                }
+            };
+            hitCaption = function() {
+                if(this._form) {
+                    ..error("禁止跨窗口发送标题栏拖动指令", 2);
+                }
+                if(!this.hwndChrome) return;
+                var hwnd = ..win.getRoot(this.hwndChrome);
+                if(..win.isZoomed(hwnd)) return;
+                ..win.releaseCapture();
+                ::PostMessage(hwnd, 0x112, 0xF010 | 2, 0);
+            };
+            isZoomed = function() {
+                if(!this.hwndChrome) return false;
+                return ..win.isZoomed(..win.getRoot(this.hwndChrome));
+            };
+            hitMax = function() {
+                if(!this.hwndChrome) return false;
+                var hwnd = ..win.getRoot(this.hwndChrome);
+                var zoomed = ..win.isZoomed(hwnd);
+                if(zoomed) ::PostMessage(hwnd, 0x112, 0xF120, 0);
+                else ::PostMessage(hwnd, 0x112, 0xF030, 0);
+                return !!zoomed;
+            };
+            hitMin = function() {
+                if(!this.hwndChrome) return;
+                var hwnd = ..win.getRoot(this.hwndChrome);
+                ::PostMessage(hwnd, 0x112, 0xF020, 0);
+            };
+            hitmax = function() { return owner.hitMax(); };
+            hitmin = function() { return owner.hitMin(); };
+            print = function() { sendKeyToChrome("CTRL", "P"); };
+            showDevTools = function() { sendKeyToChrome(null, "F12"); };
+            zoom = function(n) {
+                if(n > 0) sendKeyToChrome("CTRL", "+");
+                elseif(n < 0) sendKeyToChrome("CTRL", "-");
+                else sendKeyToChrome("CTRL", "0");
+            };
+            copy = function() { sendKeyToChrome("CTRL", "C"); };
+            paste = function() { sendKeyToChrome("CTRL", "V"); };
+            find = function() { sendKeyToChrome("CTRL", "F"); };
+            fullscreen = function() { sendKeyToChrome(null, "F11"); };
+            ["$onLoadUrl"] = function(sock, url) {};
+        });
+
+        this.rpc.external = this.external;
+        this.ws.start(this.serverIp, this.serverPort);
+
+        var chromeWins = {};
+        for(hwnd, title, threadId, processId in ..winex.each("<Chrome_WidgetWin_\d+>|<CEFCLIENT>")) {
+            chromeWins[hwnd] = processId;
+        }
+
+        if(!..string.indexOf(indexUrl, ":") && ..io.localpath(indexUrl)) {
+            var indexPath, extraInfo = ..string.match(indexUrl, "([^\#\?]+)(.*)");
+            if(!this.favicon) {
+                this.favicon = ..io.joinpath(..io.splitpath(indexUrl).dir, "favicon.ico");
+            }
+            var tPath = ..io.splitpath(indexPath);
+            if(..string.cmp(tPath.file, "index.html") == 0 || ..string.cmp(tPath.file, "index.aardio") == 0) {
+                indexUrl = this.http.spaUrl(..string.concat(tPath.file, extraInfo), tPath.dir);
+            } else {
+                indexUrl = this.http.spaUrl(indexUrl);
+            }
+        }
+
+        var ip, port = this.ws.getLocalIp();
+        this.$aasdl = buildAasdlJson(this.external);
+        this.indexUrl = ..inet.url.appendExtraInfo(
+            indexUrl,
+            "rpcServerPort=" ++ tostring(port) ++ "&rpcAasdl=" ++ ..inet.url.encode(this.$aasdl)
+        );
+        var chromeArguments = { "--app=" ++ this.indexUrl, "--url=" ++ this.indexUrl, "--hide-controls" };
+
+        if(this.chromeArguments) {
+            ..table.append(chromeArguments, this.chromeArguments);
+        }
+
+        if(this.remoteDebuggingPort !== null) {
+            if(!this.remoteDebuggingPort) this.remoteDebuggingPort = ..wsock.getFreePort();
+            ..table.push(chromeArguments, "--remote-debugging-port=" ++ tostring(this.remoteDebuggingPort));
+        }
+
+        if(this.disableWebSecurity) {
+            ..table.push(chromeArguments, "--disable-web-security");
+            if(!this.userDataDir) {
+                this.userDataDir = "%LocalAppData%\aardio\chrome.app.userdata";
+            }
+        }
+
+        if(this.userDataDir !== null) {
+            ..table.push(chromeArguments, "--user-data-dir=" ++ ..fsys.environment.expand(this.userDataDir));
+        }
+
+        var threadLocked = false;
+        if(launcher) {
+            var ok, err = launcher(chromeArguments);
+            if(!ok) return null, err;
+        } else {
+            if(!.._WINE) {
+                ..thread.lock("chrome.app.38C889D9-440E-48E8-9002-9B51D069902A");
+                threadLocked = true;
+            }
+            var pid = ..process.execute(this.chromePath, chromeArguments);
+            if(!pid) {
+                if(threadLocked) ..thread.unlock("chrome.app.38C889D9-440E-48E8-9002-9B51D069902A");
+                return false;
+            }
+        }
+
+        if(!.._WINE) {
+            while(..win.peekPumpMessage() !== null) {
+                for(hwnd, title, threadId, processId in ..winex.each("<Chrome_WidgetWin_\d+>|<CEFCLIENT>")) {
+                    if(!chromeWins[hwnd]) {
+                        if(!..win.isVisible(hwnd)) continue;
+                        if(..win.getOwner(hwnd)) continue;
+
+                        if(this._form) {
+                            ..win.setPos(hwnd, -9000, -9000);
+                            ..win.modifyStyle(
+                                hwnd,
+                                0x400000 | 0x40000 | 0x800000 | 0xC00000 | 0x80000 | 0x20000 | 0x10000 | 0x4000000,
+                                0x40000000
+                            );
+                            ..win.modifyStyleEx(hwnd, 8 | 0x40000 | 0x100, 0x20);
+                            ..win.setParent(hwnd, this._form.hwnd);
+                            this._form.adjust = function() {
+                                var rc = this._form.getRect(true);
+                                ..win.setRect(hwnd, rc, true);
+                            };
+                        } elseif(this.$position) {
+                            if(..win.isZoomed(hwnd)) ..win.show(hwnd, 9);
+                            if(this.$position == "center") {
+                                ..win.center(hwnd);
+                            } else {
+                                var p = ..table.clone(this.$position);
+                                var dx, dy = ..gdi.getDpiScale(null, hwnd);
+                                if(p[1] !== null) p[1] = p[1] * dx;
+                                if(p[2] !== null) p[2] = p[2] * dy;
+                                if(p[3] !== null) p[3] = p[3] * dx;
+                                if(p[4] !== null) p[4] = p[4] * dy;
+                                ..win.setPos(hwnd, ..table.unpackArgs(p));
+                            }
+                        }
+
+                        ::User32.AttachThreadInput(threadId, ..thread.getId(), 1);
+                        this.hwndChrome = hwnd;
+                        this.chromeProcessId = processId;
+                        this.chromeThreadId = threadId;
+                        break 2;
+                    }
+                }
+                ..win.delay(50);
+            }
+        }
+
+        if(threadLocked) {
+            ..thread.unlock("chrome.app.38C889D9-440E-48E8-9002-9B51D069902A");
+        }
+
+        if(!this._form) {
+            var isWin = ..win.isWindow;
+            this.messageOnly = ..win.form().messageOnly();
+            if(this.hwndChrome) {
+                this.messageOnly.setInterval(function() {
+                    if(!isWin(this.hwndChrome)) {
+                        if(this._form) this._form.close();
+                        this.onQuit();
+                        return false;
+                    }
+                }, 3000);
+            } else {
+                this.messageOnly.setInterval(function() {
+                    if(this.ws.clientCount() < 1) {
+                        for(i = 1; 10; 1) {
+                            ..win.delay(1000);
+                            if(this.ws.clientCount() > 0) return;
+                        }
+                        this.onQuit();
+                        return false;
+                    }
+                }, 3000);
+            }
+        }
+    };
+}

@@ -1,0 +1,401 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：inet.httpFile（x86/x64 统一实现）
+import fsys.path;
+import inet.http;
+import inet.url;
+
+namespace ..inet;
+
+var apiSetFileAttrsW = ::Kernel32 ? ::Kernel32.api("SetFileAttributesW", "bool(ustring path, INT attrs)") : null;
+var apiGetFileAttrsW = ::Kernel32 ? ::Kernel32.api("GetFileAttributesW", "INT(ustring path)") : null;
+var setFileHidden = function(path, hide) {
+    if(!apiSetFileAttrsW || !apiGetFileAttrsW || !path) return;
+    var cur = apiGetFileAttrsW(path);
+    if(cur == -1 || cur == 0xFFFFFFFF) return;
+    var next = hide ? (cur | 2) : (cur & (~2));
+    apiSetFileAttrsW(path, next);
+};
+
+var parseContentRange = function(header) {
+    if(!header || ..type(header) != "string") return null, "empty Content-Range";
+    var s = ..string.trim(header);
+    var totalStar = ..string.match(s, "^[Bb][Yy][Tt][Ee][Ss]\s+\*/(\d+)$");
+    if(totalStar) {
+        return { status = 416; total = ..tonumber(totalStar, 10) };
+    }
+    var st, ed, tot = ..string.match(s, "^[Bb][Yy][Tt][Ee][Ss]\s+(\d+)\-(\d+)/(\d+|\*)$");
+    if(st && ed) {
+        var nStart = ..tonumber(st, 10);
+        var nEnd = ..tonumber(ed, 10);
+        var nTotal = (tot == "*") ? null : ..tonumber(tot, 10);
+        if(nStart !== null && nEnd !== null && nEnd >= nStart) {
+            return { status = 206; start = nStart; stop = nEnd; total = nTotal };
+        }
+    }
+    return null, "invalid Content-Range";
+};
+
+var sameRepresentation = function(oldInfo, newInfo) {
+    if(!oldInfo || !newInfo) return false;
+    if((oldInfo.eTag && #oldInfo.eTag > 0) || (newInfo.eTag && #newInfo.eTag > 0)) {
+        return oldInfo.eTag && newInfo.eTag && oldInfo.eTag === newInfo.eTag;
+    }
+    if((oldInfo.lastModified && #oldInfo.lastModified > 0) || (newInfo.lastModified && #newInfo.lastModified > 0)) {
+        return oldInfo.lastModified && newInfo.lastModified && oldInfo.lastModified === newInfo.lastModified;
+    }
+    return true;
+};
+
+class httpFile {
+    ctor(url, path, resumeFilePath, userAgent, ...) {
+        if(!path || #path == 0) error("请指定保存路径", 2);
+        this.url = url;
+        this.path = path;
+        this.resumePath = resumeFilePath;
+        this.session = ..inet.http(userAgent, ...);
+        this.session.disableCache();
+        this.statusCode = null;
+        this.contentLength = null;
+        this.totalContentLength = null;
+        this.complete = false;
+        this.modified = false;
+        this.filename = null;
+        this.bufferSize = null;
+        this.readBuffer = null;
+        ..table.gc(this, "close");
+    };
+
+    close = function() {
+        if(this.session) {
+            this.session.close();
+            this.session = null;
+        }
+    };
+
+    download = function(headers, referer, accept, flags, postData, test) {
+        this.complete = false;
+        if(!this.session) return null, "inet.httpFile session closed";
+
+        if(!flags) flags = 0;
+        flags = flags | 0x8000 | 0x4000; // IGNORE_REDIRECT_TO_HTTP | IGNORE_REDIRECT_TO_HTTPS
+
+        if(!referer) {
+            referer = ..inet.url.joinpath(this.url, ".");
+        }
+
+        var method = postData ? "POST" : "GET";
+        this.url = this.session.location(this.url, method, postData, headers, referer, accept, flags);
+
+        var path = this.path;
+        if(..fsys.path.isDir(path)
+            || ..fsys.path.hasTrailingSlash(path)
+            || !(..io.exists(path) || ..string.match(path, "\.[^\\/.]+$"))) {
+            if(!this.filename) {
+                if(this.session.headEx(this.url, method, postData, headers, referer, accept, flags)) {
+                    var hc = this.session.readHeaderContent();
+                    if(hc && hc.disposition) this.filename = hc.disposition.filename;
+                }
+                if(!this.filename || #this.filename == 0) {
+                    this.filename = ..inet.url.getFileName(this.url);
+                }
+            }
+            this.filename = ..fsys.path.validName(this.filename) || "index.html";
+            path = ..io.joinpath(path, this.filename);
+        } else {
+            this.filename = ..io.splitpath(path).file;
+        }
+
+        this.path = ..io.fullpath(path);
+
+        var sp = ..io.splitpath(this.path);
+        if(sp && sp.dir && !..io.isDir(sp.dir)) ..io.createDir(sp.dir);
+
+        var resumePath = this.resumePath;
+        if(!resumePath) {
+            resumePath = ..io.exists(this.path ++ ".dowload") || (this.path ++ ".dow!oad");
+        } elseif(..fsys.path.isDir(resumePath) || !(..io.exists(resumePath) || ..string.match(resumePath, "\.[^\\/.]+$"))) {
+            resumePath = ..io.joinpath(resumePath, ..io.splitpath(this.path).name ++ ".dow!oad");
+        }
+        this.resumePath = resumePath;
+
+        this.modified = false;
+        checkMagic(this.path);
+
+        var fileSize = 0;
+        if(!test) {
+            this.file = ..io.file(this.path, "a+b");
+            if(!this.file) return null, "创建文件失败:" ++ this.path;
+            this.file.seek("end");
+            fileSize = this.file.seek();
+        } else {
+            var tf = ..io.file(this.path, "rb");
+            if(tf) {
+                tf.seek("end");
+                fileSize = tf.seek();
+                tf.close();
+            }
+        }
+
+        var rangeInfoOld = null;
+        var http = this.session;
+        if(!http.beginRequest(this.url, method, referer, accept, flags)) {
+            if(!test && this.file) { this.file.close(); this.file = null; }
+            return null, "请求失败";
+        }
+        if(headers) http.writeHeader(headers);
+
+        if(fileSize > 0 && ..io.exists(resumePath)) {
+            var content = ..string.load(resumePath);
+            if(content && #content > 0) {
+                import JSON;
+                rangeInfoOld = ..JSON.tryParse(content);
+                if(type(rangeInfoOld) != "table") rangeInfoOld = null;
+                if(rangeInfoOld) {
+                    if(fileSize === rangeInfoOld.contentLength) {
+                        var ok, err, errCode = http.send(postData);
+                        if(!ok) {
+                            if(!test && this.file) { this.file.close(); this.file = null; }
+                            http.endRequest();
+                            return null, err, errCode;
+                        }
+                        var rangeInfoNew = http.readHeaderRange();
+                        var isMod = !sameRepresentation(rangeInfoOld, rangeInfoNew);
+                        if(!isMod) {
+                            if(!test && this.file) { this.file.close(); this.file = null; }
+                            http.endRequest();
+                            this.contentLength = fileSize;
+                            this.complete = true;
+                            return true, "已下载完成, 无须重新下载!", fileSize;
+                        }
+                        http.endRequest();
+                        if(!http.beginRequest(this.url, method, referer, accept, flags)) {
+                            if(!test && this.file) { this.file.close(); this.file = null; }
+                            return null, "请求失败";
+                        }
+                        if(headers) http.writeHeader(headers);
+                    } else {
+                        http.writeHeaderRange(rangeInfoOld, fileSize);
+                    }
+                }
+            }
+        }
+
+        var ok, statusOrErr, lenOrCode = http.send(postData);
+        if(!ok) {
+            if(!test && this.file) { this.file.close(); this.file = null; }
+            http.endRequest();
+            return null, statusOrErr, lenOrCode;
+        }
+        this.statusCode = statusOrErr;
+        this.contentLength = lenOrCode;
+
+        var rangeInfoNew = http.readHeaderRange();
+
+        if(this.statusCode == 200) {
+            if(fileSize > 0 && rangeInfoOld) {
+                var isMod = !sameRepresentation(rangeInfoOld, rangeInfoNew);
+                if(!isMod && this.contentLength == fileSize) {
+                    if(!test && this.file) { this.file.close(); this.file = null; }
+                    http.endRequest();
+                    this.contentLength = fileSize;
+                    this.complete = true;
+                    return true, "已下载完成, 无须重新下载!", fileSize;
+                }
+            }
+
+            this.modified = true;
+            if(test) {
+                http.endRequest();
+                return false;
+            }
+
+            if(fileSize != 0) {
+                this.file.close();
+                this.file = ..io.file(this.path, "w+b");
+                if(!this.file) {
+                    http.endRequest();
+                    return null, "创建文件失败:" ++ this.path;
+                }
+                fileSize = 0;
+            }
+            rangeInfoNew.contentLength = this.contentLength;
+        } elseif(this.statusCode == 206) {
+            var contentRangeHeader = http.readHeader("Content-Range:");
+            if(contentRangeHeader) {
+                var parsedRange = parseContentRange(contentRangeHeader);
+                if(!parsedRange || parsedRange.status != 206 || parsedRange.start !== fileSize
+                    || (rangeInfoOld && rangeInfoOld.contentLength !== null
+                        && parsedRange.total !== null && parsedRange.total !== rangeInfoOld.contentLength)) {
+                    if(!test && this.file) { this.file.close(); this.file = null; }
+                    http.endRequest();
+                    return null, "续传响应的 Content-Range 无效";
+                }
+                rangeInfoNew.contentLength = parsedRange.total;
+            } else {
+                rangeInfoNew.contentLength = (this.contentLength : 0) + fileSize;
+            }
+            if(test) {
+                http.endRequest();
+                return false;
+            }
+        } elseif(this.statusCode == 412) {
+            if(!test && this.file) { this.file.close(); this.file = null; }
+            http.endRequest();
+            this.removeResumeFile();
+            this.modified = true;
+            if(test) return false;
+            this._retry412 = (this._retry412 : 0) + 1;
+            if(this._retry412 > 3) {
+                this._retry412 = 0;
+                return null, "下载遇到错误, HTTP 412 重试次数超限", 412;
+            }
+            var r1, r2, r3 = this.download(headers, referer, accept, flags, postData);
+            this._retry412 = 0;
+            return r1, r2, r3;
+        } elseif(this.statusCode == 416) {
+            var rangeInfo416 = parseContentRange(http.readHeader("Content-Range:"));
+            if(!test && this.file) { this.file.close(); this.file = null; }
+            http.endRequest();
+            if(fileSize > 0 && rangeInfoOld
+                && rangeInfoOld.contentLength === fileSize
+                && (!rangeInfo416 || (rangeInfo416.status == 416 && rangeInfo416.total === fileSize))) {
+                this.contentLength = fileSize;
+                this.complete = true;
+                return true, "已下载完成, 无须重新下载!", fileSize;
+            }
+            return null, "下载遇到错误, HTTP状态码:" ++ ..tostring(this.statusCode), this.statusCode;
+        } else {
+            if(!test && this.file) { this.file.close(); this.file = null; }
+            http.endRequest();
+            return null, "下载遇到错误, HTTP状态码:" ++ ..tostring(this.statusCode), this.statusCode;
+        }
+
+        this.totalContentLength = rangeInfoNew.contentLength;
+        setFileHidden(resumePath, false);
+        import JSON;
+        ..string.save(resumePath, ..JSON.stringify(rangeInfoNew));
+        setFileHidden(resumePath, true);
+
+        if(this.onReceiveBegin) {
+            var ret = this.onReceiveBegin(this.statusCode, this.contentLength, fileSize);
+            if(ret !== null && !ret) {
+                this.file.close();
+                this.file = null;
+                http.endRequest();
+                return null, "下载已取消";
+            }
+        }
+
+        if(this.onReceive) {
+            var total = this.contentLength;
+            var bufferSize = this.bufferSize;
+            if(!bufferSize || bufferSize <= 0) bufferSize = 1024 * 256;
+            var readBuffer = this.readBuffer;
+            if(!readBuffer || #readBuffer < bufferSize) {
+                readBuffer = ..raw.buffer(bufferSize);
+                this.readBuffer = readBuffer;
+            }
+            for(readSize in http.eachReadBuffer(readBuffer, bufferSize)) {
+                this.file.writeBuffer(readBuffer, readSize);
+                if(this.onReceive(readBuffer, readSize, total) === false) {
+                    this.file.flush();
+                    this.file.close();
+                    this.file = null;
+                    http.endRequest();
+                    return false;
+                }
+            }
+        } else {
+            for(str, size in http.eachRead()) {
+                this.file.write(str);
+            }
+        }
+
+        this.file.flush();
+        if(http.lastReadErrCode) {
+            var readErrCode = http.lastReadErrCode;
+            this.file.close();
+            this.file = null;
+            http.endRequest();
+            return null, ..lasterr(readErrCode), readErrCode;
+        }
+
+        this.file.seek("end");
+        var finalSize = this.file.seek();
+        this.file.close();
+        this.file = null;
+
+        this.complete = (this.totalContentLength === null) ? true : (this.totalContentLength == finalSize);
+        this.contentLength = this.totalContentLength !== null ? this.totalContentLength : finalSize;
+        http.endRequest();
+        return this.complete, null, this.contentLength;
+    };
+
+    removeResumeFile = function() {
+        if(this.resumePath) {
+            if(..io.exists(this.resumePath)) ..io.remove(this.resumePath);
+            this.resumePath = null;
+        }
+    };
+
+    test = function(headers, referer, accept, flags, postData) {
+        return this.download(headers, referer, accept, flags, postData, true);
+    };
+
+    isModified = function(headers, referer, accept, flags, postData) {
+        return this.download(headers, referer, accept, flags, postData, true) === false;
+    };
+}
+
+namespace httpFile {
+    var fileMagic = {
+        msi  = '\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1';
+        msp  = '\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1';
+        exe  = '\x4D\x5A';
+        dll  = '\x4D\x5A';
+        zip  = '\x50\x4B\x03\x04';
+        msu  = '\x50\x4B\x03\x04';
+        ["7z"] = '\x37\x7A\xBC\xAF\x27\x1C';
+        rar  = '\x52\x61\x72\x21\x1A\x07';
+        gz   = '\x1F\x8B';
+        cab  = '\x4D\x53\x43\x46';
+        pdf  = '\x25\x50\x44\x46\x2D';
+        png  = '\x89\x50\x4E\x47\x0D\x0A\x1A\x0A';
+        jpg  = '\xFF\xD8\xFF';
+        jpeg = '\xFF\xD8\xFF';
+        gif  = '\x47\x49\x46\x38';
+        webp = '\x52\x49\x46\x46';
+        mp4  = '\x66\x74\x79\x70';
+    };
+
+    checkMagic = function(path) {
+        if(!path || ..type(path) != "string") return null;
+        var ext = ..string.match(path, "\.(\w+)$");
+        if(!ext) return null;
+
+        ext = ..string.lower(ext);
+        var magic = fileMagic[ext];
+        if(!magic) return null;
+
+        if(!..io.exists(path)) return true;
+
+        var head = null;
+        var f = ..io.file(path, "rb");
+        if(!f) return true;
+        if(ext === "mp4") {
+            var h8 = f.read(8);
+            f.close();
+            if(!h8 || #h8 <= 4) return true;
+            head = ..string.slice(h8, 5);
+        } else {
+            head = f.read(#magic);
+            f.close();
+        }
+
+        if(!head || #head == 0) return true;
+        if(head === magic) return true;
+        if(#head < #magic && ..string.startsWith(magic, head)) return true;
+
+        ..io.remove(path);
+        return false;
+    };
+}

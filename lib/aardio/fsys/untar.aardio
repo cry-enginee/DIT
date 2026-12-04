@@ -1,0 +1,271 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.untar（x86/x64 统一实现）
+
+import zlib;
+import fsys;
+import fsys.file;
+import fsys.time;
+
+namespace fsys;
+
+class untar {
+    ctor(path, saveDir) {
+        var tarFile;
+        if(..type(path) != "string" && path && ..type(path.size) == "function") {
+            tarFile = path;
+            if(!(saveDir && ..fsys.createDir(saveDir))) return null, "错误的存储目录";
+        } else {
+            var resolved = ..io.exist(path);
+            if(!resolved) return null, "错误的tar文件路径";
+
+            if(!saveDir) saveDir = ..string.match(resolved, "(.*\\\w+)\.[\w.]+$");
+            if(!saveDir) {
+                var sp = ..io.splitpath(resolved);
+                saveDir = ..io.joinpath(sp.dir, sp.name);
+            }
+            if(!(saveDir && ..fsys.createDir(saveDir))) return null, "错误的存储目录";
+
+            var lowerPath = ..string.lower(resolved);
+            if(..string.endsWith(lowerPath, ".gz") || ..string.endsWith(lowerPath, ".tgz")) {
+                tarFile = ..zlib.gzFile(resolved, "rb");
+            } else {
+                tarFile = ..fsys.file(resolved, "rb");
+            }
+            if(!tarFile) return null, "打开tar文件失败";
+        }
+
+        var totalSize = tarFile.size();
+        if(totalSize === null || totalSize < 0) totalSize = 0xFFFFFFFF;
+        this.blocksCount = ..math.floor(totalSize / 512) - 1;
+        if(this.blocksCount < 1) {
+            tarFile.close();
+            return null, "tar文件格式错误";
+        }
+
+        var curFileName = null;
+        var curFile = null;
+        var curFileSize = 0;
+        var curFileTime = ..fsys.time();
+        var pendingLongName = null;
+
+        var tarHeader = tar_header();
+        var hdrBuf = ..raw.buffer(512);
+        var buffer = ..raw.buffer(512);
+
+        this.utf8 = null;
+        this.complete = false;
+        this.lastError = null;
+
+        ..table.gc(this, "close");
+    };
+
+    nextBlock = function() {
+        if(!tarFile) return null;
+
+        if(curFileSize <= 0) {
+            if(curFile) {
+                curFile.close();
+                curFile = null;
+            }
+
+            var hdrGot = tarFile.readBuffer(hdrBuf, 512);
+            if(!hdrGot || hdrGot < 512) {
+                if(hdrGot === 0) {
+                    this.complete = true;
+                    return null;
+                }
+                return null, "读取TAR头失败";
+            }
+            ..raw.convert(hdrBuf, tarHeader);
+
+            var typeflag = tarHeader.typeflag;
+            var sizeStr = ..string.trim(..string.str(tarHeader.size));
+            curFileSize = (#sizeStr > 0) ? (tonumber(sizeStr, 8) : 0) : 0;
+
+            var name = "";
+            if(pendingLongName) {
+                name = pendingLongName;
+                pendingLongName = null;
+            } elseif(tarHeader.magic[1] == 'u'# && tarHeader.magic[2] == 's'# && tarHeader.magic[3] == 't'# && tarHeader.magic[4] == 'a'# && tarHeader.magic[5] == 'r'#) {
+                name = ..string.str(tarHeader.name);
+                if(tarHeader.magic[6] == '\x20'#) {
+                    if(typeflag == 'L'#) {
+                        var parts = {};
+                        var rem = curFileSize;
+                        while(rem > 0) {
+                            var got = tarFile.readBuffer(buffer, 512);
+                            if(!got || got <= 0) break;
+                            var take = (rem < got) ? rem : got;
+                            ..table.push(parts, ..raw.tostring(buffer, 1, take));
+                            rem = rem - take;
+                        }
+                        pendingLongName = ..string.str(..string.join(parts));
+                        curFileSize = 0;
+                        return this.nextBlock();
+                    } elseif(typeflag == 'K'#) {
+                        var parts = {};
+                        var rem = curFileSize;
+                        while(rem > 0) {
+                            var got = tarFile.readBuffer(buffer, 512);
+                            if(!got || got <= 0) break;
+                            var take = (rem < got) ? rem : got;
+                            ..table.push(parts, ..raw.tostring(buffer, 1, take));
+                            rem = rem - take;
+                        }
+                        this.nextLinkPath = ..string.str(..string.join(parts));
+                        curFileSize = 0;
+                        return true;
+                    } elseif(typeflag == '2'#) {
+                        tarHeader.linkname = this.nextLinkPath;
+                        curFileSize = 0;
+                        return true;
+                    }
+                } else {
+                    var prefix = ..string.str(tarHeader.prefix);
+                    if(#prefix > 0) {
+                        name = prefix ++ "/" ++ name;
+                    }
+                }
+            } else {
+                name = ..string.str(tarHeader.name);
+            }
+
+            if(!name || #name == 0) {
+                this.complete = true;
+                return null;
+            }
+
+            this.complete = false;
+
+            if(this.utf8 === false) {
+                name = ..string.fromto(name, 0, 65001);
+            } elseif(this.utf8 !== true) {
+                if(!..string.isUtf8(name)) {
+                    name = ..string.fromto(name, 0, 65001);
+                }
+            }
+
+            tarHeader.name = name;
+            curFileName = ..io.joinpath(saveDir, name);
+
+            var mtimeStr = ..string.trim(..string.str(tarHeader.mtime));
+            var mtime = (#mtimeStr > 0) ? (tonumber(mtimeStr, 8) : 0) : 0;
+            if(mtime && mtime > 0) {
+                curFileTime.fromSystemTime(..time(mtime));
+            }
+
+            if(typeflag == '5'#) {
+                ..fsys.createDir(curFileName);
+                if(this.onProgressFolder) {
+                    this.onProgressFolder(name);
+                }
+                curFileSize = 0;
+                return curFileName, 0;
+            }
+
+            if(this.onProgressFile) {
+                this.onProgressFile(name);
+            }
+
+            ..fsys.createParentDir(curFileName);
+            if(curFileSize == 0) {
+                var emptyFile = ..fsys.file(curFileName, "w+b");
+                if(emptyFile) {
+                    if(mtime && mtime > 0) {
+                        emptyFile.setFileTime({ creation = curFileTime; access = curFileTime; write = curFileTime });
+                    }
+                    emptyFile.close();
+                }
+                return curFileName, 0;
+            }
+
+            curFile = ..fsys.file(curFileName, "w+b");
+            if(!curFile) return null, "写入文件失败:" ++ name;
+
+            if(mtime && mtime > 0) {
+                curFile.setFileTime({ creation = curFileTime; access = curFileTime; write = curFileTime });
+            }
+            return curFileName, 0, curFileSize;
+        }
+
+        var writeSize = ..math.min(512, curFileSize);
+        var got = tarFile.readBuffer(buffer, 512);
+        if(!got || got <= 0) {
+            if(curFile) {
+                curFile.close();
+                curFile = null;
+            }
+            curFileSize = 0;
+            return null, "读取TAR数据块失败";
+        }
+        if(writeSize > got) writeSize = got;
+        curFile.writeBuffer(buffer, writeSize);
+
+        curFileSize = curFileSize - writeSize;
+        if(curFileSize <= 0 && curFile) {
+            curFile.close();
+            curFile = null;
+        }
+        return curFileName, writeSize, curFileSize;
+    };
+
+    eachBlock = function(posRange) {
+        if(!posRange) return this.nextBlock;
+
+        var processed = 0;
+        var step = this.blocksCount / posRange;
+        if(step <= 0) step = 1;
+        var posOld = null;
+
+        this.lastError = null;
+        var selfObj = this;
+        return function() {
+            while(true) {
+                var fileName, writeSize, remainSize = selfObj.nextBlock();
+                if(fileName) {
+                    processed = processed + 1;
+                    var posNew = ..math.floor(processed / step);
+                    if(posNew != posOld) {
+                        posOld = posNew;
+                        return fileName, writeSize, remainSize, posNew;
+                    }
+                } else {
+                    selfObj.lastError = writeSize;
+                    return null;
+                }
+            }
+        };
+    };
+
+    close = function() {
+        if(curFile) {
+            curFile.close();
+            curFile = null;
+        }
+        if(tarFile) {
+            tarFile.close();
+            tarFile = null;
+            return this.complete;
+        }
+    };
+}
+
+namespace untar {
+    class tar_header {
+        byte name[100];
+        byte mode[8];
+        byte uid[8];
+        byte gid[8];
+        byte size[12];
+        byte mtime[12];
+        byte chksum[8];
+        byte typeflag;
+        byte linkname[100];
+        byte magic[8];
+        byte uname[32];
+        byte gname[32];
+        byte devmajor[8];
+        byte devminor[8];
+        byte prefix[155];
+        byte data[12];
+    }
+}

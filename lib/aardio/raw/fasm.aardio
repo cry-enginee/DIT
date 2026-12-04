@@ -1,0 +1,432 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：raw.fasm（x86/x64 统一实现）
+import fsys;
+
+namespace ..raw.fasm;
+
+class FASM_STATE {
+    INT condition;
+    INT length;
+    pointer outputData;
+}
+
+class FASM_STATE_ERROR {
+    INT condition;
+    int errorCode;
+    pointer errorLine;
+}
+
+FASMERR = {
+    [-107] = "Invalid argument";
+    [-123] = "Invalid use of symbol";
+    [-108] = "Illegal instruction";
+    [-124] = "Name too long";
+    [-109] = "Invalid operand";
+    [-125] = "Invalid name";
+    [-110] = "Invalid operand size";
+    [-126] = "Reserved word used as symbol";
+    [-111] = "Operand size not specified";
+    [-127] = "Symbol already defined";
+    [-112] = "Operand sizes do not match";
+    [-128] = "Missing end quote";
+    [-113] = "Invalid address size";
+    [-129] = "Missing end directive";
+    [-130] = "Unexpected instruction";
+    [-114] = "Address sizes do not agree";
+    [-131] = "Extra characters on line";
+    [-132] = "Section not aligned enough";
+    [-115] = "Disallowed combination of registers";
+    [-133] = "Setting already specified";
+    [-134] = "Data already defined";
+    [-116] = "Long immediate not encodable";
+    [-135] = "Too many repeats";
+    [-101] = "File not found";
+    [-117] = "Relative jump out of range";
+    [-102] = "Error reading file";
+    [-118] = "Invalid expression";
+    [-140] = "User error";
+    [-119] = "Invalid address";
+    [-141] = "Assertion failed";
+    [-104] = "Invalid macro arguments";
+    [-120] = "Invalid value";
+    [-105] = "Incomplete macro";
+    [-121] = "Value out of range";
+    [-103] = "Invalid file format";
+    [-106] = "Unexpected characters";
+    [-122] = "Undefined symbol";
+    [-136] = "Symbol out of scope";
+};
+
+FASM_RETCODE = {
+    [-1] = "Invalid Parameter";
+    [-3] = "Stack Overflow";
+    [-4] = "Source not found";
+    [-5] = "Unexpected end of source";
+    [-6] = "Cannot Generate Code";
+    [-7] = "Format Limitations Exceeded";
+    [-8] = "Write Failed";
+};
+
+var fasmDll = null;
+var apiGetVersion = null;
+var apiAssemble = null;
+var apiAssembleFile = null;
+var customDllPath = null;
+var is64Proc = ..raw.sizeof("pointer") == 8;
+
+var tryLoadDll = function() {
+    if(apiAssemble) return true;
+    var candidates = {};
+    if(customDllPath) ..table.push(candidates, customDllPath);
+    if(is64Proc) {
+        ..table.push(candidates, "~/lib/raw/fasm/.res/fasm64.dll", "fasm64.dll");
+    } else {
+        ..table.push(candidates, "~/lib/raw/fasm/.res/fasm.dll", "fasm.dll");
+    }
+
+    for(i = 1; #candidates; 1) {
+        var p = candidates[i];
+        var d = null;
+        try { d = ..raw.loadDll(p); } catch(e) {}
+        if(d) {
+            var fnAsm = d.api("fasm_Assemble", "int(pointer lpSource, pointer lpMemory, INT cbMemorySize, INT nPassesLimit, pointer hDisplayPipe)");
+            if(fnAsm) {
+                fasmDll = d;
+                apiGetVersion = d.api("fasm_GetVersion", "INT()");
+                apiAssemble = fnAsm;
+                apiAssembleFile = d.api("fasm_AssembleFile", "int(pointer lpSourceFile, pointer lpMemory, INT cbMemorySize, INT nPassesLimit, pointer hDisplayPipe)");
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+setDllPath = function(path) {
+    customDllPath = path;
+    fasmDll = null;
+    apiGetVersion = null;
+    apiAssemble = null;
+    apiAssembleFile = null;
+    return tryLoadDll();
+};
+
+getVersion = function() {
+    if(tryLoadDll() && apiGetVersion) {
+        var v = apiGetVersion();
+        return v & 0xFF, v >> 16;
+    }
+    // Built-in pure-aardio fallback assembler version (1.73 compat)
+    return 1, 73;
+};
+
+// Pure-aardio x86/x64 flat assembler fallback for common instructions
+var reg32Map = { eax = 0; ecx = 1; edx = 2; ebx = 3; esp = 4; ebp = 5; esi = 6; edi = 7 };
+var reg64Map = {
+    rax = 0; rcx = 1; rdx = 2; rbx = 3; rsp = 4; rbp = 5; rsi = 6; rdi = 7;
+    r8 = 8; r9 = 9; r10 = 10; r11 = 11; r12 = 12; r13 = 13; r14 = 14; r15 = 15;
+};
+
+var parseImm = function(tok) {
+    if(!tok) return null;
+    var s = ..string.trim(tok);
+    if(#s == 0) return null;
+    if(..string.startsWith(s, "0x", true)) {
+        return tonumber(..string.slice(s, 3), 16);
+    }
+    if(..string.endsWith(s, "h", true) && #s > 1) {
+        var body = ..string.slice(s, 1, -2);
+        var v = tonumber(body, 16);
+        if(v !== null) return v;
+    }
+    return tonumber(s, 10);
+};
+
+var emitU16 = function(out, v) {
+    ..table.push(out, v & 0xFF, (v >> 8) & 0xFF);
+};
+
+var emitU32 = function(out, v) {
+    ..table.push(out, v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF);
+};
+
+var emitU64 = function(out, v) {
+    var lo = v & 0xFFFFFFFF;
+    var hi = (v >> 32) & 0xFFFFFFFF;
+    emitU32(out, lo);
+    emitU32(out, hi);
+};
+
+var assembleBuiltin = function(source) {
+    var lines = ..string.split(tostring(source : ""), '\n');
+    var mode64 = is64Proc;
+    var bytes = {};
+    var labels = {};
+    var fixups = {};
+
+    for(lineNo = 1; #lines; 1) {
+        var line = lines[lineNo];
+        var semi = ..string.indexOf(line, ";");
+        if(semi) line = ..string.slice(line, 1, semi - 1);
+        line = ..string.trim(line);
+        if(#line == 0) continue;
+
+        // Label definition (e.g., "loop:" or "loop: nop")
+        var lbl, rest = ..string.match(line, "^([A-Za-z_\.\@][A-Za-z0-9_\.\@]*)\s*:\s*(.*)$");
+        if(lbl) {
+            labels[lbl] = #bytes;
+            line = ..string.trim(rest : "");
+            if(#line == 0) continue;
+        }
+
+        var lower = ..string.lower(line);
+        if(lower == "use32") { mode64 = false; continue; }
+        if(lower == "use64") { mode64 = true; continue; }
+
+        var op, argsStr = ..string.match(line, "^([A-Za-z0-9_]+)\s*(.*)$");
+        if(!op) return null, "Unexpected characters", lineNo;
+        op = ..string.lower(op);
+        argsStr = ..string.trim(argsStr : "");
+
+        if(op == "nop") {
+            ..table.push(bytes, 0x90);
+        } elseif(op == "ret" || op == "retn") {
+            if(#argsStr == 0) {
+                ..table.push(bytes, 0xC3);
+            } else {
+                var imm = parseImm(argsStr);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                ..table.push(bytes, 0xC2);
+                emitU16(bytes, imm);
+            }
+        } elseif(op == "int3") {
+            ..table.push(bytes, 0xCC);
+        } elseif(op == "int") {
+            var imm = parseImm(argsStr);
+            if(imm === null) return null, "Invalid operand", lineNo;
+            if(imm == 3) ..table.push(bytes, 0xCC);
+            else ..table.push(bytes, 0xCD, imm & 0xFF);
+        } elseif(op == "leave") {
+            ..table.push(bytes, 0xC9);
+        } elseif(op == "cdq") {
+            ..table.push(bytes, 0x99);
+        } elseif(op == "cqo") {
+            ..table.push(bytes, 0x48, 0x99);
+        } elseif(op == "db" || op == "dw" || op == "dd" || op == "dq") {
+            var items = ..string.split(argsStr, ",");
+            for(k = 1; #items; 1) {
+                var tok = ..string.trim(items[k]);
+                if(#tok >= 2 && ((tok[1] == 0x22 && tok[#tok] == 0x22) || (tok[1] == 0x27 && tok[#tok] == 0x27))) {
+                    var lit = ..string.slice(tok, 2, -2);
+                    for(ci = 1; #lit; 1) ..table.push(bytes, lit[ci] & 0xFF);
+                } else {
+                    var v = parseImm(tok);
+                    if(v === null) return null, "Invalid value", lineNo;
+                    if(op == "db") ..table.push(bytes, v & 0xFF);
+                    elseif(op == "dw") emitU16(bytes, v);
+                    elseif(op == "dd") emitU32(bytes, v);
+                    else emitU64(bytes, v);
+                }
+            }
+        } elseif(op == "push") {
+            var r = ..string.lower(argsStr);
+            if(reg32Map[r] !== null) {
+                ..table.push(bytes, 0x50 + reg32Map[r]);
+            } elseif(mode64 && reg64Map[r] !== null) {
+                var idx = reg64Map[r];
+                if(idx >= 8) ..table.push(bytes, 0x41);
+                ..table.push(bytes, 0x50 + (idx & 7));
+            } else {
+                var imm = parseImm(argsStr);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                if(imm >= -128 && imm <= 127) ..table.push(bytes, 0x6A, imm & 0xFF);
+                else { ..table.push(bytes, 0x68); emitU32(bytes, imm); }
+            }
+        } elseif(op == "pop") {
+            var r = ..string.lower(argsStr);
+            if(reg32Map[r] !== null) {
+                ..table.push(bytes, 0x58 + reg32Map[r]);
+            } elseif(mode64 && reg64Map[r] !== null) {
+                var idx = reg64Map[r];
+                if(idx >= 8) ..table.push(bytes, 0x41);
+                ..table.push(bytes, 0x58 + (idx & 7));
+            } else {
+                return null, "Invalid operand", lineNo;
+            }
+        } elseif(op == "inc" || op == "dec") {
+            var r = ..string.lower(argsStr);
+            var isInc = (op == "inc");
+            if(!mode64 && reg32Map[r] !== null) {
+                ..table.push(bytes, (isInc ? 0x40 : 0x48) + reg32Map[r]);
+            } elseif(reg32Map[r] !== null) {
+                ..table.push(bytes, 0xFF, (isInc ? 0xC0 : 0xC8) + reg32Map[r]);
+            } elseif(mode64 && reg64Map[r] !== null) {
+                var idx = reg64Map[r];
+                ..table.push(bytes, idx >= 8 ? 0x49 : 0x48, 0xFF, (isInc ? 0xC0 : 0xC8) + (idx & 7));
+            } else {
+                return null, "Invalid operand", lineNo;
+            }
+        } elseif(op == "mov") {
+            var parts = ..string.split(argsStr, ",", 2);
+            if(#parts != 2) return null, "Invalid operand", lineNo;
+            var dst = ..string.lower(..string.trim(parts[1]));
+            var srcRaw = ..string.trim(parts[2]);
+            var src = ..string.lower(srcRaw);
+
+            if(reg32Map[dst] !== null && reg32Map[src] !== null) {
+                ..table.push(bytes, 0x89, 0xC0 | (reg32Map[src] << 3) | reg32Map[dst]);
+            } elseif(mode64 && reg64Map[dst] !== null && reg64Map[src] !== null) {
+                var d = reg64Map[dst];
+                var s = reg64Map[src];
+                var rex = 0x48 | ((s >= 8) ? 4 : 0) | ((d >= 8) ? 1 : 0);
+                ..table.push(bytes, rex, 0x89, 0xC0 | ((s & 7) << 3) | (d & 7));
+            } elseif(reg32Map[dst] !== null) {
+                var imm = parseImm(srcRaw);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                ..table.push(bytes, 0xB8 + reg32Map[dst]);
+                emitU32(bytes, imm);
+            } elseif(mode64 && reg64Map[dst] !== null) {
+                var imm = parseImm(srcRaw);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                var d = reg64Map[dst];
+                ..table.push(bytes, d >= 8 ? 0x49 : 0x48, 0xB8 + (d & 7));
+                emitU64(bytes, imm);
+            } else {
+                return null, "Invalid operand", lineNo;
+            }
+        } elseif(op == "add" || op == "or" || op == "and" || op == "sub" || op == "xor" || op == "cmp") {
+            var aluRegOp = { add = 0x01; ["or"] = 0x09; ["and"] = 0x21; sub = 0x29; xor = 0x31; cmp = 0x39 };
+            var aluImmExt = { add = 0; ["or"] = 1; ["and"] = 4; sub = 5; xor = 6; cmp = 7 };
+            var parts = ..string.split(argsStr, ",", 2);
+            if(#parts != 2) return null, "Invalid operand", lineNo;
+            var dst = ..string.lower(..string.trim(parts[1]));
+            var srcRaw = ..string.trim(parts[2]);
+            var src = ..string.lower(srcRaw);
+
+            if(reg32Map[dst] !== null && reg32Map[src] !== null) {
+                ..table.push(bytes, aluRegOp[op], 0xC0 | (reg32Map[src] << 3) | reg32Map[dst]);
+            } elseif(mode64 && reg64Map[dst] !== null && reg64Map[src] !== null) {
+                var d = reg64Map[dst];
+                var s = reg64Map[src];
+                var rex = 0x48 | ((s >= 8) ? 4 : 0) | ((d >= 8) ? 1 : 0);
+                ..table.push(bytes, rex, aluRegOp[op], 0xC0 | ((s & 7) << 3) | (d & 7));
+            } elseif(reg32Map[dst] !== null) {
+                var imm = parseImm(srcRaw);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                var ext = aluImmExt[op];
+                if(imm >= -128 && imm <= 127) {
+                    ..table.push(bytes, 0x83, 0xC0 | (ext << 3) | reg32Map[dst], imm & 0xFF);
+                } else {
+                    ..table.push(bytes, 0x81, 0xC0 | (ext << 3) | reg32Map[dst]);
+                    emitU32(bytes, imm);
+                }
+            } elseif(mode64 && reg64Map[dst] !== null) {
+                var imm = parseImm(srcRaw);
+                if(imm === null) return null, "Invalid operand", lineNo;
+                var d = reg64Map[dst];
+                var ext = aluImmExt[op];
+                var rex = 0x48 | ((d >= 8) ? 1 : 0);
+                if(imm >= -128 && imm <= 127) {
+                    ..table.push(bytes, rex, 0x83, 0xC0 | (ext << 3) | (d & 7), imm & 0xFF);
+                } else {
+                    ..table.push(bytes, rex, 0x81, 0xC0 | (ext << 3) | (d & 7));
+                    emitU32(bytes, imm);
+                }
+            } else {
+                return null, "Invalid operand", lineNo;
+            }
+        } elseif(op == "jmp" || op == "call") {
+            var opcode = (op == "jmp") ? 0xE9 : 0xE8;
+            ..table.push(bytes, opcode);
+            var fixPos = #bytes + 1;
+            emitU32(bytes, 0);
+            var imm = parseImm(argsStr);
+            if(imm !== null) {
+                var rel = imm - #bytes;
+                bytes[fixPos] = rel & 0xFF;
+                bytes[fixPos + 1] = (rel >> 8) & 0xFF;
+                bytes[fixPos + 2] = (rel >> 16) & 0xFF;
+                bytes[fixPos + 3] = (rel >> 24) & 0xFF;
+            } else {
+                ..table.push(fixups, { pos = fixPos; nextIp = #bytes; target = argsStr; line = lineNo });
+            }
+        } else {
+            return null, "Illegal instruction: " ++ op ++ " (install fasm.dll for full FASM syntax)", lineNo;
+        }
+    }
+
+    for(i = 1; #fixups; 1) {
+        var fx = fixups[i];
+        var targetOff = labels[fx.target];
+        if(targetOff === null) return null, "Undefined symbol: " ++ fx.target, fx.line;
+        var rel = targetOff - fx.nextIp;
+        bytes[fx.pos] = rel & 0xFF;
+        bytes[fx.pos + 1] = (rel >> 8) & 0xFF;
+        bytes[fx.pos + 2] = (rel >> 16) & 0xFF;
+        bytes[fx.pos + 3] = (rel >> 24) & 0xFF;
+    }
+
+    if(#bytes == 0) return "";
+    return ..string.pack(..table.unpack(bytes));
+};
+
+assemble = function(code, size = 0x800000, nPassesLimit = 100, hPipe, isFile) {
+    if(tryLoadDll() && apiAssemble) {
+        ..fsys.setCurDir("/");
+        var totalSize = 24 + (size : 0x800000);
+        var buffer = ..raw.buffer(totalSize);
+
+        ..thread.lock("FASM{A9F97D8C-11AA-49FF-A722-C14690E03151}");
+        var fn = (!isFile) ? apiAssemble : apiAssembleFile;
+        var ret = fn(code, buffer, totalSize, nPassesLimit : 100, hPipe);
+        ..thread.unlock("FASM{A9F97D8C-11AA-49FF-A722-C14690E03151}");
+
+        if(ret == 0/*_FASM_OK*/) {
+            var state = ..raw.convert(buffer, FASM_STATE());
+            var bin = ..raw.tostring(topointer(state.outputData), 1, state.length);
+            return bin;
+        } elseif(ret == -2/*_FASM_OUT_OF_MEMORY*/) {
+            return null, "缓冲区溢出", 0;
+        } elseif(ret == 2/*_FASM_ERROR*/) {
+            var state = ..raw.convert(buffer, FASM_STATE_ERROR());
+            var lineHeader = ..raw.convert(state.errorLine, {
+                string filePath;
+                int lineNumber;
+                INT fileOffset;
+                INT macroLine;
+            });
+            return null, FASMERR[state.errorCode] : "FASM Error", lineHeader.lineNumber, lineHeader;
+        }
+        return null, FASM_RETCODE[ret] : "未知错误", 0;
+    }
+
+    var src = code;
+    if(isFile) {
+        src = ..string.load(code);
+        if(!src) return null, "File not found", 0;
+    }
+    return assembleBuiltin(src);
+};
+
+assemble32 = function(code, size, nPassesLimit, hPipe) {
+    var b, e, line, h = assemble('use32\n' ++ tostring(code : ""), size, nPassesLimit, hPipe);
+    if(!b && line && line > 0) line--;
+    return b, e, line, h;
+};
+
+assemble64 = function(code, size, nPassesLimit, hPipe) {
+    var b, e, line, h = assemble('use64\n' ++ tostring(code : ""), size, nPassesLimit, hPipe);
+    if(!b && line && line > 0) line--;
+    return b, e, line, h;
+};
+
+assembleFile = function(path, size = 0x1000000, nPassesLimit = 100, hPipe) {
+    var fullpath = ..io.exists(path);
+    if(!fullpath) {
+        if(..io.localpath && ..io.localpath(path)) {
+            var code = ..string.load(path);
+            if(code) return assemble(code, size, nPassesLimit, hPipe);
+        }
+        return null, "错误的文件路径";
+    }
+    return assemble(fullpath, size, nPassesLimit, hPipe, true);
+};

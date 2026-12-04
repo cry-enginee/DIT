@@ -1,0 +1,359 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.socks5Client（RFC 1928/1929 异步 SOCKS5 客户端：TCP CONNECT + UDP ASSOCIATE + TLS 透传）
+import hpsocket;
+import hpsocket.socks5;
+
+namespace hpsocket;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _s5    = ..hpsocket.socks5;
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+
+var kVer            = 0x05;
+var kAuthNone       = 0x00;
+var kAuthUserPass   = 0x02;
+var kUserPassVer    = 0x01;
+var kCmdConnect     = 0x01;
+var kCmdUdpAssoc    = 0x03;
+var kRepOk          = 0x00;
+
+var recvExact = function(conn, rxState, need) {
+    while(#rxState.buf < need) {
+        var chunk = conn.recv(4096);
+        if(chunk === null || #chunk == 0) return null, "connection closed during SOCKS5 handshake";
+        rxState.buf = (#rxState.buf == 0) ? chunk : (rxState.buf ++ chunk);
+    }
+    var out = _slice(rxState.buf, 1, need);
+    rxState.buf = (#rxState.buf > need) ? _slice(rxState.buf, need + 1) : "";
+    return out;
+};
+
+var readSocks5Reply = function(conn, rxState) {
+    var hdr, err = recvExact(conn, rxState, 4);
+    if(!hdr) return null, err;
+    if(hdr[1] != kVer) return null, "invalid SOCKS5 reply version: " ++ ..tostring(hdr[1]);
+    var rep = hdr[2];
+    var atyp = hdr[4];
+    var addrRaw = _pack(atyp);
+    if(atyp == 1) {
+        var rest, e = recvExact(conn, rxState, 6);
+        if(!rest) return null, e;
+        addrRaw = addrRaw ++ rest;
+    } elseif(atyp == 3) {
+        var lb, e1 = recvExact(conn, rxState, 1);
+        if(!lb) return null, e1;
+        var rest, e2 = recvExact(conn, rxState, lb[1] + 2);
+        if(!rest) return null, e2;
+        addrRaw = addrRaw ++ lb ++ rest;
+    } elseif(atyp == 4) {
+        var rest, e = recvExact(conn, rxState, 18);
+        if(!rest) return null, e;
+        addrRaw = addrRaw ++ rest;
+    } else {
+        return null, "unsupported SOCKS5 reply ATYP: " ++ ..tostring(atyp);
+    }
+    var bndHost, bndPort = _s5.decodeAddr(addrRaw, 1);
+    if(rep != kRepOk) {
+        return null, "SOCKS5 error (" ++ ..tostring(rep) ++ "): " ++ _s5.replyMessage(rep), rep;
+    }
+    return {
+        rep = rep;
+        bindHost = bndHost;
+        bindPort = bndPort;
+    };
+};
+
+var doHandshakeAndAuth = function(conn, rxState, user, pwd) {
+    var useAuth = (user !== null && #..tostring(user) > 0);
+    var greet = useAuth
+        ? _pack(kVer, 2, kAuthNone, kAuthUserPass)
+        : _pack(kVer, 1, kAuthNone);
+    var sent = conn.send(greet);
+    if(sent === null || sent < 0) return false, "failed to send SOCKS5 greeting";
+
+    var sel, err = recvExact(conn, rxState, 2);
+    if(!sel) return false, err;
+    if(sel[1] != kVer) return false, "invalid SOCKS5 server version: " ++ ..tostring(sel[1]);
+    var method = sel[2];
+
+    if(method == kAuthNone) {
+        return true;
+    }
+    if(method == kAuthUserPass) {
+        if(!useAuth) return false, "SOCKS5 server requires username/password authentication";
+        var u = ..tostring(user);
+        var p = ..tostring(pwd : "");
+        if(#u > 255 || #p > 255) return false, "SOCKS5 credentials exceed 255 bytes";
+        var authPkt = _pack(kUserPassVer, #u) ++ u ++ _pack(#p) ++ p;
+        sent = conn.send(authPkt);
+        if(sent === null || sent < 0) return false, "failed to send SOCKS5 credentials";
+        var ares, aerr = recvExact(conn, rxState, 2);
+        if(!ares) return false, aerr;
+        if(ares[2] != 0) return false, "SOCKS5 authentication failed (status=" ++ ..tostring(ares[2]) ++ ")";
+        return true;
+    }
+    return false, "no acceptable SOCKS5 auth method (server replied 0x" ++ ..string.format("%02X", method) ++ ")";
+};
+
+// Run a coroutine-based operation seamlessly whether called inside a fiber or from main script
+var runAioOp = function(fn, timeoutMs) {
+    var done = false;
+    var r1, r2, r3;
+    _aio.spawn(function() {
+        r1, r2, r3 = fn();
+        done = true;
+    });
+    var deadline = _hp.nowMs() + (timeoutMs : 10000);
+    while(!done && _hp.nowMs() < deadline) {
+        _aio.poll(10);
+    }
+    if(!done) return null, "SOCKS5 operation timeout";
+    return r1, r2, r3;
+};
+
+class socks5Client {
+    ctor(proxyHostOrOpt, proxyPort, user, password, timeoutMs) {
+        if(..type(proxyHostOrOpt) == "table") {
+            this.proxyHost = proxyHostOrOpt.proxyHost : proxyHostOrOpt.host : "127.0.0.1";
+            this.proxyPort = proxyHostOrOpt.proxyPort : proxyHostOrOpt.port : 1080;
+            this.user      = proxyHostOrOpt.user : proxyHostOrOpt.username;
+            this.password  = proxyHostOrOpt.password : proxyHostOrOpt.pwd;
+            this.timeout   = proxyHostOrOpt.timeout : 10000;
+        } elseif(..type(proxyHostOrOpt) == "string" && ..string.indexOf(proxyHostOrOpt, "://")) {
+            var u = _s5.parseUrl(proxyHostOrOpt);
+            this.proxyHost = u.host;
+            this.proxyPort = u.port;
+            this.user      = u.user;
+            this.password  = u.password;
+            this.timeout   = proxyPort : 10000;
+        } else {
+            this.proxyHost = proxyHostOrOpt ? ..tostring(proxyHostOrOpt) : "127.0.0.1";
+            this.proxyPort = proxyPort ? ..tonumber(proxyPort) : 1080;
+            this.user      = user;
+            this.password  = password;
+            this.timeout   = timeoutMs : 10000;
+        }
+        if(this.proxyHost == "localhost") this.proxyHost = "127.0.0.1";
+        this.conn = null;
+        this.rxBuf = "";
+        this.bindHost = null;
+        this.bindPort = 0;
+        this.lastErr = "";
+    };
+
+    lasterr = function() { return this.lastErr; };
+    isConnected = function() { return this.conn !== null; };
+    getBoundAddress = function() { return this.bindHost, this.bindPort; };
+
+    // Internal coroutine-native CONNECT (usable directly inside aio.spawn fibers!)
+    connectAsync = function(targetHost, targetPort) {
+        this.close();
+        var ph = this.proxyHost;
+        var pp = this.proxyPort;
+        var c = _aio.connect(ph, pp);
+        if(!c) {
+            this.lastErr = "cannot connect to SOCKS5 proxy " ++ ph ++ ":" ++ ..tostring(pp);
+            return false, this.lastErr;
+        }
+        var rxState = { buf = "" };
+        var ok, err = doHandshakeAndAuth(c, rxState, this.user, this.password);
+        if(!ok) {
+            c.close();
+            this.lastErr = err;
+            return false, err;
+        }
+        var addr, aerr = _s5.encodeAddr(targetHost, targetPort);
+        if(!addr) {
+            c.close();
+            this.lastErr = aerr;
+            return false, aerr;
+        }
+        var req = _pack(kVer, kCmdConnect, 0x00) ++ addr;
+        var sent = c.send(req);
+        if(sent === null || sent < 0) {
+            c.close();
+            this.lastErr = "failed to send SOCKS5 CONNECT request";
+            return false, this.lastErr;
+        }
+        var rep, rerr = readSocks5Reply(c, rxState);
+        if(!rep) {
+            c.close();
+            this.lastErr = rerr;
+            return false, rerr;
+        }
+        this.conn = c;
+        this.rxBuf = rxState.buf;
+        this.bindHost = rep.bindHost;
+        this.bindPort = rep.bindPort;
+        this.lastErr = "";
+        return true;
+    };
+
+    // Synchronous-friendly CONNECT (works both from main script and inside fibers)
+    connect = function(targetHost, targetPort) {
+        var me = this;
+        var ok, err = runAioOp(function() {
+            return me.connectAsync(targetHost, targetPort);
+        }, this.timeout);
+        if(!ok) {
+            this.lastErr = err : this.lastErr;
+            return false, this.lastErr;
+        }
+        return true;
+    };
+
+    // Upgrade the tunneled TCP stream to TLS (for HTTPS / DoT over SOCKS5!)
+    startTls = function(serverName, verify, caFile) {
+        if(!this.conn) return false, "not connected";
+        var doVerify = true;
+        if(verify !== null) doVerify = !!verify;
+        var me = this;
+        return runAioOp(function() {
+            return me.conn.startTls({
+                serverName = serverName;
+                verify = doVerify;
+                caFile = caFile;
+            });
+        }, this.timeout);
+    };
+
+    sendAsync = function(data) {
+        if(!this.conn) return null, "not connected";
+        var s = ..tostring(data : "");
+        if(#s == 0) return 0;
+        return this.conn.send(s);
+    };
+
+    recvAsync = function(maxBytes) {
+        if(!this.conn && #this.rxBuf == 0) return null, "not connected";
+        var want = maxBytes : 4096;
+        if(#this.rxBuf > 0) {
+            if(#this.rxBuf <= want) {
+                var out = this.rxBuf;
+                this.rxBuf = "";
+                return out;
+            }
+            var out = _slice(this.rxBuf, 1, want);
+            this.rxBuf = _slice(this.rxBuf, want + 1);
+            return out;
+        }
+        return this.conn.recv(want);
+    };
+
+    send = function(data) {
+        if(!this.conn) return null, "not connected";
+        var s = ..tostring(data : "");
+        if(#s == 0) return 0;
+        var me = this;
+        return runAioOp(function() {
+            return me.conn.send(s);
+        }, this.timeout);
+    };
+
+    recv = function(maxBytes) {
+        if(!this.conn && #this.rxBuf == 0) return null, "not connected";
+        var want = maxBytes : 4096;
+        if(#this.rxBuf > 0) {
+            if(#this.rxBuf <= want) {
+                var out = this.rxBuf;
+                this.rxBuf = "";
+                return out;
+            }
+            var out = _slice(this.rxBuf, 1, want);
+            this.rxBuf = _slice(this.rxBuf, want + 1);
+            return out;
+        }
+        var me = this;
+        return runAioOp(function() {
+            return me.conn.recv(want);
+        }, this.timeout);
+    };
+
+    // Hand off the established raw aio connection + any pre-read bytes (for ssh.transport / tcpPullClient)
+    takeAioConn = function() {
+        var c = this.conn;
+        var rem = this.rxBuf;
+        this.conn = null;
+        this.rxBuf = "";
+        return c, rem;
+    };
+
+    // RFC 1928 §7 UDP ASSOCIATE: returns a UDP relay tunnel object
+    udpAssociate = function(bindIp, bindPort) {
+        var me = this;
+        return runAioOp(function() {
+            var c = _aio.connect(me.proxyHost, me.proxyPort);
+            if(!c) return null, "cannot connect to SOCKS5 proxy";
+            var rxState = { buf = "" };
+            var ok, err = doHandshakeAndAuth(c, rxState, me.user, me.password);
+            if(!ok) { c.close(); return null, err; }
+
+            var addr = _s5.encodeAddr(bindIp : "0.0.0.0", bindPort : 0);
+            var req = _pack(kVer, kCmdUdpAssoc, 0x00) ++ addr;
+            if(c.send(req) === null) { c.close(); return null, "UDP ASSOCIATE send failed"; }
+            var rep, rerr = readSocks5Reply(c, rxState);
+            if(!rep) { c.close(); return null, rerr; }
+
+            var relayHost = rep.bindHost;
+            if(!relayHost || relayHost == "0.0.0.0" || relayHost == "::") {
+                relayHost = me.proxyHost;
+            }
+            var relayPort = rep.bindPort;
+            var udp = _aio.udpBind("0.0.0.0", 0);
+            if(!udp) { c.close(); return null, "local udpBind failed"; }
+
+            return {
+                ctrlConn  = c;
+                udpSock   = udp;
+                relayHost = relayHost;
+                relayPort = relayPort;
+                timeout   = me.timeout;
+                sendTo = function(dstHost, dstPort, payload) {
+                    var pkt, perr = _s5.encodeUdpPacket(dstHost, dstPort, payload);
+                    if(!pkt) return null, perr;
+                    return owner.udpSock.sendTo(owner.relayHost, owner.relayPort, pkt);
+                };
+                recvFrom = function(toMs) {
+                    var u = owner.udpSock;
+                    var raw = runAioOp(function() {
+                        return u.recvFrom(65535);
+                    }, toMs : owner.timeout);
+                    if(!raw) return null, "SOCKS5 UDP recv timeout";
+                    var dec, derr = _s5.decodeUdpPacket(raw);
+                    if(!dec) return null, derr;
+                    return dec.data, dec.host, dec.port;
+                };
+                close = function() {
+                    if(owner.udpSock) { owner.udpSock.close(); owner.udpSock = null; }
+                    if(owner.ctrlConn) { owner.ctrlConn.close(); owner.ctrlConn = null; }
+                    return true;
+                };
+            };
+        }, this.timeout);
+    };
+
+    close = function() {
+        if(this.conn) {
+            this.conn.close();
+            this.conn = null;
+        }
+        this.rxBuf = "";
+        return true;
+    };
+}
+
+// Convenience static probe: test SOCKS5 proxy greeting + auth (without connecting upstream)
+socks5Client.test = function(ip, port, user, pwd, timeoutMs) {
+    var h = (ip == "localhost") ? "127.0.0.1" : (ip : "127.0.0.1");
+    var p = port : 1080;
+    var ok, err = runAioOp(function() {
+        var c = _aio.connect(h, p);
+        if(!c) return false, "connect failed";
+        var rxState = { buf = "" };
+        var aok, aerr = doHandshakeAndAuth(c, rxState, user, pwd);
+        c.close();
+        return aok, aerr;
+    }, timeoutMs : 3000);
+    return !!ok, err;
+};

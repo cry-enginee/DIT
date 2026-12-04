@@ -1,0 +1,430 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.simpleWindow2（x86/x64 统一实现）
+
+import win;
+import win.ui;
+import win.ui.ctrl.plus;
+
+namespace win.ui;
+
+var winLib = ..win;
+var u32 = ::User32;
+var g32 = ::Gdi32;
+var typeOf = ..type;
+var mathFloor = ..math.floor;
+var tableLib = ..table;
+var is64 = (.._PTR_SIZE == 8);
+
+var apiChildWindowFromPointEx = null;
+if(is64) {
+    apiChildWindowFromPointEx = u32.api("ChildWindowFromPointEx", "addr(addr hwnd, LONG64 pt, INT flags)");
+} else {
+    apiChildWindowFromPointEx = u32.api("ChildWindowFromPointEx", "addr(addr hwnd, int x, int y, INT flags)");
+}
+var apiGetDC = u32.api("GetDC", "addr(addr hwnd)");
+var apiReleaseDC = u32.api("ReleaseDC", "int(addr hwnd, addr hdc)");
+var apiGetPixel = g32.api("GetPixel", "INT(addr hdc, int x, int y)");
+
+var childFromPoint = function(hwnd, x, y, flags) {
+    if(!hwnd) return 0;
+    var ix = mathFloor(x : 0);
+    var iy = mathFloor(y : 0);
+    if(is64) {
+        var pt64 = (ix & 0xFFFFFFFF) | ((iy & 0xFFFFFFFF) << 32);
+        return apiChildWindowFromPointEx(hwnd, pt64, flags : 0);
+    }
+    return apiChildWindowFromPointEx(hwnd, ix, iy, flags : 0);
+};
+
+var getPixelColor = function(x, y, hwnd) {
+    var hdc = apiGetDC(hwnd : 0);
+    if(!hdc) return 0xFFFFFF;
+    var clr = apiGetPixel(hdc, mathFloor(x : 0), mathFloor(y : 0));
+    apiReleaseDC(hwnd : 0, hdc);
+    if(clr == 0xFFFFFFFF) return 0xFFFFFF;
+    return clr;
+};
+
+var argbToColorRef = function(argb) {
+    if(typeOf(argb) != "number") return null;
+    var a = (argb >> 24) & 0xFF;
+    var r = (argb >> 16) & 0xFF;
+    var g = (argb >> 8) & 0xFF;
+    var b = argb & 0xFF;
+    return (r | (g << 8) | (b << 16)), a;
+};
+
+var applyCtrlSkin = function(ctrl, style) {
+    if(!ctrl) return;
+    if(typeOf(ctrl.skin) == "function" && !ctrl[["_ditSimpleWin2Skin"]]) {
+        ctrl.skin(style);
+        return;
+    }
+    ctrl[["(skin-setting)"]] = style;
+    if(typeOf(style) != "table") return;
+
+    var clrTbl = style.color;
+    var defClr = null;
+    if(typeOf(clrTbl) == "table") defClr = clrTbl.default;
+    elseif(typeOf(clrTbl) == "number") defClr = clrTbl;
+    if(typeOf(defClr) == "number") {
+        ctrl[["argbColor"]] = defClr;
+        var cref = argbToColorRef(defClr);
+        if(cref !== null) ctrl.color = cref;
+    }
+
+    var bgTbl = style.background;
+    var defBg = null;
+    if(typeOf(bgTbl) == "table") defBg = bgTbl.default;
+    elseif(typeOf(bgTbl) == "number") defBg = bgTbl;
+    if(typeOf(defBg) == "number") {
+        var bgRef, alpha = argbToColorRef(defBg);
+        if(alpha > 0) {
+            ctrl.bgcolor = bgRef;
+        } else {
+            ctrl.bgcolor = null;
+        }
+    }
+    if(typeOf(ctrl.redraw) == "function") ctrl.redraw();
+};
+
+var ensureTitleCtrl = function(ctrl) {
+    if(!ctrl) return null;
+    if(typeOf(ctrl.skin) != "function") {
+        ctrl[["_ditSimpleWin2Skin"]] = true;
+        ctrl[["skin"]] = function(style) {
+            applyCtrlSkin(owner, style);
+        };
+    }
+    if(typeOf(ctrl.update) != "function") {
+        ctrl[["update"]] = function() {
+            if(owner.hwnd) winLib.apiUpdateWindow(owner.hwnd);
+        };
+    }
+    if(typeOf(ctrl.getPos) != "function") {
+        ctrl[["getPos"]] = function(scr) {
+            return winLib.getPos(owner.hwnd, scr);
+        };
+    }
+    return ctrl;
+};
+
+var setCtrlArgbColor = function(ctrl, argb) {
+    if(!ctrl || typeOf(argb) != "number") return;
+    ctrl[["argbColor"]] = argb;
+    var cref = argbToColorRef(argb);
+    if(cref !== null) ctrl.color = cref;
+    if(typeOf(ctrl.redraw) == "function") ctrl.redraw();
+};
+
+class simpleWindow2 {
+    ctor(winform, fontSize, width = 33, height = 27, marginRight = 0, marginTop = 0) {
+        if(!winform || !winform[["hwnd"]]) {
+            error("win.ui.simpleWindow2 参数 @1 必须是有效的窗体对象", 2);
+        }
+
+        this.targetForm = winform._parentForm || winform;
+        this._form = winform;
+        this._btnWidth = width;
+        this._btnHeight = height;
+        this._marginRight = marginRight;
+        this._marginTop = marginTop;
+        this._titleHeight = height;
+
+        winLib.modifyStyle(
+            this.targetForm.hwnd,
+            0x800000/*_WS_BORDER*/ | 0x400000/*_WS_DLGFRAME*/ | 0x40000/*_WS_SIZEBOX*/,
+            0,
+            0x20/*_SWP_FRAMECHANGED*/
+        );
+
+        var font, pinFont, texts;
+        if(.._WIN10_LATER) {
+            if(fontSize === null) fontSize = -10;
+            font = ::LOGFONT({ name = "Segoe Fluent Icons"; h = fontSize });
+            pinFont = font;
+            texts = {
+                close = '\uE8BB';
+                min = '\uE921';
+                max = '\uE922';
+                restore = '\uE923';
+                pin = '\uE718';
+                unpin = '\uE77A';
+            };
+        } else {
+            if(fontSize === null) fontSize = -12;
+            elseif(fontSize < 0) fontSize = fontSize - 2;
+            else fontSize = fontSize + 2;
+
+            font = ::LOGFONT({ name = "Marlett"; charset = 2/*_SYMBOL_CHARSET*/; h = fontSize });
+            pinFont = ::LOGFONT({ name = "Lucida Sans Unicode"; h = fontSize });
+            texts = {
+                close = "r";
+                min = "0";
+                max = "1";
+                restore = "2";
+                pin = "⌅";
+                unpin = "⌄";
+            };
+        }
+
+        var rc = this.targetForm.getClientRect();
+        var cw = rc.right - rc.left;
+        var hConflictCtrl = childFromPoint(this.targetForm.hwnd, rc.right - width, height / 2, 4);
+        var conflictCtrl = null;
+        if(hConflictCtrl && typeOf(this.targetForm.getCtrl) == "function") {
+            conflictCtrl = this.targetForm.getCtrl(hConflictCtrl);
+        }
+
+        var titleWidth = cw - width * 3;
+        if(titleWidth < 0) titleWidth = 0;
+
+        winform.add({
+            titlebarClose = {
+                cls = "plus";
+                text = texts.close;
+                left = cw - width - marginRight;
+                top = marginTop;
+                height = height;
+                width = width;
+                marginRight = marginRight;
+                anchors = { top = 1; right = 1 };
+                font = font;
+                z = 3;
+            };
+            titlebar = {
+                cls = "plus";
+                text = "";
+                align = "left";
+                valign = "top";
+                font = ::LOGFONT({ h = -13 });
+                textPadding = { left = 15; top = 4 };
+                left = 0;
+                top = 0;
+                width = titleWidth;
+                height = height;
+                marginRight = width * 3;
+                bottom = height;
+                anchors = { top = 1; left = 1; right = 1 };
+                notify = 1;
+                clip = 1;
+                z = 4;
+            };
+        });
+
+        ensureTitleCtrl(winform.titlebarClose);
+        ensureTitleCtrl(winform.titlebar);
+
+        if(conflictCtrl && conflictCtrl.hwnd != winform.titlebarClose.hwnd && conflictCtrl.hwnd != winform.titlebar.hwnd) {
+            var x, y, cx, cy = winLib.getPos(conflictCtrl.hwnd);
+            if(cx > (width * 5)) {
+                conflictCtrl.setPos(x, winform.titlebarClose.height);
+            }
+        }
+
+        var selfObj = this;
+        winform.titlebarClose.oncommand = function(id, event) {
+            selfObj.targetForm.close();
+        };
+
+        var ws = winLib.getStyle(this.targetForm.hwnd);
+        var isTopmost = winLib.getStyleEx(this.targetForm.hwnd, 8/*_WS_EX_TOPMOST*/) != 0;
+        var pinText = isTopmost ? texts.unpin : texts.pin;
+
+        if((ws & 0x20000/*_WS_MINIMIZEBOX*/) != 0) {
+            winform.add({
+                titlebarMin = {
+                    cls = "plus";
+                    text = texts.min;
+                    left = cw - width * 2 - marginRight;
+                    top = marginTop;
+                    height = height;
+                    width = width;
+                    marginRight = width + marginRight;
+                    anchors = { top = 1; right = 1 };
+                    font = font;
+                    z = 2;
+                };
+                titlebarTopmost = {
+                    cls = "plus";
+                    hide = 1;
+                    visible = false;
+                    text = pinText;
+                    left = cw - width * 3 - marginRight;
+                    top = marginTop;
+                    height = height;
+                    width = width;
+                    marginRight = width * 2 + marginRight;
+                    anchors = { top = 1; right = 1 };
+                    font = pinFont;
+                    z = 1;
+                };
+            });
+            ensureTitleCtrl(winform.titlebarMin);
+            ensureTitleCtrl(winform.titlebarTopmost);
+
+            winform.titlebarMin.oncommand = function(id, event) {
+                selfObj.targetForm.hitMin();
+            };
+        } else {
+            winform.add({
+                titlebarTopmost = {
+                    cls = "plus";
+                    hide = 1;
+                    visible = false;
+                    text = pinText;
+                    left = cw - width * 2 - marginRight;
+                    top = marginTop;
+                    height = height;
+                    width = width;
+                    marginRight = width + marginRight;
+                    anchors = { top = 1; right = 1 };
+                    font = pinFont;
+                    z = 1;
+                };
+            });
+            ensureTitleCtrl(winform.titlebarTopmost);
+        }
+
+        winform.titlebarTopmost.oncommand = function(id, event) {
+            var unpin = winLib.getStyleEx(selfObj.targetForm.hwnd, 8/*_WS_EX_TOPMOST*/) != 0;
+            owner.text = unpin ? texts.pin : texts.unpin;
+            winLib.setTopmost(selfObj.targetForm.hwnd, !unpin);
+        };
+
+        winform.titlebar.onMouseDown = function(wParam, lParam) {
+            selfObj.targetForm.hitCaption();
+        };
+
+        if(winLib.getStyleEx(this.targetForm.hwnd, 0x80000/*_WS_EX_LAYERED*/) == 0) {
+            if(..win.ui[["shadow"]] && (typeOf(..win.ui.shadow) == "class" || typeOf(..win.ui.shadow) == "table")) {
+                this.shadow = ..win.ui.shadow(this.targetForm, 65, 10);
+            }
+        }
+
+        winLib.setPos(winform.titlebar.hwnd, null, null, null, null, 0x1/*_HWND_BOTTOM*/);
+
+        this.titlebarTopmost = winform.titlebarTopmost;
+        this.titlebarClose = winform.titlebarClose;
+        this.titlebarMin = winform.titlebarMin;
+        this.titlebar = winform.titlebar;
+
+        this.btnClose = this.titlebarClose;
+        this.btnMin = this.titlebarMin;
+
+        var layoutButtons = function(cx, cy, wParam) {
+            if(!selfObj.targetForm || !selfObj.targetForm.hwnd || !winLib.isWindow(selfObj.targetForm.hwnd)) return;
+            var curW = cx;
+            if(curW === null || curW <= 0) {
+                var r = selfObj.targetForm.getClientRect();
+                curW = r.right - r.left;
+            }
+            var bw = selfObj._btnWidth;
+            var bh = selfObj._btnHeight;
+            var mr = selfObj._marginRight;
+            var mt = selfObj._marginTop;
+            var rightPos = curW - mr;
+
+            if(selfObj.titlebarClose && selfObj.titlebarClose.hwnd) {
+                rightPos = rightPos - bw;
+                selfObj.titlebarClose.setPos(rightPos, mt, bw, bh);
+            }
+            if(selfObj.titlebarMin && selfObj.titlebarMin.hwnd) {
+                rightPos = rightPos - bw;
+                selfObj.titlebarMin.setPos(rightPos, mt, bw, bh);
+            }
+            if(selfObj.titlebarTopmost && selfObj.titlebarTopmost.hwnd) {
+                rightPos = rightPos - bw;
+                selfObj.titlebarTopmost.setPos(rightPos, mt, bw, bh);
+            }
+            if(selfObj.titlebar && selfObj.titlebar.hwnd) {
+                var tw = curW - bw * 3;
+                if(tw < 0) tw = 0;
+                selfObj.titlebar.setPos(0, 0, tw, selfObj._titleHeight);
+            }
+        };
+
+        if(typeOf(this.targetForm.resizeHooks) == "table") {
+            tableLib.push(this.targetForm.resizeHooks, layoutButtons);
+        }
+
+        if(!winform.__fullscreen) {
+            winform.__fullscreen = winform.fullscreen;
+            winform.fullscreen = function(fs) {
+                if(fs === null) fs = !winform.restoreFullScreen;
+                winform.titlebarClose.visible = !fs;
+                if(winform.titlebarMin) winform.titlebarMin.visible = !fs;
+                if(typeOf(winform.__fullscreen) == "function") {
+                    winform.__fullscreen(fs);
+                }
+            };
+        }
+
+        winform.setTimeout(
+            function() {
+                if(!selfObj.$style && selfObj.targetForm && selfObj.targetForm.hwnd && winLib.isWindow(selfObj.targetForm.hwnd)) {
+                    var testCtrl = !selfObj.titlebarClose[["(skin-setting)"]]
+                        ? selfObj.titlebarClose
+                        : selfObj.titlebarMin;
+                    if(!testCtrl || !testCtrl.hwnd || testCtrl[["(skin-setting)"]]) return;
+
+                    testCtrl.update();
+                    var rcCtrl = testCtrl.getClientRect();
+                    var bgcolor = getPixelColor(rcCtrl.left, rcCtrl.top + (rcCtrl.bottom - rcCtrl.top) / 2, testCtrl.hwnd);
+                    var r = bgcolor & 0xFF;
+                    var g = (bgcolor >> 8) & 0xFF;
+                    var b = (bgcolor >> 16) & 0xFF;
+                    var y = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                    var style = y > 180 ? darkStyle : lightStyle;
+                    if(selfObj.titlebarMin && !selfObj.titlebarMin[["(skin-setting)"]]) selfObj.titlebarMin.skin(style);
+                    if(!selfObj.titlebarClose[["(skin-setting)"]]) selfObj.titlebarClose.skin(style);
+                    if(!selfObj.titlebarTopmost[["(skin-setting)"]]) selfObj.titlebarTopmost.skin(style);
+
+                    if(selfObj.titlebar && !selfObj.titlebar[["(skin-setting)"]]) {
+                        setCtrlArgbColor(selfObj.titlebar, y > 180 ? 0xFF000000 : 0xFFFFFFFF);
+                    }
+                }
+            },
+            100
+        );
+    };
+
+    skin = function(style) {
+        this.$style = style;
+        if(this.titlebarMin) this.titlebarMin.skin(style);
+        if(this.titlebarTopmost) this.titlebarTopmost.skin(style);
+        if(this.titlebarClose) this.titlebarClose.skin(style);
+
+        if(this.titlebar && this.titlebarClose && this.titlebarClose[["argbColor"]] !== null) {
+            setCtrlArgbColor(this.titlebar, this.titlebarClose[["argbColor"]]);
+        }
+    };
+}
+
+namespace simpleWindow2 {
+    darkStyle = {
+        background = {
+            hover = 0x22AAAAAA;
+            active = 0x44888888;
+            default = 0x00FFFFFF;
+        };
+        color = {
+            hover = 0xFF000000;
+            active = 0xFFFFFFFF;
+            default = 0xFF555555;
+        };
+    };
+
+    lightStyle = {
+        background = {
+            hover = 0xFF99FFCC;
+            active = 0xFFFF6666;
+            default = 0x00000000;
+        };
+        color = {
+            hover = 0xFF666666;
+            active = 0xFFFFFFFF;
+            default = 0xFFFFFFFF;
+        };
+    };
+}

@@ -1,0 +1,433 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.update.simpleMain（x86/x64 统一实现）
+import fsys;
+import fsys.version;
+import inet.http;
+import JSON;
+import process;
+import win;
+import win.dlg.message;
+
+namespace ..fsys.update;
+
+var subscribers = {};
+
+var emitStatus = function(version, description, status) {
+    if(..publish) {
+        ..publish("fsys.update.simpleMain.onStatusChanged", version : "", description : "", status);
+    }
+    for(i = 1; #subscribers; 1) {
+        var fn = subscribers[i];
+        if(..type(fn) == "function") {
+            fn(version : "", description : "", status);
+        }
+    }
+};
+
+var samePath = function(p1, p2) {
+    if(!p1 || !p2) return false;
+    var f1 = ..string.lower(..io.fullpath(p1));
+    var f2 = ..string.lower(..io.fullpath(p2));
+    return f1 == f2;
+};
+
+var isTestNoShellExec = function() {
+    var env = ..string.getenv ? ..string.getenv("DIT_TEST_NO_SHELL_EXEC") : null;
+    return env == "1" || env == "true";
+};
+
+var readLines = function(filePath) {
+    var lines = {};
+    var raw = ..string.load(filePath);
+    if(!raw) return lines;
+    raw = ..string.replace(raw, "\r\n", '\n');
+    raw = ..string.replace(raw, "\r", '\n');
+    var parts = ..string.split(raw, '\n');
+    for(i = 1; #parts; 1) {
+        var line = ..string.trim(parts[i]);
+        if(#line > 0) ..table.push(lines, line);
+    }
+    return lines;
+};
+
+var createLocalUpdater = function(srcDir, dstDir, removable) {
+    if(!srcDir || !dstDir) return null, "更新源目录或目标目录为空";
+    var updateInfoRaw = ..string.load(..io.joinpath(srcDir, "update-info"));
+    var updateInfo = updateInfoRaw ? ..JSON.tryParse(updateInfoRaw) : {};
+    if(..type(updateInfo) != "table") updateInfo = {};
+
+    var obj = {
+        srcDir = ..io.fullpath(srcDir);
+        dstDir = ..io.fullpath(dstDir);
+        removable = removable ? true : false;
+        updateInfo = updateInfo;
+        onError = null;
+        onCopyBegin = null;
+        onCopyFile = null;
+        onCopyFailed = null;
+        onProcessFailed = null;
+        onEnd = null;
+    };
+
+    obj.apply = function() {
+        var srcFilesDir = ..io.joinpath(obj.srcDir, "files");
+        var filesPath = ..io.joinpath(obj.srcDir, "update-files");
+        var foldersPath = ..io.joinpath(obj.srcDir, "folders");
+
+        if(!..io.exists(srcFilesDir)) {
+            if(obj.onError) obj.onError("错误的更新源目录", srcFilesDir);
+            return false;
+        }
+        if(!..io.exists(filesPath, 4)) {
+            if(obj.onError) obj.onError("错误的更新文件列表", filesPath);
+            return false;
+        }
+        if(!..io.exists(obj.dstDir)) {
+            ..fsys.createDir(obj.dstDir);
+        }
+
+        if(..io.exists(foldersPath, 4)) {
+            var folders = readLines(foldersPath);
+            for(i = 1; #folders; 1) {
+                ..fsys.createDir(..io.joinpath(obj.dstDir, folders[i]));
+            }
+        }
+
+        var files = readLines(filesPath);
+        if(obj.onCopyBegin) obj.onCopyBegin(#files);
+
+        for(i = 1; #files; 1) {
+            var rel = files[i];
+            var srcPath = ..io.joinpath(srcFilesDir, rel);
+            var dstPath = ..io.joinpath(obj.dstDir, rel);
+            if(obj.onCopyFile) {
+                if(obj.onCopyFile(rel, i) === false) {
+                    if(obj.onEnd) obj.onEnd(false);
+                    return false;
+                }
+            }
+            ..fsys.createParentDir(dstPath);
+            var copied = ..fsys.copy(srcPath, dstPath);
+            if(!copied) {
+                if(obj.onCopyFailed) {
+                    var cont = obj.onCopyFailed(dstPath);
+                    if(cont === false) {
+                        if(obj.onEnd) obj.onEnd(false);
+                        return false;
+                    }
+                } else {
+                    if(obj.onError) obj.onError("复制文件失败", dstPath);
+                    return false;
+                }
+            }
+        }
+
+        if(obj.onEnd) obj.onEnd(obj.dstDir);
+        return true;
+    };
+
+    return obj;
+};
+
+var createLocalDlMgr = function(updateUrl, saveDir, appVersion, appDir) {
+    if(!appDir) appDir = ..io._exedir : ..io.curDir();
+    appDir = ..io.fullpath(appDir);
+    saveDir = ..io.fullpath(saveDir : "~/downloads/update-files");
+
+    var mgr = {
+        updateUrl = updateUrl;
+        saveDir = saveDir;
+        appDir = appDir;
+        appVersion = appVersion;
+        httpHeaders = null;
+        latestVersion = null;
+        updateDescription = null;
+        onConfirmDownload = function(isUpdated) { return isUpdated; };
+        onEnd = null;
+        onError = null;
+    };
+
+    var getLocalVersion = function() {
+        var v = mgr.appVersion ? ..fsys.version(mgr.appVersion) : null;
+        if(!(v && v.valid && v.valid())) {
+            var info = ..io._exepath ? ..fsys.version.getInfo(..io._exepath) : null;
+            if(info && info.productVersion) v = info.productVersion;
+        }
+        return v;
+    };
+
+    mgr.startUpdate = function(downloadDelayMillisecond) {
+        var curVer = getLocalVersion();
+        var infoPath = ..io.joinpath(mgr.saveDir, "update-info");
+        var raw = ..io.exists(infoPath) ? ..string.load(infoPath) : null;
+        if(raw) {
+            var updateInfo = ..JSON.tryParse(raw);
+            if(..type(updateInfo) == "table" && updateInfo.version) {
+                var latestVer = ..fsys.version(updateInfo.version);
+                var needUpdate = true;
+                if(curVer && curVer.valid && curVer.valid() && latestVer && latestVer.valid && latestVer.valid()) {
+                    needUpdate = (curVer < latestVer);
+                }
+                if(needUpdate && updateInfo.updater) {
+                    var updaterExe = ..io.joinpath(mgr.saveDir, "files", updateInfo.updater);
+                    if(..io.exists(updaterExe) && !isTestNoShellExec()) {
+                        var mainTarget = updateInfo.main ? ..io.fullpath(updateInfo.main) : (..io._exepath : "");
+                        var prcs, err = ..process(updaterExe, {
+                            "/update";
+                            "/src"; ..io.fullpath(mgr.saveDir);
+                            "/dst"; ..io.fullpath(mgr.appDir);
+                            "/main"; mainTarget;
+                            "/oldmain"; ..io._exepath : "";
+                        });
+                        if(prcs) {
+                            prcs.free();
+                            return true;
+                        }
+                        if(err && mgr.onError) {
+                            mgr.onError(err, updaterExe);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    mgr.prepareUpdate = function() {
+        var urls = (..type(mgr.updateUrl) == "table") ? mgr.updateUrl : { mgr.updateUrl };
+        var http = ..inet.http();
+        var lastErr = "获取更新信息失败";
+        var lastUrl = "";
+        for(i = 1; #urls; 1) {
+            var u = urls[i];
+            if(!u || #u == 0) continue;
+            lastUrl = u;
+            var body, err = http.get(u, mgr.httpHeaders);
+            if(body && #body > 0) {
+                var info = ..JSON.tryParse(body);
+                if(..type(info) == "table" && info.version) {
+                    var curVer = getLocalVersion();
+                    var latestVer = ..fsys.version(info.version);
+                    var isNewer = true;
+                    if(curVer && curVer.valid && curVer.valid() && latestVer && latestVer.valid && latestVer.valid()) {
+                        isNewer = (curVer < latestVer);
+                    }
+                    mgr.latestVersion = info.version;
+                    mgr.updateDescription = info.description : "";
+
+                    var confirmed = mgr.onConfirmDownload(isNewer, curVer ? ..tostring(curVer) : "", info.version, info.description : "");
+                    if(!isNewer || !confirmed) {
+                        http.close();
+                        return true;
+                    }
+
+                    ..fsys.createDir(mgr.saveDir);
+                    info.appDir = mgr.appDir;
+                    ..string.save(..io.joinpath(mgr.saveDir, "update-info"), ..JSON.stringify(info));
+                    var updater = info.updater ? ..io.joinpath(mgr.saveDir, "files", info.updater) : mgr.saveDir;
+                    if(mgr.onEnd) {
+                        mgr.onEnd(updater, mgr.saveDir, mgr.appDir, info.main : (..io._exepath : ""));
+                    }
+                    http.close();
+                    return true;
+                }
+                lastErr = "无效的更新版本 JSON";
+            } else {
+                lastErr = err : "下载更新清单失败";
+            }
+        }
+        http.close();
+        if(mgr.onError) mgr.onError(lastErr, lastUrl);
+        return false;
+    };
+
+    mgr.create = mgr.prepareUpdate;
+    return mgr;
+};
+
+class simpleMain {
+    ctor(appName, updateUrl, saveDir, onStatusChanged, httpHeaders, removable) {
+        if(!appName) appName = "软件";
+
+        var dlMgr = initDownloadManager(appName, updateUrl, saveDir, onStatusChanged, httpHeaders);
+        if(!dlMgr) {
+            ..error("参数错误!", 2);
+        }
+
+        if(_STUDIO_INVOKED) return;
+
+        var argv = _ARGV : {};
+        if(argv.updated) {
+            saveLastStatusInfo({
+                version = argv.version : "";
+                description = argv.description : "";
+                status = "complete";
+            });
+            return;
+        } elseif(argv.update) {
+            var updater, err = createLocalUpdater(argv.src, argv.dst, removable);
+            if(!updater) {
+                if(err && !isTestNoShellExec()) {
+                    var msgDlg = ..win.dlg.message();
+                    msgDlg.err("更新" ++ appName ++ "遇到错误,\n" ++ err);
+                }
+                return true;
+            }
+
+            var totalFiles = 100;
+            updater.onCopyBegin = function(total) {
+                totalFiles = (total && total > 0) ? total : 1;
+            };
+            updater.onEnd = function(path) {
+                var ver = updater.updateInfo ? (updater.updateInfo.version : "") : "";
+                var desc = updater.updateInfo ? (updater.updateInfo.description : "") : "";
+                saveLastStatusInfo({
+                    version = ver;
+                    description = desc;
+                    status = "updated";
+                });
+
+                if(onStatusChanged) {
+                    if(false === onStatusChanged(ver, desc, "updated")) {
+                        if(..win && ..win.quitMessage) ..win.quitMessage();
+                        return;
+                    }
+                }
+
+                var mainPath = argv.main;
+                if(mainPath && argv.oldmain && !samePath(mainPath, argv.oldmain)) {
+                    if(..io.exists(argv.oldmain)) {
+                        ..fsys.copy(mainPath, argv.oldmain);
+                        ..fsys.delete(mainPath);
+                        mainPath = argv.oldmain;
+                    }
+                }
+
+                if(mainPath && #mainPath > 0 && !isTestNoShellExec()) {
+                    ..process.execute(mainPath, { "/updated", "/version", ver, "/description", desc });
+                }
+                if(..win && ..win.quitMessage) ..win.quitMessage();
+            };
+
+            updater.apply();
+            return true;
+        } else {
+            if(dlMgr.startUpdate(10000)) {
+                return true;
+            }
+        }
+
+        return null;
+    };
+}
+
+namespace simpleMain {
+    var lastStatusInfo = null;
+    var downloading = false;
+    var configuredFactory = null;
+
+    self.saveLastStatusInfo = function(statusInfo) {
+        if(!statusInfo) return;
+        lastStatusInfo = statusInfo;
+        emitStatus(statusInfo.version : "", statusInfo.description : "", statusInfo.status);
+    };
+
+    self.onStatusChanged = function(cb) {
+        if(..type(cb) != "function") return;
+        if(..subscribe) {
+            ..subscribe("fsys.update.simpleMain.onStatusChanged", cb);
+        } else {
+            ..table.push(subscribers, cb);
+        }
+        if(lastStatusInfo) {
+            cb(lastStatusInfo.version : "", lastStatusInfo.description : "", lastStatusInfo.status);
+        }
+    };
+
+    self.getReadyStatusInfo = function() {
+        if(lastStatusInfo && lastStatusInfo.status == "ready") {
+            return ..table.assign({}, lastStatusInfo);
+        }
+        return null;
+    };
+
+    self.initDownloadManager = function(appName, updateUrl, saveDir, onStatusChangedCb, httpHeaders) {
+        if(downloading) return null;
+        if(!updateUrl) {
+            if(configuredFactory) return configuredFactory();
+            ..error("必须在 main.aardio 中提前调用 fsys.update.simpleMain 函数！", 2);
+        }
+
+        var factory = function() {
+            var dlMgr = createLocalDlMgr(updateUrl, saveDir);
+            dlMgr.httpHeaders = httpHeaders;
+            downloading = true;
+
+            dlMgr.onConfirmDownload = function(isUpdated, appVersion, latestVersion, description) {
+                dlMgr.latestVersion = latestVersion;
+                dlMgr.updateDescription = description;
+                if(!isUpdated) {
+                    self.saveLastStatusInfo({
+                        version = latestVersion;
+                        description = description;
+                        status = "latest";
+                    });
+                    if(onStatusChangedCb) {
+                        onStatusChangedCb(latestVersion, description, "latest");
+                    }
+                    downloading = false;
+                }
+                return isUpdated;
+            };
+
+            dlMgr.onEnd = function(updater, sDir, aDir, mainPath) {
+                if(updater) {
+                    if(onStatusChangedCb) {
+                        onStatusChangedCb(dlMgr.latestVersion : "", dlMgr.updateDescription : "", "ready");
+                    }
+                    self.saveLastStatusInfo({
+                        version = dlMgr.latestVersion : "";
+                        description = dlMgr.updateDescription : "";
+                        status = "ready";
+                    });
+                }
+                downloading = false;
+            };
+
+            dlMgr.onError = function(err, filename) {
+                var msg = ..string.concat("更新遇到错误:", err : "", '\r\n文件:', filename : "");
+                self.saveLastStatusInfo({
+                    version = dlMgr.latestVersion : "";
+                    description = msg;
+                    status = "failed";
+                });
+                if(onStatusChangedCb) {
+                    onStatusChangedCb(dlMgr.latestVersion : "", msg, "failed");
+                }
+                downloading = false;
+            };
+
+            return dlMgr;
+        };
+
+        configuredFactory = factory;
+        return factory();
+    };
+
+    self.checkUpdate = function(startUpdate) {
+        if(_STUDIO_INVOKED) {
+            self.saveLastStatusInfo({
+                status = "failed";
+                description = "必须发布后才能使用自动更新功能!";
+                version = "";
+            });
+            return;
+        }
+        var dlMgr = self.initDownloadManager();
+        if(!dlMgr) return;
+        if(startUpdate) {
+            return dlMgr.startUpdate();
+        }
+        return dlMgr.prepareUpdate();
+    };
+}

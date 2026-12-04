@@ -1,0 +1,1014 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：protobuf.parser（x86/x64 统一实现）
+
+if(.._STUDIO_INVOKED) import ide;
+
+import fsys;
+import string.template;
+
+namespace protobuf;
+
+class parser {
+    ctor() {
+        this.packageTree = {};
+        this.subMessage = {};
+        this.subEnum = {};
+        this.oneof = {};
+        this.name = "";
+        this.root = this;
+        this.isRootPackage = true;
+        this.libPaths = { "." };
+    };
+
+    parseFile = function(protofile, ns, inProject) {
+        if(ns === null) ns = "";
+        this.path = protofile;
+        var str = ..string.load(protofile);
+        if(!str) ..error("打开 *.proto 文件失败:" ++ tostring(protofile), 2);
+
+        this.lex = ..protobuf.parser.lex(str);
+        this.lex.protoPath = ..io.fullpath(protofile);
+        this.rootProtoDir = ..io.splitpath(this.lex.protoPath).dir;
+        this.lex.next();
+
+        this.nameSpace = ns;
+        this.inProject = inProject;
+        this._parseMessage(this);
+        for(k, msg in this.subMessage) {
+            msg.parseFullTypeName();
+        }
+
+        this._createLib(inProject, this);
+        if(.._STUDIO_INVOKED && ..ide && ..ide.refreshUserLib) {
+            ..ide.refreshUserLib();
+        }
+    };
+
+    parse = function(str, ns, inProject) {
+        if(ns === null) ns = "";
+        if(inProject === null) inProject = true;
+        this.lex = ..protobuf.parser.lex(str);
+        this.lex.next();
+
+        this.rootProtoDir = "/";
+        this.nameSpace = ns;
+        this.inProject = inProject;
+        this._parseMessage(this);
+        for(k, msg in this.subMessage) {
+            msg.parseFullTypeName();
+        }
+
+        this._createLib(inProject, this);
+        if(.._STUDIO_INVOKED && ..ide && ..ide.refreshUserLib) {
+            ..ide.refreshUserLib();
+        }
+    };
+
+    importFile = function(protofile, msgParent) {
+        var saveLex = this.lex;
+        var str;
+
+        if(#protofile > 0 && protofile[1] == '.'#) {
+            var dir = this.rootProtoDir;
+            if(saveLex.protoPath) {
+                dir = ..fsys.getParentDir(saveLex.protoPath);
+            }
+            var path = ..io.joinpath(dir, protofile);
+            str = ..string.load(path);
+        } elseif(this.libPaths) {
+            for(i = 1; #this.libPaths; 1) {
+                var p = this.libPaths[i];
+                if(p == ".") p = this.rootProtoDir;
+                var path = ..io.joinpath(p, protofile);
+                if(..io.exists(path)) {
+                    str = ..string.load(path);
+                    break;
+                }
+            }
+        }
+
+        if(!str) {
+            if(..string.cmp(protofile, "google/protobuf/timestamp.proto") == 0) {
+                str = "package google.protobuf; message Timestamp { int64 seconds = 1; int32 nanos = 2; }";
+            } else {
+                ..error("导入 proto 文件失败:" ++ tostring(protofile), 2);
+            }
+        }
+
+        this.lex = ..protobuf.parser.lex(str);
+        this.lex.protoPath = protofile;
+        this.lex.next();
+
+        var msg = ..protobuf.parser.message();
+        msg.isRootPackage = true;
+        msg.name = "";
+
+        this.subMessage[protofile] = msg;
+        this._parseMessage(msg);
+        this.lex = saveLex;
+    };
+
+    _createLib = function(inProject, packageSpace) {
+        var libDir;
+        if(inProject && .._STUDIO_INVOKED && ..ide && ..ide.getProjectDir) {
+            libDir = ..ide.getProjectDir();
+        } else {
+            libDir = "\\";
+        }
+        libDir = ..io.joinpath(libDir, "lib\\");
+
+        for(k, msg in packageSpace.subMessage) {
+            if(!msg.isClass) {
+                this._createLib(inProject, msg);
+                continue;
+            }
+
+            var code = msg.serialize();
+            for(k2, msg2 in packageSpace.subMessage) {
+                var ns = ..protobuf.parser.message.combineNamespace(msg2.nameSpace, msg2.name);
+                if(..string.find(code, '@"..' ++ ns ++ '"')) {
+                    code = "import " ++ ns ++ ';\r\n' ++ code;
+                }
+            }
+
+            for(ename, body in packageSpace.subEnum) {
+                var ns = ..protobuf.parser.message.combineNamespace(packageSpace.nameSpace, ename);
+                if(..string.find(code, '@"..' ++ ns ++ '"')) {
+                    code = "import " ++ ns ++ ';\r\n' ++ code;
+                }
+            }
+
+            var nsDir = ..string.replace(msg.nameSpace : "", "\.", "\\");
+            var classDir = ..io.fullpath(libDir ++ nsDir);
+            ..fsys.createDir(classDir);
+
+            var path = ..io.joinpath(classDir, msg.name ++ ".aardio");
+            var nsHeader = (msg.nameSpace && #msg.nameSpace) ? ("namespace " ++ msg.nameSpace ++ ';\r\n') : "";
+            ..string.save(path, nsHeader ++ 'import protobuf.message;\r\nimport util.metaProperty;\r\n\r\n' ++ code);
+        }
+
+        var enumNsDir = ..string.replace(packageSpace.nameSpace : "", "\.", "\\");
+        var classDir = ..io.fullpath(libDir ++ enumNsDir);
+        ..fsys.createDir(classDir);
+
+        var tpl = ..protobuf.parser.template;
+        for(ename, body in packageSpace.subEnum) {
+            var code = tpl.enum.format({
+                name = ename;
+                body = body;
+            });
+
+            var path = ..io.joinpath(classDir, ename ++ ".aardio");
+            var nsHeader = (packageSpace.nameSpace && #packageSpace.nameSpace) ? ("namespace " ++ packageSpace.nameSpace ++ ';\r\n') : "";
+            ..string.save(path, nsHeader ++ 'import protobuf.message;\r\nimport util.metaProperty;\r\n\r\n' ++ code);
+        }
+    };
+
+    _parseMessage = function(msgParent) {
+        var lex = this.lex;
+        var packableTypes = ..protobuf.parser.packableTypes;
+
+        while(lex.token) {
+            lex.checkKeyword();
+
+            if(..string.cmp(lex.data, "message") == 0) {
+                lex.next();
+                lex.checkKeyword();
+
+                var msg = ..protobuf.parser.message();
+                msg.isClass = true;
+                msg.name = lex.data;
+                var ns = ..protobuf.parser.message.combineNamespace(msgParent.nameSpace, msgParent.name);
+                msg.nameSpace = ns;
+
+                msg.parent = msgParent;
+                msg.root = msgParent.root;
+                msgParent.subMessage[msg.name] = msg;
+                msg.packageTree = this.packageTree;
+
+                var packagePath = ..protobuf.parser.message.combineNamespace(ns, msg.name);
+                var msgOrPackage = ..table.get(packagePath, this.packageTree);
+                if(msgOrPackage) {
+                    ..table.assign(msgOrPackage, msg);
+                } else {
+                    ..table.set(packagePath, msg, this.packageTree);
+                }
+
+                if(#ns) {
+                    msg.parentPackageNode = ..table.get(ns, this.packageTree);
+                } else {
+                    msg.parentPackageNode = this.packageTree;
+                }
+
+                lex.next();
+                var beginLine = lex.line;
+                lex.checkNext('{'#);
+
+                if(lex.token != '}'#) {
+                    this._parseMessage(msg);
+                }
+
+                if(lex.token != '}'#) {
+                    ..error("缺少'}' (行:" ++ tostring(lex.line) ++ ") 匹配'{'(行:" ++ tostring(beginLine) ++ ")", 2);
+                }
+                lex.next();
+            } elseif(..string.cmp(lex.data, "enum") == 0) {
+                lex.next();
+                lex.checkKeyword();
+                var nameEnum = lex.data;
+
+                lex.next();
+                lex.check('{'#);
+
+                var body = lex.matchNext("%{}");
+                body = ..string.replace(body, "    ", '\t');
+                body = ..string.replace(body, '\t\t', '\t');
+                body = ..string.replace(body, '\t\\}', '}');
+                msgParent.subEnum[nameEnum] = body;
+            } elseif(..string.cmp(lex.data, "package") == 0) {
+                lex.next();
+                lex.checkKeyword();
+
+                if(msgParent == this) {
+                    if(msgParent.nameSpace && #msgParent.nameSpace) {
+                        this.package = lex.data;
+                    } else {
+                        this.nameSpace = lex.data;
+                    }
+
+                    var packageNode = ..table.get(this.nameSpace, this.packageTree);
+                    if(packageNode && packageNode != msgParent) {
+                        ..table.assign(packageNode, msgParent);
+                    } else {
+                        ..table.set(this.nameSpace, msgParent, this.packageTree);
+                    }
+                } else {
+                    if(this.package && #this.package && msgParent.package && ..string.startsWith(msgParent.package, this.package)) {
+                        msgParent.nameSpace = ..string.right(lex.data, -(#this.package + 2));
+                    } else {
+                        msgParent.nameSpace = lex.data;
+                    }
+
+                    var packageNode = ..table.get(msgParent.nameSpace, this.packageTree);
+                    if(packageNode && packageNode != msgParent) {
+                        ..table.assign(packageNode, msgParent);
+                    } else {
+                        ..table.set(msgParent.nameSpace, msgParent, this.packageTree);
+                    }
+                }
+
+                lex.next();
+                lex.checkNext(';'#);
+            } elseif(..string.cmp(lex.data, "service") == 0) {
+                lex.matchNext("%{}");
+            } elseif(..string.cmp(lex.data, "oneof") == 0) {
+                lex.next();
+                lex.checkKeyword();
+                ..table.push(this.oneof, lex.data);
+                lex.next();
+                lex.checkNext('{'#);
+            } elseif(..string.cmp(lex.data, "import") == 0) {
+                lex.next();
+                if(lex.testKeyword() && lex.data == "public") {
+                    lex.next();
+                }
+                lex.checkString();
+                var path = lex.data;
+                this.importFile(path, msgParent);
+                lex.next();
+                lex.testNext(';'#);
+            } elseif(..string.cmp(lex.data, "syntax") == 0) {
+                lex.next();
+                lex.checkNext('='#);
+                lex.checkString();
+                this.syntax = lex.data;
+                lex.next();
+                lex.testNext(';'#);
+            } else {
+                var fieldObj = ..protobuf.parser.field();
+                fieldObj.comment = lex.comment;
+                if(#this.oneof) {
+                    fieldObj.oneof = this.oneof[#this.oneof];
+                }
+
+                if(msgParent.fieldTypes) {
+                    ..table.push(msgParent.fieldTypes, fieldObj);
+                }
+
+                if(..string.cmp(lex.data, "required") == 0) {
+                    lex.next();
+                } elseif(..string.cmp(lex.data, "optional") == 0) {
+                    lex.next();
+                } elseif(..string.cmp(lex.data, "singular") == 0) {
+                    lex.next();
+                } elseif(..string.cmp(lex.data, "repeated") == 0) {
+                    fieldObj.repeated = true;
+                    lex.next();
+                } elseif(..string.cmp(lex.data, "option") == 0) {
+                    fieldObj.option = true;
+                    lex.next();
+
+                    fieldObj.varName = lex.data;
+                    lex.next();
+                    lex.checkNext('='#);
+
+                    if(!msgParent.option) {
+                        msgParent.option = {};
+                    }
+                    msgParent.option[fieldObj.varName] = lex.data;
+                    lex.next();
+                    lex.checkNext(';'#);
+                    continue;
+                }
+
+                fieldObj.typeName = lex.data;
+                lex.next();
+
+                if(lex.testNext('<'#)) {
+                    fieldObj.mapKeyTypeName = lex.data;
+                    lex.next();
+                    lex.checkNext(','#);
+
+                    fieldObj.mapValueTypeName = lex.data;
+                    lex.next();
+                    lex.checkNext('>'#);
+                }
+
+                fieldObj.varName = lex.data;
+                lex.next();
+
+                lex.checkNext('='#);
+                lex.checkNumber();
+
+                fieldObj.fieldIndex = lex.data;
+                lex.next();
+
+                if(lex.testNext('['#)) {
+                    lex.checkKeyword();
+                    var attr = lex.data;
+                    lex.next();
+                    lex.checkNext('='#);
+
+                    if(lex.testKeyword()) {
+                        if(lex.data == "true") {
+                            fieldObj[attr] = true;
+                        } elseif(lex.data == "false") {
+                            fieldObj[attr] = false;
+                        } elseif(lex.data == "null") {
+                            fieldObj[attr] = null;
+                        } else {
+                            fieldObj[attr] = msgParent.findType(fieldObj.typeName, lex.data);
+                        }
+                    } else {
+                        fieldObj[attr] = lex.data;
+                    }
+                    lex.next();
+                    lex.checkNext(']'#);
+                } elseif(fieldObj.repeated && packableTypes[fieldObj.typeName] && this.syntax == "proto3") {
+                    fieldObj.packed = true;
+                }
+
+                lex.checkNext(';'#);
+                if(lex.token == '}'#) {
+                    if(#this.oneof) {
+                        ..table.pop(this.oneof);
+                        lex.next();
+                        if(lex.token == '}'#) return;
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+}
+
+namespace parser {
+    packableTypes = {
+        enum = 1;
+        int32 = 1;
+        int64 = 1;
+        sint32 = 1;
+        sint64 = 1;
+        sfixed32 = 1;
+        sfixed64 = 1;
+        fixed32 = 1;
+        fixed64 = 1;
+        uint32 = 1;
+        uint64 = 1;
+        float = 1;
+        double = 1;
+        bool = 1;
+    };
+
+    template = {};
+
+    template.classDefine = ..string.template();
+    template.classDefine.template = /*
+class ${className} {
+	ctor(reader){
+		this = ..protobuf.message(reader);
+		
+${fileds}  
+	} 
+	@_metaProperty ;
+}
+*/;
+
+    template.classNamespace = ..string.template();
+    template.classNamespace.template = /*
+
+namespace ${className} {
+${subClasses}  
+${subEnums}  
+	_metaProperty  = ..util.metaProperty(
+		_keys = { ${fieldKeys} }
+		_tostring = function(){
+			return owner.serializeToString();
+		};
+		parseValue = lambda() ..table.parseValue(owner);
+		eachName = function(){
+			return ..table.eachName(owner); 
+		};	
+${fieldMetas}   
+	)
+}
+*/;
+
+    template.enum = ..string.template();
+    template.enum.template = /*
+class ${name}  {
+	ctor(...){
+		this = ..protobuf.type.enum(...)
+	}
+}   
+namespace ${name} ${body}
+*/;
+
+    template.field = ..string.template();
+    template.field.template = /*
+	this.fieldTypes[${idx}] = "${typeName}";
+	this.fieldValues[${idx}] = ${value};
+	this.fieldNames[${idx}] = "${varName}";
+ */;
+
+    template.fieldOneOf = ..string.template();
+    template.fieldOneOf.template = /*
+	this.fieldTypes[${idx}] = "${typeName}";
+	this.fieldValues[${idx}] = ${value};
+	this.fieldNames[${idx}] = "${varName}";
+	this.fieldOneOf[${idx}] = "${oneof}";
+ */;
+
+    template.fieldMap = ..string.template();
+    template.fieldMap.template = /*
+	this.fieldTypes[${idx}] = "${typeName}";
+	this.fieldValues[${idx}] = ${value};
+	this.fieldNames[${idx}] = "${varName}";
+	this.fieldMapKeyValueType[${idx}] = {${mapKeyType};${mapValueType}};
+ */;
+
+    template.fieldArray = ..string.template();
+    template.fieldArray.template = /*
+	this.fieldTypes[${idx}] = "${typeName}";
+	this.fieldValues[${idx}] = ${value};
+	this.fieldNames[${idx}] = "${varName}";
+	this.fieldIsArray[${idx}] = true;
+*/;
+
+    template.fieldPackedArray = ..string.template();
+    template.fieldPackedArray.template = /*
+	this.fieldTypes[${idx}] = "${typeName}";
+	this.fieldValues[${idx}] = ${value};
+	this.fieldNames[${idx}] = "${varName}";
+	this.fieldIsArray[${idx}] = true;
+	this.fieldIsPacked[${idx}] = true;
+ */;
+
+    template.fieldMeta = ..string.template();
+    template.fieldMeta.template = /*
+	${varName} = {
+		_get = function(){ 
+			return owner.getFieldValue(${fieldIndex});
+		};
+		_set = function( value ){
+			return owner.setFieldValue(${fieldIndex}, value);
+		}; 	
+	}; 
+ */;
+
+    template.fieldOneOfMeta = ..string.template();
+    template.fieldOneOfMeta.template = /*
+	${oneof} = {
+		_get = function(){ 
+			for(k,v in owner.fieldOneOf){
+				if(v=="${oneof}" && owner.fieldValues[k]!==null){
+					return owner.fieldNames[k];
+				}
+			}
+		}; 	
+	}; 
+ */;
+
+    template.fieldTimeMeta = ..string.template();
+    template.fieldTimeMeta.template = /*
+	${varName} = {
+		_get = function(){ 
+			return owner.getFieldTime(${fieldIndex},"%Y-%m-%d %H:%M:%S");
+		};
+		_set = function( value ){
+			return owner.setFieldTime(${fieldIndex}, value,"%Y-%m-%d %H:%M:%S");
+		};	
+	}; 
+ */;
+
+    template.fieldArrayMeta = ..string.template();
+    template.fieldArrayMeta.template = /*
+	${varName} = {
+    	_get = function(ownerCall,thisMeta){ 
+    	    if(ownerCall) return thisMeta._call;
+    		return owner.getFieldArray(${fieldIndex}); 
+    	}; 
+    	_set = function(v){ 
+    		return owner.setFieldArray(${fieldIndex},v); 
+    	};
+    	_call = function(index,value){ 
+    		if(value!==null)return owner.setFieldArrayItem(${fieldIndex},index,value); 
+    		return owner.getFieldArrayItem(${fieldIndex},index); 
+    	}; 	
+    }; 
+	${varName}Length = {
+		_get = function(){ 
+			return owner.getFieldArraySize(${fieldIndex});
+		}; 	
+	};
+ */;
+
+    template.fieldMapMeta = ..string.template();
+    template.fieldMapMeta.template = /*
+	${varName} = {
+    	_get = function(){ 
+    		return owner.getFieldMap(${fieldIndex}); 
+    	}; 
+    	_set = function(v){ 
+    		return owner.setFieldMap(${fieldIndex},v); 
+    	}; 	
+    };   
+ */;
+
+    class lex {
+        ctor(code) {
+            this.code = code : "";
+            this.current_pos = 1;
+            this.current = this.code[1];
+            this.token = null;
+            this.data = null;
+            this.line = 1;
+        };
+
+        testNext = function(tk) {
+            if(this.token == tk) {
+                this.next();
+                return true;
+            }
+        };
+
+        testKeyword = function() {
+            return this.token == 2;
+        };
+
+        getRemainString = function() {
+            return ..string.sub(this.code, this.current_pos, this.current_pos + 20);
+        };
+
+        check = function(tk, lev) {
+            if(lev === null) lev = 2;
+            if(this.token != tk) {
+                ..error(
+                    "expect token:" ++ this.getTokenName(tk) ++ ", but found:" ++ this.getTokenName(this.token) ++
+                    ' DATA: "' ++ tostring(this.data : "") ++ '"\nline:' ++ tostring(this.line) ++ '\n' ++ this.getRemainString(),
+                    lev
+                );
+            }
+        };
+
+        checkNumber = function(lev) {
+            if(lev === null) lev = 2;
+            if(this.token != 1) {
+                ..error(
+                    "expect token: number, but found:" ++ this.getTokenName(this.token) ++
+                    ' DATA: "' ++ tostring(this.data : "") ++ '"\nline:' ++ tostring(this.line) ++ '\n' ++ this.getRemainString(),
+                    lev
+                );
+            }
+        };
+
+        checkKeyword = function(lev) {
+            if(lev === null) lev = 2;
+            if(this.token != 2) {
+                ..error(
+                    "expect token: keyword, but found:" ++ this.getTokenName(this.token) ++
+                    ' DATA: "' ++ tostring(this.data : "") ++ '"\nline:' ++ tostring(this.line) ++ '\n' ++ this.getRemainString(),
+                    lev
+                );
+            }
+        };
+
+        checkString = function(lev) {
+            if(lev === null) lev = 2;
+            if(this.token != 3) {
+                ..error(
+                    "expect token: string, but found:" ++ this.getTokenName(this.token) ++
+                    ' DATA: "' ++ tostring(this.data : "") ++ '"\nline:' ++ tostring(this.line) ++ '\n' ++ this.getRemainString(),
+                    lev
+                );
+            }
+        };
+
+        checkNext = function(tk) {
+            this.check(tk, 3);
+            this.next();
+        };
+
+        getTokenName = function(tk) {
+            if(tk == 1) return "number";
+            elseif(tk == 2) return "keyword";
+            elseif(tk == 3) return "string";
+            elseif(!tk) return "null";
+            else return ..string.pack(tk);
+        };
+
+        moveTo = function(pos) {
+            this.current_pos = pos;
+            this.current = this.code[this.current_pos];
+        };
+
+        matchNext = function(p) {
+            var i, j = ..string.find(this.code, p, this.current_pos - 1);
+            if(!i || !j) ..error("无法匹配区块: " ++ tostring(p), 2);
+            this.moveTo(j + 1);
+            this.next();
+
+            var result = ..string.slice(this.code, i, j);
+            ..string.replace(result, "\n", function() {
+                this.line++;
+            });
+            return result;
+        };
+
+        next = function() {
+            var current = this.current;
+            var pos = this.current_pos;
+            var code = this.code;
+            var token, data, comment;
+
+            while(current) {
+                if(current == '\n'#) {
+                    this.line++;
+                } elseif(current == '\r'# || current == '\t'# || current == ' '#) {
+                    // skip whitespace
+                } elseif(current == '"'#) {
+                    var start = pos;
+                    pos++;
+                    current = code[pos];
+                    while(current != '"'#) {
+                        if(!current) ..error("unfinished string", 3);
+                        if(current == '\\'# && code[pos + 1] == '"'#) {
+                            pos += 2;
+                        } else {
+                            pos++;
+                        }
+                        current = code[pos];
+                    }
+                    pos++;
+                    token = 3;
+                    data = ..string.slice(code, start + 1, pos - 2);
+                    break;
+                } elseif(current == '/'#) {
+                    if(code[pos + 1] == '/'#) {
+                        pos += 2;
+                        var b = pos;
+                        current = code[pos];
+                        while(current && current != '\r'# && current != '\n'#) {
+                            pos++;
+                            current = code[pos];
+                        }
+                        comment = ..string.slice(code, b, pos - 1);
+                    } elseif(code[pos + 1] == '*'#) {
+                        pos += 2;
+                        var b = pos;
+                        current = code[pos];
+                        while(current && !(current == '*'# && code[pos + 1] == '/'#)) {
+                            if(current == '\n'#) this.line++;
+                            pos++;
+                            current = code[pos];
+                        }
+                        if(current) {
+                            comment = ..string.slice(code, b, pos - 1);
+                            pos += 1;
+                        }
+                    } else {
+                        pos++;
+                        token = current;
+                        data = ..string.pack(current);
+                        break;
+                    }
+                } elseif(current == '='#) {
+                    token = current;
+                    data = "=";
+                    pos++;
+                    break;
+                } elseif(current >= '0'# && current <= '9'#) {
+                    var b, e = ..string.find(code, "0[xX]\x+|\d+\.?\d*", pos);
+                    if(!b || !e) {
+                        b = pos;
+                        e = pos;
+                    }
+                    var numStr = ..string.slice(code, b, e);
+                    pos = e + 1;
+                    token = 1;
+                    data = tonumber(numStr);
+                    break;
+                } elseif((current >= 'a'# && current <= 'z'#) || (current >= 'A'# && current <= 'Z'#) || current == '_'#) {
+                    var b, e = ..string.find(code, "[\w._]+", pos);
+                    var k = ..string.slice(code, b, e);
+                    pos = e + 1;
+                    token = 2;
+                    data = ..string.replace(k, "\_([a-z])", lambda(v) ..string.upper(v));
+                    break;
+                } else {
+                    pos++;
+                    token = current;
+                    data = ..string.pack(current);
+                    break;
+                }
+
+                pos++;
+                current = code[pos];
+            }
+
+            this.current_pos = pos;
+            this.current = code[this.current_pos];
+            this.token = token;
+            this.data = data;
+            this.comment = comment;
+            return token, data;
+        };
+    }
+
+    lex._tk_number = 1;
+    lex._tk_keyword = 2;
+    lex._tk_string = 3;
+
+    class field {}
+
+    class message {
+        ctor() {
+            this.fieldTypes = {};
+            this.subMessage = {};
+            this.subEnum = {};
+            this.parent = null;
+        };
+
+        nameSpace = "";
+
+        push = function(f) {
+            ..table.push(this.fieldTypes, f);
+        };
+
+        findType = function(name, member) {
+            if(!name) ..error("参数不能为 null", 2);
+
+            var msg = this;
+            while(msg) {
+                if(msg.subMessage[name] || msg.subEnum[name]) {
+                    var t = combineNamespace(combineNamespace(msg.nameSpace, msg.name), name);
+                    if(member) t = combineNamespace(t, member);
+                    return ".." ++ t;
+                }
+                if(msg.isRootPackage) break;
+                msg = msg.parent;
+            }
+
+            var pkg = this.parentPackageNode;
+            var found = pkg ? pkg[name] : null;
+            if(!found && this.packageTree) {
+                found = ..table.get(name, this.packageTree);
+                if(found && !found.isClass) {
+                    ..error("Error message type:" ++ tostring(name), 2);
+                }
+            }
+
+            if(found && found.isClass) {
+                var t = combineNamespace(this.nameSpace, name);
+                if(member) t = combineNamespace(t, member);
+                return ".." ++ t;
+            }
+
+            if(found && (found.subMessage[name] || found.subEnum[name])) {
+                var t = combineNamespace(found.nameSpace, name);
+                if(member) t = combineNamespace(t, member);
+                return ".." ++ t;
+            }
+
+            ..error("Error message type:" ++ tostring(name), 2);
+        };
+
+        parseFullTypeName = function() {
+            var ft = this.fieldTypes;
+            if(ft) {
+                for(i = 1; #ft; 1) {
+                    var f = ft[i];
+                    f.fullTypeName = ..protobuf.parser.message.baseTypes[f.typeName];
+                    if(!f.fullTypeName) {
+                        f.fullTypeName = this.findType(f.typeName);
+                    }
+                }
+            }
+            for(k, m in this.subMessage) {
+                m.parseFullTypeName();
+            }
+        };
+
+        serializeSubEnum = function() {
+            var tpl = ..protobuf.parser.template;
+            var tabEnum = {};
+            for(ename, body in this.subEnum) {
+                var ecode = tpl.enum.format({ name = ename; body = body });
+                ..table.push(tabEnum, ecode);
+            }
+            if(#tabEnum) {
+                return indentString(..string.join(tabEnum, '\r\n'), "    ");
+            }
+            return "";
+        };
+
+        serializeField = function() {
+            var tpl = ..protobuf.parser.template;
+            var tabField = {};
+            var tabMetaField = {};
+            var fieldKeys = {};
+            var allFieldOneOf = {};
+
+            for(i = 1; #this.fieldTypes; 1) {
+                var f = this.fieldTypes[i];
+                var fieldValue;
+                var fieldMetaTemplate;
+                var fieldTemplate = tpl.field;
+                var mapKeyType, mapValueType;
+                var fieldOneOf = f.oneof;
+
+                if(f.oneof) {
+                    allFieldOneOf[f.oneof] = 1;
+                    fieldValue = f.default === null ? "null" : tostring(f.default);
+                    fieldTemplate = tpl.fieldOneOf;
+                    fieldMetaTemplate = tpl.fieldMeta;
+                } elseif(f.typeName == "map") {
+                    fieldTemplate = tpl.fieldMap;
+                    fieldMetaTemplate = tpl.fieldMeta;
+                    fieldValue = "{}";
+
+                    mapKeyType = ..protobuf.parser.message.baseTypes[f.mapKeyTypeName];
+                    if(!mapKeyType) mapKeyType = this.findType(f.mapKeyTypeName);
+                    mapValueType = ..protobuf.parser.message.baseTypes[f.mapValueTypeName];
+                    if(!mapValueType) mapValueType = this.findType(f.mapValueTypeName);
+                } elseif(f.repeated) {
+                    fieldTemplate = f.packed ? tpl.fieldPackedArray : tpl.fieldArray;
+                    fieldValue = "[]";
+                    fieldMetaTemplate = tpl.fieldArrayMeta;
+                } elseif(..string.endsWith(f.varName, "time", true)) {
+                    fieldValue = f.default === null ? "null" : tostring(f.default);
+                    fieldMetaTemplate = tpl.fieldTimeMeta;
+                } else {
+                    fieldValue = f.default === null ? "null" : tostring(f.default);
+                    fieldMetaTemplate = tpl.fieldMeta;
+                }
+
+                ..table.push(tabField, fieldTemplate.format({
+                    idx = f.fieldIndex;
+                    typeName = f.fullTypeName;
+                    value = fieldValue;
+                    mapKeyType = mapKeyType : "";
+                    mapValueType = mapValueType : "";
+                    oneof = fieldOneOf : "";
+                    varName = f.varName;
+                }));
+
+                ..table.push(tabMetaField, fieldMetaTemplate.format({
+                    fieldIndex = f.fieldIndex;
+                    varName = f.varName;
+                }));
+
+                ..table.push(fieldKeys, '"' ++ f.varName ++ '"');
+            }
+
+            for(k, v in allFieldOneOf) {
+                ..table.push(tabMetaField, tpl.fieldOneOfMeta.format({ oneof = k }));
+            }
+
+            var strTabField = "";
+            var strMetaField = "";
+            var strFieldKeys = "";
+            if(#tabField) {
+                strTabField = indentString(..string.join(tabField, '\r\n'), "    ");
+                strMetaField = indentString(..string.join(tabMetaField, '\r\n'), "    ");
+                strFieldKeys = ..string.join(fieldKeys, ";");
+            }
+            return strTabField, strMetaField, strFieldKeys;
+        };
+
+        serializeIntellisense = function(indentSpace) {
+            var intellisense = '/**intelli' ++ 'sense()\r\n';
+            var intellPath = combineNamespace(this.nameSpace, this.name);
+            var intellCls = ..string.replace(intellPath, "@.", "_");
+            if(#intellCls > 32) {
+                intellCls = ..string.format("%x", ..string.crc32(intellCls)) ++ ..string.right(intellCls, 16);
+            }
+
+            var intellClsDot = "!" ++ intellCls ++ ".";
+            intellisense ++= intellPath ++ " = Protobuf 消息对象\r\n";
+            intellisense ++= intellPath ++ "() = 创建 Protobuf 消息对象。\\n" ++ intellClsDot ++ '\r\n';
+            intellisense ++= intellClsDot ++ 'parseFromString(__/*字符串*/) = 二进制数据反序列化到消息对象。\r\n';
+            intellisense ++= intellClsDot ++ 'parseValue() = 调用 table.parseValue 获取纯值表。\r\n';
+            intellisense ++= intellClsDot ++ 'serializeToString() = 序列化消息对象,返回二进制字符串\r\n';
+            intellisense ++= intellClsDot ++ 'eachName() = 遍历此消息对象的所有字段。\r\n';
+            intellisense ++= "end intell" ++ "isense**/";
+            return intellisense;
+        };
+
+        serializeSubMessage = function(indentSpace) {
+            if(indentSpace === null) indentSpace = "";
+            var tabSubMessage = {};
+            for(k, m in this.subMessage) {
+                ..table.push(tabSubMessage, m.serialize(indentSpace ++ "\t"));
+            }
+            return ..string.join(tabSubMessage, '\r\n');
+        };
+
+        serialize = function(indentSpace) {
+            if(indentSpace === null) indentSpace = "";
+            var tpl = ..protobuf.parser.template;
+
+            if(!this.isClass) {
+                var clsNamespace = tpl.classNamespace.format({
+                    className = this.name;
+                    fieldMetas = "";
+                    subClasses = this.serializeSubMessage(indentSpace);
+                    subEnums = this.serializeSubEnum();
+                    fieldKeys = "";
+                });
+                clsNamespace = indentString(clsNamespace, indentSpace);
+                return '\r\n' ++ clsNamespace ++ '\r\n';
+            }
+
+            var fileds, fieldMetas, fieldKeys = this.serializeField();
+
+            var clsDefine = tpl.classDefine.format({
+                className = this.name;
+                fileds = fileds;
+            });
+            clsDefine = indentString(clsDefine, indentSpace);
+
+            var clsNamespace = tpl.classNamespace.format({
+                className = this.name;
+                fieldMetas = fieldMetas;
+                subClasses = this.serializeSubMessage(indentSpace);
+                subEnums = this.serializeSubEnum();
+                fieldKeys = fieldKeys;
+            });
+            clsNamespace = indentString(clsNamespace, indentSpace);
+
+            return clsDefine ++ '\r\n' ++ clsNamespace ++ '\r\n' ++ this.serializeIntellisense(indentSpace);
+        };
+    }
+
+    namespace message {
+        indentString = function(str, space) {
+            if(!space || #space == 0) return str;
+            return space ++ ..string.replace(str, "\n", '\n' ++ space);
+        };
+
+        baseTypes = {
+            double = "..protobuf.type.double";
+            float = "..protobuf.type.float";
+            int32 = "..protobuf.type.int32";
+            int64 = "..protobuf.type.int64";
+            uint32 = "..protobuf.type.uint32";
+            uint64 = "..protobuf.type.uint64";
+            sint32 = "..protobuf.type.sint32";
+            sint64 = "..protobuf.type.sint64";
+            fixed32 = "..protobuf.type.fixed32";
+            fixed64 = "..protobuf.type.fixed64";
+            sfixed32 = "..protobuf.type.sfixed32";
+            sfixed64 = "..protobuf.type.sfixed64";
+            bool = "..protobuf.type.bool";
+            string = "..protobuf.type.string";
+            bytes = "..protobuf.type.bytes";
+            map = "..protobuf.type.map";
+        };
+
+        combineNamespace = function(path, name) {
+            if(!name) ..error("name 不能为空", 2);
+            return ..string.trim(..string.format("%s.%s", path : "", name), ".");
+        };
+    }
+}

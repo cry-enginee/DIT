@@ -1,0 +1,626 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.video.text（x86/x64 统一实现）
+
+import gdip.family;
+import gdip.font;
+import gdip.path;
+import gdip.stringFormat;
+import gdip.solidBrush;
+import gdip.pen;
+import gdip.graphics;
+import gdip.bitmap;
+import av.video;
+
+namespace av.video.text;
+
+var apiGetPathWorldBounds = ::Gdiplus.api("GdipGetPathWorldBounds", "int(pointer path, struct& rect, pointer matrix, pointer pen)");
+var apiGetEmHeight = ::Gdiplus.api("GdipGetEmHeight", "int(pointer family, int style, WORD& v)");
+var apiGetCellAscent = ::Gdiplus.api("GdipGetCellAscent", "int(pointer family, int style, WORD& v)");
+
+var fmtTypo = ..gdip.stringFormat.genericTypographic();
+var fmtMeasure = ..gdip.stringFormat.genericTypographic();
+fmtMeasure.flags = fmtMeasure.flags | 0x800/*_GdipStringFormatFlagsMeasureTrailingSpaces*/ | 0x1000/*_GdipStringFormatFlagsNoWrap*/;
+
+var measureBmp = ..gdip.bitmap(8, 8, 0xE200B/*_GdipPixelFormat32bppPARGB*/);
+var mg = ..gdip.graphics(measureBmp);
+mg.textRenderingHint = 4;
+var bigRect = ::RECTF(0, 0, 100000, 10000);
+
+var extractFamilyPtr = function(fam) {
+    if(!fam) return null;
+    if(..type(fam) == "pointer") return fam;
+    return fam[["pFamily"]] || topointer(fam);
+};
+
+var extractPathPtr = function(p) {
+    if(!p) return null;
+    if(..type(p) == "pointer") return p;
+    return p[["pPath"]] || topointer(p);
+};
+
+var families = {};
+getFamily = function(name) {
+    name = name : "Microsoft YaHei UI";
+    var f = families[name];
+    if(f) return f;
+    if(name == "FontAwesome") {
+        var ok = ..pcall(function() {
+            import fonts.fontAwesome;
+            f = ..fonts.fontAwesome.family;
+        });
+        if(!ok || !f) f = ..gdip.family("Microsoft YaHei UI");
+    } else {
+        f = ..gdip.family(name);
+        if(!f) f = ..gdip.family("Microsoft YaHei UI");
+    }
+    families[name] = f;
+    return f;
+};
+
+var gdipFontCtor = ..gdip.font;
+var fontsCache = {};
+var getFont = function(name, style, size) {
+    name = name : "Microsoft YaHei UI";
+    var key = name ++ "|" ++ tostring(style) ++ "|" ++ tostring(size);
+    var f = fontsCache[key];
+    if(!f) {
+        var fam = getFamily(name);
+        if(..type(gdipFontCtor) == "class") {
+            f = gdipFontCtor(fam, size, style, 2/*_GdipUnitPixel*/);
+        }
+        if(!f) {
+            f = ..gdip.font(name, size, style, 2/*_GdipUnitPixel*/);
+        }
+        if(!f && name != "Microsoft YaHei UI") {
+            f = ..gdip.font("Microsoft YaHei UI", size, style, 2/*_GdipUnitPixel*/);
+        }
+        fontsCache[key] = f;
+    }
+    return f;
+};
+
+var metricsCache = {};
+metrics = function(name, style) {
+    style = style : 0;
+    var key = (name : "") ++ "|" ++ tostring(style);
+    var m = metricsCache[key];
+    if(m) return m;
+    var fam = getFamily(name);
+    var famPtr = extractFamilyPtr(fam);
+    var _, em = apiGetEmHeight(famPtr, style, 0);
+    var _, asc = apiGetCellAscent(famPtr, style, 0);
+    var p = ..gdip.path();
+    p.addString("中H", fam, style, 100, ::RECTF(0, 0, 10000, 1000), fmtTypo);
+    var _, rc = apiGetPathWorldBounds(extractPathPtr(p), ::RECTF(), null, null);
+    p.delete();
+    m = {
+        ascent = (em && em > 0) ? (asc / em) : 0.8;
+        vc = (rc.y + rc.height / 2) / 100;
+        capTop = rc.y / 100;
+        capBottom = (rc.y + rc.height) / 100;
+    };
+    metricsCache[key] = m;
+    return m;
+};
+
+measure = function(str, name, style, size) {
+    if(!str || #str == 0) return 0;
+    var rc = mg.measureString(str, getFont(name, style : 0, size), bigRect, fmtMeasure);
+    return rc ? rc.width : 0;
+};
+
+pathBounds = function(path) {
+    var _, rc = apiGetPathWorldBounds(extractPathPtr(path), ::RECTF(), null, null);
+    return rc;
+};
+
+var glyphCache = {};
+var glyphInfo = function(ch, name, style, size) {
+    var key = name ++ "|" ++ tostring(style) ++ "|" ++ tostring(size) ++ "|" ++ ch;
+    var gi = glyphCache[key];
+    if(gi) return gi;
+    var p = ..gdip.path();
+    p.addString(ch, getFamily(name), style, size, bigRect, fmtTypo);
+    var n = p.pointCount : 0;
+    gi = { count = n; adv = measure(ch, name, style, size) };
+    if(n > 0) {
+        var pts = p.points;
+        if(pts && pts[1]) {
+            gi.x = pts[1].x;
+            gi.y = pts[1].y;
+        }
+    }
+    p.delete();
+    glyphCache[key] = gi;
+    return gi;
+};
+
+parseMarkup = function(str) {
+    var chars = {};
+    var emph = {};
+    var on = false;
+    var parts = ..string.split(str, "<**>");
+    for(i = 1; #parts; 1) {
+        if(i > 1) on = !on;
+        var segChars = ..string.split(parts[i]);
+        for(k = 1; #segChars; 1) {
+            ..table.push(chars, segChars[k]);
+            ..table.push(emph, on);
+        }
+    }
+    return chars, emph;
+};
+
+var openPunct = {};
+var openList = { "("; "["; "{"; "<"; '"'; "'"; "“"; "‘"; "（"; "《"; "〈"; "「"; "『"; "【"; "〔"; "｛" };
+for(i = 1; #openList; 1) openPunct[openList[i]] = true;
+
+var segmenter = null;
+var getSegmenter = function() {
+    if(segmenter === null) {
+        segmenter = false;
+        ..pcall(function() {
+            import string.wordsSegmenter;
+            if(..string.wordsSegmenter) {
+                segmenter = ..string.wordsSegmenter("zh-CN");
+            }
+        });
+    }
+    return segmenter;
+};
+
+segmentWords = function(chars, manual) {
+    var n = #chars;
+    if(n == 0) return {};
+    var starts = {};
+    if(manual) {
+        for(i = 1; n; 1) {
+            if(manual[i]) starts[i] = true;
+        }
+        starts[1] = true;
+    } else {
+        var pos2idx = {};
+        var pos = 0;
+        for(i = 1; n; 1) {
+            pos2idx[pos] = i;
+            pos = pos + ((#chars[i] >= 4) ? 2 : 1);
+        }
+        var tokenStart = {};
+        var seg = getSegmenter();
+        if(seg) {
+            var toks = seg.getTokens(..string.join(chars, ""));
+            if(toks) {
+                for(k = 1; #toks; 1) {
+                    var idx = pos2idx[toks[k].startPosition];
+                    if(idx) tokenStart[idx] = true;
+                }
+            }
+        } else {
+            for(i = 1; n; 1) {
+                var c = chars[i];
+                if(c != " " && (#c > 1 || i == 1 || chars[i - 1] == " " || #chars[i - 1] > 1)) {
+                    tokenStart[i] = true;
+                }
+            }
+        }
+        for(i = 1; n; 1) {
+            if(tokenStart[i]) {
+                var j = i;
+                while(j > 1 && openPunct[chars[j - 1]] && !tokenStart[j - 1]) j = j - 1;
+                starts[j] = true;
+            }
+        }
+        starts[1] = true;
+    }
+    var arr = {};
+    for(i = 1; n; 1) {
+        if(starts[i]) ..table.push(arr, i);
+    }
+    return arr;
+};
+
+layout = function(str, opt) {
+    opt = opt : {};
+    var name = opt.font : "Microsoft YaHei UI";
+    var size = opt.size : 48;
+    var style = opt.style;
+    if(style === null) style = opt.bold ? 1 : 0;
+    var pitch = size * (opt.lineHeight : 1.25);
+    var maxWidth = opt.maxWidth : 0;
+    var split = opt.split;
+    var fam = getFamily(name);
+    var m = metrics(name, style);
+    str = tostring(str : "");
+
+    var allChars, allEmph;
+    if(opt.plain) {
+        allChars = ..string.split(str);
+        allEmph = {};
+        var cls = opt.classes;
+        for(i = 1; #allChars; 1) {
+            allEmph[i] = (cls && cls[i]) ? cls[i] : false;
+        }
+    } else {
+        allChars, allEmph = parseMarkup(str);
+    }
+
+    var manualMarks = null;
+    if(split == "word" && ..string.indexOf(str, "|")) {
+        var c2 = {};
+        var e2 = {};
+        var mk = {};
+        var pending = false;
+        for(i = 1; #allChars; 1) {
+            if(allChars[i] == "|") {
+                pending = true;
+                continue;
+            }
+            ..table.push(c2, allChars[i]);
+            ..table.push(e2, allEmph[i]);
+            mk[#c2] = pending || (#c2 == 1);
+            pending = false;
+        }
+        allChars = c2;
+        allEmph = e2;
+        manualMarks = mk;
+    }
+
+    var lines = {};
+    var para = { chars = {}; emph = {}; marks = {} };
+
+    var flushPara = function() {
+        var chars = para.chars;
+        var n = #chars;
+        var words;
+        if(split == "word" || (maxWidth > 0 && n > 0)) {
+            words = segmentWords(chars, manualMarks ? para.marks : null);
+        } else {
+            words = { 1 };
+        }
+        var wordEnd = function(k) {
+            return (k < #words) ? (words[k + 1] - 1) : n;
+        };
+        var emitLine = function(a, b, ws) {
+            var lc = {};
+            var le = {};
+            for(i = a; b; 1) {
+                ..table.push(lc, chars[i]);
+                ..table.push(le, para.emph[i]);
+            }
+            var wstarts = {};
+            for(k = 1; #ws; 1) ..table.push(wstarts, ws[k] - a + 1);
+            ..table.push(lines, { chars = lc; emph = le; words = wstarts });
+        };
+        if(n == 0) {
+            emitLine(1, 0, {});
+            return;
+        }
+        if(maxWidth <= 0) {
+            emitLine(1, n, words);
+            return;
+        }
+        var cur = {};
+        var curStart = 1;
+        for(k = 1; #words; 1) {
+            var we = wordEnd(k);
+            var candidate = ..string.join(..table.slice(chars, curStart, we), "");
+            var wdt = measure(..string.trimright(candidate, " "), name, style, size);
+            if(wdt > maxWidth && #cur > 0) {
+                emitLine(curStart, words[k] - 1, cur);
+                cur = {};
+                curStart = words[k];
+            }
+            ..table.push(cur, words[k]);
+        }
+        emitLine(curStart, n, cur);
+    };
+
+    for(i = 1; #allChars; 1) {
+        var c = allChars[i];
+        if(c == '\n') {
+            flushPara();
+            para = { chars = {}; emph = {}; marks = {} };
+            continue;
+        }
+        if(c == '\r') continue;
+        ..table.push(para.chars, c);
+        ..table.push(para.emph, allEmph[i]);
+        if(manualMarks) para.marks[#para.chars] = manualMarks[i];
+    }
+    flushPara();
+
+    var blockW = 0;
+    for(li = 1; #lines; 1) {
+        var ln = lines[li];
+        var text = ..string.join(ln.chars, "");
+        ln.text = text;
+        ln.width = measure(..string.trimright(text, " "), name, style, size);
+        if(ln.width > blockW) blockW = ln.width;
+        var n = #ln.chars;
+        var ox = {};
+        var oy = {};
+        var pen = {};
+        if(n > 0) {
+            var full = ..gdip.path();
+            full.addString(text, fam, style, size, bigRect, fmtTypo);
+            var total = full.pointCount : 0;
+            var infos = {};
+            var sumPts = 0;
+            for(i = 1; n; 1) {
+                infos[i] = glyphInfo(ln.chars[i], name, style, size);
+                sumPts = sumPts + infos[i].count;
+            }
+            var exact = (sumPts == total && total > 0);
+            var pts = exact ? full.points : null;
+            var idx = 1;
+            var x = 0;
+            for(i = 1; n; 1) {
+                var gi = infos[i];
+                if(exact && gi.count > 0 && pts && pts[idx]) {
+                    ox[i] = pts[idx].x - gi.x;
+                    oy[i] = pts[idx].y - gi.y;
+                    x = ox[i];
+                } else {
+                    if(!exact) {
+                        x = i > 1 ? measure(..string.join(..table.slice(ln.chars, 1, i - 1), ""), name, style, size) : 0;
+                    }
+                    ox[i] = x;
+                    oy[i] = 0;
+                }
+                pen[i] = x;
+                x = x + gi.adv;
+                idx = idx + gi.count;
+            }
+            full.delete();
+        }
+        pen[n + 1] = ln.width;
+        ln.ox = ox;
+        ln.oy = oy;
+        ln.pen = pen;
+    }
+
+    var align = opt.align : "center";
+    for(li = 1; #lines; 1) {
+        var ln = lines[li];
+        ln.top = (li - 1) * pitch;
+        ln.x = 0;
+        if(align == "center") ln.x = (blockW - ln.width) / 2;
+        elseif(align == "right") ln.x = blockW - ln.width;
+        ln.y = ln.top + pitch / 2 - m.vc * size;
+    }
+
+    var units = {};
+    var addUnit = function(li, a, b) {
+        var ln = lines[li];
+        while(a <= b && ln.chars[a] == " ") a = a + 1;
+        var bb = b;
+        while(bb >= a && ln.chars[bb] == " ") bb = bb - 1;
+        var u = { line = li; a = a; b = b; runs = {}; text = "" };
+        u.penX0 = ln.x + (ln.pen[a] : 0);
+        u.penX1 = ln.x + ((bb >= a) ? ((ln.pen[bb] : 0) + glyphInfo(ln.chars[bb], name, style, size).adv) : (ln.pen[a] : 0));
+        u.top = ln.top;
+        u.bottom = ln.top + pitch;
+        if(bb >= a) {
+            u.text = ..string.join(..table.slice(ln.chars, a, b), "");
+            var k = a;
+            while(k <= bb) {
+                var e = ln.emph[k];
+                var j = k;
+                while(j < bb && ln.emph[j + 1] == e) j = j + 1;
+                var s = k;
+                while(s <= j && ln.chars[s] == " ") s = s + 1;
+                if(s <= j) {
+                    var p = ..gdip.path();
+                    p.addString(..string.join(..table.slice(ln.chars, s, j), ""), fam, style, size, ::RECTF(ln.x + ln.ox[s], ln.y + ln.oy[s], 100000, 10000), fmtTypo);
+                    if((p.pointCount : 0) > 0) {
+                        var rc = pathBounds(p);
+                        ..table.push(u.runs, { path = p; emph = e; bounds = rc });
+                    } else {
+                        p.delete();
+                    }
+                }
+                k = j + 1;
+            }
+        }
+        var x0 = null; var y0 = null; var x1 = null; var y1 = null;
+        for(i = 1; #u.runs; 1) {
+            var rc = u.runs[i].bounds;
+            if(x0 === null || rc.x < x0) x0 = rc.x;
+            if(y0 === null || rc.y < y0) y0 = rc.y;
+            if(x1 === null || rc.x + rc.width > x1) x1 = rc.x + rc.width;
+            if(y1 === null || rc.y + rc.height > y1) y1 = rc.y + rc.height;
+        }
+        if(x0 === null) {
+            x0 = u.penX0; y0 = u.top; x1 = u.penX1; y1 = u.bottom;
+        }
+        u.ink = { x = x0; y = y0; width = x1 - x0; height = y1 - y0 };
+        u.cx = (x0 + x1) / 2;
+        u.cy = ln.top + pitch / 2;
+        u.index = #units + 1;
+        ..table.push(units, u);
+    };
+
+    for(li = 1; #lines; 1) {
+        var ln = lines[li];
+        var n = #ln.chars;
+        if(split == "char") {
+            for(i = 1; n; 1) {
+                if(ln.chars[i] != " ") addUnit(li, i, i);
+            }
+        } elseif(split == "word") {
+            var ws = ln.words;
+            for(k = 1; #ws; 1) {
+                var b = (k < #ws) ? (ws[k + 1] - 1) : n;
+                addUnit(li, ws[k], b);
+            }
+        } elseif(n > 0) {
+            addUnit(li, 1, n);
+        }
+    }
+
+    if(!split && #units > 1) {
+        var u = units[1];
+        for(i = 2; #units; 1) {
+            var v = units[i];
+            for(k = 1; #v.runs; 1) ..table.push(u.runs, v.runs[k]);
+            var x0 = ..math.min(u.ink.x, v.ink.x);
+            var y0 = ..math.min(u.ink.y, v.ink.y);
+            var x1 = ..math.max(u.ink.x + u.ink.width, v.ink.x + v.ink.width);
+            var y1 = ..math.max(u.ink.y + u.ink.height, v.ink.y + v.ink.height);
+            u.ink = { x = x0; y = y0; width = x1 - x0; height = y1 - y0 };
+            u.text = u.text ++ '\n' ++ v.text;
+        }
+        u.cx = blockW / 2;
+        u.cy = #lines * pitch / 2;
+        units = { u };
+    }
+
+    return {
+        text = str;
+        font = name;
+        style = style;
+        size = size;
+        pitch = pitch;
+        width = blockW;
+        height = #lines * pitch;
+        lines = lines;
+        units = units;
+        metrics = m;
+    };
+};
+
+free = function(lay) {
+    if(!lay || !lay.units) return;
+    for(i = 1; #lay.units; 1) {
+        var u = lay.units[i];
+        for(k = 1; #u.runs; 1) {
+            if(u.runs[k].path) {
+                u.runs[k].path.delete();
+                u.runs[k].path = null;
+            }
+        }
+    }
+};
+
+var drawBrush = null;
+var getDrawBrush = function() {
+    if(!drawBrush) drawBrush = ..gdip.solidBrush(0xFFFFFFFF);
+    return drawBrush;
+};
+
+draw = function(g, lay, x, y, opt) {
+    opt = opt : {};
+    var def = function(v, d) {
+        if(v === null) return d;
+        return v;
+    };
+    var color = def(opt.color, 0xFFFFFFFF);
+    var emphColor = def(opt.emphColor, color);
+    var alpha = opt.alpha;
+    if(alpha === null) alpha = 1;
+    var state = opt.state;
+    var colors = opt.colors;
+    var shadow = opt.shadow;
+    var glow = opt.glow;
+    var brush = getDrawBrush();
+
+    var glowPens = null;
+    if(glow) {
+        glowPens = {};
+        var gw = glow.width : (lay.size * 0.12);
+        var factors = { 1; 0.5 };
+        for(k = 1; 2; 1) {
+            var p = ..gdip.pen(def(glow.color, 0x40FFFFFF), gw * factors[k] * 2);
+            p.lineJoin = 2/*_GdipLineJoinRound*/;
+            ..table.push(glowPens, p);
+        }
+    }
+
+    for(i = 1; #lay.units; 1) {
+        var u = lay.units[i];
+        var st = state ? state(i, u) : null;
+        if(state && !st) continue;
+        var a = alpha;
+        if(st && st.alpha !== null) a = alpha * st.alpha;
+        if(a <= 0.002) continue;
+
+        var saved = g.save();
+        g.translate(x, y);
+        if(st) {
+            var sc = def(st.scale, 1);
+            var rot = st.rotate : 0;
+            if(sc <= 1e-6) {
+                g.restore(saved);
+                continue;
+            }
+            g.translate(u.cx + (st.dx : 0), u.cy + (st.dy : 0));
+            if(rot != 0) g.rotate(rot);
+            if(sc != 1) g.scale(sc, sc);
+            g.translate(-u.cx, -u.cy);
+        }
+
+        if(shadow) {
+            var s2 = g.save();
+            g.translate(shadow.dx : 0, def(shadow.dy, lay.size * 0.04));
+            brush.color = ..av.video.fade(def(shadow.color, 0x80000000), a);
+            for(k = 1; #u.runs; 1) g.fillPath(brush, u.runs[k].path);
+            g.restore(s2);
+        }
+
+        if(glowPens) {
+            for(k = 1; #glowPens; 1) {
+                var p = glowPens[k];
+                p.color = ..av.video.fade(def(glow.color, 0x40FFFFFF), a * 0.5);
+                for(j = 1; #u.runs; 1) g.drawPath(p, u.runs[j].path);
+            }
+        }
+
+        for(k = 1; #u.runs; 1) {
+            var r = u.runs[k];
+            var c = color;
+            if(r.emph) {
+                c = emphColor;
+                if(colors && ..type(r.emph) == "number") c = colors[r.emph] : emphColor;
+            }
+            brush.color = ..av.video.fade(c, a);
+            g.fillPath(brush, r.path);
+        }
+        g.restore(saved);
+    }
+
+    if(glowPens) {
+        for(k = 1; #glowPens; 1) glowPens[k].delete();
+    }
+};
+
+icons = {
+    ["check"] = '\uF00C'; ["circle-check"] = '\uF058'; ["check-circle"] = '\uF058'; ["square-check"] = '\uF14A'; ["check-square"] = '\uF14A';
+    ["xmark"] = '\uF00D'; ["times"] = '\uF00D'; ["circle-xmark"] = '\uF057'; ["times-circle"] = '\uF057';
+    ["star"] = '\uF005'; ["heart"] = '\uF004'; ["bolt"] = '\uF0E7'; ["rocket"] = '\uF135'; ["gear"] = '\uF013'; ["cog"] = '\uF013';
+    ["play"] = '\uF04B'; ["circle-play"] = '\uF144'; ["play-circle"] = '\uF144'; ["pause"] = '\uF04C'; ["stop"] = '\uF04D';
+    ["arrow-right"] = '\uF061'; ["arrow-left"] = '\uF060'; ["arrow-up"] = '\uF062'; ["arrow-down"] = '\uF063';
+    ["chevron-right"] = '\uF054'; ["angle-right"] = '\uF105'; ["circle"] = '\uF111'; ["circle-dot"] = '\uF192'; ["dot-circle"] = '\uF192';
+    ["square"] = '\uF0C8'; ["user"] = '\uF007'; ["users"] = '\uF0C0'; ["clock"] = '\uF017'; ["download"] = '\uF019'; ["upload"] = '\uF093';
+    ["code"] = '\uF121'; ["terminal"] = '\uF120'; ["window-maximize"] = '\uF2D0'; ["desktop"] = '\uF108'; ["laptop"] = '\uF109'; ["mobile"] = '\uF10B';
+    ["bell"] = '\uF0F3'; ["fire"] = '\uF06D'; ["thumbs-up"] = '\uF164'; ["wand-magic-sparkles"] = '\uF0D0'; ["magic"] = '\uF0D0';
+    ["lightbulb"] = '\uF0EB'; ["flag"] = '\uF024'; ["trophy"] = '\uF091'; ["gift"] = '\uF06B'; ["globe"] = '\uF0AC'; ["link"] = '\uF0C1';
+    ["lock"] = '\uF023'; ["unlock"] = '\uF09C'; ["magnifying-glass"] = '\uF002'; ["search"] = '\uF002'; ["film"] = '\uF008'; ["music"] = '\uF001';
+    ["video"] = '\uF03D'; ["image"] = '\uF03E'; ["file"] = '\uF15B'; ["folder"] = '\uF07B'; ["cube"] = '\uF1B2'; ["cubes"] = '\uF1B3';
+    ["puzzle-piece"] = '\uF12E'; ["paper-plane"] = '\uF1D8'; ["comment"] = '\uF075'; ["envelope"] = '\uF0E0'; ["phone"] = '\uF095';
+    ["house"] = '\uF015'; ["home"] = '\uF015'; ["circle-info"] = '\uF05A'; ["info-circle"] = '\uF05A'; ["circle-exclamation"] = '\uF06A';
+    ["circle-question"] = '\uF059'; ["plus"] = '\uF067'; ["minus"] = '\uF068'; ["chart-bar"] = '\uF080'; ["chart-line"] = '\uF201'; ["chart-pie"] = '\uF200';
+    ["database"] = '\uF1C0'; ["server"] = '\uF233'; ["microchip"] = '\uF2DB'; ["bug"] = '\uF188'; ["shield"] = '\uF132'; ["key"] = '\uF084';
+    ["tag"] = '\uF02B'; ["bookmark"] = '\uF02E'; ["calendar"] = '\uF073'; ["location-dot"] = '\uF041'; ["map-marker"] = '\uF041';
+    ["hashtag"] = '\uF292'; ["at"] = '\uF1FA'; ["leaf"] = '\uF06C'; ["sun"] = '\uF185'; ["moon"] = '\uF186'; ["cloud"] = '\uF0C2';
+    ["rotate"] = '\uF021'; ["refresh"] = '\uF021'; ["share"] = '\uF064'; ["windows"] = '\uF17A'; ["github"] = '\uF09B'; ["apple"] = '\uF179'; ["android"] = '\uF17B';
+};
+
+icon = function(name) {
+    if(!name) return null;
+    var c = icons[name];
+    if(c) return c;
+    if(#name <= 4 && name[1] >= 0xE0) return name;
+    var names = {};
+    for(k, v in icons) ..table.push(names, k);
+    ..table.sort(names);
+    ..error("未知图标：" ++ tostring(name) ++ "，可选：" ++ ..string.join(names, ","), 2);
+};

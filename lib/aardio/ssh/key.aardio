@@ -1,0 +1,234 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh.key（OpenSSH v1 私钥/公钥解析、Ed25519 & RSA-SHA2 签名验签）
+import base64;
+import ssh.wire;
+
+namespace ssh.key;
+
+var _c     = ..crypto;
+var _wire  = ..ssh.wire;
+var _slice = ..string.slice;
+var _pack  = ..string.pack;
+
+// RFC 8017 / RFC 8332 DER DigestInfo prefixes for RSASSA-PKCS1-v1_5
+var DIGEST_PREFIX = {
+    ["ssh-rsa"]     = '\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14';
+    ["rsa-sha2-256"] = '\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20';
+    ["rsa-sha2-512"] = '\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40';
+};
+
+var rsaHash = function(alg, msg) {
+    if(alg == "rsa-sha2-256") return _c.sha256(msg);
+    if(alg == "rsa-sha2-512") return _c.sha512(msg);
+    if(alg == "ssh-rsa") return _c.sha1(msg);
+    return null;
+};
+
+var buildPkcs1v15Block = function(alg, msg, modLen) {
+    var pref = DIGEST_PREFIX[alg];
+    var dig = rsaHash(alg, msg);
+    if(!pref || !dig) return null;
+    var t = pref ++ dig;
+    var psLen = modLen - #t - 3;
+    if(psLen < 8) return null;
+    return '\x00\x01' ++ ..string.repeat(psLen, '\xFF') ++ '\x00' ++ t;
+};
+
+// Compute OpenSSH SHA256:<base64-no-pad> host/user key fingerprint
+fingerprint = function(pubBlob) {
+    var h = _c.sha256(pubBlob : "");
+    var b = ..base64.encode(h, 0, false);
+    b = ..string.trimright(b, "=");
+    return "SHA256:" ++ b;
+};
+
+// Verify SSH host key or user key signature blob (RFC 4253 / 8332 / 8709)
+verifySignature = function(pubBlob, msg, sigBlob) {
+    var pr = _wire.Reader(pubBlob);
+    var keyType = pr.readStr();
+    var sr = _wire.Reader(sigBlob);
+    var sigAlg = sr.readStr();
+    var sigData = sr.readStr();
+    if(!keyType || !sigAlg || !sigData) return false, "malformed key/signature blob";
+
+    if(keyType == "ssh-ed25519") {
+        if(sigAlg != "ssh-ed25519") return false, "signature algorithm mismatch";
+        var pub32 = pr.readStr();
+        if(!pub32 || #pub32 != 32 || #sigData != 64) return false, "invalid ed25519 key/sig size";
+        return _c.ed25519Verify(pub32, msg, sigData), sigAlg;
+    }
+
+    if(keyType == "ssh-rsa") {
+        if(sigAlg != "rsa-sha2-256" && sigAlg != "rsa-sha2-512" && sigAlg != "ssh-rsa") {
+            return false, "unsupported RSA sig alg: " ++ sigAlg;
+        }
+        var eBytes = pr.readMpint();
+        var nBytes = pr.readMpint();
+        if(!eBytes || !nBytes || #nBytes < 64) return false, "invalid RSA public key";
+        var em = _c.modPow(sigData, eBytes, nBytes);
+        if(!em) return false, "RSA modPow failed";
+        // Pad em on the left to #nBytes if needed
+        if(#em < #nBytes) em = ..string.repeat(#nBytes - #em, '\0') ++ em;
+        var expected = buildPkcs1v15Block(sigAlg, msg, #nBytes);
+        if(!expected) return false, "RSA block build failed";
+        return _c.constEq(em, expected), sigAlg;
+    }
+
+    return false, "unsupported host key type: " ++ keyType;
+};
+
+// Sign message with parsed key object and requested algorithm
+sign = function(keyObj, msg, reqAlg) {
+    if(!keyObj) return null, "missing key object";
+    if(keyObj.type == "ssh-ed25519") {
+        var rawSig = _c.ed25519Sign(keyObj.priv64, msg);
+        if(!rawSig) return null, "ed25519 sign failed";
+        return _wire.Writer().str("ssh-ed25519").str(rawSig).build(), "ssh-ed25519";
+    }
+    if(keyObj.type == "ssh-rsa") {
+        var alg = reqAlg : "rsa-sha2-256";
+        var block = buildPkcs1v15Block(alg, msg, #keyObj.n);
+        if(!block) return null, "RSA PKCS#1 v1.5 block failed";
+        var rawSig = _c.modPow(block, keyObj.d, keyObj.n);
+        if(!rawSig) return null, "RSA sign modPow failed";
+        return _wire.Writer().str(alg).str(rawSig).build(), alg;
+    }
+    return null, "unsupported private key type: " ++ ..tostring(keyObj.type);
+};
+
+// Generate an in-memory Ed25519 key object (usable directly with ssh.auth)
+generateEd25519 = function(comment) {
+    var pub32, priv64 = _c.ed25519Keypair();
+    var pubBlob = _wire.Writer().str("ssh-ed25519").str(pub32).build();
+    return {
+        type = "ssh-ed25519";
+        pub32 = pub32;
+        priv64 = priv64;
+        pubBlob = pubBlob;
+        comment = comment : "";
+        fingerprint = fingerprint(pubBlob);
+    };
+};
+
+// Parse OpenSSH single-line public key ("ssh-ed25519 AAAA... comment")
+parsePublicKey = function(line) {
+    var s = ..string.trim(..tostring(line : ""));
+    var p1 = ..string.indexOf(s, " ");
+    if(!p1) return null, "invalid public key line";
+    var ktype = _slice(s, 1, p1 - 1);
+    var rest = ..string.trimleft(_slice(s, p1 + 1));
+    var p2 = ..string.indexOf(rest, " ");
+    var b64 = p2 ? _slice(rest, 1, p2 - 1) : rest;
+    var comment = p2 ? ..string.trim(_slice(rest, p2 + 1)) : "";
+    var blob = ..base64.decode(b64);
+    if(!blob || #blob < 8) return null, "invalid base64 key blob";
+    return {
+        type = ktype;
+        pubBlob = blob;
+        comment = comment;
+        fingerprint = fingerprint(blob);
+    };
+};
+
+// Parse OpenSSH v1 private key (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+parseOpenSshPrivateKey = function(pemText, passphrase) {
+    var s = ..tostring(pemText : "");
+    var hStart = ..string.indexOf(s, "-----BEGIN OPENSSH PRIVATE KEY-----");
+    var hEnd   = ..string.indexOf(s, "-----END OPENSSH PRIVATE KEY-----");
+    if(!hStart || !hEnd || hEnd <= hStart) {
+        return null, "not an OpenSSH v1 private key";
+    }
+    var body = _slice(s, hStart + 35, hEnd - 1);
+    var raw = ..base64.decode(body);
+    if(!raw || #raw < 20 || _slice(raw, 1, 15) != 'openssh-key-v1\0') {
+        return null, "invalid openssh-key-v1 magic";
+    }
+
+    var r = _wire.Reader(raw, 16);
+    var cipherName = r.readStr();
+    var kdfName    = r.readStr();
+    var kdfOpts    = r.readStr();
+    var numKeys    = r.readU32();
+    if(!cipherName || !kdfName || numKeys != 1) {
+        return null, "unsupported openssh-key-v1 header";
+    }
+    var pubBlob = r.readStr();
+    var privEnc = r.readStr();
+    if(!pubBlob || !privEnc) return null, "truncated private key";
+
+    var privPlain = privEnc;
+    if(cipherName != "none") {
+        if(!passphrase || #passphrase == 0) {
+            return null, "private key is encrypted; passphrase required";
+        }
+        if(kdfName != "bcrypt") {
+            return null, "unsupported key KDF: " ++ kdfName;
+        }
+        var kr = _wire.Reader(kdfOpts);
+        var salt = kr.readStr();
+        var rounds = kr.readU32();
+        if(!salt || !rounds) return null, "invalid bcrypt KDF options";
+
+        if(cipherName == "aes256-ctr" || cipherName == "aes128-ctr") {
+            var klen = (cipherName == "aes256-ctr") ? 32 : 16;
+            var dk = _c.bcryptPbkdf(passphrase, salt, rounds, klen + 16);
+            if(!dk) return null, "bcrypt_pbkdf failed";
+            var key = _slice(dk, 1, klen);
+            var iv  = _slice(dk, klen + 1, klen + 16);
+            privPlain = _c.aesCtr(key, iv, privEnc);
+        } elseif(cipherName == "aes256-cbc") {
+            return null, "aes256-cbc encrypted keys not supported; re-encrypt with ssh-keygen -p -o";
+        } else {
+            return null, "unsupported key cipher: " ++ cipherName;
+        }
+    }
+
+    var pr = _wire.Reader(privPlain);
+    var chk1 = pr.readU32();
+    var chk2 = pr.readU32();
+    if(chk1 === null || chk1 != chk2) {
+        return null, "private key decryption failed (wrong passphrase or corrupt key)";
+    }
+    var ktype = pr.readStr();
+    if(ktype == "ssh-ed25519") {
+        var pub32  = pr.readStr();
+        var priv64 = pr.readStr();
+        var comment = pr.readStr();
+        if(!pub32 || #pub32 != 32 || !priv64 || #priv64 != 64) {
+            return null, "invalid ed25519 private key payload";
+        }
+        return {
+            type = "ssh-ed25519";
+            pub32 = pub32;
+            priv64 = priv64;
+            pubBlob = pubBlob;
+            comment = comment : "";
+            fingerprint = fingerprint(pubBlob);
+        };
+    }
+    if(ktype == "ssh-rsa") {
+        var n    = pr.readMpint();
+        var e    = pr.readMpint();
+        var d    = pr.readMpint();
+        var iqmp = pr.readMpint();
+        var p    = pr.readMpint();
+        var q    = pr.readMpint();
+        var comment = pr.readStr();
+        if(!n || !e || !d) return null, "invalid RSA private key payload";
+        return {
+            type = "ssh-rsa";
+            n = n; e = e; d = d; iqmp = iqmp; p = p; q = q;
+            pubBlob = pubBlob;
+            comment = comment : "";
+            fingerprint = fingerprint(pubBlob);
+        };
+    }
+    return null, "unsupported private key type: " ++ ..tostring(ktype);
+};
+
+loadPrivateKeyFile = function(path, passphrase) {
+    var f = ..io.open(path, "rb");
+    if(!f) return null, "cannot open key file: " ++ ..tostring(path);
+    var data = f.read(-1) : "";
+    f.close();
+    return parseOpenSshPrivateKey(data, passphrase);
+};

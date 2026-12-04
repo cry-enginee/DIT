@@ -1,0 +1,173 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：string.editor（x86/x64 统一实现）
+import string.editCore;
+
+namespace ..string.editor;
+
+version = "2026.09.30.1";
+var core = ..string.editCore;
+
+process = function(text, args) {
+    var invalid = function(field, message) {
+        return null, message, { code = "invalid_argument"; field = field; };
+    };
+    if(..type(text) != "string") return invalid("text", "text 必须是字符串。");
+    if(..type(args) != "table") return invalid("args", "args 必须是参数表。");
+    var op = args.operation;
+    var validOps = { "replace", "insertBefore", "insertAfter", "replaceBetween", "deleteBetween", "replaceLines" };
+    if(!..table.find(validOps, op)) {
+        return invalid("operation", "请选择 replace、insertBefore、insertAfter、replaceBetween、deleteBetween 或 replaceLines。");
+    }
+    var operationFields = {
+        replace = { "oldText" };
+        insertBefore = { "anchor" };
+        insertAfter = { "anchor" };
+        replaceBetween = { "anchor", "beginAnchor", "endAnchor", "includeAnchors" };
+        deleteBetween = { "anchor", "beginAnchor", "endAnchor", "includeAnchors" };
+        replaceLines = { "startLine", "endLine", "expectedOldText" };
+    };
+    var allFields = { "oldText", "anchor", "beginAnchor", "endAnchor", "includeAnchors", "startLine", "endLine", "expectedOldText" };
+    for(i, field in allFields) {
+        if(args[field] !== null && !..table.find(operationFields[op], field)) {
+            return invalid(field, "此参数不适用于当前 operation；请省略，或选择对应的操作。不会静默忽略定位或保护参数。");
+        }
+    }
+    var maxBytes, err = core.budget(args);
+    if(maxBytes === null) return invalid("previewMaxBytes", err);
+    var boolFlags = { "replaceAll", "includeAnchors", "preserveEol", "changePreview" };
+    for(i, name in boolFlags) {
+        if(args[name] !== null && ..type(args[name]) != "boolean") {
+            return invalid(name, "可选开关必须是布尔值。");
+        }
+    }
+    if(op != "deleteBetween" && ..type(args.newText) != "string") {
+        return invalid("newText", "必须显式指定 newText；删除请明确传空字符串，不要省略参数。");
+    }
+    if(op == "deleteBetween" && args.newText !== null) {
+        return invalid("newText", "deleteBetween 不接收 newText；要写入内容请用 replaceBetween。");
+    }
+
+    var expected = args.expectedCount;
+    if(expected !== null && (..type(expected) != "number" || expected < 1 || expected != ..math.floor(expected))) {
+        return invalid("expectedCount", "expectedCount 必须是正整数；全部替换用 replaceAll=true，零命中仍会报错。");
+    }
+    if(expected === null && !args.replaceAll) expected = 1;
+    var limit;
+    if(expected !== null) limit = ..math.max(7, expected + 1);
+    var v = core.view(text, args.preserveEol);
+    var edits = {};
+    if(op == "replace" || op == "insertBefore" || op == "insertAfter") {
+        var target = args.anchor;
+        var field = "anchor";
+        if(op == "replace") {
+            target = args.oldText;
+            field = "oldText";
+        }
+        if(..type(target) != "string" || !#target) {
+            return invalid(field, "必须提供非空的准确旧文本或锚点。");
+        }
+        target = core.input(v, target);
+        var positions, limited = core.find(v.text, target, limit, expected == 1 && !args.replaceAll);
+        if(!#positions || (expected !== null && #positions != expected) || limited) {
+            return null, "命中次数不符合要求；未应用编辑。", core.matchError(v.text, target, positions, limited, expected, maxBytes);
+        }
+        var newText = core.input(v, args.newText);
+        for(i, pos in positions) {
+            var oldValue, newValue = target, newText;
+            if(op == "insertBefore") newValue = newText ++ target;
+            elseif(op == "insertAfter") newValue = target ++ newText;
+            ..table.push(edits, core.makeEdit(v, pos, oldValue, newValue));
+        }
+    }
+    elseif(op == "replaceBetween" || op == "deleteBetween") {
+        var ba = args.beginAnchor;
+        if(ba === null) ba = args.anchor;
+        if(args.beginAnchor !== null && args.anchor !== null && args.anchor !== args.beginAnchor) {
+            return invalid("beginAnchor", "beginAnchor 与 anchor 不得指定不同值；只传一个即可。");
+        }
+        var ea = args.endAnchor;
+        if(..type(ba) != "string" || !#ba || ..type(ea) != "string" || !#ea) {
+            return invalid("beginAnchor/endAnchor", "必须提供非空 beginAnchor（或 anchor）与 endAnchor。");
+        }
+        ba, ea = core.input(v, ba), core.input(v, ea);
+        var newText = "";
+        if(op == "replaceBetween") newText = core.input(v, args.newText);
+        if(!args.includeAnchors && #newText >= #ba + #ea && core.slice(newText, 1, #ba) === ba && ..string.right(newText, #ea) === ea) {
+            return invalid("includeAnchors", "newText 已含首尾锚点；请设置 includeAnchors=true，或从 newText 中去掉锚点。");
+        }
+        var pos, positions, limited = 1, {}, false;
+        while(true) {
+            var a = ..string.indexOf(v.text, ba, pos);
+            if(!a) break;
+            var b = ..string.indexOf(v.text, ea, a + #ba);
+            if(!b) {
+                return null, "起始锚点之后未找到结束锚点；整单已拒绝。", {
+                    code = "end_anchor_not_found";
+                    line = core.lineOfIndex(v.text, a);
+                    hint = "补全正确的 endAnchor；不会跳过未闭合区块或应用前面已匹配的区块。";
+                };
+            }
+            if(ba !== ea) {
+                var nested = ..string.indexOf(v.text, ba, a + #ba);
+                if(nested && nested < b) {
+                    return null, "锚点区间嵌套或有歧义，整单已拒绝。", {
+                        code = "nested_anchors";
+                        line = core.lineOfIndex(v.text, nested);
+                        hint = "增加锚点上下文，或用 patch_text_file 精确替换该区块。";
+                    };
+                }
+            }
+            if(limit && #positions >= limit) {
+                limited = true;
+                break;
+            }
+            ..table.push(positions, a);
+            var first, last = a + #ba, b;
+            if(args.includeAnchors) first, last = a, b + #ea;
+            var e = core.makeEdit(v, first, core.slice(v.text, first, last - 1), newText);
+            e.matchStart, e.matchEnd = core.rawPos(v, a), core.rawPos(v, b + #ea);
+            ..table.push(edits, e);
+            pos = b + #ea;
+        }
+        if(!#positions || (expected !== null && #positions != expected) || limited) {
+            return null, "区块命中次数不符合要求；未应用编辑。", core.matchError(v.text, ba, positions, limited, expected, maxBytes);
+        }
+    }
+    else {
+        if(args.replaceAll || expected != 1) {
+            return invalid("expectedCount", "replaceLines 是一个行区间，不使用 replaceAll 或多次命中。");
+        }
+        var a, b = args.startLine, args.endLine;
+        if(b === null) b = a;
+        if(..type(a) != "number" || ..type(b) != "number" || a < 1 || b < a || a != ..math.floor(a) || b != ..math.floor(b)) {
+            return invalid("startLine/endLine", "行号必须是从 1 开始的整数，且 endLine 不小于 startLine。");
+        }
+        var first, last, contentEnd, totalLines = core.lineRange(text, a, b);
+        if(!first) return null, "行号超出文件范围。", { code = "line_out_of_range"; totalLines = totalLines; };
+        var original = core.slice(text, first, last - 1);
+        var body = core.slice(text, first, contentEnd - 1);
+        if(args.expectedOldText !== null) {
+            if(..type(args.expectedOldText) != "string") {
+                return invalid("expectedOldText", "expectedOldText 必须是字符串；空字符串表示要求原行为空。");
+            }
+            var expectedText = core.input(v, args.expectedOldText);
+            if(expectedText !== core.input(v, body) && expectedText !== core.input(v, original)) {
+                return null, "指定行的当前内容与 expectedOldText 不一致。", {
+                    code = "old_text_mismatch";
+                    startLine = a;
+                    endLine = b;
+                    diagnostics = core.diagnose(core.input(v, body), expectedText, maxBytes, 1, a - 1);
+                    hint = "重新读取目标行；expectedOldText 可含或不含最后一行的行尾换行。";
+                };
+            }
+        }
+        var replacementText = core.replacement(v, args.newText, first);
+        var ending = core.slice(text, contentEnd, last - 1);
+        if(#replacementText && #ending && replacementText[#replacementText] != 10 && replacementText[#replacementText] != 13) {
+            replacementText = replacementText ++ ending;
+        }
+        var rawView = { original = text; text = text; crlf = {}; normalize = false; };
+        ..table.push(edits, core.makeEdit(rawView, first, original, replacementText));
+    }
+    if(args.changePreview === false) maxBytes = 0;
+    return core.finish(text, edits, maxBytes);
+};

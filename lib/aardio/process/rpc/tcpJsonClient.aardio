@@ -1,0 +1,284 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.rpc.tcpJsonClient（x86/x64 统一实现）
+
+import process.popen;
+import process.job.limitKill;
+import wsock;
+import wsock.tcp.client;
+import JSON;
+import JSON.rpcStream;
+
+namespace process.rpc;
+
+var tcpClientMeta;
+tcpClientMeta = {
+    _get = function(k) {
+        if(type(k) == "string") {
+            var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+            owner[[k]] = {
+                rpc = owner[["rpc"]];
+                method = fullMethod;
+                @tcpClientMeta;
+            };
+            return owner[[k]];
+        }
+    };
+    _call = function(...) {
+        return owner.rpc.xcall(owner.method, ...);
+    };
+};
+
+var parseHostPort = function(hostOrUrl, port) {
+    if(port !== null) {
+        return tostring(hostOrUrl), tonumber(port);
+    }
+    var s = ..string.trim(tostring(hostOrUrl : ""));
+    var h, p = ..string.match(s, "([a-zA-Z0-9\.\-]+)\:(\d+)");
+    if(h && p) {
+        return h, tonumber(p);
+    }
+    return s, null;
+};
+
+var createTcpJsonClient = function(hostOrUrl, port, connectTimeoutMs) {
+    var host, portNum = parseHostPort(hostOrUrl, port);
+    if(!host || #host == 0 || !portNum) {
+        return null, "无效的服务端地址";
+    }
+
+    var sock = ..wsock.tcp.client();
+    var connected;
+    if(connectTimeoutMs !== null) {
+        connected = sock.connectTimeout(host, portNum, connectTimeoutMs / 1000);
+    } else {
+        connected = sock.connect(host, portNum);
+    }
+    if(!connected) {
+        sock.close();
+        return null, "连接服务端失败";
+    }
+
+    var rpcObj = {
+        client = sock;
+        charset = "UTF-8";
+        version = "2.0";
+        endCallback = {};
+        varargs = true;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastDelivery = "not_sent";
+
+        setStrictMode = function(timeoutMs = 30000) {
+            if(timeoutMs <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.timeoutMs = timeoutMs;
+            if(!owner.stream) owner.stream = ..JSON.rpcStream();
+            if(owner.client) owner.client.setTimeouts(timeoutMs, 0);
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            owner.lastStatusCode = null;
+            owner.lastDelivery = "not_sent";
+            if(!owner.client) return null, "RPC 客户端已关闭";
+
+            var jsonData = ..JSON.stringify(reqData);
+            owner.lastDelivery = "unknown";
+            if(!owner.client.write(jsonData, '\n')) {
+                return null, "服务端已断开";
+            }
+
+            var isTransaction = (#reqData > 0 && owner.transaction);
+            if(reqData.id === null) {
+                if(!isTransaction) return;
+                var hasId = false;
+                for(i, v in reqData) {
+                    if(v && v.id !== null) {
+                        hasId = true;
+                        break;
+                    }
+                }
+                if(!hasId) return;
+            }
+
+            var repData;
+            if(owner.strict) {
+                var rpcSelf = owner;
+                if(!owner.stream) owner.stream = ..JSON.rpcStream();
+                var err;
+                repData, err = owner.stream.receive(reqData, function() {
+                    var tcp = rpcSelf.client;
+                    if(!tcp || tcp.hSocket === null) return null, "服务端已断开";
+                    var chunk, peekErr = tcp.peek(65536);
+                    if(peekErr) return null, "服务端已断开";
+                    if(chunk && #chunk > 0) {
+                        var got = tcp.read(#chunk);
+                        return got, null;
+                    }
+                    return null, null;
+                }, owner.timeoutMs);
+                owner.lastResponseData = owner.stream.lastResponseData;
+                if(!repData) return null, err;
+            } else {
+                var deadline = ..time.tick() + owner.timeoutMs;
+                var jsonText = "";
+                while(..time.tick() <= deadline) {
+                    var c, err = owner.client.peek(4096);
+                    if(err) {
+                        owner.client.close();
+                        return null, "服务端已断开";
+                    }
+                    if(c && #c > 0) {
+                        owner.client.read(#c);
+                        jsonText = jsonText ++ c;
+                        var parsed = ..JSON.tryParse(jsonText);
+                        if(parsed && ((parsed[["id"]] == reqData.id)
+                            || (isTransaction && type(parsed) == "table" && parsed[1] && parsed[1][["id"]] !== null)
+                            || parsed[["error"]])) {
+                            repData = parsed;
+                            owner.lastResponseData = jsonText;
+                            break;
+                        }
+                    } else {
+                        ..sleep(10);
+                    }
+                }
+                if(!repData) return null, "等待服务端响应超时";
+            }
+
+            if(repData) {
+                owner.lastDelivery = "responded";
+                if(isTransaction) {
+                    if(#repData > 0) {
+                        for(i = 1; #repData; 1) {
+                            var item = repData[i];
+                            if(item && item.id !== null) {
+                                var cb = owner.endCallback[item.id];
+                                if(cb) {
+                                    owner.endCallback[item.id] = null;
+                                    if(cb["end"]) {
+                                        cb["end"](item.result, item.error);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                if(repData[["error"]]) {
+                    return repData, ..JSON.stringify(repData[["error"]], true);
+                }
+                return repData;
+            }
+            return null, "未知错误";
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+            };
+            if(owner.varargs) reqData.params = { ... };
+            else reqData.params = ...;
+
+            if(owner[["beforeRequest"]]) reqData = owner.beforeRequest(reqData);
+            if(owner[["transaction"]]) {
+                ..table.push(owner.transaction, reqData);
+                return;
+            }
+            var _, err = owner.postData(reqData);
+            if(!err) return true;
+            return null, err;
+        };
+
+        xcall = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = method;
+            };
+            if(owner.strict) {
+                owner.requestSequence += 1;
+                reqData.id = "aardio-" ++ tostring(owner.requestSequence);
+            }
+            if(owner.varargs) reqData.params = { ... };
+            else reqData.params = ...;
+
+            if(owner[["beforeRequest"]]) reqData = owner.beforeRequest(reqData);
+            if(owner[["transaction"]]) {
+                var cb = { method = method };
+                if(owner.strict) owner.endCallback[reqData.id] = cb;
+                else reqData.id = ..table.push(owner.endCallback, cb);
+                ..table.push(owner.transaction, reqData);
+                return cb;
+            }
+            return owner.postData(reqData);
+        };
+
+        beginTrans = function() {
+            owner.transaction = {};
+            owner.endCallback = {};
+        };
+
+        commitTrans = function() {
+            var ok, err = owner.postData(owner.transaction);
+            if(owner.strict) {
+                owner.transaction = null;
+                owner.endCallback = null;
+            }
+            return ok, err;
+        };
+
+        rollbackTrans = function() {
+            owner.transaction = null;
+            owner.endCallback = null;
+        };
+
+        lastResponse = function() {
+            var s = owner[["lastResponseData"]];
+            if(..console && _STUDIO_INVOKED) ..console.log(s);
+            else ..io.print(s);
+            return s;
+        };
+
+        close = function() {
+            if(owner.client) {
+                owner.client.close();
+                owner.client = null;
+            }
+        };
+    };
+
+    return { rpc = rpcObj; @tcpClientMeta };
+};
+
+class tcpJsonClient {
+    ctor(...) {
+        var prcs, err, errCode = ..process.popen(...);
+        if(!prcs) return null, err, errCode;
+
+        prcs.codepage = 65001;
+        prcs.assignToJobObject(..process.job.limitKill);
+
+        while(var line = prcs.read()) {
+            var addr = ..string.match(line, "(<127\.0\.0\.1>|<localhost>\:\d+)");
+            if(addr) {
+                var client, cerr = createTcpJsonClient(addr);
+                if(!client) {
+                    prcs.close();
+                    return null, cerr;
+                }
+                client[["process"]] = prcs;
+                return client;
+            }
+        }
+
+        var errOut = prcs.readErr(-1);
+        prcs.close();
+        return null, errOut : "未能从子进程输出中读取到服务监听地址";
+    };
+}
+
+namespace tcpJsonClient {
+    connect = createTcpJsonClient;
+}

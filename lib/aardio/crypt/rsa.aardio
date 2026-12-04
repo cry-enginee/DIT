@@ -1,0 +1,990 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：crypt.rsa（x86/x64 统一实现）
+
+import base64;
+import crypt;
+
+namespace ..crypt;
+
+class rsa {
+    ctor(provider, provType, szContainer, acFlags) {
+        if(!apiAcquireContextW) return null, "Advapi32.dll unavailable";
+
+        if(provider === null && provType === null) {
+            provider = "Microsoft Enhanced RSA and AES Cryptographic Provider";
+            provType = 0x18; // _PROV_RSA_AES
+        } elseif(provType === null) {
+            provType = 0x18;
+        }
+
+        if(szContainer !== null) {
+            szContainer = tostring(szContainer);
+            if(acFlags === null) acFlags = 8; // _CRYPT_NEWKEYSET
+        }
+
+        var flags = acFlags;
+        if(flags === null) flags = 0xF0000000; // _CRYPT_VERIFYCONTEXT
+
+        var ok, hProv = apiAcquireContextW(null, szContainer, provider, provType, flags);
+        if(!ok && acFlags === null) {
+            if(szContainer !== null) {
+                ok, hProv = apiAcquireContextW(null, szContainer, provider, provType, 0);
+            } else {
+                ok, hProv = apiAcquireContextW(null, szContainer, provider, provType, 8);
+            }
+        }
+        if(!ok || !hProv) return null, ..lasterr(null, "创建密钥容器");
+
+        this.hCryptProv = hProv;
+        this._provider = provider;
+        this._provType = provType;
+        this._container = szContainer;
+        this.blockSize = 128;
+        this.lastHash = null;
+
+        var m_hKey = null;
+
+        this.hasKey = function() {
+            return !!m_hKey;
+        };
+
+        this.setKey = function(hNewKey) {
+            if(m_hKey == hNewKey) return true;
+            if(m_hKey) {
+                apiDestroyKey(m_hKey);
+                m_hKey = null;
+            }
+            if(!hNewKey) return true;
+
+            var tk = type(hNewKey);
+            if(tk == "table" || tk == "buffer") {
+                var rawH = topointer(hNewKey);
+                if(rawH) {
+                    var okDup, hOut = apiDuplicateKey(rawH, null, 0, null);
+                    if(!okDup || !hOut) return null, ..lasterr(null, "setKey->CryptDuplicateKey");
+                    m_hKey = hOut;
+                    return true;
+                }
+            }
+            m_hKey = hNewKey;
+            return true;
+        };
+
+        this.duplicateKey = function(dupFlags) {
+            if(!m_hKey) return null, "密钥尚未创建";
+            return _duplicateKeyObj(m_hKey, dupFlags);
+        };
+
+        this.genKey = function(algId = 1/*_AT_KEYEXCHANGE*/, keyFlags = 1/*_CRYPT_EXPORTABLE*/, len) {
+            if(len) {
+                keyFlags = (len << 16) | keyFlags;
+            }
+            var okGen, hKey = apiGenKey(this.hCryptProv, algId, keyFlags, null);
+            if(okGen && hKey) {
+                this.setKey(hKey);
+                return true;
+            }
+            return null, ..lasterr(null, "genKey");
+        };
+
+        this.genSignatureKey = function(len, keyFlags) {
+            return this.genKey(2/*_AT_SIGNATURE*/, keyFlags === null ? 1 : keyFlags, len : 2048);
+        };
+
+        this.getUserKey = function(keySpec) {
+            if(!keySpec) keySpec = 2/*_AT_SIGNATURE*/;
+            var okKey, hKey = apiGetUserKey(this.hCryptProv, keySpec, null);
+            if(okKey && hKey) {
+                this.setKey(hKey);
+                return true;
+            }
+            return null, ..lasterr(null, "getUserKey");
+        };
+
+        this.setKeyParam = function(dwParam, data, paramFlags) {
+            if(!m_hKey) error("密钥尚未创建", 2);
+            var ptr = data;
+            var td = type(data);
+            if(td == "number") {
+                ptr = ..raw.buffer({ INT v = data });
+            } elseif(td == "table" && data._struct) {
+                ptr = ..raw.buffer(data);
+            }
+            return !!apiSetKeyParam(m_hKey, dwParam, ptr, paramFlags : 0);
+        };
+
+        this.setKeyParamMode = function(mode) {
+            return this.setKeyParam(4/*_KP_MODE*/, mode);
+        };
+
+        this.setKeyParamPadding = function(padding) {
+            return this.setKeyParam(3/*_KP_PADDING*/, padding);
+        };
+
+        this.setInitVector = function(iv, paramFlags) {
+            return this.setKeyParam(1/*_KP_IV*/, iv, paramFlags);
+        };
+
+        this.getKeyParam = function(param, data) {
+            if(!m_hKey) error("密钥尚未创建", 2);
+            if(data !== null) {
+                var isStruct = (type(data) == "table" && data._struct);
+                var sz = isStruct ? ..raw.sizeof(data) : #data;
+                var buf = isStruct ? ..raw.buffer(sz) : data;
+                var okGet = apiGetKeyParam(m_hKey, param, buf, sz, 0);
+                if(okGet) {
+                    if(isStruct) ..raw.convert(buf, data);
+                    return data;
+                }
+                return null;
+            }
+
+            var okLen, cbSize = apiGetKeyParam(m_hKey, param, null, 0, 0);
+            if(okLen && cbSize && cbSize > 0) {
+                var buf = ..raw.buffer(cbSize);
+                var okData = apiGetKeyParam(m_hKey, param, buf, cbSize, 0);
+                if(okData) return buf;
+            }
+            return null;
+        };
+
+        this.getKeyParamNumber = function(param) {
+            var st = this.getKeyParam(param, { INT value = 0 });
+            if(!st) return null;
+            return st.value;
+        };
+
+        this.getKeyBlockLen = function() {
+            return this.getKeyParamNumber(8/*_KP_BLOCKLEN*/);
+        };
+
+        this.getKeyAlgId = function() {
+            return this.getKeyParamNumber(7/*_KP_ALGID*/);
+        };
+
+        this.getKeySpec = function() {
+            return (this.getKeyAlgId() == 0x2400/*_CALG_RSA_SIGN*/) ? 2/*_AT_SIGNATURE*/ : 1/*_AT_KEYEXCHANGE*/;
+        };
+
+        this.importKey = function(blob, keyFlags = 1/*_CRYPT_EXPORTABLE*/, hPubKey) {
+            var buf = null;
+            var blen = 0;
+            var tb = type(blob);
+            if(tb == "table" && blob._struct) {
+                buf = ..raw.buffer(blob);
+                blen = #buf;
+            } elseif(tb == "buffer" || tb == "string") {
+                buf = blob;
+                blen = #blob;
+            } else {
+                return null, "参数错误";
+            }
+            if(!blen || blen <= 0) return null, "参数错误";
+
+            var okImp, hKey = apiImportKey(this.hCryptProv, buf, blen, hPubKey ? topointer(hPubKey) : null, keyFlags, null);
+            if(!okImp || !hKey) return null, ..lasterr(null, "importKey");
+            this.setKey(hKey);
+            return true;
+        };
+
+        this.exportKey = function(blobType, expFlags, hExpKey) {
+            if(!m_hKey) return null, "密钥尚未创建";
+            var expPtr = hExpKey ? topointer(hExpKey) : null;
+            var okLen, dataLen = apiExportKey(m_hKey, expPtr, blobType, expFlags : 0, null, 0);
+            if(okLen && dataLen && dataLen > 0) {
+                var buf = ..raw.buffer(dataLen);
+                var okData, outLen = apiExportKey(m_hKey, expPtr, blobType, expFlags : 0, buf, dataLen);
+                if(okData) {
+                    if(outLen && outLen < dataLen) return ..raw.slice(buf, 1, outLen);
+                    return buf;
+                }
+            }
+            return null, ..lasterr(null, "exportKey");
+        };
+
+        this.exportPlainTextKey = function(expFlags, hExpKey) {
+            return this.exportKey(8/*_PLAINTEXTKEYBLOB*/, expFlags, hExpKey);
+        };
+
+        this.exportPrivateKey = function(expFlags, hExpKey) {
+            return this.exportKey(7/*_PRIVATEKEYBLOB*/, expFlags, hExpKey);
+        };
+
+        this.exportPublicKey = function(expFlags, hExpKey) {
+            return this.exportKey(6/*_PUBLICKEYBLOB*/, expFlags, hExpKey);
+        };
+
+        this.setHashPassword = function(str, hashAlgId = 0x8003/*_CALG_MD5*/, algId, deriveFlags) {
+            var h, err = this.createHash(hashAlgId, str);
+            if(!h) return null, err;
+            var okDerive, derr = h.deriveKey(algId, deriveFlags);
+            h.destroy();
+            if(!okDerive) return null, derr;
+            return this;
+        };
+        this.setPassword = this.setHashPassword;
+
+        this.setPlainPassword = function(key, algId = 0x6801/*_CALG_RC4*/, impFlags = 0) {
+            if(!key || #key == 0) error("密钥不能为空", 2);
+            var blob = {
+                struct hdr = {
+                    BYTE bType = 8;
+                    BYTE bVersion = 2;
+                    WORD reserved = 0;
+                    INT aiKeyAlg = algId;
+                };
+                INT cbKeySize = #key;
+                BYTE rgbKeyData[] = key;
+            };
+            var okImp, err = this.importKey(blob, impFlags);
+            if(okImp) return this;
+            return null, err;
+        };
+
+        this.allocBuffer = function(size, blockSize, str) {
+            if(blockSize === null) blockSize = this.blockSize;
+            if(!blockSize || blockSize <= 0) blockSize = 128;
+            size = (size - (size % blockSize)) + blockSize;
+            this.buffer = ..raw.buffer(size, str);
+        };
+
+        this.eachEncrypt = function(str, stepSize, final = true, hHash, encFlags = 0) {
+            if(!str) error("参数@1错误", 2);
+            if(!stepSize || stepSize <= 0) error("参数@2错误", 2);
+            if(!m_hKey) error("未指定正确的密钥", 2);
+            return _eachCrypt(this, m_hKey, true, str, stepSize, final, hHash, encFlags);
+        };
+
+        this.eachDecrypt = function(str, stepSize, final = true, hHash, decFlags = 0) {
+            if(!str) error("参数@1错误", 2);
+            if(!stepSize || stepSize <= 0) error("参数@2错误", 2);
+            if(!m_hKey) error("未指定正确的密钥", 2);
+            return _eachCrypt(this, m_hKey, false, str, stepSize, final, hHash, decFlags);
+        };
+
+        this.createHashByKey = function(algId) {
+            if(!m_hKey) error("未指定正确的密钥", 2);
+            if(type(algId) != "number") error("参数未指定正确的算法ID", 2);
+            var h, err = _createHashObj(this, 0x8009/*_CALG_HMAC*/, m_hKey);
+            if(!h) return null, err;
+            this.lastHash = h;
+            return h;
+        };
+
+        this.verifySignature = function(sig, verifyFlags = 0) {
+            if(!m_hKey) error("密钥尚未创建", 2);
+            if(!this.lastHash) error("哈希尚未创建", 2);
+            if(!sig || #sig == 0) return false;
+            return !!apiVerifySignatureW(this.lastHash.handle, sig, #sig, m_hKey, null, verifyFlags);
+        };
+
+        this.release = function() {
+            this.setKey(null);
+            if(this.lastHash) {
+                this.lastHash.destroy();
+                this.lastHash = null;
+            }
+            if(this.hCryptProv) {
+                apiReleaseContext(this.hCryptProv, 0);
+                this.hCryptProv = null;
+            }
+        };
+
+        this.delete = function() {
+            this.release();
+            var okDel = apiAcquireContextW(null, this._container, this._provider, this._provType, 0x10/*_CRYPT_DELETEKEYSET*/);
+            return !!okDel;
+        };
+
+        this.allocBuffer(128);
+        ..table.gc(this, "release");
+    };
+
+    decodeObject = function(encoded, encodingType, structType, decFlags = 0) {
+        if(!encoded || #encoded == 0 || !apiDecodeObjectEx) return null;
+        var stType = (type(structType) == "number") ? topointer(structType) : structType;
+        var okLen, cbSize = apiDecodeObjectEx(encodingType, stType, encoded, #encoded, decFlags, null, null, 0);
+        if(okLen && cbSize && cbSize > 0) {
+            var structInfo = ..raw.buffer(cbSize);
+            var okData = apiDecodeObjectEx(encodingType, stType, encoded, #encoded, decFlags, null, structInfo, cbSize);
+            if(okData) return structInfo;
+        }
+        return null;
+    };
+
+    encodeObject = function(structInfo, encodingType, structType, encFlags = 0) {
+        if(!structInfo || !apiEncodeObjectEx) return null;
+        var stType = (type(structType) == "number") ? topointer(structType) : structType;
+        var okLen, cbSize = apiEncodeObjectEx(encodingType, stType, structInfo, encFlags, null, null, 0);
+        if(okLen && cbSize && cbSize > 0) {
+            var encoded = ..raw.buffer(cbSize);
+            var okData = apiEncodeObjectEx(encodingType, stType, structInfo, encFlags, null, encoded, cbSize);
+            if(okData) return encoded;
+        }
+        return null;
+    };
+
+    exportPublicKeyInfo = function(keySpec, encodingType) {
+        if(!apiExportPublicKeyInfo) return null;
+        var okLen, cbSize = apiExportPublicKeyInfo(this.hCryptProv, keySpec, encodingType, null, 0);
+        if(okLen && cbSize && cbSize > 0) {
+            var info = ..raw.buffer(cbSize);
+            var okData = apiExportPublicKeyInfo(this.hCryptProv, keySpec, encodingType, info, cbSize);
+            if(okData) return info;
+        }
+        return null;
+    };
+
+    importPublicKeyInfo = function(info, encodingType) {
+        if(!info || !apiImportPublicKeyInfo) return null;
+        var okImp, hKey = apiImportPublicKeyInfo(this.hCryptProv, encodingType, info, null);
+        if(okImp && hKey) {
+            this.setKey(hKey);
+            return true;
+        }
+        return null;
+    };
+
+    importPrivateKeyInfo = function(info, encodingType, structType) {
+        if(!info) return null;
+        // Full x86/x64-aligned CRYPT_PRIVATE_KEY_INFO struct
+        // x86: Version@0, Algorithm@4(12B), PrivateKey@16(8B), pAttributes@24(4B) = 28B
+        // x64: Version@0, Algorithm@8(24B), PrivateKey@32(16B), pAttributes@48(8B) = 56B
+        var pkInfo = {
+            INT version;
+            struct algorithm = {
+                pointer pszObjId;
+                struct parameters = {
+                    INT cbData;
+                    pointer pbData;
+                };
+            };
+            struct privateKey = {
+                INT cbData;
+                pointer pbData;
+            };
+            pointer pAttributes;
+        };
+        ..raw.convert(info, pkInfo);
+        if(pkInfo.privateKey.cbData > 0 && pkInfo.privateKey.pbData) {
+            var derData = ..raw.buffer(pkInfo.privateKey.cbData, pkInfo.privateKey.pbData);
+            var keyData = this.decodeObject(derData, encodingType, structType);
+            if(keyData && #keyData > 0) return this.importKey(keyData);
+        }
+        return null;
+    };
+
+    exportPkcs8 = function(keySpec, objId) {
+        if(!apiExportPKCS8) return null;
+        var okLen, cbSize = apiExportPKCS8(this.hCryptProv, keySpec, objId, 0, null, null, 0);
+        if(okLen && cbSize && cbSize > 0) {
+            var privateKeyBlob = ..raw.buffer(cbSize);
+            var okData = apiExportPKCS8(this.hCryptProv, keySpec, objId, 0x8000, null, privateKeyBlob, cbSize);
+            if(okData) return privateKeyBlob;
+        }
+        return null;
+    };
+
+    importPemKeyFile = function(path) {
+        var p = ..string.load(path);
+        if(!p) return null;
+        return this.importPemKey(p);
+    };
+
+    importPemKey = function(pem) {
+        if(!pem) return null;
+        var s = tostring(pem);
+        var b1 = ..string.indexOf(s, "-----BEGIN ");
+        if(!b1) return null;
+        var startHdr = b1 + 11;
+        var b2 = ..string.indexOf(s, "-----", startHdr);
+        if(!b2) return null;
+        var h = ..string.trim(..string.slice(s, startHdr, b2 - 1));
+        if(h == "PUBLIC KEY") {
+            if(this.importPublicKeyX509FromPem(s)) return h;
+        } elseif(h == "RSA PUBLIC KEY") {
+            if(this.importPublicKeyPkcs1RawFromPem(s)) return h;
+        } elseif(h == "RSA PRIVATE KEY") {
+            if(this.importPrivateKeyPkcs1RawFromPem(s)) return h;
+        } elseif(h == "PRIVATE KEY") {
+            if(this.importPrivateKeyPkcs8FromPem(s)) return h;
+        }
+        return null;
+    };
+
+    exportPublicKeyX509 = function(keySpec) {
+        if(keySpec === null) keySpec = this.getKeySpec();
+        var info = this.exportPublicKeyInfo(keySpec, 0x10001/*_X509_PKCS_7_ASN_ENCODING*/);
+        if(info) return this.encodeObject(info, 0x10001, 8/*_X509_PUBLIC_KEY_INFO*/);
+        return null;
+    };
+
+    exportPublicKeyX509ToPem = function(keySpec) {
+        var der = this.exportPublicKeyX509(keySpec);
+        if(!der) return null;
+        return formatPem(der, "PUBLIC KEY");
+    };
+
+    importPublicKeyX509 = function(derData) {
+        var keyData = this.decodeObject(derData, 0x10001, 8/*_X509_PUBLIC_KEY_INFO*/);
+        if(keyData) return this.importPublicKeyInfo(keyData, 1/*_X509_ASN_ENCODING*/);
+        return null;
+    };
+
+    importPublicKeyX509FromPem = function(pem) {
+        var der = decodePemOrBin(pem);
+        if(!der) return null;
+        return this.importPublicKeyX509(der);
+    };
+
+    exportPublicKeyPkcs1Raw = function() {
+        var info = this.exportPublicKey();
+        if(info) {
+            return this.encodeObject(info, 0x10001, 19/*_RSA_CSP_PUBLICKEYBLOB*/);
+        }
+        return null;
+    };
+
+    exportPublicKeyPkcs1RawToPem = function() {
+        var der = this.exportPublicKeyPkcs1Raw();
+        if(!der) return null;
+        return formatPem(der, "RSA PUBLIC KEY");
+    };
+
+    importPublicKeyPkcs1Raw = function(derData) {
+        var keyData = this.decodeObject(derData, 0x10001, 19/*_RSA_CSP_PUBLICKEYBLOB*/);
+        if(keyData) return this.importKey(keyData);
+        return null;
+    };
+
+    importPublicKeyPkcs1RawFromPem = function(pem) {
+        var der = decodePemOrBin(pem);
+        if(!der) return null;
+        return this.importPublicKeyPkcs1Raw(der);
+    };
+
+    exportPrivateKeyPkcs1Raw = function() {
+        var info = this.exportPrivateKey();
+        if(info) {
+            return this.encodeObject(info, 0x10001, 43/*_PKCS_RSA_PRIVATE_KEY*/);
+        }
+        return null;
+    };
+
+    exportPrivateKeyPkcs1RawToPem = function() {
+        var der = this.exportPrivateKeyPkcs1Raw();
+        if(!der) return null;
+        return formatPem(der, "RSA PRIVATE KEY");
+    };
+
+    importPrivateKeyPkcs1Raw = function(derData) {
+        var keyData = this.decodeObject(derData, 0x10001, 43/*_PKCS_RSA_PRIVATE_KEY*/);
+        if(keyData) return this.importKey(keyData);
+        return null;
+    };
+
+    importPrivateKeyPkcs1RawFromPem = function(pem) {
+        var der = decodePemOrBin(pem);
+        if(!der) return null;
+        return this.importPrivateKeyPkcs1Raw(der);
+    };
+
+    exportPrivateKeyPkcs8 = function(keySpec) {
+        if(keySpec === null) keySpec = this.getKeySpec();
+        return this.exportPkcs8(keySpec, "1.2.840.113549.1.1.1");
+    };
+
+    exportPrivateKeyPkcs8ToPem = function(keySpec) {
+        var der = this.exportPrivateKeyPkcs8(keySpec);
+        if(!der) return null;
+        return formatPem(der, "PRIVATE KEY");
+    };
+
+    importPrivateKeyPkcs8 = function(data) {
+        var keyInfo = this.decodeObject(data, 1/*_X509_ASN_ENCODING*/, 44/*_PKCS_PRIVATE_KEY_INFO*/);
+        if(keyInfo) return this.importPrivateKeyInfo(keyInfo, 0x10001, 43/*_PKCS_RSA_PRIVATE_KEY*/);
+        return null;
+    };
+
+    importPrivateKeyPkcs8FromPem = function(pem) {
+        var der = decodePemOrBin(pem);
+        if(!der) return null;
+        return this.importPrivateKeyPkcs8(der);
+    };
+
+    encryptToArray = function(str, final = true, hHash, encFlags = 0) {
+        if(!str) error("参数@1错误", 2);
+        if(!this.hasKey()) error("未指定正确的密钥", 2);
+        var block = (this.getKeyBlockLen() : 1024) / 8;
+        this.blockSize = block;
+
+        var pad = (encFlags && encFlags != 0) ? 42 : 11;
+        var t = {};
+        for(s in this.eachEncrypt(str, block - pad, final, hHash, encFlags)) {
+            ..table.push(t, s);
+        }
+        return t;
+    };
+
+    decryptToArray = function(str, final = true, hHash, decFlags = 0) {
+        if(!str) error("参数@1错误", 2);
+        if(!this.hasKey()) error("未指定正确的密钥", 2);
+        var block = (this.getKeyBlockLen() : 1024) / 8;
+        this.blockSize = block;
+
+        var t = {};
+        for(s in this.eachDecrypt(str, block, final, hHash, decFlags)) {
+            ..table.push(t, s);
+        }
+        return t;
+    };
+
+    encrypt = function(str, final, hHash, encFlags = 0) {
+        var t = this.encryptToArray(str, final, hHash, encFlags);
+        if(#t > 0) {
+            var out = ..string.join(t);
+            if(type(final) == "number") return out, #out;
+            return out;
+        }
+        return null;
+    };
+
+    decrypt = function(str, final, hHash, decFlags = 0) {
+        var t = this.decryptToArray(str, final, hHash, decFlags);
+        if(#t > 0) {
+            var out = ..string.join(t);
+            if(type(final) == "number") return out, #out;
+            return out;
+        }
+        return null;
+    };
+
+    encryptReverse = function(str, encFlags) {
+        var t = this.encryptToArray(str, true, null, encFlags : 0);
+        if(#t > 0) {
+            ..table.reverse(t);
+            return ..string.reverse(..string.join(t));
+        }
+        return null;
+    };
+
+    decryptReverse = function(str, decFlags) {
+        if(!str) return null;
+        var t = this.decryptToArray(..string.reverse(str), true, null, decFlags : 0);
+        if(#t > 0) {
+            ..table.reverse(t);
+            return ..string.join(t);
+        }
+        return null;
+    };
+
+    encryptOaep = function(str, final, hHash) {
+        return this.encrypt(str, final, hHash, 0x40/*_CRYPT_OAEP*/);
+    };
+
+    decryptOaep = function(str, final, hHash) {
+        return this.decrypt(str, final, hHash, 0x40/*_CRYPT_OAEP*/);
+    };
+
+    encryptOaepReverse = function(str) {
+        return this.encryptReverse(str, 0x40/*_CRYPT_OAEP*/);
+    };
+
+    decryptOaepReverse = function(str) {
+        return this.decryptReverse(str, 0x40/*_CRYPT_OAEP*/);
+    };
+
+    encryptFile = function(inPath, outPath, bufferSize, onProgress, hHash, encFlags) {
+        if(!this.hasKey()) error("未指定正确的密钥", 2);
+        return _cryptFile(this, this.encrypt, inPath, outPath, bufferSize, onProgress, hHash, encFlags);
+    };
+
+    decryptFile = function(inPath, outPath, bufferSize, onProgress, hHash, decFlags) {
+        if(!this.hasKey()) error("未指定正确的密钥", 2);
+        return _cryptFile(this, this.decrypt, inPath, outPath, bufferSize, onProgress, hHash, decFlags);
+    };
+
+    createHash = function(algId = 0x8003/*_CALG_MD5*/, data) {
+        var h, err = _createHashObj(this, algId, null);
+        if(!h) return null, err;
+        if(data !== null && #data > 0) h.hashData(data);
+        this.lastHash = h;
+        return h;
+    };
+
+    createHashByMd2 = function(data) { return this.createHash(0x8001/*_CALG_MD2*/, data); };
+    createHashByMd4 = function(data) { return this.createHash(0x8002/*_CALG_MD4*/, data); };
+    createHashByMd5 = function(data) { return this.createHash(0x8003/*_CALG_MD5*/, data); };
+    createHashBySha1 = function(data) { return this.createHash(0x8004/*_CALG_SHA1*/, data); };
+    createHashBySha256 = function(data) { return this.createHash(0x800C/*_CALG_SHA_256*/, data); };
+    createHashBySha384 = function(data) { return this.createHash(0x800D/*_CALG_SHA_384*/, data); };
+    createHashBySha512 = function(data) { return this.createHash(0x800E/*_CALG_SHA_512*/, data); };
+
+    createHashByHmac = function(data, algId = 0x8004/*_CALG_SHA1*/) {
+        var h, err = this.createHashByKey(algId);
+        if(!h) return null, err;
+        h.setParamStruct(0x5/*_HP_HMAC_INFO*/, {
+            INT hashAlgid = algId;
+            pointer pbInnerString;
+            INT cbInnerString;
+            pointer pbOuterString;
+            INT cbOuterString;
+        });
+        if(data !== null && #data > 0) h.hashData(data);
+        return h;
+    };
+
+    hash = function(data, upper, b16, algId) {
+        var h, err = this.createHash(algId, data);
+        if(!h) return null, err;
+        var r = (upper === "raw") ? h.getValue() : h.getHexValue(upper, b16);
+        h.destroy();
+        return r;
+    };
+
+    hashFile = function(path, upper, b16, algId, bufSize) {
+        var h, err = this.createHash(algId);
+        if(!h) return null, err;
+        var ok, ferr = h.hashFile(path, bufSize);
+        if(!ok) {
+            h.destroy();
+            return null, ferr;
+        }
+        var r = (upper === "raw") ? h.getValue() : h.getHexValue(upper, b16);
+        h.destroy();
+        return r;
+    };
+
+    sign = function(keySpec, signFlags = 0) {
+        if(!this.lastHash) error("哈希尚未创建", 2);
+        if(keySpec === null) keySpec = this.getKeySpec();
+        return this.lastHash.sign(keySpec, signFlags);
+    };
+
+    signToBase64 = function(keySpec, signFlags) {
+        var sig = this.sign(keySpec, signFlags);
+        if(sig) return ..base64.encode(..string.reverse(sig), 0);
+        return null;
+    };
+
+    verifyFromBase64 = function(sigB64, verifyFlags) {
+        if(!sigB64) return false;
+        var rawSig = ..base64.decode(sigB64);
+        if(!rawSig || #rawSig == 0) return false;
+        return this.verifySignature(..string.reverse(rawSig), verifyFlags);
+    };
+
+    signToUrlBase64 = function(keySpec, signFlags) {
+        var sig = this.sign(keySpec, signFlags);
+        if(sig) return ..base64.encodeUrl(..string.reverse(sig));
+        return null;
+    };
+
+    verifyFromUrlBase64 = function(sigB64, verifyFlags) {
+        if(!sigB64) return false;
+        var rawSig = ..base64.decodeUrl(sigB64);
+        if(!rawSig || #rawSig == 0) return false;
+        return this.verifySignature(..string.reverse(rawSig), verifyFlags);
+    };
+
+    @_meta;
+}
+
+namespace rsa {
+    _meta = {
+        _topointer = function() {
+            return owner.hCryptProv;
+        };
+    };
+
+    if(..win32 && ..win32.available && ..win32.available()) {
+        ::Advapi32 := ..raw.loadDll("Advapi32.dll");
+        ::Crypt32  := ..raw.loadDll("Crypt32.dll");
+    }
+
+    apiAcquireContextW     = null;
+    apiReleaseContext      = null;
+    apiGenKey              = null;
+    apiGetUserKey          = null;
+    apiDestroyKey          = null;
+    apiDuplicateKey        = null;
+    apiImportKey           = null;
+    apiExportKey           = null;
+    apiGetKeyParam         = null;
+    apiSetKeyParam         = null;
+    apiEncrypt             = null;
+    apiDecrypt             = null;
+    apiCreateHash          = null;
+    apiHashData            = null;
+    apiGetHashParam        = null;
+    apiSetHashParam        = null;
+    apiDestroyHash         = null;
+    apiDeriveKey           = null;
+    apiSignHashW           = null;
+    apiVerifySignatureW    = null;
+
+    apiExportPublicKeyInfo = null;
+    apiImportPublicKeyInfo = null;
+    apiExportPKCS8         = null;
+    apiEncodeObjectEx      = null;
+    apiDecodeObjectEx      = null;
+
+    if(::Advapi32) {
+        apiAcquireContextW  = ::Advapi32.api("CryptAcquireContextW", "bool(pointer& phProv, ustring szContainer, ustring szProvider, INT dwProvType, INT dwFlags)");
+        apiReleaseContext   = ::Advapi32.api("CryptReleaseContext", "bool(pointer hProv, INT dwFlags)");
+        apiGenKey           = ::Advapi32.api("CryptGenKey", "bool(pointer hProv, INT Algid, INT dwFlags, pointer& phKey)");
+        apiGetUserKey       = ::Advapi32.api("CryptGetUserKey", "bool(pointer hProv, INT dwKeySpec, pointer& phKey)");
+        apiDestroyKey       = ::Advapi32.api("CryptDestroyKey", "bool(pointer hKey)");
+        apiDuplicateKey     = ::Advapi32.api("CryptDuplicateKey", "bool(pointer hKey, pointer pdwReserved, INT dwFlags, pointer& phKey)");
+        apiImportKey        = ::Advapi32.api("CryptImportKey", "bool(pointer hProv, pointer pbData, INT dwDataLen, pointer hPubKey, INT dwFlags, pointer& phKey)");
+        apiExportKey        = ::Advapi32.api("CryptExportKey", "bool(pointer hKey, pointer hExpKey, INT dwBlobType, INT dwFlags, pointer pbData, INT& pdwDataLen)");
+        apiGetKeyParam      = ::Advapi32.api("CryptGetKeyParam", "bool(pointer hKey, INT dwParam, pointer pbData, INT& pdwDataLen, INT dwFlags)");
+        apiSetKeyParam      = ::Advapi32.api("CryptSetKeyParam", "bool(pointer hKey, INT dwParam, pointer pbData, INT dwFlags)");
+        apiEncrypt          = ::Advapi32.api("CryptEncrypt", "bool(pointer hKey, pointer hHash, bool Final, INT dwFlags, pointer pbData, INT& pdwDataLen, INT dwBufLen)");
+        apiDecrypt          = ::Advapi32.api("CryptDecrypt", "bool(pointer hKey, pointer hHash, bool Final, INT dwFlags, pointer pbData, INT& pdwDataLen)");
+        apiCreateHash       = ::Advapi32.api("CryptCreateHash", "bool(pointer hProv, INT Algid, pointer hKey, INT dwFlags, pointer& phHash)");
+        apiHashData         = ::Advapi32.api("CryptHashData", "bool(pointer hHash, pointer pbData, INT dwDataLen, INT dwFlags)");
+        apiGetHashParam     = ::Advapi32.api("CryptGetHashParam", "bool(pointer hHash, INT dwParam, pointer pbData, INT& pdwDataLen, INT dwFlags)");
+        apiSetHashParam     = ::Advapi32.api("CryptSetHashParam", "bool(pointer hHash, INT dwParam, pointer pbData, INT dwFlags)");
+        apiDestroyHash      = ::Advapi32.api("CryptDestroyHash", "bool(pointer hHash)");
+        apiDeriveKey        = ::Advapi32.api("CryptDeriveKey", "bool(pointer hProv, INT Algid, pointer hBaseData, INT dwFlags, pointer& phKey)");
+        apiSignHashW        = ::Advapi32.api("CryptSignHashW", "bool(pointer hHash, INT dwKeySpec, ustring sDescription, INT dwFlags, pointer pbSignature, INT& pdwSigLen)");
+        apiVerifySignatureW = ::Advapi32.api("CryptVerifySignatureW", "bool(pointer hHash, pointer pbSignature, INT dwSigLen, pointer hPubKey, ustring sDescription, INT dwFlags)");
+    }
+
+    if(::Crypt32) {
+        apiExportPublicKeyInfo = ::Crypt32.api("CryptExportPublicKeyInfo", "bool(pointer hCryptProv, INT dwKeySpec, INT dwCertEncodingType, pointer pInfo, INT& pcbInfo)");
+        apiImportPublicKeyInfo = ::Crypt32.api("CryptImportPublicKeyInfo", "bool(pointer hCryptProv, INT dwCertEncodingType, pointer pInfo, pointer& phKey)");
+        apiExportPKCS8         = ::Crypt32.api("CryptExportPKCS8", "bool(pointer hCryptProv, INT dwKeySpec, string pszPrivateKeyObjId, INT dwFlags, pointer pvAuxInfo, pointer pbPrivateKeyBlob, INT& pcbPrivateKeyBlob)");
+        apiEncodeObjectEx      = ::Crypt32.api("CryptEncodeObjectEx", "bool(INT dwCertEncodingType, pointer lpszStructType, pointer pvStructInfo, INT dwFlags, pointer pEncodePara, pointer pvEncoded, INT& pcbEncoded)");
+        apiDecodeObjectEx      = ::Crypt32.api("CryptDecodeObjectEx", "bool(INT dwCertEncodingType, pointer lpszStructType, pointer pbEncoded, INT cbEncoded, INT dwFlags, pointer pDecodePara, pointer pvStructInfo, INT& pcbStructInfo)");
+    }
+
+    formatPem = function(bin, header) {
+        if(!bin) return null;
+        var h = header : "PUBLIC KEY";
+        var b64 = ..base64.encode(bin, 64);
+        b64 = ..string.trimRight(b64, '\r\n');
+        return '-----BEGIN ' ++ h ++ '-----\r\n' ++ b64 ++ '\r\n-----END ' ++ h ++ '-----\r\n';
+    };
+
+    decodePemOrBin = function(input) {
+        if(!input) return null;
+        var s = tostring(input);
+        var b1 = ..string.indexOf(s, "-----BEGIN ");
+        if(b1) {
+            var bEnd = ..string.indexOf(s, "-----", b1 + 11);
+            var e1 = ..string.indexOf(s, "-----END ", bEnd ? bEnd + 5 : b1 + 11);
+            if(bEnd && e1 && e1 > bEnd + 5) {
+                s = ..string.slice(s, bEnd + 5, e1 - 1);
+            }
+        }
+        // Normalize literal "\n" / "\r" sequences if caller passed crypt.pem output, plus real whitespace
+        s = ..string.replace(s, "@\r", "");
+        s = ..string.replace(s, "@\n", "");
+        s = ..string.replace(s, "[\r\n\t ]", "");
+        if(#s == 0) return null;
+        return ..base64.decode(s);
+    };
+
+    _duplicateKeyObj = function(hkey, dupFlags) {
+        if(!hkey) error("密钥不能为空", 2);
+        var ok, hOutKey = apiDuplicateKey(hkey, null, dupFlags : 0, null);
+        if(!ok || !hOutKey) return null;
+        var obj = {
+            handle = hOutKey;
+            destroy = function() {
+                if(owner.handle) {
+                    apiDestroyKey(owner.handle);
+                    owner.handle = null;
+                }
+            };
+            duplicate = function() {
+                if(owner.handle) return _duplicateKeyObj(owner.handle);
+                return null;
+            };
+        };
+        obj@ = {
+            _topointer = function() { return owner.handle; };
+        };
+        ..table.gc(obj, "destroy");
+        return obj;
+    };
+
+    _hashMeta = {
+        _topointer = function() {
+            return owner.handle;
+        };
+    };
+
+    _createHashObj = function(cryptObj, algId, hKey) {
+        var ok, hHash = apiCreateHash(cryptObj.hCryptProv, algId, hKey, 0, null);
+        if(!ok || !hHash) return null, ..lasterr();
+
+        var h = {
+            cryptContent = cryptObj;
+            hKey = hKey;
+            handle = hHash;
+
+            size = function() {
+                var szBuf = ..raw.buffer(4);
+                var okSz = apiGetHashParam(owner.handle, 0x4/*_HP_HASHSIZE*/, szBuf, 4, 0);
+                if(!okSz) return 0;
+                return ..raw.convert(szBuf, { INT v }).v;
+            };
+
+            getValue = function() {
+                var sz = owner.size();
+                if(!sz || sz <= 0) return null;
+                var valBuf = ..raw.buffer(sz);
+                var okVal, outLen = apiGetHashParam(owner.handle, 0x2/*_HP_HASHVAL*/, valBuf, sz, 0);
+                if(!okVal) return null;
+                return ..raw.tostring(valBuf, 1, outLen);
+            };
+
+            getBase64Value = function() {
+                var v = owner.getValue();
+                if(!v) return null;
+                return ..base64.encode(v, 0);
+            };
+
+            getHexValue = function(upper = true, b16) {
+                var v = owner.getValue();
+                if(!v) return null;
+                var hex = ..string.hex(v);
+                if(upper) hex = ..string.upper(hex);
+                else hex = ..string.lower(hex);
+
+                if(b16) {
+                    if(type(b16) === "number") {
+                        return ..string.slice(hex, b16 > 0 ? 1 : b16, b16 > 0 ? b16 : -1);
+                    }
+                    return ..string.slice(hex, 9, 24);
+                }
+                return hex;
+            };
+
+            hashData = function(data, len) {
+                if(len === null) len = #data;
+                return !!apiHashData(owner.handle, data, len, 0);
+            };
+
+            hashBuffer = function(buf, l) {
+                if(type(buf) == "table" && buf._struct) buf = ..raw.buffer(buf);
+                var m = #buf;
+                if(!l || l > m) l = m;
+                elseif(l < 0) return false;
+                return !!apiHashData(owner.handle, buf, l, 0);
+            };
+
+            hashFile = function(path, bufSize) {
+                if(!bufSize) bufSize = 0x100000;
+                var f, err = ..io.open(path, "rb");
+                if(!f) return null, err;
+                while(true) {
+                    var chunk = f.read(bufSize);
+                    if(!chunk || #chunk == 0) break;
+                    owner.hashData(chunk, #chunk);
+                }
+                f.close();
+                return true;
+            };
+
+            setParamStruct = function(param, data, pFlags = 0) {
+                var ptr = (type(data) == "table" && data._struct) ? ..raw.buffer(data) : data;
+                return !!apiSetHashParam(owner.handle, param, ptr, pFlags);
+            };
+
+            deriveKey = function(dAlgId = 0x6801/*_CALG_RC4*/, dFlag = 0, bits = 0) {
+                var okDer, hNewKey = apiDeriveKey(owner.cryptContent.hCryptProv, dAlgId, owner.handle, dFlag | ((bits : 0) << 16), null);
+                if(okDer && hNewKey) {
+                    owner.cryptContent.setKey(hNewKey);
+                    return true;
+                }
+                return null, ..lasterr(null, "deriveKey");
+            };
+
+            sign = function(keySpec = 2/*_AT_SIGNATURE*/, signFlags = 0) {
+                var okLen, sigLen = apiSignHashW(owner.handle, keySpec, null, signFlags, null, 0);
+                if(!okLen || !sigLen || sigLen <= 0) return null;
+                var sigBuf = ..raw.buffer(sigLen);
+                var okSig, outLen = apiSignHashW(owner.handle, keySpec, null, signFlags, sigBuf, sigLen);
+                if(!okSig) return null;
+                return ..raw.tostring(sigBuf, 1, outLen);
+            };
+
+            destroy = function() {
+                if(owner.handle) {
+                    apiDestroyHash(owner.handle);
+                    if(owner.cryptContent && owner.cryptContent.lastHash == owner) {
+                        owner.cryptContent.lastHash = null;
+                    }
+                    owner.handle = null;
+                }
+            };
+        };
+
+        h@ = _hashMeta;
+        ..table.gc(h, "destroy");
+        return h;
+    };
+
+    _eachCrypt = function(selfObj, hKey, isEncrypt, str, stepSize, finalAll, hHash, cFlags = 0) {
+        var totalLen = #str;
+        var finalFlag = true;
+        if(type(finalAll) === "number") {
+            totalLen = finalAll;
+            finalFlag = totalLen < #str;
+            if(totalLen < 0) totalLen = #str + totalLen + 1;
+        } else {
+            finalFlag = !!finalAll;
+        }
+
+        var srcStr = (type(str) == "buffer") ? ..raw.tostring(str, 1, totalLen) : str;
+        var bufSize = selfObj.blockSize;
+        if(!bufSize || bufSize < stepSize) bufSize = stepSize + 128;
+        if(!selfObj.buffer || #selfObj.buffer < bufSize) {
+            selfObj.allocBuffer(bufSize, selfObj.blockSize);
+        }
+
+        var hashPtr = hHash ? topointer(hHash) : null;
+        var pos = 0;
+
+        return function() {
+            if(pos >= totalLen) return null;
+
+            var rem = totalLen - pos;
+            var writeSize = (rem > stepSize) ? stepSize : rem;
+            var chunk = ..string.slice(srcStr, pos + 1, pos + writeSize);
+            pos += writeSize;
+
+            var workBuf = ..raw.buffer(#selfObj.buffer);
+            ..raw.copy2(workBuf, 0, chunk, 0, writeSize);
+
+            if(isEncrypt) {
+                var ok, outLen = apiEncrypt(hKey, hashPtr, finalFlag, cFlags, workBuf, writeSize, #workBuf);
+                if(!ok && ::GetLastError && ::GetLastError() == 0xEA/*_ERROR_MORE_DATA*/ && outLen > #workBuf) {
+                    workBuf = ..raw.buffer(outLen);
+                    ..raw.copy2(workBuf, 0, chunk, 0, writeSize);
+                    ok, outLen = apiEncrypt(hKey, hashPtr, finalFlag, cFlags, workBuf, writeSize, outLen);
+                }
+                if(ok) return ..raw.tostring(workBuf, 1, outLen);
+            } else {
+                var ok, outLen = apiDecrypt(hKey, hashPtr, finalFlag, cFlags, workBuf, writeSize);
+                if(ok) return ..raw.tostring(workBuf, 1, outLen);
+            }
+            return null;
+        };
+    };
+
+    _cryptFile = function(selfObj, fn, inPath, outPath, bufferSize, onProgress, hHash, cFlags) {
+        var data = ..string.load(inPath);
+        if(data === null) return null, "打开输入文件失败";
+        var totalSize = #data;
+        var out, err = fn(data, true, hHash, cFlags);
+        if(!out) return null, err : "加解密失败";
+        var ok = ..string.save(outPath, out);
+        if(!ok) return null, "写入输出文件失败";
+        if(onProgress) onProgress(totalSize, totalSize);
+        return true;
+    };
+}

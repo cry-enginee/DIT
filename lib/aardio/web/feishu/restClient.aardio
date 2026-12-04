@@ -1,0 +1,392 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.feishu.restClient（x86/x64 统一实现）
+
+import web.rest.jsonClient;
+import JSON;
+import fsys;
+
+namespace web.feishu;
+
+class restClient {
+    ctor(conf) {
+        if(!conf) conf = {};
+        if(!conf.appId || !conf.appSecret) {
+            return null, "appId and appSecret are required";
+        }
+        this.appId = conf.appId;
+        this.appSecret = conf.appSecret;
+        this.domain = conf.domain : "https://open.feishu.cn";
+        this.source = conf.source : "aardio-feishu";
+        this.markdownCardMaxBytes = 30 * 1024;
+        if(conf.markdownCardMaxBytes !== null) {
+            this.markdownCardMaxBytes = conf.markdownCardMaxBytes;
+        }
+
+        this.tenantToken = null;
+        this.tenantTokenExpires = 0;
+        this.http = null;
+    };
+
+    _apiRoot = function() {
+        return ..string.trimRight(this.domain, "/");
+    };
+
+    _fullUrl = function(url) {
+        if(!url) return null;
+        if(..string.startsWith(url, "http://", true) || ..string.startsWith(url, "https://", true)) {
+            return url;
+        }
+        return this._apiRoot() ++ url;
+    };
+
+    _userAgent = function() {
+        return "oapi-sdk-aardio/0.1 source/" ++ (this.source || "aardio");
+    };
+
+    _newHttp = function() {
+        var http = ..web.rest.jsonClient();
+        http.setHeaders({
+            locale = "zh";
+            ["User-Agent"] = this._userAgent();
+        });
+        return http;
+    };
+
+    _ensureHttp = function() {
+        var token, err = this.getTenantToken();
+        if(!token) return null, "获取 Token 失败: " ++ (err || "");
+
+        if(!this.http) {
+            this.http = this._newHttp();
+        }
+        this.http.setAuthToken(token);
+        return this.http;
+    };
+
+    _lastError = function(err) {
+        if(err) return err;
+        if(this.http) {
+            var e = this.http.lastResponseError();
+            if(e) return e[["msg"]] || e[["message"]] || e[["error"]] || ..JSON.stringify(e);
+            return this.http.lastResponseString();
+        }
+        return null;
+    };
+
+    _resultError = function(res, defaultMsg) {
+        if(!res) return defaultMsg;
+        return res[["msg"]] || res[["message"]] || defaultMsg;
+    };
+
+    _validateFile = function(path, maxSize, name) {
+        if(name === null) name = "file";
+        if(!path) return null, name ++ " path is required";
+
+        var fullpath = ..io.exist(path, 4);
+        if(!fullpath) return null, name ++ " not found or unreadable: " ++ tostring(path);
+
+        var size = ..io.getSize(fullpath);
+        if(!size || size <= 0) return null, name ++ " is empty: " ++ fullpath;
+        if(maxSize && size > maxSize) {
+            return null, name ++ " is too large: " ++ ..fsys.formatSize(size) ++ " > " ++ ..fsys.formatSize(maxSize);
+        }
+
+        return fullpath, size;
+    };
+
+    getEndpoint = function() {
+        var http = this._newHttp();
+        var res, err = http.post(this._apiRoot() ++ "/callback/ws/endpoint", {
+            AppID = this.appId;
+            AppSecret = this.appSecret;
+        });
+
+        if(!res) return null, err;
+        if(res.code !== 0) return null, (res.msg || "get endpoint failed"), res;
+        if(!res.data || !res.data.URL) return null, "endpoint URL is empty", res;
+
+        return res.data.URL, res.data.ClientConfig, res;
+    };
+
+    getTenantToken = function() {
+        var now = ..time.tick();
+        if(this.tenantToken && this.tenantTokenExpires && (this.tenantTokenExpires - now > 60000)) {
+            return this.tenantToken;
+        }
+
+        var http = this._newHttp();
+        var res, err = http.post(this._apiRoot() ++ "/open-apis/auth/v3/tenant_access_token/internal", {
+            app_id = this.appId;
+            app_secret = this.appSecret;
+        });
+
+        if(!res) return null, err;
+        if(res.code !== 0) return null, (res.msg || "get tenant_access_token failed"), res;
+
+        this.tenantToken = res.tenant_access_token;
+        this.tenantTokenExpires = now + ((res.expire : 7200) * 1000);
+        return this.tenantToken;
+    };
+
+    request = function(url, method, data) {
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        var fullUrl = this._fullUrl(url);
+        var m = method ? ..string.upper(method) : "POST";
+
+        var res, reqErr;
+        if(m == "POST") res, reqErr = http.post(fullUrl, data);
+        elseif(m == "GET") res, reqErr = http.get(fullUrl, data);
+        elseif(m == "DELETE") res, reqErr = http.delete(fullUrl, data);
+        elseif(m == "PUT") res, reqErr = http.put(fullUrl, data);
+        elseif(m == "PATCH") res, reqErr = http.patch(fullUrl, data);
+        else return null, "unsupported HTTP method: " ++ tostring(method);
+
+        if(!res) return null, this._lastError(reqErr);
+        return res;
+    };
+
+    reply = function(messageId, msgType, contentTable) {
+        if(!messageId) return null, "messageId is required";
+        var url = "/open-apis/im/v1/messages/" ++ messageId ++ "/reply";
+        return this.request(url, "POST", {
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    replyText = function(messageId, text) {
+        return this.reply(messageId, "text", { text = text; });
+    };
+
+    send = function(receiveId, receiveIdType, msgType, contentTable) {
+        if(!receiveId) return null, "receiveId is required";
+        var url = "/open-apis/im/v1/messages?receive_id_type=" ++ (receiveIdType : "open_id");
+        return this.request(url, "POST", {
+            receive_id = receiveId;
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    sendText = function(receiveId, receiveIdType, text) {
+        return this.send(receiveId, receiveIdType, "text", { text = text; });
+    };
+
+    markdownCard = function(markdown, title, template) {
+        if(template === null) template = "blue";
+        var card = {
+            schema = "2.0";
+            body = {
+                elements = {
+                    {
+                        tag = "markdown";
+                        content = tostring(markdown);
+                    }
+                };
+            };
+        };
+
+        if(title && #title > 0) {
+            card.header = {
+                template = template;
+                title = {
+                    tag = "plain_text";
+                    content = tostring(title);
+                };
+            };
+        }
+        return card;
+    };
+
+    replyCard = function(messageId, card) {
+        return this.reply(messageId, "interactive", card);
+    };
+
+    sendCard = function(receiveId, receiveIdType, card) {
+        return this.send(receiveId, receiveIdType, "interactive", card);
+    };
+
+    replyMarkdown = function(messageId, markdown, title, template) {
+        var card = this.markdownCard(markdown, title, template);
+        if(this.markdownCardMaxBytes) {
+            var cardJson = ..JSON.stringify(card);
+            if(#cardJson > this.markdownCardMaxBytes) {
+                return this.replyText(messageId, markdown);
+            }
+        }
+        return this.replyCard(messageId, card);
+    };
+
+    sendMarkdown = function(receiveId, receiveIdType, markdown, title, template) {
+        var card = this.markdownCard(markdown, title, template);
+        if(this.markdownCardMaxBytes) {
+            var cardJson = ..JSON.stringify(card);
+            if(#cardJson > this.markdownCardMaxBytes) {
+                return this.sendText(receiveId, receiveIdType, markdown);
+            }
+        }
+        return this.sendCard(receiveId, receiveIdType, card);
+    };
+
+    updateMessage = function(messageId, msgType, contentTable) {
+        if(!messageId) return null, "messageId is required";
+        var url = "/open-apis/im/v1/messages/" ++ messageId;
+        return this.request(url, "PUT", {
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    updateText = function(messageId, text) {
+        return this.updateMessage(messageId, "text", { text = text; });
+    };
+
+    uploadImagePath = function(path, imageType, progressCb) {
+        if(imageType === null) imageType = "message";
+        var fullpath, err = this._validateFile(path, 10 * 1024 * 1024, "image");
+        if(!fullpath) return null, err;
+
+        var http, herr = this._ensureHttp();
+        if(!http) return null, herr;
+
+        http.sendMultipartForm({
+            image_type = imageType;
+            image = "@" ++ fullpath;
+        }, progressCb);
+        var res, perr = http.post(this._fullUrl("/open-apis/im/v1/images"));
+
+        if(!res) return null, this._lastError(perr);
+        if(res.code !== 0) return null, this._resultError(res, "upload image failed"), res;
+
+        var imageKey = (res[["data"]]) ? res[["data"]][["image_key"]] : null;
+        if(!imageKey) return null, "image_key is empty", res;
+        return imageKey, res;
+    };
+
+    uploadFilePath = function(path, fileType, fileName, duration, progressCb) {
+        if(fileType === null) fileType = "stream";
+        var fullpath, err = this._validateFile(path, 30 * 1024 * 1024, "file");
+        if(!fullpath) return null, err;
+
+        if(!fileName) {
+            fileName = ..io.splitpath(fullpath).file || "file";
+        }
+
+        var formData = {
+            file_type = fileType;
+            file_name = fileName;
+            file = "@" ++ fullpath;
+        };
+        if(duration !== null) formData.duration = duration;
+
+        var http, herr = this._ensureHttp();
+        if(!http) return null, herr;
+
+        http.sendMultipartForm(formData, progressCb);
+        var res, perr = http.post(this._fullUrl("/open-apis/im/v1/files"));
+
+        if(!res) return null, this._lastError(perr);
+        if(res.code !== 0) return null, this._resultError(res, "upload file failed"), res;
+
+        var fileKey = (res[["data"]]) ? res[["data"]][["file_key"]] : null;
+        if(!fileKey) return null, "file_key is empty", res;
+        return fileKey, res;
+    };
+
+    download = function(url, savePath, progressCb) {
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        if(!savePath) savePath = ..io.tmpname("feishu-download-", ".bin");
+        savePath = ..io.fullpath(savePath);
+        ..fsys.createParentDir(savePath);
+
+        var receiver, rerr = http.receiveFile(savePath, progressCb);
+        if(!receiver) return null, rerr;
+
+        var ok, gerr = receiver.get(this._fullUrl(url));
+        if(!ok) return null, this._lastError(gerr);
+        return savePath, ok;
+    };
+
+    downloadImage = function(imageKey, savePath, progressCb) {
+        if(!imageKey) return null, "imageKey is required";
+        if(!savePath) savePath = ..io.tmpname("feishu-image-", ".img");
+        return this.download("/open-apis/im/v1/images/" ++ imageKey, savePath, progressCb);
+    };
+
+    downloadFile = function(fileKey, savePath, progressCb) {
+        if(!fileKey) return null, "fileKey is required";
+        if(!savePath) savePath = ..io.tmpname("feishu-file-", ".bin");
+        return this.download("/open-apis/im/v1/files/" ++ fileKey, savePath, progressCb);
+    };
+
+    downloadMessageResource = function(messageId, fileKey, typ, savePath, progressCb) {
+        if(!messageId) return null, "messageId is required";
+        if(!fileKey) return null, "fileKey is required";
+        if(!typ) typ = "file";
+        if(!savePath) savePath = ..io.tmpname("feishu-resource-", ".bin");
+
+        var url = "/open-apis/im/v1/messages/" ++ messageId
+            ++ "/resources/" ++ fileKey
+            ++ "?type=" ++ typ;
+        return this.download(url, savePath, progressCb);
+    };
+
+    sendImage = function(receiveId, receiveIdType, imageKey) {
+        if(!imageKey) return null, "imageKey is required";
+        return this.send(receiveId, receiveIdType, "image", { image_key = imageKey; });
+    };
+
+    replyImage = function(messageId, imageKey) {
+        if(!imageKey) return null, "imageKey is required";
+        return this.reply(messageId, "image", { image_key = imageKey; });
+    };
+
+    sendFile = function(receiveId, receiveIdType, fileKey) {
+        if(!fileKey) return null, "fileKey is required";
+        return this.send(receiveId, receiveIdType, "file", { file_key = fileKey; });
+    };
+
+    replyFile = function(messageId, fileKey) {
+        if(!fileKey) return null, "fileKey is required";
+        return this.reply(messageId, "file", { file_key = fileKey; });
+    };
+
+    sendImagePath = function(receiveId, receiveIdType, path, imageType, progressCb) {
+        var imageKey, uploadRes = this.uploadImagePath(path, imageType, progressCb);
+        if(!imageKey) return null, uploadRes;
+
+        var res, err = this.sendImage(receiveId, receiveIdType, imageKey);
+        if(!res) return null, err, imageKey, uploadRes;
+        return res, null, imageKey, uploadRes;
+    };
+
+    replyImagePath = function(messageId, path, imageType, progressCb) {
+        var imageKey, uploadRes = this.uploadImagePath(path, imageType, progressCb);
+        if(!imageKey) return null, uploadRes;
+
+        var res, err = this.replyImage(messageId, imageKey);
+        if(!res) return null, err, imageKey, uploadRes;
+        return res, null, imageKey, uploadRes;
+    };
+
+    sendFilePath = function(receiveId, receiveIdType, path, fileType, fileName, duration, progressCb) {
+        var fileKey, uploadRes = this.uploadFilePath(path, fileType, fileName, duration, progressCb);
+        if(!fileKey) return null, uploadRes;
+
+        var res, err = this.sendFile(receiveId, receiveIdType, fileKey);
+        if(!res) return null, err, fileKey, uploadRes;
+        return res, null, fileKey, uploadRes;
+    };
+
+    replyFilePath = function(messageId, path, fileType, fileName, duration, progressCb) {
+        var fileKey, uploadRes = this.uploadFilePath(path, fileType, fileName, duration, progressCb);
+        if(!fileKey) return null, uploadRes;
+
+        var res, err = this.replyFile(messageId, fileKey);
+        if(!res) return null, err, fileKey, uploadRes;
+        return res, null, fileKey, uploadRes;
+    };
+}

@@ -1,0 +1,571 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：string.html.toDocx（x86/x64 统一实现）
+import string.html;
+import fsys.openXml.docx.builder;
+
+namespace ..string.html;
+
+class toDocx {
+    ctor(html, options) {
+        var parts, err, report = buildParts(html, options);
+        if(!parts) return null, err;
+        var path, packErr = packParts(parts, options);
+        if(!path) return null, packErr, report;
+        var data, readErr = ..string.load(path);
+        ..io.remove(path);
+        return data, readErr, report;
+    };
+}
+
+namespace toDocx {
+    var builder = ..fsys.openXml.docx.builder;
+    var writer = ..fsys.openXml.writer;
+    var push = ..table.push;
+    var join = ..string.join;
+    var round = ..math.round;
+
+    defaults = ..table.assignDeep({}, builder.defaults);
+    ..table.assign(defaults, {
+        checkboxStyle = "unicode";
+        wideTable = "stack";
+        tableMinColumnWidth = 720;
+    });
+
+    var tagOf = function(n) {
+        if(!n || !n.tagName) return "";
+        return ..string.lower(n.tagName);
+    };
+
+    var rawText;
+    rawText = function(n) {
+        if(!n) return "";
+        if(n.text !== null) return n.text;
+        if(n.cdata !== null) return n.cdata;
+        if(tagOf(n) == "br") return '\n';
+        var a = {};
+        for(i = 1; #n; 1) push(a, rawText(n[i]));
+        return join(a);
+    };
+
+    var alignment = function(n) {
+        var a = ..string.lower(n.align : "");
+        if(!#a) a = ..string.match(..string.lower(n.style : ""), "text-align\s*\:\s*(\a+)");
+        if(a == "justify") return "both";
+        if(a == "left" || a == "center" || a == "right") return a;
+    };
+
+    var readInt = function(s, fallback) {
+        if(s === null || !..string.match(..tostring(s), "^-?\d+$")) return fallback;
+        var n = ..tonumber(s);
+        return ..math.clamp(n, -2147483647, 2147483647);
+    };
+
+    var checkedNode = function(li) {
+        var first;
+        for(i = 1; #li; 1) {
+            if(li[i].tagName) {
+                first = li[i];
+                break;
+            }
+            if(#..string.trim(li[i].text : "")) return;
+        }
+        if(first && tagOf(first) == "p") {
+            for(i = 1; #first; 1) {
+                if(first[i].tagName) {
+                    first = first[i];
+                    break;
+                }
+                if(#..string.trim(first[i].text : "")) return;
+            }
+        }
+        if(first && tagOf(first) == "input" && ..string.lower(first["type"] : "") == "checkbox") return first;
+    };
+
+    var createParts = function(html, options) {
+        if(html === null) html = "";
+        if(..type(html) != "string") return null, "html 必须是字符串";
+        if(options !== null && ..type(options) != "table") return null, "options 必须是表";
+
+        var opt = ..table.assignDeep({}, defaults);
+        if(options) ..table.assignDeep(opt, options);
+        var normalized, err = builder.normalizeOptions(opt);
+        if(!normalized) return null, err;
+        opt = normalized;
+
+        if(opt.checkboxStyle != "unicode" && opt.checkboxStyle != "ascii") {
+            return null, "checkboxStyle 应为 unicode 或 ascii";
+        }
+        if(opt.wideTable != "stack" && opt.wideTable != "wrap") {
+            return null, "wideTable 应为 stack 或 wrap";
+        }
+        var minWidth = opt.tableMinColumnWidth;
+        if(..type(minWidth) != "number" || minWidth != minWidth || minWidth < 120 || minWidth > 31680) {
+            return null, "选项无效：tableMinColumnWidth";
+        }
+        opt.tableMinColumnWidth = round(minWidth);
+
+        var pageWidth = opt.pageWidth - opt.margins.left - opt.margins.right;
+        var report = { warnings = {}; paragraphCount = 0; tableCount = 0; listCount = 0; };
+        var warned = {};
+        var warn = function(code, message) {
+            if(!warned[code]) {
+                push(report.warnings, { code = code; message = message; });
+                warned[code] = true;
+            }
+        };
+
+        var root = ..string.html(html, true);
+        var body, numbers, pendingLinks = {}, {}, {};
+        var p = null;
+        var skip = {};
+        var bookmarks = { @{ _readonly = false; }; };
+        var bookmarkSeq = 0;
+        var env = { left = 0; quote = false; cell = false; align = null; item = null; width = pageWidth; };
+
+        var attrKeys = { "id", "href", "src", "alt", "start", "value", "style", "align", "class", "type", "colspan", "rowspan" };
+        var scan;
+        scan = function(n, depth) {
+            if(depth > 128) ..error("HTML 嵌套超过 128 层");
+            for(i, k in attrKeys) {
+                if(..type(n[k]) == "string") n[k] = ..string.xml.unescape(n[k]);
+            }
+            var id = n.id;
+            if(id && #id && !bookmarks[id]) {
+                bookmarkSeq += 1;
+                bookmarks[id] = { name = "md_" ++ ..tostring(bookmarkSeq); index = bookmarkSeq; node = n; };
+            }
+            for(i = 1; #n; 1) scan(n[i], depth + 1);
+        };
+        scan(root, 0);
+
+        var flush = function() {
+            if(!p) return;
+            p.hasText = null;
+            p.endsSpace = null;
+            push(body, p);
+            report.paragraphCount += 1;
+            p = null;
+        };
+
+        var ensure;
+        var run = function(text, s, kind) {
+            ensure();
+            var r = ..table.assign({}, s);
+            r.kind = kind : "text";
+            r.text = text;
+            if(!kind && #text) {
+                p.hasText = true;
+                p.endsSpace = (text[#text] == 32);
+            }
+            if(s.size !== null) {
+                r.fontSize = s.size;
+                r.size = null;
+            }
+            if(s.link) r.style = "Hyperlink";
+            r.link = null;
+            r.href = null;
+            r.pre = null;
+            if(s.href) {
+                if(s.href[1] == '#'#) {
+                    var b = bookmarks[..string.slice(s.href, 2)];
+                    if(b) {
+                        r.hyperlink = { anchor = b.name; };
+                        push(pendingLinks, { run = r; bookmark = b; });
+                    }
+                    else {
+                        warn("missing-anchor", "有内部链接找不到目标，已保留链接文字。");
+                    }
+                }
+                else {
+                    r.hyperlink = s.href;
+                }
+            }
+            push(p.runs, r);
+        };
+
+        ensure = function(style) {
+            if(p) return;
+            p = { kind = "paragraph"; runs = {}; style = style; left = env.left; quote = env.quote; align = env.align; hasText = false; };
+            if(env.item) {
+                p.list = true;
+                if(!env.item.used) {
+                    env.item.used = true;
+                    if(env.item.task) {
+                        p.hanging = 240;
+                        var c = env.item.task.checked;
+                        var txt = c ? "☑" : "☐";
+                        if(opt.checkboxStyle == "ascii") txt = c ? "[x]" : "[ ]";
+                        var st = { font = opt.symbolFont; color = opt.colors.text; };
+                        if(opt.checkboxStyle == "ascii") st.font = opt.monoFont;
+                        if(c) st.color = opt.colors.link;
+                        run(txt, st);
+                        run("", {}, "tab");
+                        p.hasText = false;
+                    }
+                    else {
+                        p.numId = env.item.numId;
+                        p.hanging = 240;
+                    }
+                }
+            }
+        };
+
+        var textRun = function(text, s, pre) {
+            if(!text || !#text) return;
+            if(pre) {
+                text = ..string.crlf(text, '\n');
+                var segments = ..string.split(text, '\n\t');
+                var pos = 1;
+                for(i, segment in segments) {
+                    if(#segment) run(segment, s);
+                    pos += #segment;
+                    var sep = text[pos];
+                    if(sep == 10) run("", s, "break");
+                    elseif(sep == 9) run("", s, "tab");
+                    pos += 1;
+                }
+            }
+            else {
+                text = ..string.replace(text, "[ \t\r\n]+", " ");
+                if(!p && !#..string.trim(text)) return;
+                ensure();
+                if(!p.hasText || p.endsSpace) text = ..string.trimLeft(text, " ");
+                if(#text) run(text, s);
+            }
+        };
+
+        var addBookmark = function(n) {
+            if(!n.id) return;
+            var b = bookmarks[n.id];
+            if(b && b.node == n && !b.used) {
+                ensure();
+                b.used = true;
+                push(p.runs, { kind = "bookmark"; name = b.name; id = b.index; });
+            }
+        };
+
+        var bulletMarkers = { "•", "◦", "▪" };
+        var newNumber = function(kind, start, left, depth) {
+            if(start < 0) {
+                start = 0;
+                warn("list-start", "Word 编号不支持负起点，已改从 0 开始。");
+            }
+            var id = #numbers + 1;
+            var marker = (kind == "ol") ? "%1." : bulletMarkers[(depth - 1) % 3 + 1];
+            push(numbers, { kind = (kind == "ol") ? "decimal" : "bullet"; start = start; left = left; marker = marker; });
+            report.listCount += 1;
+            return id;
+        };
+
+        var children, node, renderTable;
+        children = function(n, s, depth) {
+            for(i = 1; #n; 1) node(n[i], s, depth + 1);
+        };
+
+        renderTable = function(n, s, depth) {
+            flush();
+            if(env.item && !env.item.used) {
+                ensure();
+                flush();
+            }
+            var rows, columns, merged = {}, 0, false;
+            var collect;
+            collect = function(parent) {
+                for(i = 1; #parent; 1) {
+                    var child = parent[i];
+                    var tag = tagOf(child);
+                    if(tag == "tr") {
+                        var cells = {};
+                        for(j = 1; #child; 1) {
+                            var t = tagOf(child[j]);
+                            if(t == "td" || t == "th") {
+                                if(readInt(child[j].colspan, 1) > 1 || readInt(child[j].rowspan, 1) > 1) merged = true;
+                                push(cells, child[j]);
+                            }
+                        }
+                        if(#cells) {
+                            push(rows, cells);
+                            columns = ..math.max(columns, #cells);
+                        }
+                    }
+                    elseif(tag == "thead" || tag == "tbody" || tag == "tfoot") {
+                        collect(child);
+                    }
+                    elseif(tag == "caption") {
+                        ensure();
+                        children(child, s, depth);
+                        flush();
+                    }
+                }
+            };
+            collect(n);
+            if(!columns) return;
+
+            var available = env.width - env.left;
+            var safetyWidth = round(opt.fontSize * 20 + 160);
+            if(merged || columns > 63 || columns * safetyWidth > available || (opt.wideTable == "stack" && columns * opt.tableMinColumnWidth > available)) {
+                warn("table-stacked", "超宽或含合并单元格的表格已按行/列展开为段落，保留全部单元格内容。");
+                for(ri, row in rows) {
+                    ensure();
+                    run("第 " ++ ..tostring(ri) ++ " 行", { bold = true; });
+                    flush();
+                    for(ci, cell in row) {
+                        ensure();
+                        run("列 " ++ ..tostring(ci) ++ "：", { bold = true; });
+                        children(cell, s, depth);
+                        flush();
+                    }
+                }
+                return;
+            }
+
+            var widths, sum = {}, 0;
+            for(i = 1; columns; 1) {
+                var chars = 4;
+                for(ri, row in rows) {
+                    if(row[i]) chars = ..math.max(chars, ..math.min(36, #..string.split(rawText(row[i]))));
+                }
+                var w = ..math.max(opt.tableMinColumnWidth, round(chars * opt.fontSize * 12 + 160));
+                push(widths, w);
+                sum += w;
+            }
+            if(sum > available) {
+                var minW = ..math.min(opt.tableMinColumnWidth, ..math.floor(available / columns));
+                var remainder = available - minW * columns;
+                var weight = sum - minW * columns;
+                var used = 0;
+                for(i = 1; columns; 1) {
+                    widths[i] = minW + ..math.floor(remainder * (widths[i] - minW) / ..math.max(1, weight));
+                    used += widths[i];
+                }
+                widths[columns] += available - used;
+            }
+
+            var t = { kind = "table"; widths = widths; left = env.left; rows = {}; };
+            var outerBody, outerEnv = body, env;
+            for(ri, row in rows) {
+                var resultRow = { header = (ri == 1 && row[1] && tagOf(row[1]) == "th"); cells = {}; };
+                push(t.rows, resultRow);
+                for(ci, w in widths) {
+                    var cell = row[ci];
+                    body = {};
+                    env = { left = 0; quote = false; cell = true; width = ..math.max(120, w - 160); align = cell ? alignment(cell) : null; };
+                    if(cell) {
+                        var cs = ..table.assign({}, s);
+                        if(tagOf(cell) == "th") cs.bold = true;
+                        children(cell, cs, depth);
+                    }
+                    if(!#body && !p) ensure();
+                    flush();
+                    var resultCell = { blocks = body; };
+                    if(cell && tagOf(cell) == "th") resultCell.background = opt.colors.tableHeaderBackground;
+                    push(resultRow.cells, resultCell);
+                }
+            }
+            body = outerBody;
+            env = outerEnv;
+            push(body, t);
+            report.tableCount += 1;
+        };
+
+        node = function(n, s, depth) {
+            if(depth > 128) ..error("HTML 嵌套超过 128 层");
+            if(skip[n]) return;
+            if(n.text !== null || n.cdata !== null) {
+                textRun(n.text : n.cdata, s, s.pre);
+                return;
+            }
+            var tag = tagOf(n);
+            if(tag == "head" || tag == "script" || tag == "style" || tag == "title" || tag[1] == '!'# || tag[1] == '?'#) return;
+
+            select(tag) {
+                case "h1", "h2", "h3", "h4", "h5", "h6", "p" {
+                    flush();
+                    if(tag == "p") ensure();
+                    else ensure("Heading" ++ ..string.slice(tag, 2));
+                    p.align = alignment(n) : env.align;
+                    addBookmark(n);
+                    children(n, s, depth);
+                    flush();
+                }
+                case "pre" {
+                    flush();
+                    var code = ..string.crlf(rawText(n), '\n');
+                    if(..string.right(code, 1) == '\n') code = ..string.slice(code, 1, -2);
+                    var lines = ..string.split(code, '\n');
+                    for(i, line in lines) {
+                        ensure("CodeBlock");
+                        if(i == 1) addBookmark(n);
+                        textRun(line, { noProof = true; }, true);
+                        flush();
+                    }
+                }
+                case "hr" {
+                    flush();
+                    ensure();
+                    p.rule = true;
+                    flush();
+                }
+                case "br" {
+                    run("", s, "break");
+                    p.hasText = false;
+                }
+                case "blockquote" {
+                    flush();
+                    var old = env;
+                    env = ..table.assign({}, env);
+                    env.quote = true;
+                    env.left = ..math.min(env.left + 360, ..math.max(0, env.width - 720));
+                    children(n, s, depth);
+                    flush();
+                    env = old;
+                }
+                case "ul", "ol" {
+                    flush();
+                    if(env.item && !env.item.used) {
+                        ensure();
+                        flush();
+                    }
+                    var old = env;
+                    var lev = (env.listDepth : 0) + 1;
+                    var left = ..math.min(env.left + 480, ..math.max(240, env.width - 720));
+                    if(left < env.left + 480) warn("list-indent", "深层列表缩进已限制，以保留可读宽度。");
+                    var number = newNumber(tag, readInt(n.start, 1), left, lev);
+                    for(i = 1; #n; 1) {
+                        if(tagOf(n[i]) != "li") continue;
+                        var li = n[i];
+                        var task = checkedNode(li);
+                        if(task) skip[task] = true;
+                        if(tag == "ol" && li.value !== null) number = newNumber(tag, readInt(li.value, 1), left, lev);
+                        env = ..table.assign({}, old);
+                        env.left = left;
+                        env.listDepth = lev;
+                        env.item = { used = false; numId = number; };
+                        if(task) env.item.task = { checked = (task.checked !== null); };
+                        children(li, s, depth);
+                        if(!env.item.used) ensure();
+                        flush();
+                    }
+                    env = old;
+                }
+                case "table" {
+                    renderTable(n, s, depth);
+                }
+                case "input" {
+                    if(..string.lower(n["type"] : "") == "checkbox") {
+                        var t = (n.checked !== null) ? "☑" : "☐";
+                        if(opt.checkboxStyle == "ascii") t = (n.checked !== null) ? "[x]" : "[ ]";
+                        textRun(t, { font = (opt.checkboxStyle == "ascii") ? opt.monoFont : opt.symbolFont; }, false);
+                    }
+                }
+                case "img" {
+                    warn("image-alt", "本版未嵌入图片；已保留替代文字和原始地址，未读取本地文件或发起下载。");
+                    var t = "[图片：" ++ (n.alt : "") ++ "]";
+                    if(n.src && #n.src) t = t ++ " (" ++ n.src ++ ")";
+                    textRun(t, { italic = true; color = opt.colors.muted; }, false);
+                }
+                case "div", "section", "article", "header", "footer", "main", "figure", "figcaption", "dl", "dt", "dd" {
+                    flush();
+                    children(n, s, depth);
+                    flush();
+                }
+                else {
+                    var st = ..table.assign({}, s);
+                    select(tag) {
+                        case "b", "strong" { st.bold = true; }
+                        case "i", "em" { st.italic = true; }
+                        case "s", "del", "strike" { st.strike = true; }
+                        case "u", "ins" { st.underline = true; }
+                        case "sup" { st.vert = "superscript"; }
+                        case "sub" { st.vert = "subscript"; }
+                        case "mark" { st.background = opt.colors.mark; }
+                        case "small" { st.size = opt.fontSize * 0.8; }
+                        case "code", "kbd", "samp", "tt" {
+                            st.font = opt.monoFont;
+                            st.eastAsia = opt.font;
+                            st.size = opt.codeFontSize;
+                            st.color = opt.colors.inlineCode;
+                            st.background = opt.colors.inlineCodeBackground;
+                            st.noProof = true;
+                            st.pre = true;
+                        }
+                        case "a" {
+                            if(n.href && #n.href) {
+                                var href = ..string.trim(n.href);
+                                if(href[1] == '#'# || ..string.match(..string.lower(href), "^<https?\://>|<mailto\:>")) {
+                                    st.href = href;
+                                    st.link = true;
+                                }
+                                else {
+                                    warn("link-scheme", "仅生成 http、https、mailto 和内部锚点链接，其他链接保留文字。");
+                                }
+                            }
+                        }
+                        case "span" {
+                            var classes = " " ++ (n["class"] : "") ++ " ";
+                            if(..string.indexOf(classes, " fa ")) {
+                                st.font = "FontAwesome";
+                                warn("fontawesome", "文档含 FontAwesome 私用字符，字体未嵌入，阅读端需要安装该字体。");
+                            }
+                            if(..string.indexOf(classes, " math ")) {
+                                warn("math-text", "复杂数学表达式仅保留文本，不转换为可编辑 Word 公式。");
+                            }
+                        }
+                    }
+                    if(n.id) addBookmark(n);
+                    children(n, st, depth);
+                }
+            }
+        };
+
+        children(root, {}, 0);
+        flush();
+
+        for(i, item in pendingLinks) {
+            if(!item.bookmark.used) {
+                item.run.hyperlink = null;
+                warn("missing-anchor", "有内部链接找不到目标，已保留链接文字。");
+            }
+        }
+
+        var entries, berr = builder.buildParts({ blocks = body; numbering = numbers; }, opt);
+        if(!entries) return null, berr;
+
+        var parts = {};
+        for(i, entry in entries) parts[entry.name] = entry.data;
+        return parts, null, report;
+    };
+
+    buildParts = function(html, options) {
+        var ok, parts, err, report = ..call(createParts, null, html, options);
+        if(!ok) return null, parts;
+        return parts, err, report;
+    };
+
+    var entriesOf = function(parts) {
+        if(..type(parts) != "table") return null, "parts 必须是部件表";
+        var entries = {};
+        for(name, data in parts) push(entries, { name = name; data = data; });
+        return entries;
+    };
+
+    packParts = function(parts, options) {
+        var entries, err = entriesOf(parts);
+        if(!entries) return null, err;
+        return writer.write(..io.tmpname("aardio_docx_", ".docx"), entries, options);
+    };
+
+    save = function(path, html, options) {
+        if(..type(path) != "string" || !#path) return null, "请指定 .docx 文件路径";
+        if(..string.lower(..io.splitpath(path).ext : "") != ".docx") return null, "文件扩展名必须为 .docx";
+        path = ..io.fullpath(path);
+        var overwrite = defaults.overwrite;
+        if(options && options[["overwrite"]] !== null) overwrite = options.overwrite;
+        if(!overwrite && ..io.exists(path)) return null, "文件已存在；可设置 overwrite=true：" ++ path;
+        var parts, err, report = buildParts(html, options);
+        if(!parts) return null, err;
+        var outputOptions = ..table.assign({}, options);
+        outputOptions.overwrite = overwrite;
+        var saved, werr = writer.write(path, entriesOf(parts), outputOptions);
+        return saved, werr, report;
+    };
+}

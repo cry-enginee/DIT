@@ -1,0 +1,325 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rpc.externalServer（x86/x64 统一实现）
+import JSON;
+import inet.url;
+import fsys.mime;
+import web.rpc.jsonServer;
+import web.socket.server;
+import web.socket.jsonServer;
+
+namespace web.rpc;
+
+var stripAasdl = null;
+stripAasdl = function(obj, seen) {
+    if(..type(obj) != "table") return {};
+    if(!seen) seen = {};
+    if(seen[obj]) return {};
+    seen[obj] = true;
+
+    var out = {};
+    for(k, v in obj) {
+        if(..type(k) == "string" && k[1] != 0x5F) {
+            var tv = ..type(v);
+            if(tv == "function") {
+                out[k] = "";
+            } elseif(tv == "table") {
+                out[k] = stripAasdl(v, seen);
+            }
+        }
+    }
+    return out;
+};
+
+var buildAasdl = function(obj) {
+    return ..JSON.stringify(stripAasdl(obj));
+};
+
+var aardioClientJsTemplate = /*****
+(function(root) {
+    var defaultPort = "{{{$rpcServerPort}}}";
+    var defaultAasdl = {{{$rpcAasdl}}};
+    var rpcId = 0;
+    var pending = {};
+    var listeners = {};
+    var ws = null;
+    var rpcClientId = null;
+    var readyCallbacks = [];
+    var isReady = false;
+
+    function fireReady() {
+        isReady = true;
+        while (readyCallbacks.length > 0) {
+            var fn = readyCallbacks.shift();
+            try { fn(); } catch (e) {}
+        }
+    }
+
+    function bindAasdl(target, schema, prefix) {
+        if (!schema || typeof schema !== "object") return;
+        for (var k in schema) {
+            if (!Object.prototype.hasOwnProperty.call(schema, k)) continue;
+            var full = prefix ? (prefix + "." + k) : k;
+            if (typeof schema[k] === "object" && schema[k] !== null) {
+                if (!target[k]) target[k] = {};
+                bindAasdl(target[k], schema[k], full);
+            } else {
+                (function(methodName) {
+                    target[k] = function() {
+                        var args = Array.prototype.slice.call(arguments);
+                        return aardio.xcall.apply(aardio, [methodName].concat(args));
+                    };
+                })(full);
+            }
+        }
+    }
+
+    var aardio = {
+        open: function(port) {
+            var p = port || defaultPort;
+            var url = "ws://127.0.0.1:" + p + "/rpc/ws";
+            ws = new WebSocket(url);
+            ws.onopen = function() {
+                fireReady();
+            };
+            ws.onmessage = function(ev) {
+                var data;
+                try { data = JSON.parse(ev.data); } catch (e) { return; }
+                if (data.method) {
+                    if (data.method === "rpcClientId" && data.params && data.params.length) {
+                        rpcClientId = data.params[0];
+                        return;
+                    }
+                    if (data.method === "doScript" && data.params && data.params.length) {
+                        try { (new Function(data.params[0]))(); } catch (e) {}
+                        return;
+                    }
+                    var fn = listeners[data.method];
+                    if (fn) {
+                        var res, err;
+                        try { res = fn.apply(null, data.params || []); } catch (e) { err = String(e); }
+                        if (data.id !== undefined) {
+                            ws.send(JSON.stringify({ jsonrpc: "2.0", id: data.id, result: res, error: err }));
+                        }
+                    }
+                } else if (data.id !== undefined && pending[data.id]) {
+                    var pObj = pending[data.id];
+                    delete pending[data.id];
+                    if (data.error) pObj.reject(data.error);
+                    else pObj.resolve(data.result);
+                }
+            };
+        },
+        ready: function(cb) {
+            if (isReady) cb();
+            else readyCallbacks.push(cb);
+        },
+        on: function(method, fn) {
+            listeners[method] = fn;
+        },
+        xcall: function(method) {
+            var params = Array.prototype.slice.call(arguments, 1);
+            return new Promise(function(resolve, reject) {
+                var id = ++rpcId;
+                var payload = JSON.stringify({ jsonrpc: "2.0", id: id, method: method, params: params });
+                if (ws && ws.readyState === 1) {
+                    pending[id] = { resolve: resolve, reject: reject };
+                    ws.send(payload);
+                } else {
+                    fetch("http://127.0.0.1:" + defaultPort + "/rpc/http", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json", "Rpc-Client-Id": String(rpcClientId || "0") },
+                        body: payload
+                    }).then(function(r) { return r.json(); }).then(function(d) {
+                        if (d.error) reject(d.error);
+                        else resolve(d.result);
+                    }).catch(reject);
+                }
+            });
+        }
+    };
+
+    bindAasdl(aardio, defaultAasdl, "");
+    root.aardio = aardio;
+    if (defaultPort && defaultPort !== "0") {
+        aardio.open(defaultPort);
+    }
+})(window);
+*****/;
+
+class externalServer {
+    ctor() {
+        this.ws = ..web.socket.server();
+        this.rpc = ..web.socket.jsonServer(this.ws);
+        this.http = this.ws.httpServer;
+
+        this.httpHandler = {
+            ["/aardio.js"] = function(response, request) {
+                var ip, port = this.ws.getLocalIp();
+                var js = ..string.replaceLiteral(aardioClientJsTemplate, "{{{$rpcServerPort}}}", ..tostring(port : 0));
+                if(!this.$aasdl || #this.$aasdl == 0) {
+                    this.$aasdl = buildAasdl(this.external);
+                }
+                js = ..string.replaceLiteral(js, "{{{$rpcAasdl}}}", this.$aasdl);
+                response.contentType = "text/javascript";
+                response.write(js);
+            };
+            ["/rpc/http"] = function(response, request) {
+                var rpcSocket = topointer(request.headers["rpc-client-id"]);
+                if(rpcSocket) {
+                    this.hActiveSocket = rpcSocket;
+                    var jsonServer = ..web.rpc.jsonServer();
+                    jsonServer.rpc.external = this.rpc.external;
+                    jsonServer.rpc.onError = function(err, requestData) {
+                        if(this.onError) {
+                            return this.onError(rpcSocket, err, requestData);
+                        }
+                    };
+                    jsonServer.rpc.run(rpcSocket, request, response);
+                } else {
+                    response.errorStatus(400, "请求头缺少：rpc-client-id");
+                }
+            };
+        };
+
+        this.ws.onUpgradeToWebsocket = function(hSocket, request, response, protocol, origin) {
+            if(request.pathInfo == "/rpc/ws") {
+                return this.rpc.start(hSocket);
+            }
+            response.close();
+        };
+
+        this.ws.onClose = function(hSocket, err) {
+            if(this.onClose) return this.onClose(hSocket, err);
+        };
+
+        this.ws.onOpen = function(hSocket) {
+            this.rpc.notify(hSocket, "rpcClientId", ..tonumber(hSocket));
+        };
+
+        this.ws.onError = function(hSocket, err) {
+            if(this.onError) return this.onError(hSocket, err);
+        };
+
+        this.accessControlRequestPrivateNetwork = "true";
+        this.accessControlAllowOrigin = "*";
+    };
+
+    publish = function(...) {
+        return this.rpc.publish(...);
+    };
+
+    survey = function(...) {
+        return this.rpc.survey(...);
+    };
+
+    xcall = function(hSocket, method, ...) {
+        if(..type(hSocket) == "string" && this.xcallMain) {
+            return this.xcallMain(hSocket, method, ...);
+        }
+        return this.rpc.xcall(hSocket : this.getActiveSocket(), method, ...);
+    };
+
+    notify = function(hSocket, method, ...) {
+        if(..type(hSocket) == "string" && this.notifyMain) {
+            return this.notifyMain(hSocket, method, ...);
+        }
+        return this.rpc.notify(hSocket : this.getActiveSocket(), method, ...);
+    };
+
+    doScript = function(hSocket, js, ...) {
+        if(... !== null) js = ..string.format(js, ...);
+        return this.notify(hSocket, "doScript", js);
+    };
+
+    callback = function(name, func) {
+        if(..type(name) != "string") ..error("参数@1必须是字符串", 2);
+        if(func !== null && ..type(func) != "function") ..error("参数@2必须是函数对象", 2);
+        this.rpc.xcallback[name] = func;
+    };
+
+    getActiveSocket = function() {
+        return this.hActiveSocket;
+    };
+
+    getPort = function() {
+        var ip, port = this.http.getLocalIp();
+        return port;
+    };
+
+    getUrl = function(path) {
+        var port = this.getPort();
+        if(!port) this.start();
+
+        if(..type(path) == "string" && (..string.startsWith(path, "http:") || ..string.startsWith(path, "https:"))) {
+            if(!this.$aasdl || #this.$aasdl == 0) {
+                this.$aasdl = buildAasdl(this.external);
+            }
+            return ..inet.url.appendExtraInfo(
+                path,
+                "rpcServerPort=" ++ ..tostring(this.getPort()) ++ "&rpcAasdl=" ++ ..inet.url.encode(this.$aasdl)
+            );
+        }
+        return this.http.getUrl(path);
+    };
+
+    start = function(serverPort, serverIp) {
+        if(!this.external) this.external = {};
+        this.external = ..table.assign(this.external, {
+            ["$onUrlReady"] = function(hSock, url) {
+                if(this.onUrlReady) this.onUrlReady(hSock, url);
+            };
+        });
+
+        this.rpc.external = this.external;
+        var ret, err = this.ws.start(serverIp : "127.0.0.1", serverPort);
+        if(!ret) return null, err;
+
+        var ip, port = this.http.getLocalIp();
+        if(::Kernel32) {
+            var fnSetEnv = ::Kernel32.api("SetEnvironmentVariableW", "bool(ustring name, ustring val)");
+            if(fnSetEnv) {
+                fnSetEnv("aarStartEnviron", ..JSON.stringify({
+                    rpcPort = port;
+                    rpchttpServerUrl = this.http.getUrl("rpc/http");
+                    rpcServerUrl = this.ws.getUrl("rpc/ws");
+                    rpcMainServerUrl = this.ws.getUrl("rpc/ws");
+                    appPath = ..io.fullpath("/");
+                    nodePath = ..io.fullpath("/node_modules/");
+                    aasdl = stripAasdl(this.external);
+                }));
+            }
+        }
+
+        this.http.run(function(response, request) {
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Rpc-Client-Id, *";
+
+            if(..type(this.accessControlAllowOrigin) == "string") {
+                response.headers["Access-Control-Allow-Origin"] = this.accessControlAllowOrigin;
+            } elseif(..type(this.accessControlAllowOrigin) == "table") {
+                var origin = request.headers["origin"];
+                if(origin && this.accessControlAllowOrigin[[origin]]) {
+                    response.headers["Access-Control-Allow-Origin"] = origin;
+                    response.headers["Vary"] = "Origin";
+                }
+            }
+
+            if(request.method != "OPTIONS") {
+                var handler = this.httpHandler[request.pathInfo];
+                if(handler) {
+                    if(..type(handler) == "string") {
+                        response.contentType = ..fsys.mime.fromData(handler, request.url, "text/html");
+                        return response.write(handler);
+                    }
+                    return handler(response, request);
+                }
+                if(response.loadcode) response.loadcode(request.path);
+            } else {
+                if(this.accessControlRequestPrivateNetwork) {
+                    response.headers["Access-Control-Request-Private-Network"] = this.accessControlRequestPrivateNetwork;
+                }
+                response.status = "204 No Content";
+            }
+        });
+
+        return ret, err;
+    };
+}

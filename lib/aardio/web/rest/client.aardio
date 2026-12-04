@@ -1,0 +1,918 @@
+// DIT 标准库 [第 3 阶段目标：高层生态集成层]：web.rest.client（x86/x64 统一实现）
+import inet.http;
+import inet.url;
+import JSON;
+
+namespace ..web.rest;
+
+var _type     = ..type;
+var _tostring = ..tostring;
+var _tonumber = ..tonumber;
+var _push     = ..table.push;
+var _join     = ..string.join;
+var _slice    = ..string.slice;
+var _lower    = ..string.lower;
+
+var joinHeaders;
+joinHeaders = function(h, ...) {
+    var cur = null;
+    if(_type(h) == "table") {
+        if(#h == 0) {
+            var lst = {};
+            for(k, v in h) {
+                var key = ..string.trimRight(_tostring(k), ": ") ++ ": ";
+                if(_type(v) == "table") {
+                    for(i = 1; #v; 1) {
+                        var sv = _tostring(v[i] : "");
+                        if(#sv > 0) _push(lst, key, ..inet.url.encodeMbcs(sv), '\r\n');
+                    }
+                } elseif(v !== null) {
+                    var sv = _tostring(v);
+                    if(#sv > 0) _push(lst, key, ..inet.url.encodeMbcs(sv), '\r\n');
+                }
+            }
+            if(#lst > 0) cur = _join(lst);
+        } else {
+            var items = {};
+            for(i = 1; #h; 1) {
+                var sv = h[i];
+                if(sv !== null && #_tostring(sv) > 0) _push(items, ..inet.url.encodeMbcs(_tostring(sv)));
+            }
+            if(#items > 0) cur = _join(items, '\r\n') ++ '\r\n';
+        }
+    } elseif(h !== null) {
+        var s = _tostring(h);
+        if(#s > 0) {
+            s = ..inet.url.encodeMbcs(s);
+            s = ..string.crlf(s, '\r\n');
+            while(..string.startsWith(s, '\r\n')) s = _slice(s, 3);
+            if(#s > 0 && !..string.endsWith(s, '\r\n')) s = s ++ '\r\n';
+            if(#s > 0) cur = s;
+        }
+    }
+    var rest = { ... };
+    if(#rest == 0) return cur;
+    var tail = joinHeaders(...);
+    if(cur && tail) return cur ++ tail;
+    return cur || tail;
+};
+
+var mimeByExt = {
+    txt  = "text/plain";
+    htm  = "text/html";
+    html = "text/html";
+    css  = "text/css";
+    js   = "application/javascript";
+    json = "application/json";
+    xml  = "application/xml";
+    csv  = "text/csv";
+    png  = "image/png";
+    jpg  = "image/jpeg";
+    jpeg = "image/jpeg";
+    gif  = "image/gif";
+    webp = "image/webp";
+    svg  = "image/svg+xml";
+    ico  = "image/x-icon";
+    pdf  = "application/pdf";
+    zip  = "application/zip";
+    gz   = "application/gzip";
+    tar  = "application/x-tar";
+    mp3  = "audio/mpeg";
+    wav  = "audio/wav";
+    mp4  = "video/mp4";
+    webm = "video/webm";
+};
+
+var guessMime = function(path) {
+    if(!path) return "application/octet-stream";
+    var ext = ..string.match(path, "\.(\w+)$");
+    if(ext) {
+        var m = mimeByExt[_lower(ext)];
+        if(m) return m;
+    }
+    return "application/octet-stream";
+};
+
+var makeMultipartStream = function(fields, codePage) {
+    var boundary = "----DITFormBoundary" ++ ..string.format("%08X%08X", ..time.tick(), ..math.random(1, 0x7FFFFFFF));
+    var parts = {};
+    var addOne = function(k, v) {
+        if(v === null) return;
+        var sk = _tostring(k);
+        var sv = _tostring(v);
+        if(#sv > 1 && sv[1] == 0x40) { // '@' file path prefix
+            var fp = _slice(sv, 2);
+            var sp = ..io.splitpath(fp);
+            var fname = (sp && sp.file) ? sp.file : "file";
+            var mime = guessMime(fp);
+            var data = ..string.load(fp) : "";
+            var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"; filename="' ++ fname ++ '"\r\nContent-Type: ' ++ mime ++ '\r\n\r\n';
+            _push(parts, hdr, data, '\r\n');
+        } else {
+            if(codePage && codePage != 65001 && ..string.fromto) {
+                sv = ..string.fromto(sv, 65001, codePage);
+            }
+            var hdr = "--" ++ boundary ++ '\r\nContent-Disposition: form-data; name="' ++ sk ++ '"\r\n\r\n';
+            _push(parts, hdr, sv, '\r\n');
+        }
+    };
+    for(k, v in fields) {
+        if(_type(v) == "table") {
+            for(i = 1; #v; 1) addOne(k, v[i]);
+        } else {
+            addOne(k, v);
+        }
+    }
+    _push(parts, "--" ++ boundary ++ '--\r\n');
+    var payload = _join(parts);
+    var pos = 1;
+    var totalLen = #payload;
+    return {
+        contentType = function() { return "multipart/form-data; boundary=" ++ boundary; };
+        size = function() { return totalLen; };
+        read = function(blockSize) {
+            if(pos > totalLen) return null;
+            var ed = pos + (blockSize : 8192) - 1;
+            if(ed > totalLen) ed = totalLen;
+            var chunk = _slice(payload, pos, ed);
+            pos = ed + 1;
+            return chunk;
+        };
+        close = function() { payload = ""; pos = 1; totalLen = 0; };
+    };
+};
+
+var prev_client = _type(self.client) == "table" ? self.client : null;
+class client {
+    ctor(...) {
+        var firstArg = ...;
+        if(_type(firstArg) === "table") {
+            var cfg = firstArg;
+            if(cfg._http) {
+                var username, password = cfg._http.username, cfg._http.password;
+                this["(ＴＯＫＥＮ)"] = cfg["(ＴＯＫＥＮ)"];
+                this.defaultHeaders = cfg.defaultHeaders;
+                this.extraParameters = cfg.extraParameters;
+                this.extraHeaders = cfg.extraHeaders;
+                cfg = cfg.config : {};
+                this._http = ..inet.http(cfg.userAgent, cfg.proxy, cfg.proxyBypass, cfg.httpFlags);
+                this._http.username = username;
+                this._http.password = password;
+            } else {
+                this._http = ..inet.http(cfg.userAgent, cfg.proxy, cfg.proxyBypass, cfg.httpFlags);
+                this.extraParameters = cfg.extraParameters;
+                this.extraHeaders = cfg.extraHeaders;
+            }
+            this.config = cfg;
+        } else {
+            this._http = ..inet.http(...);
+            var agent, proxy, proxyBypass, flags = ...;
+            this.config = { userAgent = agent; agent = agent; proxy = proxy; proxyBypass = proxyBypass; httpFlags = flags };
+        }
+
+        this.http = this._http;
+        this._http.disableCache();
+        this._userAgent = this._http._userAgent;
+        this.stringifyRequestParameters = ..inet.url.stringifyParameters;
+        this.parseResponseResult = parseResponseResult;
+        this.charset = "UTF-8";
+        this.contentType = "application/x-www-form-urlencoded";
+        this.defaultContentType = "application/x-www-form-urlencoded";
+        this.defaultHttpMethod = "POST";
+        this.acceptType = "*/*";
+        this.encodeKey = ..inet.url.encodeUri;
+        this.extraHeaders = this.extraHeaders : null;
+
+        var fileSend, fileReceive = null, null;
+
+        this.sendMultipartForm = function(fields, stepProc, blockSize = 0x2000) {
+            if(!fields) error("请指定上传表单字段参数", 2);
+            if(fileSend) fileSend.close();
+            var cp = ..string.cmp("UTF-8", this.charset) != 0 ? charset2Codepage(this.charset) : 65001;
+            fileSend = makeMultipartStream(fields, cp);
+            var contentLength = 0;
+            this._http.onSendBegin = function() {
+                contentLength = fileSend.size();
+                if(stepProc) stepProc(null, 0, contentLength, contentLength);
+                return contentLength;
+            };
+            this._http.onSend = function(remainSize) {
+                var str = fileSend.read(blockSize);
+                if(stepProc) {
+                    var ok, ret = ..call(stepProc, this, str, str ? #str : 0, contentLength, remainSize);
+                    if(!ok) { fileSend.close(); error(ret, 2); }
+                    if(ret === false) return null;
+                }
+                return str;
+            };
+            this.contentType = fileSend.contentType();
+            return this;
+        };
+
+        this.sendFile = function(path, stepProc, mime, blockSize = 0x2000) {
+            if(!path) error("请指定路径参数", 2);
+            if(fileSend) fileSend.close();
+            var err;
+            fileSend, err = ..io.file(path, "rb");
+            if(!fileSend) return null, err;
+            var contentLength = 0;
+            this._http.onSendBegin = function() {
+                contentLength = ..io.getSize(path) : 0;
+                if(stepProc) stepProc(null, 0, contentLength, contentLength);
+                return contentLength;
+            };
+            this._http.onSend = function(remainSize) {
+                var sendData = fileSend.read(blockSize);
+                if(!sendData || #sendData == 0) return null;
+                if(stepProc && stepProc(sendData, #sendData, contentLength, remainSize) === false) return null;
+                return sendData;
+            };
+            this.contentType = mime || guessMime(path);
+            return this;
+        };
+
+        this.receiveFile = function(path, stepProc, saveDir) {
+            if(!path) error("请指定路径参数", 2);
+            if(saveDir) path = ..io.joinpath(saveDir, path);
+            if(fileReceive) fileReceive.close();
+            var err;
+            fileReceive, err = ..io.file(path, "w+b");
+            if(!fileReceive) {
+                var sp = ..io.splitpath(path);
+                if(sp && sp.dir) ..io.createDir(sp.dir);
+                fileReceive, err = ..io.file(path, "w+b");
+                if(!fileReceive) return null, err;
+            }
+            this._http.onReceiveBegin = function(statusCode, contentLength) {
+                if(stepProc) return stepProc(0, 0, contentLength, statusCode);
+            };
+            this._http.onReceive = function(recvData, recvSize, contentLength) {
+                fileReceive.write(recvData);
+                if(stepProc) return stepProc(recvData, recvSize, contentLength);
+            };
+            return this;
+        };
+
+        this._cleanupFiles = function() {
+            if(fileSend) {
+                fileSend.close();
+                fileSend = null;
+                this._http.onSendBegin = null;
+                this._http.onSend = null;
+            }
+            if(fileReceive) {
+                fileReceive.close();
+                fileReceive = null;
+                this._http.onReceiveBegin = null;
+                this._http.onReceive = null;
+            }
+        };
+
+        this._hasFileReceive = function() { return fileReceive !== null; };
+
+        ..table.gc(this, "close");
+    };
+
+    setHeaders = function(headers) {
+        if(_type(this.defaultHeaders) != "table") this.defaultHeaders = null;
+        this.defaultHeaders = ..table.assign(this.defaultHeaders : {}, headers);
+    };
+
+    setHeader = function(k, v) {
+        this.setHeaders({ [k] = v });
+    };
+
+    addHeader = function(k, v) {
+        if(_type(this.defaultHeaders) == "table") {
+            var p = this.defaultHeaders[k];
+            if(p !== null) {
+                if(_type(p) == "table") _push(p, v);
+                else this.defaultHeaders[k] = { p; v };
+                return;
+            }
+        }
+        this.setHeaders({ [k] = v });
+    };
+
+    requestEx = function(req) {
+        if(!req) error("参数必须指定 lastRequestInfo", 2);
+        return this.request(req.url, req.params, req.httpMethod, req.urlParams, req.receiveCallback);
+    };
+
+    request = function(url, params, httpMethod, urlParams, receiveCallback, ...) {
+        if(owner && owner.__clientMethod) {
+            var send = this[owner.__clientMethod];
+            var ok, err = send(params, urlParams, receiveCallback, ...);
+            urlParams, receiveCallback = null, null;
+            if(!ok) return null, err;
+            if(send == this.receiveFile) return owner;
+            params = null;
+        }
+
+        httpMethod = !httpMethod ? (owner ? owner.__httpMethod : this.defaultHttpMethod) : httpMethod;
+        httpMethod = ..string.upper(httpMethod : "GET");
+
+        this.lastRequestInfo = {
+            url = url;
+            params = _type(params) == "table" ? ..table.assign({}, params) : params;
+            httpMethod = httpMethod;
+            urlParams = urlParams;
+            receiveCallback = receiveCallback;
+        };
+
+        this.lastRequestUrl = url;
+        this.lastRequestMethod = httpMethod;
+
+        var utf8 = ..string.cmp("UTF-8", this.charset) == 0;
+        var codepage = charset2Codepage(this.charset) : 0;
+
+        if(this.extraUrlParameters) {
+            this.lastRequestUrl = ..inet.url.appendExtraInfo(
+                this.lastRequestUrl, ..inet.url.stringifyParameters(this.extraUrlParameters, codepage)
+            );
+        }
+
+        if(urlParams) {
+            if(_type(urlParams) == "function") receiveCallback = urlParams;
+            else {
+                this.lastRequestUrl = ..inet.url.appendExtraInfo(
+                    this.lastRequestUrl, ..inet.url.stringifyParameters(urlParams, codepage)
+                );
+            }
+        }
+
+        if(this.extraParameters) {
+            if(params === null) {
+                params = ..table.mix({}, this.extraParameters);
+            } elseif(_type(params) == "table") {
+                for(k, v in this.extraParameters) {
+                    if(params[k] === null) {
+                        params[k] = v;
+                        continue;
+                    }
+                    if(_type(v) === "table" && _type(params[k]) === "table") {
+                        ..table.mix(params[k], v);
+                    }
+                }
+            }
+        }
+
+        if(this.beforeStringifyRequestParameters) {
+            var err, errCode;
+            params, err, errCode = this.beforeStringifyRequestParameters(params, codepage);
+            if(!params && err) return null, err, errCode;
+        }
+
+        var tParams = params;
+        if(params !== null && _type(params) != "string") {
+            if(httpMethod == "GET") {
+                params = ..inet.url.stringifyParameters(params, codepage);
+            } else {
+                var err, errCode;
+                params, err, errCode = this.stringifyRequestParameters(params, codepage);
+                if(!params && err) return null, err, errCode;
+            }
+        }
+
+        if(this.afterStringifyRequestParameters) {
+            var err, errCode;
+            params, err, errCode = this.afterStringifyRequestParameters(params, codepage);
+            if(!params && err) return null, err, errCode;
+        }
+
+        var contentType = this.contentType || this.defaultContentType;
+        var headers = null;
+        if(this.beforeRequestHeaders) {
+            headers = this.beforeRequestHeaders(tParams, params || "", this.lastRequestUrl, httpMethod, contentType);
+        }
+
+        this.lastResponseData = null;
+        this.lastStatusCode = null;
+        this.lastResponseErrorData = null;
+
+        this._http.beforeSend = this.beforeSend;
+        this._http.afterSend = this.afterSend;
+        this._http.defaultHeaders = this.defaultHeaders || this.addHeaders;
+        this._http.responseHeaders = this.responseHeaders;
+
+        if(receiveCallback) {
+            if(this._hasFileReceive()) {
+                error("调用 receiveFile 函数后的下一个请求不能指定 receiveCallback 回调参数", 2);
+            }
+            this._http.parseStreamData = this.parseResponseResult;
+            this._http.onReceiveBegin = null;
+            this._http.onReceive = receiveCallback;
+        } else {
+            this._http.parseStreamData = null;
+        }
+
+        headers = joinHeaders("Content-Type: " ++ contentType, this.tempHeaders, headers, this.extraHeaders);
+        if(this["(ＴＯＫＥＮ)"]) {
+            headers = joinHeaders("Authorization: " ++ this["(ＴＯＫＥＮ)"], headers);
+        }
+
+        var httpFlags = owner ? owner[["__httpFlags"]] : null;
+        var ret, errMsg, errCode = this._http.request(
+            this.lastRequestUrl, params, headers, this.referer, this.acceptType, this.lastRequestMethod, httpFlags
+        );
+
+        this.contentType = this.defaultContentType;
+        this.lastResponseContentType = this._http.responseContentType;
+        this.tempHeaders = null;
+
+        if(receiveCallback) this._http.onReceive = null;
+        this._cleanupFiles();
+
+        this.lastStatusCode = this._http.statusCode;
+        if(ret) {
+            if(this._http.responseContentType) {
+                var cs = ..string.match(this._http.responseContentType, `;\s*charset\s*=\s*"?([^;\s"]+)`);
+                if(cs) {
+                    this.charset = cs;
+                    utf8 = ..string.cmp("UTF-8", this.charset) == 0;
+                }
+            }
+
+            if(_type(ret) != "string") return ret;
+
+            if(#ret >= 3 && ret[1] == 0xEF && ret[2] == 0xBB && ret[3] == 0xBF) {
+                ret = _slice(ret, 4);
+                utf8 = true;
+            }
+
+            if(!utf8 && ..string.fromto) {
+                var cp = charset2Codepage(this.charset);
+                if(cp !== null) ret = ..string.fromto(ret, cp, 65001);
+            }
+            this.lastResponseData = ret;
+
+            if(this._http.lastReadErrCode) {
+                return null, ..lasterr(this._http.lastReadErrCode);
+            }
+
+            var pat = owner ? owner[["__pattern"]] : null;
+            if(pat && ret) {
+                var tp = _type(pat);
+                if(tp == "table" && ..string.map) return ..string.map(ret, pat);
+                elseif(tp == "function") return pat(ret);
+                ret = ..string.match(ret, pat);
+                if(!ret) return null, "服务器返回的数据中未找到匹配的部分";
+            }
+
+            if(!this.checkResponseResult) {
+                return this.parseResponseResult(ret);
+            } else {
+                return this.checkResponseResult(this.parseResponseResult(ret));
+            }
+        } else {
+            if(this.lastStatusCode == 401 && this.onAuthenticate) {
+                this._http.head(this.lastRequestUrl);
+                var authHeader = this._http.readHeader("WWW-Authenticate");
+                if(authHeader) {
+                    var req = this.lastRequestInfo;
+                    if(this.onAuthenticate(authHeader)) return this.requestEx(req);
+                }
+            }
+
+            if(_type(errMsg) == "string") {
+                if(this.lastStatusCode) {
+                    if(!utf8 && ..string.fromto) errMsg = ..string.fromto(errMsg, codepage, 65001);
+                    this.lastResponseData = errMsg;
+                    this.lastResponseErrorData = errMsg;
+                    if(this.parseResponseError) errMsg = this.parseResponseError(errMsg);
+                }
+            } elseif(!errMsg) {
+                errMsg = _httpStatusCode.format(errCode);
+            }
+            return null, errMsg, errCode;
+        }
+    };
+
+    httpGet  = function(...) { return this._http.get(...); };
+    headPost = function(url, params) { return this.request(url, params, "HEADPOST"); };
+    headGet  = function(url, params) { return this.request(url, params, "HEADGET"); };
+    head     = function(url, params) { return this.request(url, params, "HEAD"); };
+    get      = function(url, params, receiveCallback) { return this.request(url, params, "GET", null, receiveCallback); };
+    post     = function(url, params, receiveCallback) { return this.request(url, params, "POST", null, receiveCallback); };
+    put      = function(url, params) { return this.request(url, params, "PUT"); };
+    delete   = function(url, params) { return this.request(url, params, "DELETE"); };
+    patch    = function(url, params) { return this.request(url, params, "PATCH"); };
+
+    ok = function() {
+        var sc = this._http.statusCode;
+        return sc ? (sc >= 200 && sc < 300) : false;
+    };
+
+    lastStatusMessage = function() {
+        if(this.lastStatusCode) return _httpStatusCode[this.lastStatusCode], this.lastStatusCode;
+    };
+
+    lastResponse = function() {
+        var s = this.lastResponseData;
+        if(..console && _STUDIO_INVOKED) ..console.log(s);
+        else ..io.print(s);
+        return s;
+    };
+
+    lastResponseString = function() {
+        return this.lastResponseData;
+    };
+
+    lastResponseObject = function(field) {
+        if(this.lastResponseDataObject) return this.lastResponseDataObject;
+        if(this.lastResponseData) {
+            var e = this.parseResponseResult(this.lastResponseData);
+            if(field) return e ? e[[field]] : null;
+            return e;
+        }
+        return null;
+    };
+
+    lastResponseError = function(field) {
+        if(this.lastResponseErrorData) {
+            var e = null;
+            try {
+                e = this.parseResponseResult(this.lastResponseErrorData);
+                if(field && e) return e[[field]];
+            } catch(ex) {}
+            return e;
+        }
+        return null;
+    };
+
+    readHeader = function(name, index) { return this._http.readHeader(name, index); };
+    readHeaderList = function(name) { return this._http.readHeaderList(name); };
+    lastResponseHeaders = function(name, index) { return this._http.readHeader(name, index); };
+    lastResponseHeaderList = function(name) { return this._http.readHeaderList(name); };
+
+    api = function(urlTemplate, httpMethod, pattern, httpFlags) {
+        if(!urlTemplate) {
+            urlTemplate = this.defaultUrlTemplate;
+            if(!urlTemplate) error("参数@1错误", 2);
+        } elseif(this.defaultUrlTemplate && (urlTemplate[1] === 0x2F || urlTemplate[1] === 0x2E)) {
+            urlTemplate = ..inet.url.joinpath(this.defaultUrlTemplate, urlTemplate);
+        }
+
+        var urlRequest = urlTemplate;
+        urlRequest = ..string.replace(urlRequest, "/\{\s*\.\.\.\s*\}", "", 1);
+        urlRequest = ..string.replace(urlRequest, "\{[^}]*\}", "");
+
+        return {
+            __httpFlags = httpFlags;
+            __httpMethod = ..string.upper(httpMethod || this.defaultHttpMethod);
+            __urlTemplate = urlTemplate;
+            __urlReal = urlRequest;
+            __request = this.request;
+            __restClient = this;
+            __encodeKey = this.encodeKey;
+            __pattern = pattern;
+            @_meta;
+        };
+    };
+
+    declareApi = function(...) { return this.api(...); };
+
+    download = function(savePath, url, params) {
+        savePath = savePath || ..io.appData("aardio/temp/download/" ++ ..inet.url.getFileName(url));
+        var ok, err, errCode = this.receiveFile(savePath);
+        if(ok) {
+            ok, err, errCode = this[params ? "post" : "get"](url, params);
+            if(ok) return savePath;
+        }
+        return null, err, errCode;
+    };
+
+    endRequest = function() { this._http.endRequest(); };
+
+    notify = function(func, ...) {
+        var afterSend = this.afterSend;
+        this.afterSend = function() {
+            if(afterSend) ..invoke(afterSend, this);
+            this._http.endRequest();
+        };
+        func(...);
+        this.afterSend = afterSend;
+    };
+
+    getUserAgent = function() { return this._userAgent; };
+    ignoreCertErrors = function(ignore) { this._http.ignoreCertErrors(ignore); };
+
+    setAuth = function(user, pwd) {
+        this._http.username = user;
+        this._http.password = pwd;
+        this["(ＴＯＫＥＮ)"] = null;
+    };
+
+    setAuthToken = function(token, t) {
+        if(token && ..string.match(token, "^https?\:")) {
+            token = this._http.get(token);
+        }
+        if(!token) {
+            this["(ＴＯＫＥＮ)"] = null;
+            return false;
+        }
+        this._http.username = null;
+        this._http.password = null;
+        var prefix = (t === null) ? "Bearer" : t;
+        this["(ＴＯＫＥＮ)"] = (#prefix > 0) ? (prefix ++ " " ++ token) : token;
+        return true;
+    };
+
+    getAuthToken = function() {
+        var tok = this["(ＴＯＫＥＮ)"];
+        if(!tok) return null;
+        var parts = ..string.split(tok, " ", 2);
+        return parts[2] || parts[1];
+    };
+
+    setTimeouts = function(...) { return this._http.setTimeouts(...); };
+
+    setCookie = function(url, value, name, expires) {
+        if(!url) return false;
+        var apiSetCookieW = ::Wininet ? ::Wininet.api("InternetSetCookieW", "bool(ustring url, ustring name, ustring data)") : null;
+        if(!apiSetCookieW) return false;
+        if(_type(url) == "string") {
+            var data = value : "";
+            if(expires !== null) data = data ++ "; expires=" ++ _tostring(expires);
+            return apiSetCookieW(url, name, data) ? true : false;
+        }
+        return false;
+    };
+
+    close = function() {
+        this._cleanupFiles();
+        if(this._http) {
+            this._http.close();
+        }
+        return true;
+    };
+}
+if(prev_client) { for(k, v in prev_client) if(client[k] === null) client[k] = v; }
+
+namespace client {
+    var cpCache = {
+        ansi = 0;
+        gbk = 936;
+        gb2312 = 936;
+        gb18030 = 54936;
+        ["utf-8"] = 65001;
+        utf8 = 65001;
+        ["utf-8-sig"] = 65001;
+        unicode = 1200;
+        unicodefeff = 1200;
+        unicodefffe = 1201;
+        utf16 = 1200;
+        ["utf-16"] = 1200;
+        ["utf-16le"] = 1200;
+        ["utf-16be"] = 1201;
+        ascii = 20127;
+        ["us-ascii"] = 20127;
+        ["iso-8859-1"] = 28591;
+        latin1 = 28591;
+        big5 = 950;
+        shift_jis = 932;
+        ["euc-jp"] = 51932;
+        ["euc-kr"] = 51949;
+    };
+
+    charset2Codepage = function(charset) {
+        if(charset === null) {
+            return ::Kernel32 ? ::Kernel32.GetACP() : 65001;
+        }
+        if(..type(charset) != "string") error("参数必须是字符串", 2);
+        var lc = ..string.lower(charset);
+        var cp = cpCache[lc];
+        if(cp !== null) return cp;
+        var num = ..string.match(lc, "^cp(\d+)$");
+        if(num) return ..tonumber(num, 10);
+        return null;
+    };
+
+    parseResponseResult = function(ret, streamChunk) {
+        return ret;
+    };
+
+    _httpStatusCode = {
+        [100] = "提示/客户端应继续请求";
+        [101] = "提示/切换协议";
+        [102] = "提示/处理中";
+        [200] = "已成功";
+        [201] = "已成功/创建资源";
+        [202] = "已成功/接受请求";
+        [203] = "已成功/非权威信息";
+        [204] = "已成功/无内容";
+        [205] = "已成功/重置内容";
+        [206] = "已成功/断点续传部分内容";
+        [207] = "已成功/多状态";
+        [208] = "已成功/已报告";
+        [300] = "重定向/多项选择";
+        [301] = "重定向/永久移动地址";
+        [302] = "重定向/已找到地址";
+        [303] = "重定向/参见其他";
+        [304] = "重定向/未修改使用缓存";
+        [305] = "重定向/需使用代理";
+        [306] = "重定向/未使用";
+        [307] = "重定向/临时";
+        [400] = "客户端错误/错误请求";
+        [401] = "客户端错误/未授权";
+        [402] = "客户端错误/需付费";
+        [403] = "客户端错误/禁止访问";
+        [404] = "客户端错误/未找到";
+        [405] = "客户端错误/错误的指令动词";
+        [406] = "客户端错误/拒绝请求";
+        [407] = "客户端错误/要求代理认证";
+        [408] = "客户端错误/请求超时";
+        [409] = "客户端错误/冲突";
+        [410] = "客户端错误/已删除";
+        [411] = "客户端错误/未指定长度";
+        [412] = "客户端错误/未满足前提条件";
+        [413] = "客户端错误/请求实体太大";
+        [414] = "客户端错误/请求地址太长";
+        [415] = "客户端错误/不支持的媒体类型";
+        [416] = "客户端错误/错误的字节区段";
+        [417] = "客户端错误/预期结果失败";
+        [418] = "客户端错误/无法满足请求";
+        [422] = "客户端错误/不可处理实体";
+        [423] = "客户端错误/已锁定";
+        [424] = "客户端错误/失败的依赖";
+        [429] = "客户端错误/请求数过多";
+        [451] = "客户端错误/法律原因禁止访问";
+        [500] = "服务器错误/内部错误";
+        [501] = "服务器错误/未实现";
+        [502] = "服务器错误/网关故障";
+        [503] = "服务器错误/无效服务";
+        [504] = "服务器错误/网关超时";
+        [505] = "服务器错误/不支持的HTTP协议版本";
+        [507] = "服务器错误/存储空间不足";
+        en = {
+            [100] = "Continue";
+            [101] = "Switching Protocols";
+            [102] = "Processing";
+            [200] = "OK";
+            [201] = "Created";
+            [202] = "Accepted";
+            [203] = "Non-Authoritative Information";
+            [204] = "No Content";
+            [205] = "Reset Content";
+            [206] = "Partial Content";
+            [207] = "Multi-Status";
+            [208] = "Already Reported";
+            [300] = "Multiple Choices";
+            [301] = "Moved Permanently";
+            [302] = "Moved Temporarily";
+            [303] = "See Other";
+            [304] = "Not Modified";
+            [305] = "Use Proxy";
+            [307] = "Redirect Keep Verb";
+            [400] = "Bad Request";
+            [401] = "Unauthorized";
+            [402] = "Payment Required";
+            [403] = "Forbidden";
+            [404] = "Not Found";
+            [405] = "Method Not Allowed";
+            [406] = "Not Acceptable";
+            [407] = "Proxy Authentication Required";
+            [408] = "Request Timed-Out";
+            [409] = "Conflict";
+            [410] = "Gone";
+            [411] = "Length Required";
+            [412] = "Precondition Failed";
+            [413] = "Request Entity Too Large";
+            [414] = "Request, URI Too Large";
+            [415] = "Unsupported Media Type";
+            [416] = "Requested Range not satisfiable";
+            [417] = "Expectation failed";
+            [418] = "I'm a teapot";
+            [422] = "Unprocessable Entity";
+            [423] = "Locked";
+            [424] = "Failed Dependency";
+            [429] = "Too Many Requests";
+            [451] = "Unavailable For Legal Reason";
+            [500] = "Internal Server Error";
+            [501] = "Not Implemented";
+            [502] = "Bad Gateway";
+            [503] = "Server Unavailable";
+            [504] = "Gateway Timed-Out";
+            [505] = "HTTP Version not supported";
+            [507] = "Insufficient Storage Space";
+        };
+        format = function(status) {
+            if(..type(status) == "string") return status;
+            if(!status) return null;
+            status = ..math.floor(status);
+            return ..string.format("%d %s", status, owner.en[status] || "Error");
+        };
+    };
+
+    _defaultMethod = {
+        head = "HEAD"; get = "GET"; post = "POST"; put = "PUT"; delete = "DELETE"; patch = "PATCH";
+        headHead = "HEAD"; getGet = "GET"; postPost = "POST"; putPut = "PUT"; deleteDelete = "DELETE"; patchPatch = "PATCH";
+        sendMultipartForm = ""; sendFile = ""; receiveFile = ""; getUrl = ""; getRestClient = "";
+    };
+
+    _defaultMethodUrl = {
+        headHead = "/head"; getGet = "/get"; postPost = "/post"; putPut = "/put"; deleteDelete = "/delete"; patchPatch = "/patch";
+    };
+
+    _meta = {
+        _get = function(k, ownerCall) {
+            var defMethod = (ownerCall !== null) ? _defaultMethod[k] : null;
+            if(defMethod !== null) {
+                if(#defMethod == 0) {
+                    if(k === "getUrl") return function() { return owner.__urlReal; };
+                    if(k === "getRestClient") return function() { return owner.__restClient; };
+                }
+                var apiObj = {
+                    __urlReal = owner[["__urlReal"]];
+                    __urlTemplate = owner[["__urlTemplate"]];
+                    __httpFlags = owner[["__httpFlags"]];
+                    __request = owner[["__request"]];
+                    __restClient = owner[["__restClient"]];
+                    __pattern = owner[["__pattern"]];
+                    __encodeKey = owner[["__encodeKey"]];
+                    @_meta;
+                };
+                if(#defMethod > 0) {
+                    if(owner[["__httpMethod"]] != "HEAD") apiObj.__httpMethod = defMethod;
+                    else apiObj.__httpMethod = "HEAD" ++ defMethod;
+                    if(#k > #defMethod) {
+                        apiObj = apiObj[_defaultMethodUrl[k]];
+                    }
+                } else {
+                    apiObj.__httpMethod = owner[["__httpMethod"]];
+                    apiObj.__clientMethod = k;
+                }
+                owner[[k]] = apiObj;
+                return apiObj;
+            } else {
+                var tk = ..type(k);
+                var urlTemplate, count;
+                if(tk == "string" && #k > 0 && k[1] == 0x5F) return null;
+                elseif(tk == "table") {
+                    var encodeKey = owner.__encodeKey;
+                    if(..table.isArray(k)) {
+                        var ek = encodeKey(k);
+                        if(ek) return owner[ek];
+                        return null;
+                    }
+                    urlTemplate, count = ..string.replace(
+                        owner[["__urlTemplate"]],
+                        "\{\s*(/?)(\w+)\s*\}",
+                        function(slash, t) {
+                            return k[t] !== null ? (slash ++ encodeKey(..tostring(k[t]))) : "";
+                        }
+                    );
+                } else {
+                    k = ..tostring(k);
+                    if(!k) return null;
+                    var ek = owner.__encodeKey(k);
+                    var repk = ..string.replace(ek, "\\", "\\\\");
+                    urlTemplate, count = ..string.replace(
+                        owner[["__urlTemplate"]],
+                        "\{(/?)\s*\w+\s*\}",
+                        #repk > 0 ? ("\1" ++ repk) : "",
+                        1
+                    );
+                    if(!count) {
+                        urlTemplate, count = ..string.replace(
+                            owner[["__urlTemplate"]],
+                            "\{\s*\.\.\.\s*\}",
+                            repk ++ "/{...}",
+                            1
+                        );
+                        if(!count) {
+                            urlTemplate = owner[["__urlTemplate"]];
+                            if(#urlTemplate > 0 && urlTemplate[#urlTemplate] != 0x2F && (#ek == 0 || ek[1] != 0x2F)) {
+                                urlTemplate = urlTemplate ++ "/";
+                            }
+                            urlTemplate = urlTemplate ++ ek;
+                        }
+                    }
+                }
+
+                var urlRequest = urlTemplate;
+                urlRequest = ..string.replace(urlRequest, "/\{\s*\.\.\.\s*\}", "", 1);
+                urlRequest = ..string.replace(urlRequest, "\{[^}]*\}", "");
+
+                var apiObj = {
+                    __urlReal = urlRequest;
+                    __urlTemplate = urlTemplate;
+                    __httpFlags = owner[["__httpFlags"]];
+                    __httpMethod = owner[["__httpMethod"]];
+                    __request = owner[["__request"]];
+                    __restClient = owner[["__restClient"]];
+                    __pattern = owner[["__pattern"]];
+                    __encodeKey = owner[["__encodeKey"]];
+                    @_meta;
+                };
+                owner[[k]] = apiObj;
+                return apiObj;
+            }
+        };
+        _call = function(params, urlParams, receiveCallback, ...) {
+            return owner.__request(owner.__urlReal, params, null, urlParams, receiveCallback, ...);
+        };
+        _keys = {};
+        _type = "object";
+    };
+}

@@ -1,0 +1,202 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：textkit.ansi（x86/x64 统一实现）
+
+import textkit;
+import textkit.patch;
+import textkit.editor;
+import fsys.file;
+namespace textkit.ansi;
+
+var apiGetLastError = ::Kernel32.api("GetLastError","INT()");
+var apiMoveFileExW = ::Kernel32.api("MoveFileExW","bool(ustring existingFileName,ustring newFileName,INT flags)");
+var apiReplaceFileW = ::Kernel32.api("ReplaceFileW","bool(ustring replacedFileName,ustring replacementFileName,ustring backupFileName,INT replaceFlags,pointer exclude,pointer reserved)");
+
+var fields = {
+	read = ["path","startLine","lineCount","maxBytes","lineNumbers"];
+	patch = ["path","patches","backup","dryRun","previewMaxBytes"];
+	edit = ["path","operation","oldText","newText","anchor","beginAnchor","endAnchor","includeAnchors","startLine","endLine","expectedOldText","expectedCount","replaceAll","preserveEol","backup","dryRun","previewMaxBytes"];
+	save = ["path","content","backup","dryRun"];
+};
+var fail = function(path,code,message,info){
+	var r = info || {};
+	r.ok=false;r.written=false;r.path=path;r.code=code;r.error=message;
+	return r;
+}
+var integer = lambda(n,min) type(n)=="number" && n>=min && n==..math.floor(n) && n<1/0;
+var validate = function(args,method){
+	if(type(args)!="table") return null,fail(null,"invalid_argument","必须传入包含 path 的参数表。");
+	if(type(args.path)!="string" || !#args.path || ..string.indexOf(args.path,'\0'))
+		return null,fail(null,"invalid_argument","path 必须是非空文件路径。",{field="path"});
+	var path = ..io.fullpath(args.path);
+	for key,value in args {
+		if(!..table.find(fields[method],key))
+			return null,fail(path,"invalid_argument","此接口不接受该参数；编码固定为默认 ANSI，不提供 codepage 或 compile。",{field=key});
+	}
+	for i,key in ["backup","dryRun","lineNumbers"] {
+		if(args[key]!==null && type(args[key])!="boolean")
+			return null,fail(path,"invalid_argument","开关必须是布尔值。",{field=key});
+	}
+	if(..io.isDir(path)) return null,fail(path,"not_a_file","path 指向目录而不是文件。");
+	return path;
+}
+// 只读取真实文件；不会把读取失败误当成新文件，也不读取 EXE 内嵌资源。
+var loadFile = function(path,allowMissing){
+	var f = ..fsys.file(path,0x80000000,3,3,0x80);
+	if(!f){
+		var code = apiGetLastError();
+		if(allowMissing && code==2) return null;
+		return null,fail(path,"read_failed","无法读取目标文件。",{systemError=code});
+	}
+	var size = f.size();
+	var bytes = "";
+	if(size) bytes = f.read(-1);
+	f.close();
+	if(size===null || bytes===null || #bytes!=size)
+		return null,fail(path,"read_failed","无法完整读取目标文件。");
+	if(..string.indexOf(bytes,'\0')) return null,fail(path,"invalid_text","文件含 NUL；本库仅处理默认 ANSI 文本文件，不处理二进制资源。");
+	return bytes;
+}
+var validText = lambda(text) type(text)=="string" && !..string.isUtf16(text) && !..string.indexOf(text,'\0') && (!#text || !!..string.len(text));
+var uniquePath = function(path,suffix){
+	var result;
+	do {result=path ++ suffix ++ ..tostring(..time.stamp()) ++ "." ++ ..string.random(10);}
+	while(..io.exists(result));
+	return result;
+}
+// 私有文件提交层
+var commit = function(path,original,bytes,args,info){
+	info = info || {};
+	info.ok=true;info.path=path;info.written=false;info.dryRun=!!args.dryRun;
+	info.originalBytes=original ? #original : 0;info.resultBytes=#bytes;info.changed=original!==bytes;
+	if(args.dryRun || !info.changed) return info;
+
+	var tempPath = uniquePath(..io.joinpath(..io.splitpath(path).dir,".ansi-edit"),".tmp.");
+	var f = ..fsys.file(tempPath,0x40000000,0,1,0x80); // CREATE_NEW, exclusive
+	if(!f) return fail(path,"stage_failed","无法创建同目录暂存文件。",{systemError=apiGetLastError()});
+	var saved = f.write(bytes);
+	var flushed = f.flush();
+	f.close();
+	if(!saved || !flushed || ..string.load(tempPath)!==bytes){
+		..io.remove(tempPath);
+		return fail(path,"stage_failed","暂存文件未完整写入；目标未改动。");
+	}
+	var current,readError = loadFile(path,original===null);
+	if(readError || current!==original){
+		..io.remove(tempPath);
+		return fail(path,"file_changed","文件在处理期间已被修改或无法复查；提交已取消。",{hint="重新读取文件并生成修改，不要盲目重试旧补丁。"});
+	}
+	var backupPath,committed;
+	if(original===null){
+		committed = apiMoveFileExW(tempPath,path,0);
+	}
+	else {
+		backupPath = uniquePath(path,".ansi.bak.");
+		committed = apiReplaceFileW(path,tempPath,backupPath,0,null,null);
+	}
+	if(!committed){
+		var code = apiGetLastError();
+		if(backupPath && !..io.exists(path) && ..io.exists(backupPath))
+			apiMoveFileExW(backupPath,path,0);
+		var intact = original===null;
+		if(original!==null) intact=..string.load(path)===original;
+		var r = fail(path,"commit_failed","文件提交失败。",{systemError=code;originalIntact=intact});
+		if(backupPath && ..io.exists(backupPath)) r.backupPath=backupPath;
+		if(intact){
+			if(!..io.remove(tempPath)) r.stagedPath=tempPath;
+			r.hint="检查只读属性、占用、目录权限，或是否有其他进程刚创建了目标。";
+		}
+		else {
+			r.recoveryRequired=true;
+			if(..io.exists(tempPath)) r.stagedPath=tempPath;
+			r.hint="不要继续编辑；先检查目标和 backupPath，使用原始字节备份恢复。";
+		}
+		return r;
+	}
+	info.written=true;
+	if(backupPath){
+		if(args.backup!==false || !..io.remove(backupPath)) info.backupPath=backupPath;
+	}
+	return info;
+}
+var editFile = function(args,isPatch){
+	var method="edit";
+	if(isPatch) method="patch";
+	var path,err = validate(args,method);
+	if(!path) return err;
+	var original,err = loadFile(path);
+	if(err) return err;
+	var text = ..string.fromto(original,0,65001);
+	var result,err,info;
+	if(isPatch) result,err,info=..textkit.patch.apply(text,args.patches,args);
+	else result,err,info=..textkit.editor.process(text,args);
+	if(result===null) return fail(path,info[["code"]] || "edit_failed",err,info);
+	if(!validText(result)) return fail(path,"invalid_text","新内容必须是 UTF-8 字符串且不能包含 NUL。");
+	var bytes=original;
+	if(result!==text) bytes=..string.fromto(result,65001,0);
+	return commit(path,original,bytes,args,info);
+}
+
+read = function(args){
+	var path,err = validate(args,"read");
+	if(!path) return err;
+	var startLine,lineCount,maxBytes=args.startLine,args.lineCount,args.maxBytes;
+	if(startLine===null) startLine=1;
+	if(lineCount===null) lineCount=120;
+	if(maxBytes===null) maxBytes=20000;
+	if(!integer(startLine,1) || !integer(lineCount,1) || !integer(maxBytes,0))
+		return fail(path,"invalid_argument","startLine/lineCount 必须为正整数，maxBytes 必须为非负整数。");
+	var original,err=loadFile(path);
+	if(err) return err;
+	var text=..string.fromto(original,0,65001);
+	var parts,pos,line,used,shown= [],1,1,0,0;
+	var clipped,full=false,false;
+	while(true){
+		var a,b=..string.find(text,"<\r\n>|[\r\n]",pos);
+		var last=#text;
+		if(a) last=a-1;
+		if(line>=startLine && line-startLine<lineCount){
+			if(!full){
+				var value="";
+				if(last>=pos) value=..string.slice(text,pos,last,false);
+				var prefix="";
+				if(args.lineNumbers!==false) prefix=..tostring(line) ++ ": ";
+				var separator="";
+				if(shown) separator='\n';
+				var available=maxBytes-used-#separator-#prefix;
+				if(available<0){full=true;clipped=true;}
+				else {
+					var piece=..textkit.truncate(value,available);
+					..table.push(parts,separator,prefix,piece);
+					used+=#separator+#prefix+#piece;shown++;
+					if(#piece<#value){full=true;clipped=true;}
+				}
+			}
+		}
+		if(!a) break;
+		pos=b+1;line++;
+	}
+	if(startLine>line) return fail(path,"line_out_of_range","起始行超出文件范围。",{totalLines=line});
+	return {
+		ok=true;path=path;data=..string.join(parts);originalBytes=#original;textBytes=used;
+		startLine=startLine;endLine=startLine+shown-1;totalLines=line;
+		lineNumbers=args.lineNumbers!==false;truncated=clipped || startLine+shown<=line;
+		clipped=clipped;
+	};
+}
+patch = function(args){return editFile(args,true);}
+edit = function(args){return editFile(args,false);}
+save = function(args){
+	var path,err=validate(args,"save");
+	if(!path) return err;
+	if(!validText(args.content)) return fail(path,"invalid_text","content 必须显式指定为 UTF-8 字符串且不能包含 NUL；空字符串表示空文件。",{field="content"});
+	var original,err=loadFile(path,true);
+	if(err) return err;
+	return commit(path,original,..string.fromto(args.content,65001,0),args);
+}
+
+/*****intellisense()
+textkit.ansi = 默认 ANSI 文件接口，专用于 AI 自动化中的 bat、VB6 等遗留文本文件。\n只操作文件，不处理传入的内存文本；内存文本仍使用 textkit。固定 codepage=0，不检测编码、不修复乱码、不编译执行；参数与返回文本均为 UTF-8。\n均返回结果表，先检查 ok；失败读 code/error/hint。patch/edit/save 默认原始字节备份，dryRun 无写入。
+textkit.ansi.read(.(args) = 读取 ANSI 文件的有界 UTF-8 视图。\n{path;startLine=1;lineCount=120;maxBytes=20000;lineNumbers=true}。
+textkit.ansi.patch(.(args) = 对 ANSI 文件应用 SEARCH/REPLACE 补丁。\n{path;patches;backup=true;dryRun=false;previewMaxBytes=1024}。
+textkit.ansi.edit(.(args) = 对 ANSI 文件执行结构化字面编辑。\n公共字段 path/operation/backup=true/dryRun=false/previewMaxBytes=1024。
+textkit.ansi.save(.(args) = 新建或明确全文覆盖 ANSI 文件，不追加。\n{path;content;backup=true;dryRun=false}，父目录须已存在。
+end intellisense*****/

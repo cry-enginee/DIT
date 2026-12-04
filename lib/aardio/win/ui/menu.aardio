@@ -1,0 +1,778 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.menu（x86/x64 统一实现）
+
+if(.._OS == "macos" && ..macos && ..macos.available && ..macos.available()) {
+    import win.backend.macos.menu;
+    return;
+}
+
+import win.ui;
+import win.backend;
+import util.metaProperty;
+
+namespace win.ui;
+
+var _type = ..type;
+var _table = ..table;
+var _tonumber = ..tonumber;
+var _m = ..win.backend.ensureMenuApis();
+
+// Import-time static binding to shared Direct FFI aliases (zero wrapper overhead)
+var apiCreateMenu         = _m.createMenu;
+var apiCreatePopupMenu    = _m.createPopupMenu;
+var apiSetMenu            = _m.setMenu;
+var apiGetMenu            = _m.getMenu;
+var apiGetSystemMenu      = _m.getSystemMenu;
+var apiDrawMenuBar        = _m.drawMenuBar;
+var apiIsMenu             = _m.isMenu;
+var apiDestroyMenu        = _m.destroyMenu;
+var apiAppendMenuW        = _m.appendMenuW;
+var apiInsertMenuW        = _m.insertMenuW;
+var apiModifyMenuW        = _m.modifyMenuW;
+var apiGetMenuStringW     = _m.getMenuStringW;
+var apiGetMenuState       = _m.getMenuState;
+var apiCheckMenuItem      = _m.checkMenuItem;
+var apiEnableMenuItem     = _m.enableMenuItem;
+var apiDeleteMenu         = _m.deleteMenu;
+var apiRemoveMenu         = _m.removeMenu;
+var apiGetMenuItemID      = _m.getMenuItemID;
+var apiGetMenuItemCount   = _m.getMenuItemCount;
+var apiGetSubMenu         = _m.getSubMenu;
+var apiLoadMenuW          = _m.loadMenuW;
+var apiLoadMenuIntW       = _m.loadMenuIntW;
+var apiSetMenuItemBitmaps = _m.setMenuItemBitmaps;
+var apiTrackPopupMenu     = _m.trackPopupMenu;
+var apiGetMenuItemInfoW   = _m.getMenuItemInfoW;
+var apiSetMenuItemInfoW   = _m.setMenuItemInfoW;
+var apiGetCursorPos       = _m.getCursorPos;
+
+// Unified x86/x64 MENUITEMINFOW struct (48 bytes on x86, 80 bytes on x64)
+var miiStructSize;
+if(.._PTR_SIZE == 8) {
+    miiStructSize = 80;
+} else {
+    miiStructSize = 48;
+}
+
+class MENUITEMINFO {
+    INT cbSize = miiStructSize;
+    INT fMask;
+    INT fType;
+    INT fState;
+    INT wID;
+    pointer hSubMenu;
+    pointer hbmpChecked;
+    pointer hbmpUnchecked;
+    ADDR dwItemData;
+    pointer dwTypeData;
+    INT cch;
+    pointer hbmpItem;
+}
+
+var menuItemInfoCls = MENUITEMINFO;
+
+// Weak map keyed by integer HMENU address (safe across distinct pointer instances)
+var handle2menu = {};
+handle2menu@ = { _weak = "v" };
+
+var handleKey = function(h) {
+    if(!h) return null;
+    return _tonumber(h);
+};
+
+var allocCommandId = function(parentForm) {
+    if(parentForm && _type(parentForm._getFreeCommandId) == "function") {
+        return parentForm._getFreeCommandId();
+    }
+    if(!parentForm[["_mapCommandProc"]]) {
+        parentForm[["_mapCommandProc"]] = { lastFreeId = 5000 };
+    }
+    var map = parentForm[["_mapCommandProc"]];
+    var id = map.lastFreeId : 5000;
+    while(map[id] !== null) {
+        id += 1;
+    }
+    map.lastFreeId = id + 1;
+    return id;
+};
+
+var resolveItemIndex = function(id, flag) {
+    if((flag & 0x400/*_MF_BYPOSITION*/) == 0) {
+        return id;
+    }
+    return id - 1;
+};
+
+var freeCommandId = function(parentForm, id) {
+    if(!parentForm || !id) return;
+    if(_type(parentForm._freeCommandId) == "function") {
+        parentForm._freeCommandId(id);
+    } elseif(parentForm[["_mapCommandProc"]]) {
+        parentForm[["_mapCommandProc"]][id] = null;
+    }
+};
+
+getSysMenu = function(winform, revert) {
+    if(revert === null) revert = false;
+    var hwnd = _type(winform) == "table" ? winform[["hwnd"]] : winform;
+    var hmenu = apiGetSystemMenu(hwnd, revert ? true : false);
+    if(!hmenu) return null;
+    return popmenu(winform, hmenu);
+};
+
+getMenu = function(winform) {
+    var hwnd = _type(winform) == "table" ? winform[["hwnd"]] : winform;
+    var hmenu = apiGetMenu(hwnd);
+    if(!hmenu) return null;
+    return menu(winform, hmenu);
+};
+
+class menubase {
+    ctor(winform, resid, inst) {
+        if(!winform || (_type(winform) == "table" && !winform[["hwnd"]])) {
+            error("第一个构造参数必须指定有效窗口", 3);
+        } elseif(_type(winform) == "number") {
+            winform = { hwnd = winform; _mapCommandProc = { lastFreeId = 5000 } };
+        } elseif(_type(winform) == "table") {
+            if(_type(winform.getForm) == "function") {
+                winform = winform.getForm();
+            }
+            if(!winform[["_mapCommandProc"]]) {
+                winform[["_mapCommandProc"]] = { lastFreeId = 5000 };
+            }
+        } else {
+            error("第一个构造参数必须指定有效窗口", 3);
+        }
+
+        this.parent = winform;
+        if(_type(resid) == "number") {
+            if(_type(inst) == "string") {
+                this.dll = ..raw.loadDll(inst);
+                inst = this.dll.gethandle();
+            }
+            this.handle = apiLoadMenuIntW(inst, topointer(resid));
+            if(this.handle) handle2menu[handleKey(this.handle)] = this;
+        } elseif(_type(resid) == "string") {
+            if(_type(inst) == "string") {
+                this.dll = ..raw.loadDll(inst);
+                inst = this.dll.gethandle();
+            }
+            this.handle = apiLoadMenuW(inst, resid);
+            if(this.handle) handle2menu[handleKey(this.handle)] = this;
+        } elseif(_type(resid) == "pointer") {
+            this.handle = resid;
+            handle2menu[handleKey(this.handle)] = this;
+        }
+
+        this._subMenus = {};
+        this._createdCommandIds = {};
+
+        _table.gc(this, "dispose");
+    };
+
+    dispose = function() {
+        var isWindowMenu = this["(__isWindowMenu__)"];
+        if(this.handle && (!isWindowMenu) && apiIsMenu(this.handle)) {
+            handle2menu[handleKey(this.handle)] = null;
+            apiDestroyMenu(this.handle);
+            this.handle = null;
+        }
+
+        if(this._createdCommandIds) {
+            for(i = 1; #this._createdCommandIds; 1) {
+                freeCommandId(this.parent, this._createdCommandIds[i]);
+            }
+            _table.clear(this._createdCommandIds);
+        }
+
+        if(this._subMenus) {
+            _table.clear(this._subMenus);
+        }
+    };
+
+    saveSubMenu = function(sub) {
+        this._subMenus[sub] = true;
+        if(this["(__isWindowMenu__)"]) {
+            sub["(__isWindowMenu__)"] = true;
+            if(sub._subMenus) {
+                for(m, v in sub._subMenus) {
+                    sub.saveSubMenu(m);
+                }
+            }
+        }
+    };
+
+    addSeparator = function() {
+        return apiAppendMenuW(this.handle, 0x800/*_MF_SEPARATOR*/, 0, null);
+    };
+
+    add = function(label, proc, flag, id) {
+        if(_type(flag) == "function") flag = flag();
+        if(flag === null) flag = 0;
+        var subMenu = null;
+        var bitmap = null;
+        var bitmapChecked = null;
+        if(this.ownerDraw) flag = flag | 0x100/*_MF_OWNERDRAW*/;
+        var typProc = _type(proc);
+
+        if(_type(label) == "table") {
+            bitmap = label.bitmap;
+            bitmapChecked = label.bitmapCheckd || label.bitmapChecked;
+            flag = label.flag : 0;
+            if(this.ownerDraw) flag = flag | 0x100/*_MF_OWNERDRAW*/;
+            id = label.id;
+            subMenu = label.menu;
+            proc = label.proc;
+            typProc = _type(proc);
+            label = label.text;
+        } elseif(typProc == "table") {
+            subMenu = proc;
+            proc = null;
+        }
+
+        if(!label) {
+            apiAppendMenuW(this.handle, 0x800/*_MF_SEPARATOR*/ | flag, 0, null);
+            return null;
+        }
+
+        if(subMenu) {
+            if(!subMenu[["handle"]]) {
+                subMenu = ..win.ui.popmenu(this.parent).addTable(subMenu, 2);
+            } elseif(subMenu.parent != this.parent) {
+                error("子菜单与当前菜单指定了不一致的父窗体！", 2);
+            }
+
+            var hSubAddr = _tonumber(subMenu.handle);
+            apiAppendMenuW(this.handle, 0x10/*_MF_POPUP*/ | flag, hSubAddr, tostring(label));
+
+            if(bitmap || bitmapChecked) {
+                this.setBitmap(this.count(), bitmap, bitmapChecked, 0x400/*_MF_BYPOSITION*/);
+            }
+
+            this.saveSubMenu(subMenu);
+            return subMenu;
+        } else {
+            if((typProc == "number") && (id === null)) {
+                id = proc;
+                proc = null;
+            } elseif(proc === null) {
+                proc = this[["onMenuItemClick"]];
+            } elseif(typProc != "function") {
+                error("参数二必须是一个回调函数", 2);
+            }
+
+            if(!id) {
+                id = allocCommandId(this.parent);
+                _table.push(this._createdCommandIds, id);
+            }
+
+            if(proc !== null) {
+                this.parent._mapCommandProc[id] = proc;
+            }
+
+            apiAppendMenuW(this.handle, 0/*_MF_STRING*/ | flag, id, tostring(label));
+            if(bitmap || bitmapChecked) {
+                this.setBitmap(id, bitmap, bitmapChecked, 0x0/*_MF_BYCOMMAND*/);
+            }
+            return id;
+        }
+    };
+
+    addTable = function(args, lev) {
+        if(lev === null) lev = 1;
+        for(i = 1; #args; 1) {
+            var arg = args[i];
+            if(_type(arg) != "table") {
+                error("包含无效的菜单项参数 " ++ tostring(arg), lev + 1);
+            }
+
+            if(#arg > 0) {
+                if(_type(arg[2]) == "table" && (!arg[2][["handle"]])) {
+                    var subMenu = ..win.ui.popmenu(this.parent).addTable(arg[2], lev + 1);
+                    this.saveSubMenu(subMenu);
+                    this.add(arg[1], subMenu, arg[3], arg[4]);
+                } else {
+                    this.add(arg[1], arg[2], arg[3], arg[4]);
+                }
+            } else {
+                if(arg.menu) {
+                    if(!arg.menu[["handle"]]) {
+                        arg.menu = ..win.ui.popmenu(this.parent).addTable(arg.menu, lev + 1);
+                    }
+                    this.saveSubMenu(arg.menu);
+                }
+                this.add(arg);
+            }
+        }
+        if(this.redraw) this.redraw();
+        return this;
+    };
+
+    insert = function(position, label, proc, flag, id) {
+        if(position === null) position = 1;
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var subMenu = null;
+        var bitmap = null;
+        var bitmapChecked = null;
+        if(this.ownerDraw) flag = flag | 0x100/*_MF_OWNERDRAW*/;
+        var typProc = _type(proc);
+
+        if(_type(position) == "table") {
+            bitmap = position.bitmap;
+            bitmapChecked = position.bitmapCheckd || position.bitmapChecked;
+            label = position.text;
+            proc = position.proc;
+            typProc = _type(proc);
+            flag = position.flag : 0x400/*_MF_BYPOSITION*/;
+            if(this.ownerDraw) flag = flag | 0x100/*_MF_OWNERDRAW*/;
+            id = position.id;
+            subMenu = position.menu;
+            position = position.position : 1;
+        } elseif(typProc == "table") {
+            subMenu = proc;
+            proc = null;
+        }
+
+        var rawPos = position;
+        if((flag & 0x400) == 0x400) {
+            position = position - 1;
+        }
+
+        if(!label) {
+            apiInsertMenuW(this.handle, position, 0x800/*_MF_SEPARATOR*/ | flag, 0, null);
+            return null;
+        }
+
+        if(subMenu) {
+            if(!subMenu[["handle"]]) {
+                subMenu = ..win.ui.popmenu(this.parent).addTable(subMenu, 2);
+            }
+            var hSubAddr = _tonumber(subMenu.handle);
+            apiInsertMenuW(this.handle, position, 0x10/*_MF_POPUP*/ | flag, hSubAddr, tostring(label));
+
+            if(bitmap || bitmapChecked) {
+                this.setBitmap(rawPos, bitmap, bitmapChecked, 0x400/*_MF_BYPOSITION*/);
+            }
+            this.saveSubMenu(subMenu);
+            return subMenu;
+        } else {
+            if((typProc == "number") && (id === null)) {
+                id = proc;
+                proc = null;
+            } elseif(proc === null) {
+                proc = this[["onMenuItemClick"]];
+            } elseif(typProc != "function") {
+                error("参数二必须是一个回调函数", 2);
+            }
+
+            if(!id) {
+                id = allocCommandId(this.parent);
+                _table.push(this._createdCommandIds, id);
+            }
+
+            if(proc !== null) {
+                this.parent._mapCommandProc[id] = proc;
+            }
+
+            apiInsertMenuW(this.handle, position, 0/*_MF_STRING*/ | flag, id, tostring(label));
+            if(bitmap || bitmapChecked) {
+                this.setBitmap(id, bitmap, bitmapChecked, 0x0/*_MF_BYCOMMAND*/);
+            }
+            return id;
+        }
+    };
+
+    delete = function(position, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        this.reset(null, position, flag);
+        if((flag & 0x400) == 0x400) {
+            position = position - 1;
+        }
+        return apiDeleteMenu(this.handle, position, flag);
+    };
+
+    remove = function(position, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        this.reset(null, position, flag);
+        if((flag & 0x400) == 0x400) {
+            position = position - 1;
+        }
+        return apiRemoveMenu(this.handle, position, flag);
+    };
+
+    subMenu = function(position) {
+        var h = apiGetSubMenu(this.handle, position - 1);
+        if(!h) return null;
+        return handle2menu[handleKey(h)] || ..win.ui.popmenu(this.parent, h);
+    };
+
+    getSubMenu = function(position) {
+        var h = apiGetSubMenu(this.handle, position);
+        if(!h) return null;
+        return handle2menu[handleKey(h)] || ..win.ui.popmenu(this.parent, h);
+    };
+
+    getId = function(position, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        if((flag & 0x400) == 0x400) {
+            return apiGetMenuItemID(this.handle, position - 1);
+        }
+        return position;
+    };
+
+    getPos = function(id, flag) {
+        if(flag === null) flag = 0x0/*_MF_BYCOMMAND*/;
+        if((flag & 0x400) == 0x400) {
+            return id;
+        }
+        var total = this.count();
+        for(i = 1; total; 1) {
+            if(this.getId(i) == id) return i;
+        }
+        return null;
+    };
+
+    count = function() {
+        return apiGetMenuItemCount(this.handle);
+    };
+
+    reset = function(proc, position, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        if(position === null) position = 1;
+        var id = this.getId(position, flag);
+        if(id && id > 0) {
+            if(proc === null) {
+                freeCommandId(this.parent, id);
+            } else {
+                this.parent._mapCommandProc[id] = proc;
+            }
+        }
+    };
+
+    close = function() {
+        if(this.handle) {
+            handle2menu[handleKey(this.handle)] = null;
+            if(apiIsMenu(this.handle)) {
+                apiDestroyMenu(this.handle);
+            }
+        }
+
+        if(this._onClose) {
+            this._onClose();
+        }
+        this.handle = null;
+
+        if(this._createdCommandIds) {
+            for(i = 1; #this._createdCommandIds; 1) {
+                freeCommandId(this.parent, this._createdCommandIds[i]);
+            }
+            _table.clear(this._createdCommandIds);
+        }
+    };
+
+    check = function(id, chk, flag) {
+        if(chk === null) chk = true;
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var chkFlag = chk ? 0x8/*_MF_CHECKED*/ : 0x0/*_MF_UNCHECKED*/;
+        var item = resolveItemIndex(id, flag);
+        return apiCheckMenuItem(this.handle, item, flag | chkFlag);
+    };
+
+    enable = function(id, enb, flag) {
+        if(enb === null) enb = true;
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var enbFlag = (!enb) ? 0x1/*_MF_GRAYED*/ : 0x0/*_MF_ENABLED*/;
+        var item = resolveItemIndex(id, flag);
+        return apiEnableMenuItem(this.handle, item, flag | enbFlag);
+    };
+
+    checked = function(id, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var item = resolveItemIndex(id, flag);
+        var state = apiGetMenuState(this.handle, item, flag);
+        if(state == 0xFFFFFFFF) return false;
+        return (state & 0x8/*_MF_CHECKED*/) == 0x8/*_MF_CHECKED*/;
+    };
+
+    enabled = function(id, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var item = resolveItemIndex(id, flag);
+        var state = apiGetMenuState(this.handle, item, flag);
+        if(state == 0xFFFFFFFF) return false;
+        return (state & 0x3/*_MF_DISABLED|_MF_GRAYED*/) == 0;
+    };
+
+    getString = function(id, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var item = resolveItemIndex(id, flag);
+        var len, str = apiGetMenuStringW(this.handle, item, 256, 256, flag);
+        if(len && len > 0) return str;
+        return null;
+    };
+
+    setString = function(id, str, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var item = resolveItemIndex(id, flag);
+        var itemId = this.getId(id, flag);
+        var newId = itemId;
+        var modFlag = flag | 0x0/*_MF_STRING*/;
+        if(itemId == -1) {
+            var hSub = apiGetSubMenu(this.handle, item);
+            if(hSub) {
+                newId = _tonumber(hSub);
+                modFlag = modFlag | 0x10/*_MF_POPUP*/;
+            }
+        }
+        var ok = apiModifyMenuW(this.handle, item, modFlag, newId, tostring(str : ""));
+        if(ok) return str;
+        return null;
+    };
+
+    getItemInfo = function(position, mask, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var byPos = ((flag & 0x400) == 0x400);
+        var item = resolveItemIndex(position, flag);
+        var mii = menuItemInfoCls();
+        if(mask !== null) {
+            mii.fMask = mask;
+        } else {
+            mii.fMask = 0x3F; // MIIM_STATE|ID|SUBMENU|CHECKMARKS|TYPE|DATA
+        }
+        var ok;
+        ok, mii = apiGetMenuItemInfoW(this.handle, item, byPos, mii);
+        if(ok) return mii;
+        return null;
+    };
+
+    setItemInfo = function(position, mii, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        var byPos = ((flag & 0x400) == 0x400);
+        var item = resolveItemIndex(position, flag);
+        if(!mii.cbSize) mii.cbSize = ..raw.sizeof(mii);
+        return apiSetMenuItemInfoW(this.handle, item, byPos, mii);
+    };
+
+    setBitmap = function(position, bitmap, bitmapChecked, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        if(_type(bitmap) == "string" && ..io.exist(bitmap)) {
+            bitmap = ::LoadImage(null, ..io.fullpath(bitmap), 0/*_IMAGE_BITMAP*/, 0, 0, 0x10/*_LR_LOADFROMFILE*/);
+        }
+        if(_type(bitmapChecked) == "string" && ..io.exist(bitmapChecked)) {
+            bitmapChecked = ::LoadImage(null, ..io.fullpath(bitmapChecked), 0/*_IMAGE_BITMAP*/, 0, 0, 0x10/*_LR_LOADFROMFILE*/);
+        }
+        var item = resolveItemIndex(position, flag);
+        return apiSetMenuItemBitmaps(this.handle, item, flag, bitmap, bitmapChecked);
+    };
+
+    click = function(position, flag) {
+        if(flag === null) flag = 0x400/*_MF_BYPOSITION*/;
+        ::PostMessage(this.parent.hwnd, 0x111/*_WM_COMMAND*/, this.getId(position, flag), 0);
+    };
+
+    @_metaProperty;
+}
+
+var baseMenu = menubase;
+
+namespace menubase {
+    MENUITEMINFO = menuItemInfoCls;
+    ModifyMenuString = apiModifyMenuW;
+    GetMenuString = apiGetMenuStringW;
+    AppendMenu = apiAppendMenuW;
+    InsertMenu = apiInsertMenuW;
+    DestroyMenu = apiDestroyMenu;
+    GetMenuState = apiGetMenuState;
+    CheckMenuItem = apiCheckMenuItem;
+    EnableMenuItem = apiEnableMenuItem;
+    DeleteMenu = apiDeleteMenu;
+    RemoveMenu = apiRemoveMenu;
+    GetMenuItemID = apiGetMenuItemID;
+    LoadMenu = apiLoadMenuW;
+    GetSubMenu = apiGetSubMenu;
+    GetMenuItemCount = apiGetMenuItemCount;
+    SetMenuItemBitmaps = apiSetMenuItemBitmaps;
+    GetMenuItemInfo = apiGetMenuItemInfoW;
+    SetMenuItemInfo = apiSetMenuItemInfoW;
+
+    var _getSelIndex = function(obj) {
+        var n = obj.count();
+        for(i = 1; n; 1) {
+            if(obj.checked(i)) return i;
+        }
+        return null;
+    };
+    var _setSelIndex = function(obj, idx) {
+        var cur = _getSelIndex(obj);
+        if(cur) obj.check(cur, false);
+        if(idx) obj.check(idx, true);
+    };
+
+    _metaProperty = {
+        _isUtilMetaProperty = true;
+        _metaProperty_tag = true;
+        selIndex = {
+            _get = function() { return _getSelIndex(owner); };
+            _set = function(idx) { _setSelIndex(owner, idx); };
+        };
+        selId = {
+            _get = function() {
+                var idx = _getSelIndex(owner);
+                if(!idx) return null;
+                return owner.getId(idx);
+            };
+            _set = function(id) {
+                var pos = owner.getPos(id);
+                if(pos) _setSelIndex(owner, pos);
+            };
+        };
+        selText = {
+            _get = function() {
+                var idx = _getSelIndex(owner);
+                if(!idx) return null;
+                return owner.getString(idx);
+            };
+            _set = function(text) {
+                var n = owner.count();
+                for(i = 1; n; 1) {
+                    if(owner.getString(i) == text) {
+                        _setSelIndex(owner, i);
+                        break;
+                    }
+                }
+            };
+        };
+        _get = function(k) {
+            if(k == "selIndex") {
+                return _getSelIndex(owner);
+            } elseif(k == "selId") {
+                var idx = _getSelIndex(owner);
+                if(!idx) return null;
+                return owner.getId(idx);
+            } elseif(k == "selText") {
+                var idx = _getSelIndex(owner);
+                if(!idx) return null;
+                return owner.getString(idx);
+            }
+            return null;
+        };
+        _set = function(k, v) {
+            if(k == "selIndex") {
+                _setSelIndex(owner, v);
+            } elseif(k == "selId") {
+                var pos = owner.getPos(v);
+                if(pos) _setSelIndex(owner, pos);
+            } elseif(k == "selText") {
+                var n = owner.count();
+                for(i = 1; n; 1) {
+                    if(owner.getString(i) == v) {
+                        _setSelIndex(owner, i);
+                        break;
+                    }
+                }
+            } else {
+                owner[[k]] = v;
+            }
+        };
+    };
+}
+
+menu = class {
+    ctor(winform, resid, inst) {
+        if(_type(winform) == "table" && winform[["menu"]]) {
+            winform.menu.close();
+        }
+
+        this = baseMenu(winform, resid, inst);
+
+        if(!this.handle) {
+            this.handle = apiCreateMenu();
+            if(this.handle) handle2menu[handleKey(this.handle)] = this;
+        }
+
+        apiSetMenu(this.parent.hwnd, this.handle);
+        this.parent.menu = this;
+        this["(__isWindowMenu__)"] = true;
+    };
+
+    redraw = function() {
+        return apiDrawMenuBar(this.parent.hwnd);
+    };
+
+    _onClose = function() {
+        apiSetMenu(this.parent.hwnd, null);
+        this.parent.menu = null;
+        this.redraw();
+    };
+};
+
+namespace menu {
+    MENUITEMINFO = menuItemInfoCls;
+    _handle2menu = handle2menu;
+    findByHandle = function(hMenu) {
+        if(!hMenu) return null;
+        return handle2menu[handleKey(hMenu)];
+    };
+}
+
+popmenu = class {
+    ctor(winform, resid, inst) {
+        this = baseMenu(winform, resid, inst);
+        winform = this.parent;
+
+        if(!this.handle) {
+            this.handle = apiCreatePopupMenu();
+            if(this.handle) handle2menu[handleKey(this.handle)] = this;
+        }
+    };
+
+    popup = function(x, y, screen, flag) {
+        if(_type(x) == "table") {
+            screen, flag = y, screen;
+            y = x.y;
+            x = x.x;
+        } elseif(x === null || y === null) {
+            var pt = ::POINT();
+            var ok;
+            ok, pt = apiGetCursorPos(pt);
+            x, y = pt.x, pt.y;
+            screen = true;
+        }
+
+        if(flag === null) flag = 2/*_TPM_RIGHTBUTTON*/;
+
+        if((_type(x) != "number") || (_type(y) != "number")) {
+            error("菜单弹出坐标必须是数字", 2);
+        }
+
+        var pt = ::POINT(x, y);
+        if(screen) {
+            if(_type(screen) == "table" && screen[["hwnd"]]) {
+                ..win.mapPoint(screen[["hwnd"]], null, pt);
+            }
+        } else {
+            ::ClientToScreen(this.parent.hwnd, pt);
+        }
+
+        return apiTrackPopupMenu(this.handle, flag, pt.x, pt.y, 0, this.parent.hwnd, null);
+    };
+
+    popId = function(x, y, screen, flag) {
+        if(flag === null) flag = 2/*_TPM_RIGHTBUTTON*/;
+        return this.popup(x, y, screen, flag | 0x0100/*_TPM_RETURNCMD*/);
+    };
+
+    fireId = function(id, hwnd, ...) {
+        var func = id ? this.parent._mapCommandProc[id] : null;
+        if(_type(func) == "function") {
+            return func(id, hwnd, ...);
+        } else {
+            var targetHwnd = (_type(hwnd) == "table" && hwnd[["hwnd"]]) ? hwnd[["hwnd"]] : (hwnd : this.parent.hwnd);
+            return ::PostMessage(targetHwnd, 0x111/*_WM_COMMAND*/, id, 0);
+        }
+    };
+};
+
+namespace popmenu {
+    MENUITEMINFO = menuItemInfoCls;
+    CreatePopupMenu = apiCreatePopupMenu;
+    TrackPopupMenu = apiTrackPopupMenu;
+}

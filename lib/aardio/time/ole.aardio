@@ -1,0 +1,552 @@
+// DIT 标准库 [第 1 阶段目标：基础工具与数据层]：time.ole（x86/x64 统一实现）
+namespace ..time;
+
+var OLE_EPOCH_DAYS = 25569.0; // 1970-01-01 relative to 1899-12-30
+var SECS_PER_DAY = 86400.0;
+
+var isLeapYear = function(y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+};
+
+var daysInMonth = function(y, m) {
+    if(m == 2) return isLeapYear(y) ? 29 : 28;
+    if(m == 4 || m == 6 || m == 9 || m == 11) return 30;
+    return 31;
+};
+
+// Civil date (Y, M, D) to days since 1970-01-01 (Howard Hinnant algorithm)
+var civilToUnixDays = function(y, m, d) {
+    var yr = y - (m <= 2 ? 1 : 0);
+    var era = ..math.floor(yr / 400);
+    var yoe = yr - era * 400;
+    var doy = ..math.floor((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1;
+    var doe = yoe * 365 + ..math.floor(yoe / 4) - ..math.floor(yoe / 100) + doy;
+    return era * 146097 + doe - 719468;
+};
+
+// Days since 1970-01-01 to civil date (Y, M, D, dow[0=Sun..6=Sat])
+var unixDaysToCivil = function(z) {
+    var dow = (z + 4) % 7;
+    var z2 = z + 719468;
+    var era = ..math.floor(z2 / 146097);
+    var doe = z2 - era * 146097;
+    var yoe = ..math.floor((doe - ..math.floor(doe / 1460) + ..math.floor(doe / 36524) - ..math.floor(doe / 146096)) / 365);
+    var y = yoe + era * 400;
+    var doy = doe - (365 * yoe + ..math.floor(yoe / 4) - ..math.floor(yoe / 100));
+    var mp = ..math.floor((5 * doy + 2) / 153);
+    var d = doy - ..math.floor((153 * mp + 2) / 5) + 1;
+    var m = mp + (mp < 10 ? 3 : -9);
+    y = y + (m <= 2 ? 1 : 0);
+    return y, m, d, dow;
+};
+
+// Pure-aardio fallback for VariantTime <-> SYSTEMTIME (used on non-Windows platforms)
+var fallbackVariantToSystem = function(vtime, st) {
+    if(..type(vtime) != "number" || vtime < -657434.0 || vtime >= 2958466.0) return false, st;
+    var whole, frac;
+    if(vtime < 0) {
+        whole = ..math.ceil(vtime);
+        frac = ..math.abs(vtime - whole);
+    } else {
+        whole = ..math.floor(vtime);
+        frac = vtime - whole;
+    }
+    var totalSec = ..math.round(frac * SECS_PER_DAY);
+    if(totalSec >= 86400) {
+        totalSec -= 86400;
+        whole += 1;
+    }
+    var y, m, d, dow = unixDaysToCivil(whole - OLE_EPOCH_DAYS);
+    var hh = ..math.floor(totalSec / 3600);
+    var rem = totalSec - hh * 3600;
+    var mm = ..math.floor(rem / 60);
+    var ss = rem - mm * 60;
+    st.year = y;
+    st.month = m;
+    st.dayofweek = dow;
+    st.day = d;
+    st.hour = hh;
+    st.minute = mm;
+    st.second = ss;
+    st.milliseconds = 0;
+    return true, st;
+};
+
+var fallbackSystemToVariant = function(st) {
+    var y = st.year : 1899;
+    var m = st.month : 12;
+    var d = st.day : 30;
+    if(y < 100 || y > 9999 || m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m)) {
+        return false, 0.0;
+    }
+    var oleDays = civilToUnixDays(y, m, d) + OLE_EPOCH_DAYS;
+    var frac = ((st.hour : 0) * 3600 + (st.minute : 0) * 60 + (st.second : 0)) / SECS_PER_DAY;
+    var v = oleDays < 0 ? (oleDays - frac) : (oleDays + frac);
+    return true, v;
+};
+
+var _abbrevLcids = {
+    chs = 0x0804; cht = 0x0404; enu = 0x0409; usa = 0x0409; eng = 0x0809;
+    ena = 0x0c09; enc = 0x1009; jpn = 0x0411; kor = 0x0412; deu = 0x0407;
+    fra = 0x040c; rus = 0x0419; esp = 0x040a; ita = 0x0410; ptb = 0x0416;
+    ptg = 0x0816; nld = 0x0413; plk = 0x0415; trk = 0x041f; vit = 0x042a;
+    tha = 0x041e; ara = 0x0401; heb = 0x040d; hin = 0x0439; sve = 0x041d;
+    dan = 0x0406; fin = 0x040b; nor = 0x0414; csy = 0x0405; hun = 0x040e;
+    zhh = 0x0c04; zhi = 0x1004; zhm = 0x1404;
+};
+
+var resolveLcid = function(locale) {
+    if(!locale) return 0x0800;
+    if(..type(locale) == "number") return locale;
+    if(..type(..global.sys) == "table" && ..type(..global.sys.locale) == "table" && ..type(..global.sys.locale.abbrevNames) == "table") {
+        var found = ..global.sys.locale.abbrevNames[locale];
+        if(found) return found;
+    }
+    return _abbrevLcids[..string.lower(..tostring(locale))] : 0x0800;
+};
+
+var _fnGetDateFormatW = null;
+var _fnGetTimeFormatW = null;
+var _fnGetLocaleInfoW = null;
+
+if(::Kernel32) {
+    _fnGetDateFormatW = ::Kernel32.api("GetDateFormatW", "int(INT locale, INT flags, struct lpDate, ustring lpFormat, ptr lpDateStr, int cchDate)");
+    _fnGetTimeFormatW = ::Kernel32.api("GetTimeFormatW", "int(INT locale, INT flags, struct lpTime, ustring lpFormat, ptr lpTimeStr, int cchTime)");
+    _fnGetLocaleInfoW = ::Kernel32.api("GetLocaleInfoW", "int(INT locale, INT lcType, ptr lpLCData, int cchData)");
+}
+
+var getLocaleString = function(lcid, lcType, fallback) {
+    if(_fnGetLocaleInfoW) {
+        var loc = lcid === null ? 0x0400 : lcid;
+        var len = _fnGetLocaleInfoW(loc, lcType, null, 0);
+        if(len && len > 1) {
+            var buf = ..raw.buffer(len * 2);
+            var n = _fnGetLocaleInfoW(loc, lcType, buf, len);
+            if(n && n > 1) return ..string.fromUtf16(buf, 65001, n - 1);
+        }
+    }
+    return fallback;
+};
+
+var pad2 = function(n) { return ..string.format("%02d", n : 0); };
+var pad4 = function(n) { return ..string.format("%04d", n : 0); };
+
+var fallbackSystemFormat = function(st, fmt) {
+    var s = fmt : "yyyy/MM/dd HH:mm:ss";
+    var h12 = (st.hour : 0) % 12;
+    if(h12 == 0) h12 = 12;
+    var ampm = (st.hour : 0) < 12 ? "AM" : "PM";
+    var monthShort = { "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" };
+    var monthFull = { "January"; "February"; "March"; "April"; "May"; "June"; "July"; "August"; "September"; "October"; "November"; "December" };
+    var dayShort = { "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" };
+    var dayFull = { "Sunday"; "Monday"; "Tuesday"; "Wednesday"; "Thursday"; "Friday"; "Saturday" };
+    var mi = (st.month : 1);
+    if(mi < 1 || mi > 12) mi = 1;
+    var di = ((st.dayofweek : 0) % 7) + 1;
+    var map = {
+        yyyy = pad4(st.year);
+        yy = pad2((st.year : 0) % 100);
+        MMMM = monthFull[mi];
+        MMM = monthShort[mi];
+        MM = pad2(st.month);
+        M = ..tostring(st.month : 0);
+        dddd = dayFull[di];
+        ddd = dayShort[di];
+        dd = pad2(st.day);
+        d = ..tostring(st.day : 0);
+        HH = pad2(st.hour);
+        H = ..tostring(st.hour : 0);
+        hh = pad2(h12);
+        h = ..tostring(h12);
+        mm = pad2(st.minute);
+        m = ..tostring(st.minute : 0);
+        ss = pad2(st.second);
+        s = ..tostring(st.second : 0);
+        tt = ampm;
+    };
+    return ..string.replace(s, "(yyyy|yy|MMMM|MMM|MM|M|dddd|ddd|dd|d|HH|H|hh|h|mm|m|ss|s|tt)", function(tok) {
+        return map[tok];
+    });
+};
+
+var parseDateString = function(str) {
+    var y, m, d, H, M, S = ..string.match(str, "(\d+)[\-/\.](\d+)[\-/\.](\d+)\D+(\d+)\:(\d+)\:(\d+)");
+    if(y) {
+        return {
+            year = ..tonumber(y);
+            month = ..tonumber(m);
+            day = ..tonumber(d);
+            hour = ..tonumber(H);
+            minute = ..tonumber(M);
+            second = ..tonumber(S);
+            milliseconds = 0;
+        };
+    }
+    var y2, m2, d2, H2, M2 = ..string.match(str, "(\d+)[\-/\.](\d+)[\-/\.](\d+)\D+(\d+)\:(\d+)");
+    if(y2) {
+        return {
+            year = ..tonumber(y2);
+            month = ..tonumber(m2);
+            day = ..tonumber(d2);
+            hour = ..tonumber(H2);
+            minute = ..tonumber(M2);
+            second = 0;
+            milliseconds = 0;
+        };
+    }
+    var y3, m3, d3 = ..string.match(str, "(\d+)[\-/\.](\d+)[\-/\.](\d+)");
+    if(y3) {
+        return {
+            year = ..tonumber(y3);
+            month = ..tonumber(m3);
+            day = ..tonumber(d3);
+            hour = 0;
+            minute = 0;
+            second = 0;
+            milliseconds = 0;
+        };
+    }
+    return null;
+};
+
+class ole {
+    ctor(value, ...) {{
+        var format, locale = ...;
+        var baseFmt = null;
+        var baseLocale = null;
+
+        if(..type(value) == "number") {
+            var tm = ..time(, ...);
+            if(!VariantTimeToSystemTime(value, tm)) return;
+            this.year = tm.year;
+            this.month = tm.month;
+            this.dayofweek = tm.dayofweek;
+            this.day = tm.day;
+            this.hour = tm.hour;
+            this.minute = tm.minute;
+            this.second = tm.second;
+            this.milliseconds = tm.milliseconds : 0;
+            baseFmt = tm.formatString : tm.format;
+            baseLocale = tm.locale;
+        } elseif(..time.is(value) || ..time.isole(value)) {
+            this.year = value.year;
+            this.month = value.month;
+            this.dayofweek = value.dayofweek;
+            this.day = value.day;
+            this.hour = value.hour;
+            this.minute = value.minute;
+            this.second = value.second;
+            this.milliseconds = value.milliseconds : 0;
+            baseFmt = value.formatString : value.format;
+            baseLocale = value.locale;
+        } elseif(..type(value) == "table") {
+            var tm = ..time(, ...);
+            var hasDate = (value.year !== null);
+            this.year = (value.year !== null) ? value.year : tm.year;
+            this.month = (value.month !== null) ? value.month : tm.month;
+            this.day = (value.day !== null) ? value.day : tm.day;
+            if(value.dayofweek !== null) this.dayofweek = value.dayofweek;
+            else this.dayofweek = 0;
+            if(value.hour !== null) this.hour = value.hour;
+            elseif(hasDate) this.hour = 0;
+            else this.hour = tm.hour;
+            if(value.minute !== null) this.minute = value.minute;
+            elseif(hasDate) this.minute = 0;
+            else this.minute = tm.minute;
+            if(value.second !== null) this.second = value.second;
+            elseif(hasDate) this.second = 0;
+            else this.second = tm.second;
+            if(value.milliseconds !== null) this.milliseconds = value.milliseconds;
+            else this.milliseconds = 0;
+            baseFmt = value.formatString : value.format : tm.formatString : tm.format;
+            baseLocale = value.locale : tm.locale;
+            var ok, n = SystemTimeToVariantTime(this, 0);
+            if(ok) VariantTimeToSystemTime(n, this);
+        } elseif(..type(value) == "string") {
+            var tm = ..time(value, ...);
+            if(tm && tm.year && tm.year > 0) {
+                this.year = tm.year;
+                this.month = tm.month;
+                this.dayofweek = tm.dayofweek;
+                this.day = tm.day;
+                this.hour = tm.hour;
+                this.minute = tm.minute;
+                this.second = tm.second;
+                this.milliseconds = tm.milliseconds : 0;
+                baseFmt = tm.formatString : tm.format;
+                baseLocale = tm.locale;
+            } else {
+                var parsed = parseDateString(value);
+                if(!parsed) return;
+                this.year = parsed.year;
+                this.month = parsed.month;
+                this.day = parsed.day;
+                this.hour = parsed.hour;
+                this.minute = parsed.minute;
+                this.second = parsed.second;
+                this.milliseconds = parsed.milliseconds;
+                var ok, n = SystemTimeToVariantTime(this, 0);
+                if(!ok) return;
+                VariantTimeToSystemTime(n, this);
+            }
+        } else {
+            var tm = ..time(value, ...);
+            if(!tm) return;
+            this.year = tm.year;
+            this.month = tm.month;
+            this.dayofweek = tm.dayofweek;
+            this.day = tm.day;
+            this.hour = tm.hour;
+            this.minute = tm.minute;
+            this.second = tm.second;
+            this.milliseconds = tm.milliseconds : 0;
+            baseFmt = tm.formatString : tm.format;
+            baseLocale = tm.locale;
+        }
+
+        this.formatString = format !== null ? format : (baseFmt : "%Y/%m/%d %H:%M:%S");
+        if(locale !== null) this.locale = locale;
+        elseif(baseLocale !== null) this.locale = baseLocale;
+        this.dayofyear = null;
+    }};
+
+    WORD year;
+    WORD month;
+    WORD dayofweek;
+    WORD day;
+    WORD hour;
+    WORD minute;
+    WORD second;
+    WORD milliseconds;
+
+    @_meta;
+}
+
+namespace ole {
+
+    if(::Kernel32) {
+        UtcToLocal = ::Kernel32.api("SystemTimeToTzSpecificLocalTime", "bool(ptr zone,struct src,struct &dst)");
+        LocalToUtc = ::Kernel32.api("TzSpecificLocalTimeToSystemTime", "bool(ptr zone,struct src,struct &dst)");
+    } else {
+        UtcToLocal = function(zone, src, dst) {
+            if(!src || !dst) return false, dst;
+            dst.year = src.year; dst.month = src.month; dst.dayofweek = src.dayofweek;
+            dst.day = src.day; dst.hour = src.hour; dst.minute = src.minute;
+            dst.second = src.second; dst.milliseconds = src.milliseconds : 0;
+            return true, dst;
+        };
+        LocalToUtc = UtcToLocal;
+    }
+
+    var _oleAut32 = null;
+    if(win32 && win32.available && win32.available()) {
+        try {
+            ::OleAut32 := ..raw.loadDll("OleAut32.dll");
+            _oleAut32 = ::OleAut32;
+        } catch(e) {
+            _oleAut32 = null;
+        }
+    }
+
+    if(_oleAut32) {
+        VariantTimeToSystemTime = _oleAut32.api("VariantTimeToSystemTime", "bool(double vtime,struct& lpSystemTime)");
+        SystemTimeToVariantTime = _oleAut32.api("SystemTimeToVariantTime", "bool(struct lpSystemTime,double&pvtime)");
+    } else {
+        VariantTimeToSystemTime = fallbackVariantToSystem;
+        SystemTimeToVariantTime = fallbackSystemToVariant;
+    }
+
+    var _fmtMap = {
+        d = "dd"; a = "ddd"; A = "dddd"; B = "MMMM"; b = "MMM"; m = "MM";
+        y = "yy"; Y = "yyyy"; H = "HH"; I = "hh"; M = "mm"; S = "ss"; p = "tt"; Z = "Z";
+    };
+
+    _meta = {
+        _type = "time.ole.datetime";
+        _eq = function(b) {
+            return ..tonumber(owner) == ..tonumber(b);
+        };
+        _le = function(b) {
+            return ..tonumber(owner) <= ..tonumber(b);
+        };
+        _lt = function(b) {
+            return ..tonumber(owner) < ..tonumber(b);
+        };
+        _fromnumber = function(n) {
+            VariantTimeToSystemTime(n, owner);
+            return owner;
+        };
+        _tonumber = function() {
+            var re, n = SystemTimeToVariantTime(owner, 0);
+            if(re) return n;
+            return null;
+        };
+        addDays = function(span) {
+            return owner._fromnumber(..tonumber(owner) + (span : 0));
+        };
+        addHours = function(span) {
+            return owner._fromnumber((..tonumber(owner) * 24 + (span : 0)) / 24);
+        };
+        addMinutes = function(span) {
+            return owner._fromnumber((..tonumber(owner) * 1440 + (span : 0)) / 1440);
+        };
+        addSeconds = function(span) {
+            return owner._fromnumber((..tonumber(owner) * 86400 + (span : 0)) / 86400);
+        };
+        addMonths = function(span) {
+            var total = (owner.year * 12) + (owner.month - 1) + (span : 0);
+            var ny = ..math.floor(total / 12);
+            var nm = (total % 12) + 1;
+            var maxd = daysInMonth(ny, nm);
+            owner.year = ny;
+            owner.month = nm;
+            if(owner.day > maxd) owner.day = maxd;
+            return owner.update();
+        };
+        addYears = function(span) {
+            return owner.addMonths((span : 0) * 12);
+        };
+        update = function() {
+            return owner._fromnumber(..tonumber(owner));
+        };
+        diffDays = function(tm2) {
+            return ..tonumber(owner) - ..tonumber(tm2);
+        };
+        diffHours = function(tm2) {
+            return (..tonumber(owner) - ..tonumber(tm2)) * 24;
+        };
+        diffMinutes = function(tm2) {
+            return (..tonumber(owner) - ..tonumber(tm2)) * 1440;
+        };
+        diffSeconds = function(tm2) {
+            return (..tonumber(owner) - ..tonumber(tm2)) * 86400;
+        };
+        diffMonths = function(tm2) {
+            return ((owner.year - tm2.year) * 12) + (owner.month - tm2.month);
+        };
+        diffYears = function(tm2) {
+            return owner.diffMonths(tm2) / 12;
+        };
+        toSystemFormat = function(format) {
+            var rawFmt = format : owner[["formatString"]] : "%Y/%m/%d %H:%M:%S";
+            var f = ..string.replace(rawFmt, "\%(\w)", function(ch) {
+                if(ch == "c") {
+                    var d = getLocaleString(null, 0x1F, "yyyy/M/d");
+                    var t = getLocaleString(null, 0x1003, "HH:mm:ss");
+                    return d ++ " " ++ t;
+                }
+                if(ch == "x") return getLocaleString(null, 0x1F, "yyyy/M/d");
+                if(ch == "X") return getLocaleString(null, 0x1003, "HH:mm:ss");
+                return _fmtMap[ch];
+            });
+            f = ..string.replace(f, "[YSD]+", ..string.lower);
+            if(#f > 0 && f[1] == '!'#) f = ..string.right(f, -2);
+            return f;
+        };
+        systemFormat = function(format, locale) {
+            var loc = locale : owner.locale;
+            var lcid = resolveLcid(loc);
+            var fmt = owner.toSystemFormat(format);
+
+            if(_fnGetDateFormatW && _fnGetTimeFormatW) {
+                var size = _fnGetDateFormatW(lcid, 0, owner, fmt, null, 0);
+                if(size && size > 0) {
+                    var buf = ..raw.buffer(size * 2);
+                    var n1 = _fnGetDateFormatW(lcid, 0, owner, fmt, buf, size);
+                    if(n1 && n1 > 0) {
+                        fmt = ..string.fromUtf16(buf, 65001, n1 - 1);
+                    }
+                }
+                size = _fnGetTimeFormatW(lcid, 0, owner, fmt, null, 0);
+                if(size && size > 0) {
+                    var buf = ..raw.buffer(size * 2);
+                    var n2 = _fnGetTimeFormatW(lcid, 0, owner, fmt, buf, size);
+                    if(n2 && n2 > 0) {
+                        return ..string.fromUtf16(buf, 65001, n2 - 1);
+                    }
+                }
+            }
+            return fallbackSystemFormat(owner, fmt);
+        };
+        local = function(copy) {
+            var tm = copy ? ..time.ole(owner) : owner;
+            var fmt = owner[["formatString"]];
+            if(!(fmt && #fmt > 0 && fmt[1] == '!'#)) {
+                return tm;
+            }
+            UtcToLocal(null, owner, tm);
+            tm.formatString = ..string.right(fmt, -2);
+            return tm;
+        };
+        utc = function(copy) {
+            var tm = copy ? ..time.ole(owner) : owner;
+            var fmt = owner[["formatString"]];
+            if(fmt && #fmt > 0 && fmt[1] == '!'#) {
+                return tm;
+            }
+            LocalToUtc(null, owner, tm);
+            tm.formatString = fmt ? ('!' ++ fmt) : '!%Y/%m/%d %H:%M:%S';
+            return tm;
+        };
+        toTime = function() {
+            var days = ..tonumber(owner);
+            if(days === null) return null;
+            var unixSec = (days - OLE_EPOCH_DAYS) * SECS_PER_DAY;
+            return ..time(unixSec);
+        };
+        toNumber = function() {
+            return ..tonumber(owner);
+        };
+        _tostring = function(format, locale) {
+            return owner.systemFormat(format, locale);
+        };
+        _serialize = function(kernelCall) {
+            var num = ..tonumber(owner);
+            var fmt = owner[["formatString"]] : "%Y/%m/%d %H:%M:%S";
+            if(kernelCall) {
+                return ..string.format(`global.import('time.ole') : ..time.ole(%s,"%s")`, ..tostring(num), fmt);
+            }
+            return ..string.format(`..time.ole(%s,"%s")`, ..tostring(num), fmt);
+        };
+        _get = function(k, ownerCall) {
+            if(k === "format") {
+                if(ownerCall) return _meta.systemFormat;
+                return owner[["formatString"]];
+            } elseif(k === "systemFormat") {
+                if(ownerCall) return _meta.systemFormat;
+                return owner.toSystemFormat();
+            }
+            return _meta[[k]];
+        };
+        _set = function(k, v) {
+            if(k === "format") {
+                owner[["formatString"]] = v;
+                return;
+            }
+            owner[[k]] = v;
+        };
+    };
+
+    _meta.addday = _meta.addDays;
+    _meta.addhour = _meta.addHours;
+    _meta.addminute = _meta.addMinutes;
+    _meta.addsecond = _meta.addSeconds;
+    _meta.addmonth = _meta.addMonths;
+    _meta.diffday = _meta.diffDays;
+    _meta.diffhour = _meta.diffHours;
+    _meta.diffminute = _meta.diffMinutes;
+    _meta.diffsecond = _meta.diffSeconds;
+    _meta.diffmonth = _meta.diffMonths;
+
+    if(..time._meta) {
+        ..table.mix(_meta, ..time._meta);
+    }
+
+    now = function(...) {
+        return ..time.ole(, ...);
+    };
+}
+
+isole = function(v) {
+    return v !== null && v@ == ole._meta;
+};

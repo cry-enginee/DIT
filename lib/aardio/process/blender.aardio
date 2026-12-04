@@ -1,0 +1,717 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.blender（x86/x64 统一实现）
+
+import process;
+import process.popen;
+import process.cache;
+import process.rpc.tcpJsonClient;
+import fsys;
+import JSON;
+
+namespace process.blender;
+
+version = "0.2.1";
+path = null;
+
+var bridge2PySource = `"""Ephemeral, loopback-only Blender bridge. No add-on or preference changes."""
+import atexit
+import contextlib
+import io
+import json
+import os
+import secrets
+import socket
+import sys
+import threading
+import traceback
+import bpy
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from jsonrpyc2 import RPC, RPCInternalError, RPCInvalidParams
+
+DEFAULT_LOG_LIMIT = 1024 * 1024
+MAX_LOG_LIMIT = 1024 * 1024
+
+class BoundedLog(io.TextIOBase):
+    encoding = 'utf-8'
+    errors = 'backslashreplace'
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.total_bytes = 0
+        self.kept_bytes = 0
+        self.truncated = False
+        self.text = io.StringIO()
+
+    def writable(self):
+        return True
+
+    def write(self, text):
+        if self.closed:
+            raise ValueError('write to closed log')
+        if not isinstance(text, str):
+            raise TypeError('write() requires str')
+        for offset in range(0, len(text), 8192):
+            raw = text[offset:offset + 8192].encode('utf-8', 'backslashreplace')
+            self.total_bytes += len(raw)
+            if not self.truncated:
+                prefix = raw[:max(0, self.limit - self.kept_bytes)].decode('utf-8', 'ignore')
+                kept = len(prefix.encode('utf-8'))
+                self.text.write(prefix)
+                self.kept_bytes += kept
+                self.truncated = kept < len(raw)
+        return len(text)
+
+    def getvalue(self):
+        return self.text.getvalue()
+
+    def stats(self):
+        return {'totalBytes': self.total_bytes, 'keptBytes': self.kept_bytes, 'truncated': self.truncated}
+
+def log_limit(options):
+    if options is None:
+        return DEFAULT_LOG_LIMIT
+    if not isinstance(options, dict) or set(options) - {'logLimitBytes'}:
+        raise RPCInvalidParams('exec options must contain only logLimitBytes')
+    limit = options.get('logLimitBytes', DEFAULT_LOG_LIMIT)
+    if type(limit) is not int or not 0 <= limit <= MAX_LOG_LIMIT:
+        raise RPCInvalidParams(f'logLimitBytes must be an integer from 0 to {MAX_LOG_LIMIT}')
+    return limit
+
+class Target:
+    def __init__(self):
+        self.scope = {'__name__': '__aardio__', 'bpy': bpy}
+
+    def ping(self):
+        return {
+            'bridgeVersion': 1, 'bridgeRevision': 2,
+            'capabilities': {'execOptions': True, 'boundedLogs': True, 'executionErrors': True},
+            'defaultLogLimitBytes': DEFAULT_LOG_LIMIT, 'maxLogLimitBytes': MAX_LOG_LIMIT,
+            'pid': os.getpid(), 'blenderVersion': bpy.app.version_string,
+            'mainThread': threading.current_thread() is threading.main_thread(),
+            'scene': bpy.context.scene.name, 'objectCount': len(bpy.context.scene.objects)
+        }
+
+    def exec(self, code, args=None, options=None):
+        limit = log_limit(options)
+        self.scope['args'] = args if args is not None else {}
+        self.scope.pop('result', None)
+        out, err = BoundedLog(limit), BoundedLog(limit)
+        phase = 'compile'
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                compiled = compile(code, '<aardio>', 'exec')
+                phase = 'execute'
+                exec(compiled, self.scope, self.scope)
+            phase = 'serialize'
+            response = {
+                'result': self.scope.get('result'), 'stdout': out.getvalue(), 'stderr': err.getvalue(),
+                'logs': {'limitBytes': limit, 'stdout': out.stats(), 'stderr': err.stats()}
+            }
+            json.dumps(response, allow_nan=False)
+            return response
+        except BaseException as e:
+            raise RPCInternalError({
+                'message': str(e), 'exceptionType': type(e).__name__,
+                'traceback': traceback.format_exc(), 'phase': phase,
+                'executionStarted': phase != 'compile',
+                'stdout': out.getvalue(), 'stderr': err.getvalue(),
+                'logs': {'limitBytes': limit, 'stdout': out.stats(), 'stderr': err.stats()}
+            }) from e
+
+    def eval(self, expression):
+        phase = 'compile'
+        try:
+            compiled = compile(expression, '<aardio>', 'eval')
+            phase = 'execute'
+            value = eval(compiled, self.scope, self.scope)
+            phase = 'serialize'
+            json.dumps(value, allow_nan=False)
+            return value
+        except BaseException as e:
+            raise RPCInternalError({
+                'message': str(e), 'exceptionType': type(e).__name__,
+                'traceback': traceback.format_exc(), 'phase': phase,
+                'executionStarted': phase != 'compile'
+            }) from e
+
+    def quit(self):
+        def finish():
+            bpy.ops.wm.quit_blender()
+            return None
+        bpy.app.timers.register(finish, first_interval=0.25)
+        return True
+
+def start(endpoint_path):
+    endpoint_path = os.path.abspath(endpoint_path)
+    rpc = RPC(Target(), watch=False, stdin=False, stdout=False)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(8)
+    listener.setblocking(False)
+    token = secrets.token_hex(32)
+    clients = {}
+    max_frame = 16 * 1024 * 1024
+
+    def drop(connection):
+        clients.pop(connection, None)
+        connection.close()
+
+    def dispatch(message):
+        if isinstance(message, list):
+            if not message:
+                return rpc._error_response(None, -32600)
+            replies = [dispatch(item) for item in message]
+            return [reply for reply in replies if reply is not None] or None
+        if not isinstance(message, dict):
+            return rpc._error_response(None, -32600)
+        supplied = message.get('token')
+        if not isinstance(supplied, str) or not secrets.compare_digest(supplied, token):
+            return {'jsonrpc': '2.0', 'id': message.get('id'), 'error': {'code': -32001, 'message': 'Unauthorized'}}
+        if message.get('method') not in {'ping', 'exec', 'eval', 'quit'}:
+            if 'id' in message:
+                return rpc._error_response(message['id'], -32601)
+            return None
+        return rpc.dispatch(message)
+
+    def tick():
+        try:
+            connection, _ = listener.accept()
+            if len(clients) >= 8:
+                connection.close()
+            else:
+                connection.setblocking(False)
+                clients[connection] = {'input': bytearray(), 'output': bytearray()}
+        except BlockingIOError:
+            pass
+        for connection, state in list(clients.items()):
+            try:
+                try:
+                    data = connection.recv(65536)
+                    if not data:
+                        drop(connection)
+                        continue
+                    state['input'].extend(data)
+                except BlockingIOError:
+                    pass
+                if len(state['input']) > max_frame:
+                    drop(connection)
+                    continue
+                if not state['output'] and b'\n' in state['input']:
+                    line, state['input'] = state['input'].split(b'\n', 1)
+                    try:
+                        message = json.loads(line)
+                    except (ValueError, UnicodeError) as e:
+                        response = rpc._error_response(None, -32700, str(e))
+                    else:
+                        response = dispatch(message)
+                    if response is not None:
+                        encoded = (json.dumps(response, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+                        if len(encoded) > max_frame:
+                            request_id = response.get('id') if isinstance(response, dict) else None
+                            encoded = (json.dumps(rpc._error_response(request_id, -32603, {
+                                'message': 'Response exceeds 16 MiB; result was not truncated',
+                                'phase': 'serialize', 'executionMayHaveOccurred': True
+                            })) + '\n').encode('utf-8')
+                        state['output'].extend(encoded)
+                if state['output']:
+                    try:
+                        sent = connection.send(state['output'][:65536])
+                        if not sent:
+                            drop(connection)
+                            continue
+                        del state['output'][:sent]
+                    except BlockingIOError:
+                        pass
+            except (ConnectionError, OSError):
+                drop(connection)
+        return 0.02
+
+    def cleanup():
+        for connection in list(clients):
+            drop(connection)
+        listener.close()
+        try:
+            os.remove(endpoint_path)
+        except FileNotFoundError:
+            pass
+
+    atexit.register(cleanup)
+    bpy.app.timers.register(tick, first_interval=0.02, persistent=True)
+    descriptor = {
+        'host': '127.0.0.1', 'port': listener.getsockname()[1], 'token': token,
+        'pid': os.getpid(), 'bridgeVersion': 1, 'sessionFile': endpoint_path
+    }
+    with open(endpoint_path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(descriptor, f)
+    os.replace(endpoint_path + '.tmp', endpoint_path)
+
+if __name__ == '__main__':
+    endpoint_path = sys.argv[sys.argv.index('--') + 1]
+    try:
+        start(endpoint_path)
+    except Exception:
+        with open(endpoint_path + '.error', 'w', encoding='utf-8') as f:
+            f.write(traceback.format_exc())
+        raise
+`;
+
+var jsonrpyc2PySource = `# coding: utf-8
+import sys
+import json
+
+class RPCError(Exception):
+    code = -32603
+    title = "Internal error"
+    def __init__(self, data=None):
+        self.data = data
+        super().__init__(f"{self.title} ({self.code})")
+
+class RPCParseError(RPCError):
+    code = -32700
+    title = "Parse error"
+
+class RPCInvalidRequest(RPCError):
+    code = -32600
+    title = "Invalid Request"
+
+class RPCMethodNotFound(RPCError):
+    code = -32601
+    title = "Method not found"
+
+class RPCInvalidParams(RPCError):
+    code = -32602
+    title = "Invalid params"
+
+class RPCInternalError(RPCError):
+    code = -32603
+    title = "Internal error"
+
+_ERRORS = {
+    -32700: RPCParseError,
+    -32600: RPCInvalidRequest,
+    -32601: RPCMethodNotFound,
+    -32602: RPCInvalidParams,
+    -32603: RPCInternalError,
+}
+
+class RPC:
+    def __init__(self, target=None, stdin=None, stdout=None, watch=True, **kwargs):
+        self.target = target
+
+    @staticmethod
+    def _error_response(req_id, code, data=None):
+        cls = _ERRORS.get(code, RPCInternalError)
+        err = {"code": code, "message": cls.title}
+        if data is not None:
+            err["data"] = data
+        return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+    def _route(self, method):
+        obj = self.target
+        for part in method.split("."):
+            if not hasattr(obj, part):
+                raise RPCMethodNotFound(data=method)
+            obj = getattr(obj, part)
+        return obj
+
+    def _dispatch_one(self, obj):
+        if not isinstance(obj, dict) or "method" not in obj or not isinstance(obj["method"], str):
+            return self._error_response(obj.get("id") if isinstance(obj, dict) else None, -32600)
+        try:
+            method = self._route(obj["method"])
+            params = obj.get("params", {})
+            if isinstance(params, list):
+                args, kwargs = params, {}
+            elif isinstance(params, dict):
+                if "args" in params or "kwargs" in params:
+                    args, kwargs = params.get("args", ()), params.get("kwargs", {})
+                else:
+                    args, kwargs = (), params
+            else:
+                raise RPCInvalidParams("params must be an array or object")
+            result = method(*args, **kwargs)
+            if "id" in obj:
+                return {"jsonrpc": "2.0", "id": obj["id"], "result": result}
+        except Exception as e:
+            if "id" in obj:
+                if isinstance(e, RPCError):
+                    return self._error_response(obj["id"], e.code, e.data)
+                return self._error_response(obj["id"], -32603, str(e))
+
+    def dispatch(self, message):
+        if isinstance(message, (str, bytes, bytearray)):
+            try:
+                message = json.loads(message)
+            except (ValueError, UnicodeError, TypeError) as e:
+                return self._error_response(None, -32700, str(e))
+        if isinstance(message, list):
+            if not message:
+                return self._error_response(None, -32600)
+            replies = [r for r in (self._dispatch_one(item) for item in message) if r is not None]
+            return replies or None
+        return self._dispatch_one(message)
+`;
+
+var findLatestBlenderInDir = function(baseDir) {
+    if(!baseDir || !..io.exists(baseDir)) return null;
+    var bestExe = null;
+    var bestKey = "";
+    ..fsys.enum(baseDir, "Blender*", function(dir, filename, fullpath) {
+        if(!filename) {
+            var exe = ..io.joinpath(fullpath, "blender.exe");
+            if(..io.exists(exe)) {
+                var key = ..string.lower(fullpath);
+                if(!bestExe || key > bestKey) {
+                    bestExe = ..io.fullpath(exe);
+                    bestKey = key;
+                }
+            }
+        }
+    }, false);
+    return bestExe;
+};
+
+findPath = function() {
+    var found = self.path ? ..io.exists(self.path) : null;
+
+    if(!found) {
+        var localBase = ..io.getSpecial(0x1c/*_CSIDL_LOCAL_APPDATA*/, "\Programs\Blender Foundation");
+        found = findLatestBlenderInDir(localBase);
+    }
+
+    if(!found) {
+        var pfBase = ..io.getSpecial(0x26/*_CSIDL_PROGRAM_FILES*/, "\Blender Foundation");
+        found = findLatestBlenderInDir(pfBase);
+    }
+
+    if(!found) {
+        found = ..process.cache.find("blender.exe", null, false);
+    }
+    if(!found) {
+        found = ..process.cache.find("blender-launcher.exe");
+    }
+
+    if(found && ..string.cmp(..io.splitpath(found).file, "blender-launcher.exe") == 0) {
+        found = ..io.exists(..io.joinpath(..io.splitpath(found).dir, "blender.exe"));
+    }
+
+    if(found) self.path = found;
+    return found;
+};
+
+checkPath = function() {
+    var found = findPath();
+    if(found) return found;
+
+    if(..string.getenv && ..string.getenv("DIT_TEST_NO_SHELL_EXEC") == "1") {
+        return null, "未找到 blender.exe（测试模式已禁用自动安装）";
+    }
+
+    import inet.http;
+    import inet.httpFile;
+
+    var http = ..inet.http();
+    var html, err = http.get("https://www.blender.org/download/");
+    if(!html) {
+        http.close();
+        return null, err : "无法读取 Blender 官方下载页";
+    }
+
+    var landingHref = ..string.match(html, `href\s*=\s*"([^"]*blender[^"\n]+windows[^"\n]+\.msi/?)"`);
+    if(!landingHref) {
+        http.close();
+        return null, "官网下载页未找到 Windows MSI，请手动安装或设置 process.blender.path";
+    }
+
+    var msiUrl = landingHref;
+    if(!..string.endsWith(msiUrl, ".msi", true)) {
+        var landingHtml = http.get(landingHref);
+        if(landingHtml) {
+            msiUrl = ..string.match(landingHtml, `href\s*=\s*"(https?://[^"]*blender[^"\n]+windows[^"\n]+\.msi)"`);
+        }
+    }
+    http.close();
+
+    if(!msiUrl || !..string.endsWith(msiUrl, ".msi", true)) {
+        return null, "获取最终 Blender 下载地址失败";
+    }
+
+    var tmpDir = ..io.appData("aardio/process.blender/~download");
+    ..io.createDir(tmpDir);
+    var msiPath = ..io.joinpath(tmpDir, "blender-installer.msi");
+    var dl = ..inet.httpFile(msiUrl, msiPath);
+    var ok, dlErr = dl.download();
+    dl.close();
+    if(!ok) {
+        ..fsys.delete(tmpDir);
+        return null, dlErr : "Blender 下载失败";
+    }
+
+    ..process.executeWait("msiexec.exe", { "/i"; msiPath; "/qb" });
+    ..fsys.delete(tmpDir);
+
+    found = findPath();
+    if(!found) return null, "安装后未发现 blender.exe，请设置 process.blender.path";
+    return found;
+};
+
+findPythonPath = function() {
+    var exe = findPath();
+    if(!exe) return null, "未找到 Blender；findPythonPath 不会自动安装";
+
+    var candidates = {};
+    var rootDir = ..io.splitpath(exe).dir;
+    ..fsys.enum(rootDir, "*.*", function(dir, filename, fullpath) {
+        if(!filename) {
+            var base = ..io.splitpath(..string.trimRight(fullpath, "\/")).file;
+            if(base && ..string.match(base, "^\d+\.\d+$")) {
+                var pyExe = ..io.exists(..io.joinpath(fullpath, "python\bin\python.exe"));
+                if(pyExe) ..table.push(candidates, pyExe);
+            }
+        }
+    }, false);
+
+    if(#candidates == 1) return candidates[1];
+    if(#candidates > 1) return null, "Blender 目录有多个 Python；请用 process.python.start 显式指定解释器";
+    return null, "此 Blender 安装目录中未找到内置 python.exe";
+};
+
+python = function(arguments, startInfo) {
+    var exe, err = findPythonPath();
+    if(!exe) return null, err;
+
+    import process.python;
+    var args = ..process.cmdArgs(arguments);
+    if(args && #args > 0) args = "-B -X utf8 -u " ++ args;
+    else args = "-B -X utf8 -u";
+    return ..process.python.start(exe, args, startInfo);
+};
+
+var baseArgs = function(options, background) {
+    var args = {};
+    if(background) ..table.push(args, "--background");
+    if(options.factoryStartup !== false) ..table.push(args, "--factory-startup");
+    ..table.push(args, "--disable-autoexec");
+
+    if(options.blendFile) {
+        var file = ..io.exists(options.blendFile);
+        if(!file) return null, "blendFile 不存在";
+        ..table.push(args, file);
+    }
+    return args;
+};
+
+var backgroundProcess = function(arguments, options) {
+    var exe, err = checkPath();
+    if(!exe) return null, err;
+
+    var args, argErr = baseArgs(options, true);
+    if(!args) return null, argErr;
+
+    ..table.push(args, "--python-exit-code", "1");
+    for(i = 1; #arguments; 1) {
+        ..table.push(args, arguments[i]);
+    }
+
+    var p, perr = ..process.popen(exe, args);
+    if(!p) return null, perr;
+    p.codepage = 65001;
+    p.killOnExit();
+    return p;
+};
+
+exec = function(code, options) {
+    if(!options) options = {};
+    var p, err = backgroundProcess({
+        "--python-expr";
+        "import sys, json; args = json.loads(sys.stdin.readline()); exec(compile(sys.stdin.read(), '<aardio>', 'exec'))";
+    }, options);
+    if(!p) return null, err;
+
+    var ok, werr = p.writeClose(..JSON.stringify(options.args) ++ '\n' ++ tostring(code : ""));
+    if(!ok) {
+        p.close();
+        return null, werr;
+    }
+    return p;
+};
+
+execfile = function(file, options) {
+    if(!options) options = {};
+    var fullpath = ..io.exists(file);
+    if(!fullpath) return null, "Python 脚本文件不存在";
+    if(options.args === null) {
+        return backgroundProcess({ "--python"; fullpath }, options);
+    }
+
+    var p, err = backgroundProcess({
+        "--python-expr";
+        "import sys, json, runpy; _aa = json.loads(sys.stdin.read()); runpy.run_path(_aa['file'], init_globals={'args': _aa['args']}, run_name='__main__')";
+    }, options);
+    if(!p) return null, err;
+
+    var ok, werr = p.writeClose(..JSON.stringify({ file = fullpath; args = options.args }));
+    if(!ok) {
+        p.close();
+        return null, werr;
+    }
+    return p;
+};
+
+sessionPath = function(session = "default") {
+    if(!..string.match(session, "^[\w\-]{1,64}$")) {
+        return null, "会话名称只能包含 1 到 64 个英文字母、数字、下划线、连字符";
+    }
+    return ..io.joinpath(..io.appData("aardio/process.blender/sessions"), session ++ ".json");
+};
+
+connect = function(sessionOrInfo = "default", timeoutMs = 30000) {
+    if(timeoutMs <= 0) return null, "timeoutMs 必须大于 0";
+
+    var info = sessionOrInfo;
+    if(type(info) == "string") {
+        var file, err = sessionPath(info);
+        if(!file) return null, err;
+        var text = ..string.load(file);
+        if(!text) return null, "会话不存在，请先调用 jsonRpc";
+        info = ..JSON.tryParse(text);
+        if(!info) return null, "会话描述文件格式无效";
+    }
+
+    if(type(info) != "table" || info[["host"]] !== "127.0.0.1" || type(info[["port"]]) != "number" || !info[["token"]] || #info[["token"]] == 0) {
+        return null, "无效的本机会话描述";
+    }
+
+    var tcp, err = ..process.rpc.tcpJsonClient.connect("127.0.0.1", info.port, ..math.min(timeoutMs, 3000));
+    if(!tcp) {
+        return null, err, { delivery = "not_sent"; sessionFile = info.sessionFile };
+    }
+
+    tcp.rpc.setStrictMode(timeoutMs);
+    tcp.rpc.beforeRequest = function(request) {
+        request.token = info.token;
+        return request;
+    };
+
+    var client = {
+        rpc = tcp.rpc;
+        connection = info;
+        call = function(method, ...) {
+            if(owner.busy) return null, "同一连接不支持重入调用", { delivery = "not_sent" };
+            if(owner.closed) return null, "连接已关闭，请显式 connect；不会重放上次请求", { delivery = "not_sent" };
+            owner.busy = true;
+            var reply, cerr = owner.rpc.xcall(method, ...);
+            owner.busy = false;
+            if(!reply) {
+                var detail = { delivery = owner.rpc.lastDelivery; sessionFile = owner.connection.sessionFile };
+                owner.close();
+                return null, cerr, detail;
+            }
+            if(reply.error) {
+                var errMsg = (type(reply.error.data) == "table" && reply.error.data[["message"]]) ? reply.error.data.message : reply.error.message;
+                return null, errMsg, { delivery = "responded"; code = reply.error.code; data = reply.error.data };
+            }
+            return reply.result;
+        };
+        exec = function(code, args, options) {
+            if(options !== null) {
+                if(!(owner.bridgeInfo && owner.bridgeInfo[["capabilities"]] && owner.bridgeInfo.capabilities[["execOptions"]])) {
+                    return null, "此旧会话不支持 exec options；请另建会话以加载新版桥接", { delivery = "not_sent" };
+                }
+                return owner.call("exec", code, args, options);
+            }
+            return owner.call("exec", code, args);
+        };
+        eval = function(expression) {
+            return owner.call("eval", expression);
+        };
+        ping = function() {
+            return owner.call("ping");
+        };
+        close = function() {
+            if(owner.busy) return null, "请求进行中，不能关闭连接";
+            if(!owner.closed) {
+                owner.rpc.close();
+                owner.closed = true;
+            }
+            return true;
+        };
+        quit = function() {
+            var ok, qerr, detail = owner.call("quit");
+            if(ok) owner.close();
+            return ok, qerr, detail;
+        };
+    };
+
+    var pingRes, perr, pdetail = client.ping();
+    if(!pingRes) {
+        client.close();
+        return null, perr, pdetail;
+    }
+    if(pingRes.bridgeVersion != 1 || pingRes.pid != info.pid) {
+        client.close();
+        return null, "会话身份或桥接版本不匹配";
+    }
+    client.bridgeInfo = pingRes;
+    return client;
+};
+
+jsonRpc = function(options) {
+    if(!options) options = {};
+    var sessionName = options.session : "default";
+    var file, err = sessionPath(sessionName);
+    if(!file) return null, err;
+
+    var timeoutMs = options.timeoutMs : 30000;
+    if(..io.exists(file)) {
+        return connect(sessionName, timeoutMs);
+    }
+
+    var exe, pathErr = checkPath();
+    if(!exe) return null, pathErr;
+
+    var runtimeDir = ..io.appData("aardio/process.blender/runtime");
+    ..io.createDir(runtimeDir);
+    var bridgeFile = ..io.joinpath(runtimeDir, "bridge2.py");
+    var helperFile = ..io.joinpath(runtimeDir, "jsonrpyc2.py");
+
+    if(!..io.exists(bridgeFile)) {
+        if(!..string.save(bridgeFile, bridge2PySource)) {
+            return null, "写入 bridge2.py 失败";
+        }
+    }
+    if(!..io.exists(helperFile)) {
+        if(!..string.save(helperFile, jsonrpyc2PySource)) {
+            return null, "写入 jsonrpyc2.py 失败";
+        }
+    }
+
+    ..io.createDir(..io.splitpath(file).dir);
+    ..io.remove(file ++ ".error");
+
+    var args, argErr = baseArgs(options, false);
+    if(!args) return null, argErr;
+    ..table.push(args, "--python", bridgeFile, "--", file);
+
+    var p, perr = ..process(exe, args, { createNoWindow = true });
+    if(!p) return null, perr;
+
+    var pid = p.id;
+    var started = ..time.tick();
+    var startupTimeout = options.startupTimeoutMs : 30000;
+
+    while(!..io.exists(file) && !..io.exists(file ++ ".error") && p.stillActive() && (..time.tick() - started) < startupTimeout) {
+        ..thread.delay(25);
+    }
+    p.free();
+
+    if(..io.exists(file)) {
+        return connect(sessionName, timeoutMs);
+    }
+    var errorText = ..string.load(file ++ ".error");
+    return null, errorText : "Blender 桥接启动未就绪；未重复启动，请检查窗口或稍后 connect", {
+        delivery = "not_sent";
+        pid = pid;
+        sessionFile = file;
+    };
+};

@@ -1,0 +1,496 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.doc（x86/x64 统一纯 aardio Word 97-2003 MS-DOC 读写实现）
+import fsys.cfb;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.doc) == "function") ..global.fsys.doc = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.doc); elseif(..type(..global.fsys.doc) != "table" && ..type(..global.fsys.doc) != "class") ..global.fsys.doc = {};
+
+namespace ..fsys.doc;
+
+var cfbMod = ..fsys.cfb;
+
+var rdU16 = function(s, p) { return s[p] | (s[p + 1] << 8); };
+var rdU32 = function(s, p) { return s[p] + s[p + 1] * 256.0 + s[p + 2] * 65536.0 + s[p + 3] * 16777216.0; };
+
+var wrU16 = function(buf, p, v) {
+    buf[p] = v & 0xFF;
+    buf[p + 1] = (v >>> 8) & 0xFF;
+};
+
+var wrU32 = function(buf, p, v) {
+    var b0 = ..math.floor(v % 256);
+    var v1 = ..math.floor(v / 256);
+    var b1 = ..math.floor(v1 % 256);
+    var v2 = ..math.floor(v1 / 256);
+    var b2 = ..math.floor(v2 % 256);
+    var b3 = ..math.floor(v2 / 256) % 256;
+    if(b0 < 0) b0 += 256; if(b1 < 0) b1 += 256; if(b2 < 0) b2 += 256; if(b3 < 0) b3 += 256;
+    buf[p] = b0; buf[p + 1] = b1; buf[p + 2] = b2; buf[p + 3] = b3;
+};
+
+// Decode CP1252 compressed slice into UTF-8
+var cp1252ToUtf8 = function(s, startPos, count) {
+    if(count <= 0) return "";
+    var endP = startPos + count - 1;
+    if(endP > #s) endP = #s;
+    var hasHigh = false;
+    for(i = startPos; endP; 1) if(s[i] >= 0x80) { hasHigh = true; break; }
+    if(!hasHigh) return ..string.sub(s, startPos, endP);
+    var parts = {};
+    for(i = startPos; endP; 1) ..table.push(parts, ..string.fromCharCode(s[i]));
+    return ..string.join(parts, "");
+};
+
+// Extract Word field codes (\x13 code \x14 result \x15): supports EQ equations & HYPERLINK!
+var parseFieldsInLine = function(line, paraIdx, outEquations, outHyperlinks) {
+    if(!..string.indexOf(line, '\x13')) return line;
+    var out = {};
+    var pos = 1;
+    var n = #line;
+    while(pos <= n) {
+        var fStart = ..string.indexOf(line, '\x13', pos);
+        if(!fStart) {
+            ..table.push(out, ..string.sub(line, pos));
+            break;
+        }
+        if(fStart > pos) ..table.push(out, ..string.sub(line, pos, fStart - 1));
+        var fEnd = ..string.indexOf(line, '\x15', fStart + 1);
+        if(!fEnd) break;
+        var fSep = ..string.indexOf(line, '\x14', fStart + 1);
+        var codeStr, resStr;
+        if(fSep && fSep < fEnd) {
+            codeStr = ..string.trim(..string.sub(line, fStart + 1, fSep - 1));
+            resStr = ..string.sub(line, fSep + 1, fEnd - 1);
+        } else {
+            codeStr = ..string.trim(..string.sub(line, fStart + 1, fEnd - 1));
+            resStr = "";
+        }
+        var upCode = ..string.upper(codeStr);
+        if(..string.startWith(upCode, "EQ ")) {
+            var eqExpr = ..string.trim(..string.sub(codeStr, 4));
+            var disp = #resStr > 0 ? resStr : eqExpr;
+            if(outEquations) ..table.push(outEquations, { paragraphIndex = paraIdx; display = false; expression = disp; rawField = eqExpr; });
+            ..table.push(out, disp);
+        } elseif(..string.startWith(upCode, "HYPERLINK ")) {
+            var url = ..string.match(codeStr, 'HYPERLINK\\s+"([^"]+)"') || ..string.trim(..string.sub(codeStr, 11));
+            var linkText = #resStr > 0 ? resStr : url;
+            if(outHyperlinks) ..table.push(outHyperlinks, { target = url; text = linkText; });
+            ..table.push(out, linkText);
+        } elseif(#resStr > 0) {
+            ..table.push(out, resStr);
+        }
+        pos = fEnd + 1;
+    }
+    return ..string.join(out, "");
+};
+
+var stripControlChars = function(s) {
+    if(!s || #s == 0) return "";
+    var out = {};
+    for(i = 1; #s; 1) {
+        var b = s[i];
+        if(b >= 0x20 || b == 0x09 || b == 0x0A) ..table.push(out, ..string.pack(b));
+    }
+    return ..string.join(out, "");
+};
+
+self.isDoc = function(path) {
+    if(!path || !cfbMod.isCfb(path)) return false;
+    var cfb = cfbMod.open(path);
+    if(!cfb) return false;
+    var ok = cfb.hasStream("WordDocument");
+    cfb.close();
+    return ok;
+};
+
+self.read = function(path, options) {
+    var cfb, err = cfbMod.open(path);
+    if(!cfb) return null, err;
+    if(!cfb.hasStream("WordDocument")) {
+        cfb.close();
+        return null, "CFB archive missing WordDocument stream";
+    }
+    var wordDoc = cfb.readStream("WordDocument");
+    if(!wordDoc || #wordDoc < 512) { cfb.close(); return null, "truncated WordDocument stream"; }
+
+    // FibBase validation
+    var wIdent = rdU16(wordDoc, 1);
+    if(wIdent != 0xA5EC && wIdent != 0xA5DC) { cfb.close(); return null, "invalid MS-DOC FIB magic"; }
+    var flags = rdU16(wordDoc, 11);
+    if((flags & 0x0100) != 0) { cfb.close(); return null, "encrypted .doc files are not supported"; }
+    var tblName = ((flags & 0x0200) != 0) ? "1Table" : "0Table";
+    var tblStream = cfb.hasStream(tblName) ? cfb.readStream(tblName) : null;
+    cfb.close();
+    if(!tblStream) return null, "MS-DOC missing table stream: " ++ tblName;
+
+    // FibRgLw97 character counts (offset 0x004C = 76, 1-based 77)
+    var ccpText = rdU32(wordDoc, 77);
+    var ccpFtn  = rdU32(wordDoc, 81);
+    var ccpHdd  = rdU32(wordDoc, 85);
+    var ccpMcr  = rdU32(wordDoc, 89);
+    var ccpAtn  = rdU32(wordDoc, 93);
+    var ccpEdn  = rdU32(wordDoc, 97);
+
+    // FibRgFcLcb97 fcClx (offset 0x01A2 = 418, 1-based 419) & lcbClx (offset 0x01A6 = 422, 1-based 423)
+    var fcClx = rdU32(wordDoc, 419);
+    var lcbClx = rdU32(wordDoc, 423);
+    if(lcbClx == 0 || fcClx + lcbClx > #tblStream) return null, "invalid Clx / Piece Table bounds";
+
+    // Parse Clx: skip optional Prc (clxt=0x01) records until Pcdt (clxt=0x02)
+    var clxPos = fcClx + 1;
+    var clxEnd = fcClx + lcbClx;
+    while(clxPos <= clxEnd && tblStream[clxPos] == 0x01) {
+        if(clxPos + 2 > clxEnd) break;
+        var cbGrpprl = rdU16(tblStream, clxPos + 1);
+        clxPos += 3 + cbGrpprl;
+    }
+    if(clxPos + 4 > clxEnd || tblStream[clxPos] != 0x02) {
+        return null, "MS-DOC Clx missing Pcdt piece table";
+    }
+    var pcdtLen = rdU32(tblStream, clxPos + 1);
+    var plcStart = clxPos + 5;
+    var pieceCount = ..math.floor((pcdtLen - 4) / 12);
+    if(pieceCount <= 0) return null, "empty MS-DOC piece table";
+
+    // Reconstruct logical character buffer (array of per-char UTF-8 strings or piece spans)
+    var pieces = {};
+    for(i = 0; pieceCount - 1; 1) {
+        var cpStart = rdU32(tblStream, plcStart + i * 4);
+        var cpEnd = rdU32(tblStream, plcStart + (i + 1) * 4);
+        var pcdBase = plcStart + (pieceCount + 1) * 4 + i * 8;
+        var fcRaw = rdU32(tblStream, pcdBase + 2);
+        var isCompressed = (fcRaw >= 0x40000000);
+        var fcVal = isCompressed ? ((fcRaw - 0x40000000) / 2) : fcRaw;
+        ..table.push(pieces, { cpStart = cpStart; cpEnd = cpEnd; fc = fcVal; compressed = isCompressed; });
+    }
+
+    var extractRangeText = function(rStart, rLen) {
+        if(rLen <= 0) return "";
+        var rEnd = rStart + rLen;
+        var out = {};
+        for(i = 1; #pieces; 1) {
+            var pc = pieces[i];
+            if(pc.cpEnd <= rStart) continue;
+            if(pc.cpStart >= rEnd) break;
+            var s = (rStart > pc.cpStart) ? rStart : pc.cpStart;
+            var e = (rEnd < pc.cpEnd) ? rEnd : pc.cpEnd;
+            var cnt = e - s;
+            var offChars = s - pc.cpStart;
+            if(pc.compressed) {
+                var bytePos = pc.fc + offChars + 1;
+                ..table.push(out, cp1252ToUtf8(wordDoc, bytePos, cnt));
+            } else {
+                var bytePos = pc.fc + offChars * 2 + 1;
+                ..table.push(out, cfbMod.utf16leToUtf8(wordDoc, bytePos, cnt * 2));
+            }
+        }
+        return ..string.join(out, "");
+    };
+
+    var mainText = extractRangeText(0, ccpText);
+    var ftnText  = extractRangeText(ccpText, ccpFtn);
+    var hddText  = extractRangeText(ccpText + ccpFtn, ccpHdd);
+    var atnText  = extractRangeText(ccpText + ccpFtn + ccpHdd + ccpMcr, ccpAtn);
+    var ednText  = extractRangeText(ccpText + ccpFtn + ccpHdd + ccpMcr + ccpAtn, ccpEdn);
+
+    // Parse paragraphs & tables (\x07 cell/row marks) from main body
+    var paragraphs = {};
+    var tables = {};
+    var equations = {};
+    var blocks = {};
+    var curTableRows = null;
+
+    var flushTable = function() {
+        if(curTableRows && #curTableRows > 0) {
+            var tblObj = { index = #tables + 1; rowCount = #curTableRows; rows = curTableRows; };
+            ..table.push(tables, tblObj);
+            ..table.push(blocks, { kind = "table"; index = tblObj.index; data = tblObj; });
+            curTableRows = null;
+        }
+    };
+
+    var rawLines = ..string.split(mainText, '\r');
+    for(li = 1; #rawLines; 1) {
+        var ln = rawLines[li];
+        if(#ln == 0 && li == #rawLines) continue;
+        if(..string.indexOf(ln, '\x07')) {
+            // Table row in MS-DOC: cells separated by \x07, row terminated by \x07\x07 (or single \x07 in split)
+            var parts = ..string.split(ln, '\x07');
+            var rowCells = {};
+            var rowValues = {};
+            for(ci = 1; #parts; 1) {
+                var cellRaw = parts[ci];
+                if(ci == #parts && #cellRaw == 0) continue;
+                var hls = {};
+                var cleaned = stripControlChars(parseFieldsInLine(cellRaw, #paragraphs + 1, equations, hls));
+                ..table.push(rowCells, { row = (curTableRows ? #curTableRows + 1 : 1); col = #rowCells + 1; text = cleaned; colSpan = 1; });
+                ..table.push(rowValues, cleaned);
+            }
+            if(#rowCells > 0) {
+                if(!curTableRows) curTableRows = {};
+                ..table.push(curTableRows, { index = #curTableRows + 1; isHeader = (#curTableRows == 0); cells = rowCells; values = rowValues; });
+            }
+        } else {
+            flushTable();
+            var hls = {};
+            var pEqs = {};
+            var processed = stripControlChars(parseFieldsInLine(ln, #paragraphs + 1, pEqs, hls));
+            for(ei = 1; #pEqs; 1) ..table.push(equations, pEqs[ei]);
+            var po = {
+                index = #paragraphs + 1;
+                text = processed;
+                style = "Normal";
+                heading = null;
+                runs = (#pEqs == 0 && #processed > 0) ? { { text = processed } } : null;
+                equations = (#pEqs > 0) ? pEqs : null;
+                hyperlinks = hls;
+                commentIds = {};
+                revisions = {};
+                equations = pEqs;
+            };
+            ..table.push(paragraphs, po);
+            ..table.push(blocks, { kind = "paragraph"; index = po.index; data = po; });
+        }
+    }
+    flushTable();
+
+    var splitNonEmpty = function(s) {
+        var out = {};
+        if(!s || #s == 0) return out;
+        var ls = ..string.split(s, '\r');
+        for(i = 1; #ls; 1) {
+            var t = stripControlChars(ls[i]);
+            if(#t > 0) ..table.push(out, t);
+        }
+        return out;
+    };
+
+    var comments = {};
+    var atnLines = splitNonEmpty(atnText);
+    for(i = 1; #atnLines; 1) {
+        // Check structured "[Author] Text" convention or plain comment text
+        var auth, bodyTxt = ..string.match(atnLines[i], "^\[([^\]]+)\]\s*(.*)$");
+        ..table.push(comments, { id = ..tostring(i - 1); author = auth : ""; text = bodyTxt !== null ? bodyTxt : atnLines[i]; });
+    }
+
+    var footnotes = {};
+    var ftnLines = splitNonEmpty(ftnText);
+    for(i = 1; #ftnLines; 1) ..table.push(footnotes, { id = ..tostring(i); text = ftnLines[i]; });
+
+    var endnotes = {};
+    var ednLines = splitNonEmpty(ednText);
+    for(i = 1; #ednLines; 1) ..table.push(endnotes, { id = ..tostring(i); text = ednLines[i]; });
+
+    var headers = {};
+    var hddLines = splitNonEmpty(hddText);
+    for(i = 1; #hddLines; 1) ..table.push(headers, { text = hddLines[i]; });
+
+    var pTexts = {};
+    for(i = 1; #paragraphs; 1) ..table.push(pTexts, paragraphs[i].text);
+
+    return {
+        path = ..io.fullpath(path);
+        format = "doc";
+        properties = {};
+        trackRevisions = false;
+        paragraphs = paragraphs;
+        tables = tables;
+        blocks = blocks;
+        comments = comments;
+        revisions = {};
+        equations = equations;
+        footnotes = footnotes;
+        endnotes = endnotes;
+        headers = headers;
+        footers = {};
+        text = ..string.join(pTexts, '\r\n');
+    };
+};
+
+// --- MS-DOC Word 97-2003 Binary Writer (CFB: WordDocument + 1Table) ---
+self.buildBytes = function(document, options) {
+    var doc = (..type(document) == "table") ? document : { paragraphs = { ..tostring(document : "") } };
+
+    var mainLines = {};
+    var commentsList = {};
+    var footnotesList = {};
+    var endnotesList = {};
+    var headerLines = {};
+
+    var addParaSpec = function(pSpec) {
+        if(..type(pSpec) == "string") {
+            ..table.push(mainLines, pSpec);
+            return;
+        }
+        if(..type(pSpec) != "table") return;
+        if(pSpec.comment) {
+            var cm = pSpec.comment;
+            if(..type(cm) == "table") ..table.push(commentsList, (cm.author ? ("[" ++ ..tostring(cm.author) ++ "] ") : "") ++ ..tostring(cm.text : ""));
+            else ..table.push(commentsList, ..tostring(cm));
+        }
+        if(pSpec.footnote) ..table.push(footnotesList, ..tostring(pSpec.footnote));
+        if(pSpec.endnote) ..table.push(endnotesList, ..tostring(pSpec.endnote));
+
+        if(pSpec.equation && !pSpec.text && !pSpec.runs) {
+            ..table.push(mainLines, '\x13EQ ' ++ ..tostring(pSpec.equation) ++ '\x14' ++ ..tostring(pSpec.equation) ++ '\x15');
+            return;
+        }
+        if(pSpec.runs && #pSpec.runs > 0) {
+            var rp = {};
+            for(i = 1; #pSpec.runs; 1) {
+                var r = pSpec.runs[i];
+                if(..type(r) == "string") ..table.push(rp, r);
+                elseif(..type(r) == "table") {
+                    if(r.revision == "delete" || r.revision == "del" || r.kind == "delete") continue;
+                    if(r.equation) ..table.push(rp, '\x13EQ ' ++ ..tostring(r.equation) ++ '\x14' ++ ..tostring(r.equation) ++ '\x15');
+                    elseif(r.hyperlink) ..table.push(rp, '\x13HYPERLINK "' ++ ..tostring(r.hyperlink) ++ '"\x14' ++ ..tostring(r.text : r.hyperlink) ++ '\x15');
+                    else ..table.push(rp, ..tostring(r.text : ""));
+                    if(r.comment) {
+                        var cm = r.comment;
+                        if(..type(cm) == "table") ..table.push(commentsList, (cm.author ? ("[" ++ ..tostring(cm.author) ++ "] ") : "") ++ ..tostring(cm.text : ""));
+                        else ..table.push(commentsList, ..tostring(cm));
+                    }
+                    if(r.footnote) ..table.push(footnotesList, ..tostring(r.footnote));
+                    if(r.endnote) ..table.push(endnotesList, ..tostring(r.endnote));
+                }
+            }
+            ..table.push(mainLines, ..string.join(rp, ""));
+            return;
+        }
+        var txt = ..tostring(pSpec.text : "");
+        if(pSpec.equation) txt = txt ++ '\x13EQ ' ++ ..tostring(pSpec.equation) ++ '\x14' ++ ..tostring(pSpec.equation) ++ '\x15';
+        ..table.push(mainLines, txt);
+    };
+
+    var addTableSpec = function(tblSpec) {
+        var rows = (..type(tblSpec) == "table" && tblSpec.rows) ? tblSpec.rows : tblSpec;
+        for(ri = 1; #rows; 1) {
+            var r = rows[ri];
+            var cells = (..type(r) == "table" && r.cells) ? r.cells : r;
+            var cParts = {};
+            for(ci = 1; #cells; 1) {
+                var c = cells[ci];
+                var ct = ..type(c) == "table" ? ..tostring(c.text : "") : ..tostring(c : "");
+                ..table.push(cParts, ct);
+            }
+            ..table.push(mainLines, ..string.join(cParts, '\x07') ++ '\x07');
+        }
+    };
+
+    if(doc.blocks && #doc.blocks > 0) {
+        for(i = 1; #doc.blocks; 1) {
+            var blk = doc.blocks[i];
+            if(..type(blk) == "table" && (blk.kind == "table" || blk.rows !== null)) addTableSpec(blk.data || blk);
+            else addParaSpec((..type(blk) == "table" && blk.data) ? blk.data : blk);
+        }
+    } else {
+        if(doc.paragraphs) for(i = 1; #doc.paragraphs; 1) addParaSpec(doc.paragraphs[i]);
+        if(doc.tables) for(i = 1; #doc.tables; 1) addTableSpec(doc.tables[i]);
+    }
+
+    if(doc.comments) {
+        for(i = 1; #doc.comments; 1) {
+            var cm = doc.comments[i];
+            if(..type(cm) == "table") ..table.push(commentsList, (cm.author ? ("[" ++ ..tostring(cm.author) ++ "] ") : "") ++ ..tostring(cm.text : ""));
+            else ..table.push(commentsList, ..tostring(cm));
+        }
+    }
+    if(doc.footnotes) {
+        for(i = 1; #doc.footnotes; 1) {
+            var fn = doc.footnotes[i];
+            ..table.push(footnotesList, ..type(fn) == "table" ? ..tostring(fn.text : "") : ..tostring(fn));
+        }
+    }
+    if(doc.endnotes) {
+        for(i = 1; #doc.endnotes; 1) {
+            var en = doc.endnotes[i];
+            ..table.push(endnotesList, ..type(en) == "table" ? ..tostring(en.text : "") : ..tostring(en));
+        }
+    }
+    if(doc.header) ..table.push(headerLines, ..type(doc.header) == "table" ? ..tostring(doc.header.text : "") : ..tostring(doc.header));
+    if(doc.footer) ..table.push(headerLines, ..type(doc.footer) == "table" ? ..tostring(doc.footer.text : "") : ..tostring(doc.footer));
+
+    var joinSub = function(lines) {
+        if(#lines == 0) return "";
+        return ..string.join(lines, '\r') ++ '\r';
+    };
+
+    var mainU16 = cfbMod.utf8ToUtf16le(joinSub(mainLines));
+    if(#mainU16 == 0) mainU16 = cfbMod.utf8ToUtf16le('\r');
+    var ftnU16  = cfbMod.utf8ToUtf16le(joinSub(footnotesList));
+    var hddU16  = cfbMod.utf8ToUtf16le(joinSub(headerLines));
+    var atnU16  = cfbMod.utf8ToUtf16le(joinSub(commentsList));
+    var ednU16  = cfbMod.utf8ToUtf16le(joinSub(endnotesList));
+
+    var ccpText = #mainU16 / 2;
+    var ccpFtn  = #ftnU16 / 2;
+    var ccpHdd  = #hddU16 / 2;
+    var ccpAtn  = #atnU16 / 2;
+    var ccpEdn  = #ednU16 / 2;
+    var allTextU16 = mainU16 ++ ftnU16 ++ hddU16 ++ atnU16 ++ ednU16;
+    var totalCps = #allTextU16 / 2;
+
+    // Build Clx + PlcPcd (1 piece covering [0, totalCps] at fc=1024 uncompressed UTF-16LE)
+    var clxBuf = ..raw.buffer(21);
+    clxBuf[1] = 0x02; // clxt = Pcdt
+    wrU32(clxBuf, 2, 16); // lcb = 2*4 (CPs) + 1*8 (Pcd)
+    wrU32(clxBuf, 6, 0);         // cp[0] = 0
+    wrU32(clxBuf, 10, totalCps); // cp[1] = totalCps
+    wrU16(clxBuf, 14, 0);        // Pcd flags
+    wrU32(clxBuf, 16, 1024);     // Pcd fc = 1024 (bit 30 = 0 -> UTF-16LE)
+    wrU16(clxBuf, 20, 0);        // Pcd prm
+    var tableStream = ..tostring(clxBuf);
+    if(#tableStream < 4096) tableStream = tableStream ++ ..tostring(..raw.buffer(4096 - #tableStream));
+
+    // Build 1024-byte FIB Header in WordDocument stream
+    var fib = ..raw.buffer(1024);
+    wrU16(fib, 1, 0xA5EC);   // wIdent (Word 97-2003)
+    wrU16(fib, 3, 0x00C1);   // nFib = Word 97
+    wrU16(fib, 7, 0x0804);   // lid = zh-CN
+    wrU16(fib, 11, 0x0200);  // flags: fWhichTblStm = 1 (1Table)
+    wrU16(fib, 13, 0x00BF);  // nFibBack
+    wrU32(fib, 25, 1024);    // fcMin
+    wrU32(fib, 29, 1024 + #allTextU16); // fcMac
+    wrU16(fib, 33, 14);      // csw (FibRgW97 = 14 WORDs)
+    wrU16(fib, 63, 22);      // cslw (FibRgLw97 = 22 DWORDs)
+    wrU32(fib, 65, 1024 + #allTextU16); // cbMac
+    wrU32(fib, 77, ccpText);
+    wrU32(fib, 81, ccpFtn);
+    wrU32(fib, 85, ccpHdd);
+    wrU32(fib, 89, 0);       // ccpMcr
+    wrU32(fib, 93, ccpAtn);
+    wrU32(fib, 97, ccpEdn);
+    wrU16(fib, 153, 93);     // cbRgFcLcb (FibRgFcLcb97 = 93 pairs)
+    wrU32(fib, 419, 0);      // fcClx = 0 in 1Table
+    wrU32(fib, 423, 21);     // lcbClx = 21 bytes
+
+    var wordDocBytes = ..tostring(fib) ++ allTextU16;
+    if(#wordDocBytes < 4096) wordDocBytes = wordDocBytes ++ ..tostring(..raw.buffer(4096 - #wordDocBytes));
+
+    var cfbBytes, cerr = cfbMod.build({
+        { name = "WordDocument"; data = wordDocBytes };
+        { name = "1Table"; data = tableStream };
+    });
+    if(!cfbBytes) return null, cerr;
+
+    return cfbBytes, null, {
+        format = "doc";
+        paragraphCount = #mainLines;
+        commentCount = #commentsList;
+        footnoteCount = #footnotesList;
+        endnoteCount = #endnotesList;
+    };
+};
+
+self.write = function(path, document, options) {
+    if(!path) return null, "output path required";
+    var bytes, berr, report = self.buildBytes(document, options);
+    if(!bytes) return null, berr;
+    var opts = options : {};
+    var stage, serr = ..fsys.openXml.file.stage(path, opts.overwrite === true, opts.protectPaths);
+    if(!stage) return null, serr;
+    if(!..string.save(stage.tempPath, bytes)) { stage.discard(); return null, "failed to write doc file"; }
+    var outPath, cerr = stage.commit();
+    if(!outPath) return null, cerr;
+    report.path = outPath;
+    return outPath, null, report;
+};

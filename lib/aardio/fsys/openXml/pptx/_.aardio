@@ -1,0 +1,515 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.openXml.pptx（x86/x64 统一全特性 PresentationML 读取实现：文本/表格/备注/批注/OMML公式/切换/动画）
+import fsys.openXml;
+import fsys.openXml.media;
+import fsys.openXml.xml;
+import fsys.openXml.docx.omml;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
+if(..type(..global.fsys.openXml.pptx) == "function") ..global.fsys.openXml.pptx = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.pptx); elseif(..type(..global.fsys.openXml.pptx) != "table" && ..type(..global.fsys.openXml.pptx) != "class") ..global.fsys.openXml.pptx = {};
+
+namespace ..fsys.openXml.pptx;
+
+var ox = ..fsys.openXml;
+var x = ..fsys.openXml.xml;
+var media = ..fsys.openXml.media;
+var omml = ..fsys.openXml.docx.omml;
+
+var NS_P_TRANS = "http://schemas.openxmlformats.org/presentationml/2006/main";
+var NS_P_STRICT = "http://purl.oclc.org/ooxml/presentationml/main";
+var NS_A_TRANS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+var NS_A_STRICT = "http://purl.oclc.org/ooxml/drawingml/main";
+var NS_R_TRANS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var NS_R_STRICT = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+var REL_CORE_PROPS = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+
+var EMU_PER_PT = 12700.0;
+
+var isRelKind = function(r, suffix) {
+    if(!r || !r.type) return false;
+    return r.type == (NS_R_TRANS ++ "/" ++ suffix) || r.type == (NS_R_STRICT ++ "/" ++ suffix);
+};
+
+var extractGeom = function(spPr, aUri) {
+    if(!spPr) return null;
+    var xfrm = x.child(spPr, aUri, "xfrm") || x.child(spPr, null, "xfrm");
+    if(!xfrm) return null;
+    var off = x.child(xfrm, aUri, "off") || x.child(xfrm, null, "off");
+    var ext = x.child(xfrm, aUri, "ext") || x.child(xfrm, null, "ext");
+    var lx = off ? (tonumber(x.attribute(off, "x")) : 0) : 0;
+    var ty = off ? (tonumber(x.attribute(off, "y")) : 0) : 0;
+    var cx = ext ? (tonumber(x.attribute(ext, "cx")) : 0) : 0;
+    var cy = ext ? (tonumber(x.attribute(ext, "cy")) : 0) : 0;
+    return {
+        left = lx / EMU_PER_PT;
+        top = ty / EMU_PER_PT;
+        width = cx / EMU_PER_PT;
+        height = cy / EMU_PER_PT;
+    };
+};
+
+// Recursively find all OMML <m:oMath> / <m:oMathPara> nodes inside a DrawingML container
+var collectOmmlNodes;
+collectOmmlNodes = function(node, out) {
+    if(!node || node.kind != "element") return;
+    if(node.baseName == "oMathPara" || node.baseName == "oMath") {
+        ..table.push(out, node);
+        return;
+    }
+    if(node.children) {
+        for(i = 1; #node.children; 1) collectOmmlNodes(node.children[i], out);
+    }
+};
+
+var parseTextBody = function(txBody, aUri, rUri, relById, slideIdx, outEquations) {
+    var paraTexts = {};
+    var paragraphs = {};
+    var hyperlinks = {};
+    if(!txBody) return "", paragraphs, hyperlinks;
+
+    var pNodes = x.children(txBody, aUri, "p");
+    for(pi = 1; #pNodes; 1) {
+        var pn = pNodes[pi];
+        var tParts = {};
+        var runs = {};
+        for(ci = 1; #pn.children; 1) {
+            var ch = pn.children[ci];
+            if(ch.kind != "element") continue;
+            var bn = ch.baseName;
+            if(bn == "r") {
+                var tNode = x.child(ch, aUri, "t");
+                var txt = tNode ? x.text(tNode) : "";
+                var rPr = x.child(ch, aUri, "rPr");
+                var linkUrl = null;
+                if(rPr) {
+                    var hl = x.child(rPr, aUri, "hlinkClick");
+                    if(hl) {
+                        var rid = x.attribute(hl, "id", rUri) || x.attribute(hl, "r:id");
+                        if(rid && relById && relById[rid]) {
+                            linkUrl = relById[rid].target;
+                            ..table.push(hyperlinks, { target = linkUrl; text = txt; });
+                        }
+                    }
+                }
+                if(#txt > 0) {
+                    ..table.push(tParts, txt);
+                    ..table.push(runs, { text = txt; hyperlink = linkUrl; });
+                }
+            } elseif(bn == "fld") {
+                var tNode = x.child(ch, aUri, "t");
+                if(tNode) ..table.push(tParts, x.text(tNode));
+            } elseif(bn == "br") {
+                ..table.push(tParts, '\n');
+            } else {
+                // Check for DrawingML math wrapper (<a14:m> / <mc:AlternateContent> -> <m:oMath>)
+                var mathNodes = {};
+                collectOmmlNodes(ch, mathNodes);
+                for(mi = 1; #mathNodes; 1) {
+                    var expr = omml.toText(mathNodes[mi]);
+                    if(#expr > 0) {
+                        ..table.push(tParts, expr);
+                        if(outEquations) ..table.push(outEquations, { slideIndex = slideIdx; display = (mathNodes[mi].baseName == "oMathPara"); expression = expr; });
+                    }
+                }
+            }
+        }
+        var pTxt = ..string.join(tParts, "");
+        ..table.push(paraTexts, pTxt);
+        ..table.push(paragraphs, { text = pTxt; runs = runs; });
+    }
+    return ..string.join(paraTexts, '\n'), paragraphs, hyperlinks;
+};
+
+var parseTableNode = function(tblNode, aUri, rUri, relById, slideIdx, outEquations) {
+    var rowsOut = {};
+    var trNodes = x.children(tblNode, aUri, "tr");
+    for(ri = 1; #trNodes; 1) {
+        var tcNodes = x.children(trNodes[ri], aUri, "tc");
+        var cellsOut = {};
+        var rowVals = {};
+        for(ci = 1; #tcNodes; 1) {
+            var tc = tcNodes[ci];
+            var txBody = x.child(tc, aUri, "txBody");
+            var txt = parseTextBody(txBody, aUri, rUri, relById, slideIdx, outEquations);
+            var colSpan = tonumber(x.attribute(tc, "gridSpan")) : 1;
+            var rowSpan = tonumber(x.attribute(tc, "rowSpan")) : 1;
+            ..table.push(cellsOut, { row = ri; col = ci; text = txt; colSpan = colSpan; rowSpan = rowSpan; });
+            ..table.push(rowVals, txt);
+        }
+        ..table.push(rowsOut, { index = ri; cells = cellsOut; values = rowVals; });
+    }
+    return { rowCount = #rowsOut; rows = rowsOut; };
+};
+
+var readCommentAuthors = function(pkg, presRels, pUri) {
+    var byId = {};
+    var part = null;
+    for(i = 1; #presRels; 1) {
+        if(!presRels[i].external && isRelKind(presRels[i], "commentAuthors")) { part = presRels[i].partName; break; }
+    }
+    if(!part || !pkg.hasPart(part)) return byId;
+    var root = pkg.readXml(part);
+    if(!root) return byId;
+    var authors = x.children(root, pUri, "cmAuthor");
+    for(i = 1; #authors; 1) {
+        var a = authors[i];
+        var id = x.attribute(a, "id");
+        if(id !== null) byId[id] = { id = id; name = x.attribute(a, "name") : ""; initials = x.attribute(a, "initials") : ""; };
+    }
+    return byId;
+};
+
+var readSlideComments = function(pkg, partName, pUri, authorsById, slideIdx) {
+    var out = {};
+    if(!partName || !pkg.hasPart(partName)) return out;
+    var root = pkg.readXml(partName);
+    if(!root) return out;
+    var cms = x.children(root, pUri, "cm");
+    for(i = 1; #cms; 1) {
+        var c = cms[i];
+        var aId = x.attribute(c, "authorId") : "0";
+        var authRec = authorsById[aId];
+        var posNode = x.child(c, pUri, "pos");
+        var txtNode = x.child(c, pUri, "text");
+        ..table.push(out, {
+            slideIndex = slideIdx;
+            index = tonumber(x.attribute(c, "idx")) : i;
+            authorId = aId;
+            author = authRec ? authRec.name : "";
+            date = x.attribute(c, "dt");
+            x = posNode ? (tonumber(x.attribute(posNode, "x")) : 0) : 0;
+            y = posNode ? (tonumber(x.attribute(posNode, "y")) : 0) : 0;
+            text = txtNode ? x.text(txtNode) : "";
+        });
+    }
+    return out;
+};
+
+var readSlideNotes = function(pkg, partName, pUri, aUri, rUri) {
+    if(!partName || !pkg.hasPart(partName)) return "";
+    var root = pkg.readXml(partName);
+    if(!root) return "";
+    var cSld = x.child(root, pUri, "cSld");
+    var spTree = cSld ? x.child(cSld, pUri, "spTree") : null;
+    if(!spTree) return "";
+    var noteParts = {};
+    var sps = x.children(spTree, pUri, "sp");
+    for(i = 1; #sps; 1) {
+        var nv = x.child(sps[i], pUri, "nvSpPr");
+        var nvPr = nv ? x.child(nv, pUri, "nvPr") : null;
+        var ph = nvPr ? x.child(nvPr, pUri, "ph") : null;
+        var phType = ph ? x.attribute(ph, "type") : null;
+        if(phType == "sldNum" || phType == "sldImg" || phType == "hdr" || phType == "ftr" || phType == "dt") continue;
+        var txBody = x.child(sps[i], pUri, "txBody");
+        if(txBody) {
+            var txt = parseTextBody(txBody, aUri, rUri, null, 0, null);
+            if(#..string.trim(txt) > 0) ..table.push(noteParts, txt);
+        }
+    }
+    return ..string.join(noteParts, '\n');
+};
+
+var parseTransition = function(root, pUri) {
+    var tr = x.child(root, pUri, "transition");
+    if(!tr && root && root.children) {
+        for(i = 1; #root.children; 1) {
+            var ch = root.children[i];
+            if(ch.kind == "element" && ch.baseName == "AlternateContent" && ch.children) {
+                for(j = 1; #ch.children; 1) {
+                    var br = ch.children[j];
+                    if(br.kind == "element" && (br.baseName == "Choice" || br.baseName == "Fallback")) {
+                        var sub = x.child(br, pUri, "transition");
+                        if(sub) { tr = sub; break; }
+                    }
+                }
+                if(tr) break;
+            }
+        }
+    }
+    if(!tr) return null;
+    var kind = null;
+    if(tr.children) {
+        for(i = 1; #tr.children; 1) {
+            if(tr.children[i].kind == "element") { kind = tr.children[i].baseName; break; }
+        }
+    }
+    var advTm = x.attribute(tr, "advTm");
+    var advMs = advTm ? tonumber(advTm) : null;
+    return {
+        type = kind : "fade";
+        speed = x.attribute(tr, "spd") : "med";
+        advanceOnClick = (x.attribute(tr, "advClick") != "0");
+        advanceAfterMs = advMs;
+        advanceAfter = advMs ? (advMs / 1000) : null;
+    };
+};
+
+var countAnimations = function(root, pUri) {
+    var timing = x.child(root, pUri, "timing");
+    if(!timing) return 0;
+    var cnt = 0;
+    var walk;
+    walk = function(n) {
+        if(!n || n.kind != "element") return;
+        if(n.baseName == "spTgt") cnt += 1;
+        if(n.children) for(i = 1; #n.children; 1) walk(n.children[i]);
+    };
+    walk(timing);
+    return cnt;
+};
+
+var readCoreProps = function(pkg) {
+    var rels = pkg.getRelationships("");
+    if(!rels) return {};
+    var propPart = null;
+    for(i = 1; #rels; 1) {
+        if(!rels[i].external && rels[i].type == REL_CORE_PROPS) { propPart = rels[i].partName; break; }
+    }
+    if(!propPart || !pkg.hasPart(propPart)) return {};
+    var root = pkg.readXml(propPart);
+    if(!root) return {};
+    var props = {};
+    for(i = 1; #root.children; 1) {
+        var ch = root.children[i];
+        if(ch.kind == "element") props[ch.baseName] = x.text(ch);
+    }
+    return props;
+};
+
+var parseSlideFromPkg = function(pkg, slidePart, slideIdx, pUri, aUri, rUri, authorsById) {
+    var root, err = pkg.readXml(slidePart);
+    if(!root) return null, err;
+    var sRels = pkg.getRelationships(slidePart) : {};
+    var relById = {};
+    var notesPart = null;
+    var commentsPart = null;
+    for(i = 1; #sRels; 1) {
+        var r = sRels[i];
+        relById[r.id] = r;
+        if(!r.external) {
+            if(isRelKind(r, "notesSlide")) notesPart = r.partName;
+            elseif(isRelKind(r, "comments")) commentsPart = r.partName;
+        }
+    }
+
+    var shapes = {};
+    var tables = {};
+    var pictures = {};
+    var charts = {};
+    var equations = {};
+    var allTexts = {};
+    var titleText = null;
+
+    var cSld = x.child(root, pUri, "cSld");
+    var spTree = cSld ? x.child(cSld, pUri, "spTree") : null;
+
+    var walkTree;
+    walkTree = function(tree) {
+        if(!tree || !tree.children) return;
+        for(i = 1; #tree.children; 1) {
+            var ch = tree.children[i];
+            if(ch.kind != "element") continue;
+            var bn = ch.baseName;
+            if(bn == "sp") {
+                var nv = x.child(ch, pUri, "nvSpPr");
+                var cNv = nv ? x.child(nv, pUri, "cNvPr") : null;
+                var nvPr = nv ? x.child(nv, pUri, "nvPr") : null;
+                var ph = nvPr ? x.child(nvPr, pUri, "ph") : null;
+                var phType = ph ? x.attribute(ph, "type") : null;
+                var spPr = x.child(ch, pUri, "spPr");
+                var txBody = x.child(ch, pUri, "txBody");
+                var txt, paras, hls = parseTextBody(txBody, aUri, rUri, relById, slideIdx, equations);
+                var spObj = {
+                    kind = "shape";
+                    id = cNv ? tonumber(x.attribute(cNv, "id")) : null;
+                    name = cNv ? (x.attribute(cNv, "name") : "") : "";
+                    placeholder = phType;
+                    rect = extractGeom(spPr, aUri);
+                    text = txt;
+                    paragraphs = paras;
+                    hyperlinks = hls;
+                };
+                ..table.push(shapes, spObj);
+                if(#..string.trim(txt) > 0) {
+                    ..table.push(allTexts, txt);
+                    if(!titleText && (phType == "title" || phType == "ctrTitle")) titleText = txt;
+                }
+            } elseif(bn == "pic") {
+                var nv = x.child(ch, pUri, "nvPicPr");
+                var cNv = nv ? x.child(nv, pUri, "cNvPr") : null;
+                var blipFill = x.child(ch, pUri, "blipFill");
+                var blip = blipFill ? x.child(blipFill, aUri, "blip") : null;
+                var embedRid = blip ? (x.attribute(blip, "embed", rUri) || x.attribute(blip, "r:embed")) : null;
+                var rel = (embedRid && relById[embedRid]) ? relById[embedRid] : null;
+                ..table.push(pictures, {
+                    kind = "picture";
+                    id = cNv ? tonumber(x.attribute(cNv, "id")) : null;
+                    name = cNv ? (x.attribute(cNv, "name") : "") : "";
+                    rect = extractGeom(x.child(ch, pUri, "spPr"), aUri);
+                    mediaPart = rel ? rel.partName : null;
+                });
+            } elseif(bn == "graphicFrame") {
+                var graphic = x.child(ch, aUri, "graphic");
+                var gData = graphic ? x.child(graphic, aUri, "graphicData") : null;
+                if(gData) {
+                    var tblNode = x.child(gData, aUri, "tbl");
+                    if(tblNode) {
+                        var tObj = parseTableNode(tblNode, aUri, rUri, relById, slideIdx, equations);
+                        tObj.index = #tables + 1;
+                        ..table.push(tables, tObj);
+                    } else {
+                        for(gi = 1; #gData.children; 1) {
+                            var gc = gData.children[gi];
+                            if(gc.kind == "element" && gc.baseName == "chart") {
+                                var cRid = x.attribute(gc, "id", rUri) || x.attribute(gc, "r:id");
+                                var rel = cRid ? relById[cRid] : null;
+                                ..table.push(charts, { index = #charts + 1; chartPart = rel ? rel.partName : null; });
+                            }
+                        }
+                    }
+                }
+            } elseif(bn == "grpSp") {
+                walkTree(ch);
+            }
+        }
+    };
+    walkTree(spTree);
+
+    var notesText = readSlideNotes(pkg, notesPart, pUri, aUri, rUri);
+    var comments = readSlideComments(pkg, commentsPart, pUri, authorsById, slideIdx);
+    var transition = parseTransition(root, pUri);
+    var animCount = countAnimations(root, pUri);
+
+    return {
+        index = slideIdx;
+        partName = slidePart;
+        title = titleText || (#allTexts > 0 ? allTexts[1] : "");
+        shapes = shapes;
+        tables = tables;
+        pictures = pictures;
+        charts = charts;
+        equations = equations;
+        notes = notesText;
+        comments = comments;
+        transition = transition;
+        animationCount = animCount;
+        text = ..string.join(allTexts, '\n');
+    };
+};
+
+self.read = function(path, options) {
+    var pkg, err = ox.open(path, options);
+    if(!pkg) return null, err;
+    var mainPart, merr = pkg.getMainPart();
+    if(!mainPart) { pkg.close(); return null, merr; }
+    var root, rerr = pkg.readXml(mainPart);
+    if(!root) { pkg.close(); return null, rerr; }
+    var pUri = root.namespaceURI;
+    if(root.baseName != "presentation" || (pUri != NS_P_TRANS && pUri != NS_P_STRICT)) {
+        pkg.close();
+        return null, "not a valid PresentationML (.pptx) file";
+    }
+    var aUri = (pUri == NS_P_STRICT) ? NS_A_STRICT : NS_A_TRANS;
+    var rUri = (pUri == NS_P_STRICT) ? NS_R_STRICT : NS_R_TRANS;
+
+    var sldSz = x.child(root, pUri, "sldSz");
+    var widthPt = sldSz ? ((tonumber(x.attribute(sldSz, "cx")) : 12192000) / EMU_PER_PT) : 960;
+    var heightPt = sldSz ? ((tonumber(x.attribute(sldSz, "cy")) : 6858000) / EMU_PER_PT) : 540;
+
+    var presRels = pkg.getRelationships(mainPart) : {};
+    var relById = {};
+    for(i = 1; #presRels; 1) relById[presRels[i].id] = presRels[i];
+    var authorsById = readCommentAuthors(pkg, presRels, pUri);
+
+    var slides = {};
+    var allComments = {};
+    var allEquations = {};
+    var sldIdLst = x.child(root, pUri, "sldIdLst");
+    if(sldIdLst) {
+        var sIds = x.children(sldIdLst, pUri, "sldId");
+        for(i = 1; #sIds; 1) {
+            var rid = x.attribute(sIds[i], "id", rUri) || x.attribute(sIds[i], "r:id");
+            var rel = rid ? relById[rid] : null;
+            if(rel && !rel.external && pkg.hasPart(rel.partName)) {
+                var sl = parseSlideFromPkg(pkg, rel.partName, #slides + 1, pUri, aUri, rUri, authorsById);
+                if(sl) {
+                    ..table.push(slides, sl);
+                    for(ci = 1; #sl.comments; 1) ..table.push(allComments, sl.comments[ci]);
+                    for(ei = 1; #sl.equations; 1) ..table.push(allEquations, sl.equations[ei]);
+                }
+            }
+        }
+    }
+
+    var props = readCoreProps(pkg);
+    var mediaList = media.list(pkg, mainPart, "ppt/media");
+    pkg.close();
+
+    var textParts = {};
+    for(i = 1; #slides; 1) ..table.push(textParts, "[Slide " ++ ..tostring(i) ++ "]\r\n" ++ slides[i].text);
+
+    return {
+        path = ..io.fullpath(path);
+        width = widthPt;
+        height = heightPt;
+        properties = props;
+        slideCount = #slides;
+        slides = slides;
+        comments = allComments;
+        equations = allEquations;
+        media = mediaList;
+        text = ..string.join(textParts, '\r\n\r\n');
+    };
+};
+
+self.listSlides = function(path, options) {
+    var pres, err = self.read(path, options);
+    if(!pres) return null, err;
+    var out = {};
+    for(i = 1; #pres.slides; 1) {
+        var s = pres.slides[i];
+        ..table.push(out, { index = s.index; title = s.title; partName = s.partName; shapeCount = #s.shapes; tableCount = #s.tables; commentCount = #s.comments; hasNotes = (#s.notes > 0); });
+    }
+    return out;
+};
+
+self.readSlide = function(path, index, options) {
+    var pres, err = self.read(path, options);
+    if(!pres) return null, err;
+    return pres.slides[index : 1];
+};
+
+self.extractText = function(path, options) {
+    var pres, err = self.read(path, options);
+    if(!pres) return null, err;
+    return pres;
+};
+
+self.listMedia = function(path, options) {
+    var pkg, err = ox.open(path, options);
+    if(!pkg) return null, err;
+    var mainPart = pkg.getMainPart();
+    var list = media.list(pkg, mainPart, "ppt/media");
+    pkg.close();
+    return list;
+};
+
+self.extractMedia = function(path, outputDir, options) {
+    var pkg, err = ox.open(path, options);
+    if(!pkg) return null, err;
+    var mainPart = pkg.getMainPart();
+    var list = media.list(pkg, mainPart, "ppt/media");
+    var res, xerr = media.extract(pkg, list, outputDir, options);
+    pkg.close();
+    return res, xerr;
+};
+
+self.write = function(path, slides, options) {
+    import fsys.openXml.pptx.builder;
+    return ..fsys.openXml.pptx.builder.write(path, slides, options);
+};
+
+self.edit = function(path, options) {
+    import fsys.openXml.pptx.editor;
+    return ..fsys.openXml.pptx.editor.open(path, options);
+};

@@ -1,0 +1,181 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.udp.stunClient（x86/x64 统一实现）
+
+import wsock.udp.client;
+
+namespace wsock.udp;
+
+class stunClient {
+    ctor() {
+        this.udp = ..wsock.udp.client();
+        this.udp.setTimeouts(3000, 3000);
+        this.magicCookie = 0x2112A442;
+        ..table.gc(this, "close");
+    };
+
+    parseResponse = function(data) {
+        if(!data || #data < 20) return null, "响应数据太短";
+
+        var header = ..raw.convert(data, {
+            WORD msgType;
+            WORD msgLen;
+            INT magicCookie;
+            BYTE transId[12];
+        });
+
+        header.msgType = ..raw.swap(header.msgType, "WORD");
+        header.msgLen = ..raw.swap(header.msgLen, "WORD");
+        header.magicCookie = ..raw.swap(header.magicCookie, "INT");
+
+        if(header.magicCookie != this.magicCookie) {
+            return null, "Magic Cookie 不匹配";
+        }
+
+        if(header.transId != this.transactionId) {
+            return null, "Transaction ID 不匹配";
+        }
+
+        if(header.msgType != 0x0101) {
+            return null, "消息类型错误: " ++ ..string.format("0x%04X", header.msgType);
+        }
+
+        var offset = 20;
+        var totalLen = 20 + header.msgLen;
+        if(totalLen > #data) totalLen = #data;
+
+        while(offset + 4 <= totalLen) {
+            var attrHeader = ..raw.convert(data, {
+                WORD attrType;
+                WORD len;
+            }, offset);
+
+            attrHeader.attrType = ..raw.swap(attrHeader.attrType, "WORD");
+            attrHeader.len = ..raw.swap(attrHeader.len, "WORD");
+            offset = offset + 4;
+
+            if(offset + attrHeader.len > totalLen) break;
+
+            if(attrHeader.attrType == 0x20 || attrHeader.attrType == 1) {
+                if(attrHeader.len >= 8 && offset + 8 <= #data) {
+                    var family = data[offset + 2];
+                    if(family == 1) {
+                        var xPort = (data[offset + 3] << 8) | data[offset + 4];
+                        var b1 = data[offset + 5];
+                        var b2 = data[offset + 6];
+                        var b3 = data[offset + 7];
+                        var b4 = data[offset + 8];
+
+                        var port;
+                        if(attrHeader.attrType == 0x20) {
+                            port = xPort ^ 0x2112;
+                            b1 = b1 ^ 0x21;
+                            b2 = b2 ^ 0x12;
+                            b3 = b3 ^ 0xA4;
+                            b4 = b4 ^ 0x42;
+                        } else {
+                            port = xPort;
+                        }
+
+                        var publicIp = ..string.format("%d.%d.%d.%d", b1, b2, b3, b4);
+                        var localIp, localPort = this.udp.getLocalIp();
+                        var attrName;
+                        if(attrHeader.attrType == 0x20) {
+                            attrName = "XOR-MAPPED-ADDRESS";
+                        } else {
+                            attrName = "MAPPED-ADDRESS";
+                        }
+
+                        return {
+                            port = port;
+                            ip = publicIp;
+                            localIp = localIp;
+                            localPort = localPort;
+                            nat = (localIp != publicIp) || (localPort != port);
+                            attrType = attrName;
+                            @_resultIpMeta;
+                        };
+                    }
+                }
+            }
+
+            var padding = (4 - (attrHeader.len % 4)) % 4;
+            offset = offset + attrHeader.len + padding;
+        }
+
+        return null, "未找到地址属性";
+    };
+
+    getPublicAddress = function(server, port) {
+        if(server === null) server = servers;
+
+        if(..string.indexOf(server, '\n')) {
+            for(serv in ..string.lines(server)) {
+                serv = ..string.trim(serv);
+                if(!#serv) continue;
+                var result, err = this.getPublicAddress(serv, port);
+                if(result) {
+                    result.server = serv;
+                    return result;
+                }
+            }
+            return null, "所有服务器均连接失败";
+        }
+
+        if(!port) {
+            var s, p = ..string.match(server, "^([^:]+)\:(\d+)");
+            if(s && p) {
+                server = s;
+                port = tonumber(p);
+            } else {
+                port = 3478;
+            }
+        }
+
+        this.transactionId = ..string.random(12);
+
+        var req = {
+            WORD msgType = ..raw.swap(0x0001, "WORD");
+            WORD msgLen = 0;
+            INT magicCookie = ..raw.swap(this.magicCookie, "INT");
+            BYTE transId[12] = this.transactionId;
+        };
+
+        var tick = ..time.tick();
+
+        var ok, err = this.udp.sendto(req, server, port);
+        if(!ok) return null, "发送失败: " ++ (err || "");
+
+        var data = this.udp.recvfrom(1024);
+        if(!data) return null, "接收超时";
+
+        var resp, perr = this.parseResponse(data);
+        if(resp) {
+            resp.duration = ..math.round((..time.tick() - tick) / 1000, 2);
+            resp.server = server;
+        }
+        return resp, perr;
+    };
+
+    getIp = function(server, port) {
+        return this.getPublicAddress(server, port);
+    };
+
+    getPublicIp = function(server, port) {
+        return this.getPublicAddress(server, port);
+    };
+
+    close = function() {
+        if(this.udp) {
+            this.udp.close();
+            this.udp = null;
+        }
+    };
+}
+
+namespace stunClient {
+    _resultIpMeta = {
+        _tostring = function() { return owner.ip; };
+        _concat = function(op2) { return tostring(owner) ++ tostring(op2); };
+    };
+
+    servers = "stun.miwifi.com:3478\nstun.bethesda.net:3478\nstun.voip.blackberry.com:3478\nstun.telnyx.com:3478\nfwa.lifesizecloud.com:3478\nstun.sonetel.com:3478\nstun.nextcloud.com:3478\nstun.freeswitch.org:3478\nstun.m-online.net:3478\nstun.ipfire.org:3478\nstun.voipstunt.com:3478\nstun.voipbuster.com:3478\nstun.voipia.net:3478";
+}

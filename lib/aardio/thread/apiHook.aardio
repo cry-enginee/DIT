@@ -1,0 +1,178 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：thread.apiHook（x86/x64 统一实现）
+import process;
+import raw.apiHook;
+
+namespace thread;
+
+class apiHook {
+    ctor(dllName, apiName, apiProto, callback, ownerTable) {
+        if(..type(callback) == "string") {
+            var tmp = apiProto;
+            apiProto = callback;
+            callback = tmp;
+        }
+
+        this.apiProto = apiProto;
+        this.ownerTable = ownerTable;
+
+        try {
+            this.dll = ..raw.loadDll(dllName);
+            this.hModule = this.dll.gethandle();
+        }
+        if(!this.hModule) {
+            error("找不到 " ++ ..tostring(dllName), 2);
+        }
+
+        this.pTargetFunction = GetProcAddress(this.hModule, apiName);
+        if(!this.pTargetFunction) {
+            this.pTargetFunction = GetProcAddress(this.hModule, apiName ++ "W");
+        }
+        if(!this.pTargetFunction) {
+            this.pTargetFunction = GetProcAddress(this.hModule, apiName ++ "A");
+        }
+        if(!this.pTargetFunction) {
+            error("找不到指定的函数!", 2);
+        }
+
+        if(..type(callback) != "function" && (!..tonumber(callback))) {
+            error("参数@4必须指定钩子函数", 2);
+        }
+        this.callback = callback;
+
+        ..table.gc(this, "unInstall");
+    };
+
+    install = function() {
+        var isX64 = (..raw.sizeof("pointer") == 8);
+        var probeLen = isX64 ? 32 : 16;
+        var addrTargetFunction = ..tonumber(this.pTargetFunction);
+
+        var pageAddr = null;
+        var isNear = false;
+        var jmpOpCodeLen = 5;
+        if(isX64) {
+            pageAddr, isNear = ..raw.apiHook.allocNearExec(addrTargetFunction, 4096);
+            if(!pageAddr) error("分配钩子跳板内存失败!", 2);
+            jmpOpCodeLen = isNear ? 5 : 14;
+        }
+
+        this.addrProtect = prcsHook.protect(addrTargetFunction, 0x40/*_PAGE_EXECUTE_READWRITE*/, probeLen);
+        if(!this.addrProtect) {
+            if(pageAddr) ..raw.apiHook.freeNearExec(pageAddr);
+            error("修改内存属性失败!", 2);
+        }
+
+        var rawBytes = prcsHook.readString(addrTargetFunction, probeLen);
+        var restoreOpCode;
+        this.restoreOpCodeSize, restoreOpCode = getHookSize(rawBytes, jmpOpCodeLen, isX64);
+        this.origBytes = restoreOpCode;
+        if(isX64) {
+            this.allocPage = pageAddr;
+            this.addrTrampoline = pageAddr;
+        } else {
+            this.addrTrampoline = prcsHook.malloc(this.restoreOpCodeSize + jmpOpCodeLen, 0x40/*_PAGE_EXECUTE_READWRITE*/);
+        }
+
+        if(..type(this.callback) == "function") {
+            var mixOwner = ..table.mix({
+                callback = this.callback;
+                addrTrampoline = this.addrTrampoline;
+                apiProto = this.apiProto;
+            }, this.ownerTable);
+
+            this.callback_c = ..thread.tostdcall(
+                function(...) {
+                    if(!owner.callApi) {
+                        owner.callApi = ..raw.main.api(..topointer(owner.addrTrampoline), owner.apiProto);
+                        owner.addrTrampoline = null;
+                        owner.apiProto = null;
+                    }
+                    return owner.callback(...);
+                },
+                this.apiProto,
+                mixOwner
+            );
+            this.addrHookFunction = ..raw.apiHook.getPointerAddress(this.callback_c);
+        } else {
+            this.addrHookFunction = ..tonumber(this.callback);
+            if(!this.addrHookFunction) error("参数@4必须指定钩子函数", 2);
+        }
+
+        if(!isX64) {
+            prcsHook.write(this.addrTrampoline, restoreOpCode, '\xE9', {
+                int jmpAddr = addrTargetFunction + this.restoreOpCodeSize - (this.addrTrampoline + this.restoreOpCodeSize + jmpOpCodeLen);
+            });
+            prcsHook.write(addrTargetFunction, '\xE9', {
+                int jmpAddr = this.addrHookFunction - (addrTargetFunction + jmpOpCodeLen);
+            });
+        } else {
+            var relocated = ..raw.apiHook.relocateX64(restoreOpCode, addrTargetFunction, this.addrTrampoline);
+            prcsHook.write(this.addrTrampoline, relocated,
+                '\xFF\x25\x00\x00\x00\x00',
+                { LONG retAddr = addrTargetFunction + this.restoreOpCodeSize }
+            );
+            if(isNear) {
+                var addrRelay = this.allocPage + 256;
+                prcsHook.write(addrRelay,
+                    '\xFF\x25\x00\x00\x00\x00',
+                    { LONG hookAddr = this.addrHookFunction }
+                );
+                prcsHook.write(addrTargetFunction, '\xE9', {
+                    int jmpAddr = addrRelay - (addrTargetFunction + 5)
+                });
+            } else {
+                prcsHook.write(addrTargetFunction,
+                    '\xFF\x25\x00\x00\x00\x00',
+                    { LONG hookAddr = this.addrHookFunction }
+                );
+            }
+        }
+
+        prcsHook.protect(addrTargetFunction, this.addrProtect, probeLen);
+        apiFlushInstructionCache(-1, ..topointer(addrTargetFunction), this.restoreOpCodeSize);
+        if(this.allocPage) {
+            apiFlushInstructionCache(-1, ..topointer(this.allocPage), 512);
+        } else {
+            apiFlushInstructionCache(-1, ..topointer(this.addrTrampoline), this.restoreOpCodeSize + jmpOpCodeLen);
+        }
+        return this;
+    };
+
+    unInstall = function() {
+        if(!(this.pTargetFunction && this.addrProtect && this.addrTrampoline)) {
+            return;
+        }
+
+        var addrTarget = ..tonumber(this.pTargetFunction);
+        var origBytes = this.origBytes || prcsHook.readString(this.addrTrampoline, this.restoreOpCodeSize);
+        if(origBytes) {
+            var prevProt = prcsHook.protect(addrTarget, 0x40/*_PAGE_EXECUTE_READWRITE*/, this.restoreOpCodeSize);
+            if(prevProt) {
+                prcsHook.writeString(addrTarget, origBytes, this.restoreOpCodeSize);
+                prcsHook.protect(addrTarget, this.addrProtect, this.restoreOpCodeSize);
+            }
+        }
+        apiFlushInstructionCache(-1, ..topointer(addrTarget), this.restoreOpCodeSize);
+
+        if(this.allocPage) {
+            ..raw.apiHook.freeNearExec(this.allocPage);
+            this.allocPage = null;
+        } else {
+            prcsHook.mfree(this.addrTrampoline);
+        }
+        this.origBytes = null;
+        this.addrTrampoline = null;
+        this.addrProtect = null;
+        this.pTargetFunction = null;
+        this.callback_c = null;
+    };
+}
+
+namespace apiHook {
+    getHookSize = ..raw.apiHook.getHookSize;
+    prcsHook = ..process();
+
+    GetProcAddress = ::Kernel32.api("GetProcAddress", "pointer(pointer hModule, string lpProcName)");
+    GetCurrentThreadId = ::Kernel32.api("GetCurrentThreadId", "INT()");
+    apiFlushInstructionCache = ::Kernel32.api("FlushInstructionCache", "bool(addr hProcess, pointer lpBaseAddress, ADDR dwSize)");
+}

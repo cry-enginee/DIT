@@ -1,0 +1,184 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.mutex（x86/x64 统一实现）
+
+import util.metaProperty;
+
+namespace process;
+
+class mutex {
+    ctor(uniqueName, inheritHandle, initialOwner) {
+        var tArg1 = type(uniqueName);
+        if(tArg1 == "pointer") {
+            this.handle = uniqueName;
+            if(inheritHandle === true) ..table.gc(this, "close");
+        } else {
+            if(inheritHandle === null) inheritHandle = false;
+            if(initialOwner === null) initialOwner = false;
+
+            if(tArg1 == "string") {
+                uniqueName = normalizeName(uniqueName);
+                this.handle = OpenMutex(0x100000/*_SYNCHRONIZE*/, inheritHandle ? true : false, uniqueName);
+            }
+
+            if(this.handle) {
+                this.conflict = "互斥体已存在";
+            } else {
+                var sa = {
+                    INT nLength = 0;
+                    pointer secDesc;
+                    bool inherit = inheritHandle ? true : false;
+                };
+                sa.nLength = ..raw.sizeof(sa);
+
+                this.handle = CreateMutex(sa, initialOwner ? true : false, uniqueName);
+
+                if(tArg1 == "string") {
+                    if(!this.handle) {
+                        this.handle = OpenMutex(0x100000/*_SYNCHRONIZE*/, inheritHandle ? true : false, uniqueName);
+                        if(this.handle) this.conflict = "互斥体已存在";
+                    } elseif(GetLastError() == 0xB7/*_ERROR_ALREADY_EXISTS*/) {
+                        this.conflict = "互斥体已存在";
+                    }
+                }
+
+                if(this.handle && initialOwner) {
+                    this["(tls.recursionCount)"] = 1;
+                }
+            }
+
+            if(!this.handle) return null;
+            ..table.gc(this, "close");
+        }
+    };
+
+    close = function() {
+        if(this.handle) {
+            if(this["(tls.recursionCount)"]) {
+                for(i = 1; this["(tls.recursionCount)"]; 1) {
+                    ReleaseMutex(this.handle);
+                }
+                this["(tls.recursionCount)"] = null;
+            }
+            ..raw.closeHandle(this.handle);
+            this.handle = null;
+        }
+    };
+
+    @_metaProperty;
+}
+
+namespace mutex {
+    OpenMutex = ::Kernel32.api("OpenMutexW", "pointer(INT desiredAccess, bool bInherit, ustring lpName)");
+    CreateMutex = ::Kernel32.api("CreateMutexW", "pointer(struct attr, bool bOwner, ustring lpName)");
+    ReleaseMutex = ::Kernel32.api("ReleaseMutex", "bool(pointer h)");
+    GetLastError = ::Kernel32.api("GetLastError", "INT()");
+    SetLastError = ::Kernel32.api("SetLastError", "void(INT code)");
+    var waitForMultipleObjects = ::Kernel32.api("WaitForMultipleObjects", "INT(INT count, struct handles, bool all, INT timeout)");
+
+    normalizeName = function(uniqueName) {
+        return ..string.replace(uniqueName, "^(<<Global\\>|<Local\\>|<Session\\[^\\]+\\>>?)(.*)", function(prefix, name) {
+            return (prefix : "") ++ ..string.replaceLiteral(name, "\", "/");
+        });
+    };
+
+    var waitCancelled = function(handle, timeout, cancelEvent, pump) {
+        var cancelHandle = cancelEvent;
+        if(type(cancelEvent) == "table") cancelHandle = cancelEvent.handle;
+        if(type(cancelHandle) != "pointer" || !cancelHandle || type(handle) != "pointer" || !handle) {
+            SetLastError(6/*_ERROR_INVALID_HANDLE*/);
+            return false, "failed", 0xFFFFFFFF;
+        }
+
+        var index, status, code;
+        if(pump) {
+            index, status, code = ..thread.waitOne({ cancelHandle; handle }, timeout);
+        } else {
+            if(timeout === null) timeout = 0xFFFFFFFF;
+            var result = waitForMultipleObjects(2, { pointer handles[2] = { cancelHandle; handle } }, false, timeout);
+            if(result == 0) {
+                index = 1;
+            } elseif(result == 1) {
+                index = 2;
+            } elseif(result == 129/*_WAIT_ABANDONED_0 + 1*/) {
+                index = 2;
+                status = "abandoned";
+            } elseif(result == 258/*_WAIT_TIMEOUT*/) {
+                return false, "timeout", result;
+            } else {
+                return false, "failed", result;
+            }
+        }
+
+        if(index == 1) return false, "cancelled";
+        return index == 2, status, code;
+    };
+
+    _metaProperty = ..util.metaProperty(
+        _topointer = function() {
+            return owner.handle;
+        };
+        _serialize = function(kernelCall) {
+            if(kernelCall && ..raw.serializeDupHandle) {
+                return ..raw.serializeDupHandle("process.mutex", owner.handle);
+            }
+        };
+        release = function() {
+            if(owner.handle && ReleaseMutex(owner.handle)) {
+                if(owner["(tls.recursionCount)"]) {
+                    owner["(tls.recursionCount)"] = owner["(tls.recursionCount)"] - 1;
+                }
+                return true;
+            }
+            return false;
+        };
+        wait = function(timeout, cancelEvent) {
+            var ok, status, code;
+            if(cancelEvent === null) {
+                ok, status, code = ..thread.wait(owner.handle, timeout);
+            } else {
+                ok, status, code = waitCancelled(owner.handle, timeout, cancelEvent, false);
+            }
+            if(ok) {
+                owner["(tls.recursionCount)"] = (owner["(tls.recursionCount)"] : 0) + 1;
+            }
+            return ok, status, code;
+        };
+        waitOne = function(timeout, cancelEvent) {
+            var ok, status, code;
+            if(cancelEvent === null) {
+                ok, status, code = ..thread.waitOne(owner.handle, timeout);
+            } else {
+                ok, status, code = waitCancelled(owner.handle, timeout, cancelEvent, true);
+                if(ok) ok = 1;
+                else ok = null;
+            }
+            if(ok) {
+                owner["(tls.recursionCount)"] = (owner["(tls.recursionCount)"] : 0) + 1;
+            }
+            return ok, status, code;
+        };
+    );
+
+    lock = function(name, proc) {
+        if(!name) error("请指定互斥体名称", 2);
+        var mtx = ..process.mutex(name);
+        if(!mtx) return false;
+
+        if(mtx.waitOne()) {
+            proc();
+            mtx.release();
+        }
+        mtx.close();
+        return true;
+    };
+
+    exists = function(uniqueName) {
+        if(!type.isString(uniqueName)) return false;
+        uniqueName = normalizeName(uniqueName);
+        var handle = OpenMutex(0x100000/*_SYNCHRONIZE*/, false, uniqueName);
+        if(handle) {
+            ..raw.closeHandle(handle);
+            return true;
+        }
+        return false;
+    };
+}

@@ -1,0 +1,214 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：zlib.httpFile.verifiedZip（x86/x64 统一实现）
+import inet.httpFile;
+import zlib;
+import zlib.unzip;
+import crypt;
+import fsys;
+
+namespace zlib.httpFile.verifiedZip;
+
+var computeCrc32 = function(chunk, prevCrc, len) {
+    if(..string.crc32) return ..string.crc32(chunk, prevCrc, len);
+    if(..zlib.crc32) return ..zlib.crc32(chunk, prevCrc, len);
+    return prevCrc : 0;
+};
+
+var isReservedWindowsSegment = function(seg) {
+    var base = ..string.upper(..string.match(seg, "^[^\.]+") : "");
+    var reservedMap = { CON = 1; PRN = 1; AUX = 1; NUL = 1 };
+    if(reservedMap[base]) return true;
+    if(..string.match(base, "^COM[1-9]$") || ..string.match(base, "^LPT[1-9]$")) return true;
+    return false;
+};
+
+// Trusted archives only. No runtime selection, activation, receipt or automatic replacement.
+extract = function(url, sha256, extractDir, options) {
+    var o = options : {};
+    var stop = function() {
+        return o.stop && o.stop();
+    };
+
+    if(type(sha256) != "string" || !..string.match(sha256, "^[a-fA-F0-9]{64}$")) {
+        return null, "需要可信的 SHA256", "argument";
+    }
+    if(!o.archivePath || !o.rootName || ..string.find(o.rootName, "[/\\]") || o.rootName == "." || o.rootName == "..") {
+        return null, "需要 archivePath 与单层 rootName", "argument";
+    }
+    extractDir = ..io.fullpath(extractDir);
+    if(!extractDir || ..io.exists(extractDir)) {
+        return null, "extractDir 必须是尚不存在的新目录", "argument";
+    }
+
+    var archive = ..io.fullpath(o.archivePath);
+    var part = archive ++ ".part";
+    var remote, zip, file;
+
+    var ok, result, errMsg, errKind = call(function() {
+        if(stop()) return null, "已取消", "cancelled";
+
+        if(!..io.isFile(archive)) {
+            if(stop()) return null, "已取消", "cancelled";
+            ..io.createDir(..io.splitpath(archive).dir);
+            ..io.remove(part);
+            remote = ..inet.httpFile(url, part);
+            if(remote.session && remote.session.setTimeouts) {
+                remote.session.setTimeouts(10000, 30000, 30000);
+            }
+            var received = 0;
+            remote.onReceive = function(buffer, size, total) {
+                if(stop()) return false;
+                received += size;
+                if(o.onProgress) o.onProgress(received, total);
+            };
+            var downloaded, derr, dcode = remote.download();
+            remote.close();
+            if(remote.removeResumeFile) remote.removeResumeFile();
+            remote = null;
+
+            if(stop()) {
+                ..io.remove(part);
+                return null, "已取消", "cancelled";
+            }
+            if(!downloaded) {
+                ..io.remove(part);
+                return null, derr : "ZIP 下载未完成", "download";
+            }
+            var actualHash = ..crypt.sha256File(part);
+            if(!actualHash || ..string.cmp(actualHash, sha256) != 0) {
+                return null, "下载归档 SHA256 不符：" ++ part, "checksum";
+            }
+            if(!..io.rename(part, archive)) {
+                return null, "无法提交已校验的归档缓存", "commit";
+            }
+        } else {
+            var cachedHash = ..crypt.sha256File(archive);
+            if(!cachedHash || ..string.cmp(cachedHash, sha256) != 0) {
+                return null, "缓存归档 SHA256 不符：" ++ archive, "checksum";
+            }
+        }
+
+        if(stop()) return null, "已取消", "cancelled";
+
+        var issue;
+        zip, issue = ..zlib.unzip(archive, extractDir);
+        if(!zip) return null, issue, "extract";
+
+        var entries = {};
+        var seen = {};
+        var bytes = 0;
+        var prefix = o.rootName ++ "/";
+
+        for(entryName, info in zip.eachFile()) {
+            if(stop()) return null, "已取消", "cancelled";
+
+            var entry = ..string.replace(entryName : "", "\\", "/");
+            if(entry == prefix) continue;
+            if(..string.left(entry, #prefix) != prefix) {
+                return null, "ZIP 含意外根目录：" ++ entry, "path";
+            }
+
+            var isDir = (info && info.isDir) || ..string.endsWith(entry, "/");
+            var rel = ..string.slice(entry, #prefix + 1);
+            if(isDir) rel = ..string.trimRight(rel, "/");
+            if(!#rel) return null, "ZIP 含空条目路径", "path";
+
+            var segs = ..string.split(rel, "/");
+            for(j = 1; #segs; 1) {
+                var seg = segs[j];
+                if(!#seg || seg == "." || seg == ".."
+                    || isReservedWindowsSegment(seg)
+                    || ..string.find(seg, "[ .]$")
+                    || ..string.find(seg, `[<>\:"|?*]`)
+                    || ..string.find(seg, '[\x01-\x1F]')) {
+                    return null, "ZIP 含不兼容的 Windows 路径：" ++ entry, "path";
+                }
+            }
+
+            var dest = ..io.joinpath(extractDir, rel);
+            var finalPath = ..io.joinpath(o.finalDir : extractDir, rel);
+            if((#..string.toUtf16(dest) / 2 >= 248) || (#..string.toUtf16(finalPath) / 2 >= 248)) {
+                return null, "解压/提交路径过长：" ++ finalPath, "path";
+            }
+
+            var key = ..string.lower(rel);
+            if(seen[key]) return null, "ZIP 含重复路径：" ++ entry, "path";
+            seen[key] = true;
+
+            if(!isDir) {
+                var size = info ? ((info.uncompressed_size : 0) + (info.uncompressed_size_high : 0) * 4294967296.0) : 0;
+                bytes += size;
+                ..table.push(entries, {
+                    pos = zip.getPos();
+                    rel = rel;
+                    size = size;
+                    crc = info ? (info.crc : 0) : 0;
+                });
+            }
+        }
+
+        if(zip.lastError) return null, zip.lastError, "extract";
+        if(!#entries) return null, "ZIP 不含文件", "extract";
+        if(!..io.createDir(extractDir)) return null, "无法创建解压目录", "output";
+
+        for(i = 1; #entries; 1) {
+            var item = entries[i];
+            if(stop()) return null, "已取消", "cancelled";
+
+            var dest = ..io.joinpath(extractDir, item.rel);
+            var positioned, perr = zip.setPos(item.pos);
+            if(!positioned) return null, perr, "extract";
+
+            ..io.createDir(..io.splitpath(dest).dir);
+            var ferr;
+            file, ferr = ..io.file(dest, "wb");
+            if(!file) return null, ferr, "output";
+
+            var total = 0;
+            var crc = 0;
+            var iter, rerr = zip.eachReadCurrentFile(null, 262144);
+            if(!iter) return null, rerr : "读取 ZIP 条目失败", "extract";
+
+            for(chunk, sz in iter) {
+                if(stop()) return null, "已取消", "cancelled";
+                var n = (sz !== null) ? sz : #chunk;
+                if(n > 0) {
+                    var written = file.write(chunk);
+                    if(!written) return null, "ZIP 文件写入不完整：" ++ dest, "output";
+                    total += n;
+                    crc = computeCrc32(chunk, crc, n);
+                    if(total > item.size) return null, "ZIP 解压长度超出声明", "extract";
+                }
+            }
+
+            if(zip.lastError) return null, zip.lastError, "extract";
+            var flushed, flerr = file.flush();
+            file.close();
+            file = null;
+            if(flushed === false) return null, flerr, "output";
+
+            if(total != item.size || ..io.getSize(dest) != item.size || ((crc & 0xFFFFFFFF) != (item.crc & 0xFFFFFFFF))) {
+                return null, "ZIP 文件长度/CRC 不匹配：" ++ dest, "extract";
+            }
+        }
+
+        return {
+            dir = extractDir;
+            archivePath = archive;
+            sha256 = ..string.lower(sha256);
+            files = #entries;
+            bytes = bytes;
+        };
+    }, null);
+
+    if(file) file.close();
+    if(zip) zip.close();
+    if(remote) {
+        if(remote.file) remote.file.close();
+        remote.close();
+        if(remote.removeResumeFile) remote.removeResumeFile();
+        ..io.remove(part);
+    }
+
+    if(!ok) return null, result, "callback_or_io";
+    return result, errMsg, errKind;
+};

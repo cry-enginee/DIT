@@ -1,0 +1,179 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.ini（x86/x64 统一实现）
+
+import fsys;
+namespace ..fsys;
+
+var _type     = ..type;
+var _tostring = ..tostring;
+var _k32      = ::Kernel32;
+
+var apiGetProfStrBuf      = _k32 ? _k32.api("GetPrivateProfileStringW", "int(ustring lpAppName, ustring lpKeyName, ustring lpDefault, pointer lpReturnedString, int nSize, ustring lpFileName)") : null;
+var apiGetProfSecNamesBuf = _k32 ? _k32.api("GetPrivateProfileSectionNamesW", "int(pointer buffer, int size, ustring file)") : null;
+var apiGetProfSecBuf      = _k32 ? _k32.api("GetPrivateProfileSectionW", "int(ustring app, pointer buffer, int size, ustring file)") : null;
+
+var getIniPath = function(p, utf16) {
+    if(!p) error("请指定 INI 文件路径", 3);
+    var full = ..io.exists(p);
+    if(full) return full;
+
+    var fp = ..io.fullpath(_tostring(p));
+    var sp = ..io.splitpath(fp);
+    if(sp && sp.dir && !..io.isDir(sp.dir)) ..io.createDir(sp.dir);
+
+    ..string.save(fp, utf16 ? '\xFF\xFE' : "");
+    return fp;
+};
+
+var decodeMultiSz = function(buf, wchars) {
+    if(!wchars || wchars <= 0) return null;
+    var n = wchars;
+    // Strip trailing null separator included in count for multi-string results
+    var s = ..string.fromUtf16(buf, 65001, n);
+    if(#s > 0 && s[#s] == 0) s = ..string.slice(s, 1, #s - 1);
+    if(#s == 0) return null;
+    return ..string.split(s, '\0');
+};
+
+class ini {
+    ctor(path, utf16) {
+        path = getIniPath(path, utf16);
+        this.path = path;
+    };
+    reload = function() {
+        return this;
+    };
+    read = function(app, key, defaultVal) {
+        if(!apiGetProfStrBuf) return null;
+        var def = defaultVal === null ? "" : _tostring(defaultVal);
+        var getlen = 512;
+        var buf = ..raw.buffer(getlen * 2);
+        var len = apiGetProfStrBuf(app, key, def, buf, getlen, this.path);
+        while(len >= getlen - 2) {
+            getlen += 512;
+            buf = ..raw.buffer(getlen * 2);
+            len = apiGetProfStrBuf(app, key, def, buf, getlen, this.path);
+        }
+        if(!len || len <= 0) return null;
+        if(!app || !key) {
+            return decodeMultiSz(buf, len);
+        }
+        return ..string.fromUtf16(buf, 65001, len);
+    };
+    write = function(app, key, str) {
+        if(!WritePrivateProfileString) return false;
+        var v = str !== null ? _tostring(str) : null;
+        return WritePrivateProfileString(app, key, v, this.path) != 0;
+    };
+    readSectionNames = function() {
+        return this.read();
+    };
+    readKeys = function(app) {
+        return this.read(app);
+    };
+    getSectionNames = function() {
+        if(!apiGetProfSecNamesBuf) return null;
+        var getlen = 512;
+        var buf = ..raw.buffer(getlen * 2);
+        var len = apiGetProfSecNamesBuf(buf, getlen, this.path);
+        while(len >= getlen - 2) {
+            getlen += 512;
+            buf = ..raw.buffer(getlen * 2);
+            len = apiGetProfSecNamesBuf(buf, getlen, this.path);
+        }
+        return decodeMultiSz(buf, len);
+    };
+    getSection = function(app) {
+        return app ? section(this.path, app) : null;
+    };
+    eachSection = function(p) {
+        var secs = this.getSectionNames() : {};
+        var i = 0;
+        var fp = this.path;
+        return function() {
+            i += 1;
+            if(p) {
+                while(secs[i] && !..string.find(secs[i], p)) {
+                    i += 1;
+                }
+            }
+            return secs[i] ? section(fp, secs[i]) : null;
+        };
+    };
+}
+
+namespace ini {
+    if(_k32) {
+        GetPrivateProfileString       = _k32.api("GetPrivateProfileStringW", "int(ustring lpApplicationName, ustring lpKeyName, ustring lpDefault, string& lpReturnedString, int nSize, ustring lpFileName)");
+        WritePrivateProfileString     = _k32.api("WritePrivateProfileStringW", "int(ustring lpAppName, ustring lpKeyName, ustring lpString, ustring lpFileName)");
+        GetPrivateProfileSectionNames = _k32.api("GetPrivateProfileSectionNamesW", "int(string& buffer, int size, ustring file)");
+    }
+}
+
+class ini.section {
+    ctor(path, app) {
+        if(!app) error("请指定 INI 文件[小节名字]", 2);
+        path = getIniPath(path);
+
+        if(apiGetProfSecBuf) {
+            var getlen = 512;
+            var buf = ..raw.buffer(getlen * 2);
+            var len = apiGetProfSecBuf(app, buf, getlen, path);
+            while(len >= getlen - 2) {
+                getlen += 512;
+                buf = ..raw.buffer(getlen * 2);
+                len = apiGetProfSecBuf(app, buf, getlen, path);
+            }
+            var tlist = decodeMultiSz(buf, len);
+            if(tlist) {
+                for(i = 1; #tlist; 1) {
+                    var entry = tlist[i];
+                    var pos = ..string.indexOf(entry, "=");
+                    if(pos) {
+                        var k = ..string.trim(..string.slice(entry, 1, pos - 1));
+                        this[k] = ..string.trim(..string.slice(entry, pos + 1));
+                    }
+                }
+            }
+        }
+
+        var meta = {
+            save = function() {
+                if(!WritePrivateProfileSection) return false;
+                var chunks = {};
+                var totalBytes = 2; // final double-null WCHAR
+                for(k, v in this) {
+                    if(_type(v) != "function" && v !== null) {
+                        var line = _tostring(k) ++ "=" ++ _tostring(v);
+                        var u = ..string.toUtf16(line);
+                        ..table.push(chunks, u);
+                        totalBytes += #u + 2;
+                    }
+                }
+                if(#chunks == 0) totalBytes = 4; // empty double-null WCHAR
+                var buf = ..raw.buffer(totalBytes);
+                var off = 0;
+                for(i = 1; #chunks; 1) {
+                    var u = chunks[i];
+                    if(#u > 0) {
+                        ..raw.copy2(buf, off, u, 0, #u);
+                        off += #u;
+                    }
+                    off += 2;
+                }
+                return WritePrivateProfileSection(app, buf, path) != 0;
+            };
+            name = function() {
+                return app;
+            };
+        };
+        meta._get = meta;
+        this@ = meta;
+    };
+}
+
+namespace ini.section {
+    if(_k32) {
+        GetPrivateProfileSection   = _k32.api("GetPrivateProfileSectionW", "int(ustring app, string& buffer, int size, ustring file)");
+        WritePrivateProfileSection = _k32.api("WritePrivateProfileSectionW", "int(ustring app, pointer buffer, ustring file)");
+    }
+}

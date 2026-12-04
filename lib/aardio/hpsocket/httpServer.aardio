@@ -1,0 +1,535 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.httpServer（零 DLL / HTTP/1.1 + RFC 6455 WebSocket）
+
+import hpsocket.tcpServer;
+
+namespace hpsocket;
+
+var _hp     = ..hpsocket;
+var _aio    = ..aio;
+var _type   = ..type;
+var _slice  = ..string.slice;
+var _lower  = ..string.lower;
+var _trim   = ..string.trim;
+var _idxOf  = ..string.indexOf;
+var _pack   = ..string.pack;
+var _join   = ..string.join;
+var _push   = ..table.push;
+
+var hpStatusText = {
+    [101] = "Switching Protocols";
+    [200] = "OK";
+    [201] = "Created";
+    [204] = "No Content";
+    [301] = "Moved Permanently";
+    [302] = "Found";
+    [304] = "Not Modified";
+    [400] = "Bad Request";
+    [401] = "Unauthorized";
+    [403] = "Forbidden";
+    [404] = "Not Found";
+    [405] = "Method Not Allowed";
+    [500] = "Internal Server Error";
+};
+
+var _mimeByExt = {
+    [".html"] = "text/html; charset=utf-8";
+    [".htm"]  = "text/html; charset=utf-8";
+    [".js"]   = "application/javascript; charset=utf-8";
+    [".css"]  = "text/css; charset=utf-8";
+    [".json"] = "application/json; charset=utf-8";
+    [".txt"]  = "text/plain; charset=utf-8";
+    [".svg"]  = "image/svg+xml";
+    [".png"]  = "image/png";
+    [".jpg"]  = "image/jpeg";
+    [".gif"]  = "image/gif";
+    [".ico"]  = "image/x-icon";
+};
+
+// 纯 aardio 无依赖 SHA-1（用于 RFC 6455 WebSocket 握手 Sec-WebSocket-Accept）
+var _rol32 = function(v, n) {
+    v = v & 0xFFFFFFFF;
+    return ((v << n) | (v >>> (32 - n))) & 0xFFFFFFFF;
+};
+
+var _sha1Raw = function(msg) {
+    var len = #msg;
+    var bitHi = ..math.floor(len / 536870912);
+    var bitLo = (len * 8) & 0xFFFFFFFF;
+    var padLen = (55 - (len % 64)) % 64;
+    if(padLen < 0) padLen += 64;
+    var parts = { msg; _pack(0x80) };
+    if(padLen > 0) _push(parts, ..string.repeat(padLen, '\0'));
+    _push(parts, _pack(
+        (bitHi >>> 24) & 0xFF, (bitHi >>> 16) & 0xFF, (bitHi >>> 8) & 0xFF, bitHi & 0xFF,
+        (bitLo >>> 24) & 0xFF, (bitLo >>> 16) & 0xFF, (bitLo >>> 8) & 0xFF, bitLo & 0xFF
+    ));
+    var data = _join(parts, "");
+
+    var h0 = 0x67452301;
+    var h1 = 0xEFCDAB89;
+    var h2 = 0x98BADCFE;
+    var h3 = 0x10325476;
+    var h4 = 0xC3D2E1F0;
+    var w = {};
+
+    for(off = 1; #data; 64) {
+        for(i = 0; 15; 1) {
+            var p = off + i * 4;
+            w[i] = ((data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]) & 0xFFFFFFFF;
+        }
+        for(i = 16; 79; 1) {
+            w[i] = _rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+        var a, b, c, d, e = h0, h1, h2, h3, h4;
+        for(i = 0; 79; 1) {
+            var f, k;
+            if(i < 20) {
+                f = ((b & c) | ((~b & 0xFFFFFFFF) & d)) & 0xFFFFFFFF;
+                k = 0x5A827999;
+            } elseif(i < 40) {
+                f = (b ^ c ^ d) & 0xFFFFFFFF;
+                k = 0x6ED9EBA1;
+            } elseif(i < 60) {
+                f = ((b & c) | (b & d) | (c & d)) & 0xFFFFFFFF;
+                k = 0x8F1BBCDC;
+            } else {
+                f = (b ^ c ^ d) & 0xFFFFFFFF;
+                k = 0xCA62C1D6;
+            }
+            var tmp = (_rol32(a, 5) + f + e + k + w[i]) & 0xFFFFFFFF;
+            e = d; d = c; c = _rol32(b, 30); b = a; a = tmp;
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF;
+        h1 = (h1 + b) & 0xFFFFFFFF;
+        h2 = (h2 + c) & 0xFFFFFFFF;
+        h3 = (h3 + d) & 0xFFFFFFFF;
+        h4 = (h4 + e) & 0xFFFFFFFF;
+    }
+
+    return _pack(
+        (h0 >>> 24) & 0xFF, (h0 >>> 16) & 0xFF, (h0 >>> 8) & 0xFF, h0 & 0xFF,
+        (h1 >>> 24) & 0xFF, (h1 >>> 16) & 0xFF, (h1 >>> 8) & 0xFF, h1 & 0xFF,
+        (h2 >>> 24) & 0xFF, (h2 >>> 16) & 0xFF, (h2 >>> 8) & 0xFF, h2 & 0xFF,
+        (h3 >>> 24) & 0xFF, (h3 >>> 16) & 0xFF, (h3 >>> 8) & 0xFF, h3 & 0xFF,
+        (h4 >>> 24) & 0xFF, (h4 >>> 16) & 0xFF, (h4 >>> 8) & 0xFF, h4 & 0xFF
+    );
+};
+
+var _b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var _b64Encode = function(raw) {
+    var out = {};
+    var n = #raw;
+    var i = 1;
+    while(i <= n) {
+        var b0 = raw[i];
+        var b1 = (i + 1 <= n) ? raw[i + 1] : 0;
+        var b2 = (i + 2 <= n) ? raw[i + 2] : 0;
+        var v = (b0 << 16) | (b1 << 8) | b2;
+        var c0 = ((v >>> 18) & 0x3F) + 1;
+        var c1 = ((v >>> 12) & 0x3F) + 1;
+        var c2 = ((v >>> 6) & 0x3F) + 1;
+        var c3 = (v & 0x3F) + 1;
+        _push(out, _slice(_b64Alphabet, c0, c0));
+        _push(out, _slice(_b64Alphabet, c1, c1));
+        _push(out, (i + 1 <= n) ? _slice(_b64Alphabet, c2, c2) : "=");
+        _push(out, (i + 2 <= n) ? _slice(_b64Alphabet, c3, c3) : "=");
+        i += 3;
+    }
+    return _join(out, "");
+};
+
+var _wsAcceptKey = function(clientKey) {
+    return _b64Encode(_sha1Raw(_trim(clientKey : "") ++ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+};
+
+var _encodeWsFrame = function(payload, opCode, fin) {
+    var s = payload ? ..tostring(payload) : "";
+    var n = #s;
+    var b0 = ((fin === false) ? 0 : 0x80) | ((opCode !== null ? opCode : 1) & 0x0F);
+    var hdr;
+    if(n < 126) {
+        hdr = _pack(b0, n);
+    } elseif(n <= 0xFFFF) {
+        hdr = _pack(b0, 126, (n >>> 8) & 0xFF, n & 0xFF);
+    } else {
+        hdr = _pack(b0, 127, 0, 0, 0, 0,
+            (n >>> 24) & 0xFF, (n >>> 16) & 0xFF, (n >>> 8) & 0xFF, n & 0xFF);
+    }
+    return hdr ++ s;
+};
+
+var _unmask = function(data, mask) {
+    var n = #data;
+    if(n == 0) return "";
+    var out = {};
+    var m0, m1, m2, m3 = mask[1], mask[2], mask[3], mask[4];
+    for(i = 1; n; 1) {
+        var r = (i - 1) & 3;
+        var mk = (r == 0) ? m0 : ((r == 1) ? m1 : ((r == 2) ? m2 : m3));
+        _push(out, _pack(data[i] ^ mk));
+    }
+    return _join(out, "");
+};
+
+class httpServer {
+    ctor(opt) {
+        this = ..hpsocket.tcpServer(opt);
+        this.maxHeaderBytes = (opt && opt.maxHeaderBytes) ? opt.maxHeaderBytes : 65536;
+        this.maxBodyBytes = (opt && opt.maxBodyBytes) ? opt.maxBodyBytes : (4 * 1024 * 1024);
+
+        // HTTP/WebSocket 事件回调
+        this.onRequest = null;          // function(srv, connId, req)
+        this.onMessageComplete = null;  // function(srv, connId)
+        this.onUpgrade = null;          // function(srv, connId, upgradeType)
+        this.onWsMessage = null;        // function(srv, connId, data, opCode)
+    };
+
+    getUrl = function(path) {
+        var ip, p = this.getListenAddress();
+        if(!ip || ip == "0.0.0.0") ip = "127.0.0.1";
+        var suffix = path ? ..tostring(path) : "/";
+        if(!..string.startsWith(suffix, "/")) suffix = "/" ++ suffix;
+        return "http://" ++ ip ++ ":" ++ ..tostring(p) ++ suffix;
+    };
+
+    getWsUrl = function(path) {
+        var ip, p = this.getListenAddress();
+        if(!ip || ip == "0.0.0.0") ip = "127.0.0.1";
+        var suffix = path ? ..tostring(path) : "/";
+        if(!..string.startsWith(suffix, "/")) suffix = "/" ++ suffix;
+        return "ws://" ++ ip ++ ":" ++ ..tostring(p) ++ suffix;
+    };
+
+    hpReq = function(connId) {
+        var e = this.hpConns[connId];
+        return (e && e.httpReq) ? e.httpReq : null;
+    };
+
+    getMethod = function(connId) { var r = this.hpReq(connId); return r ? r.method : null; };
+    getRequestUri = function(connId) { var r = this.hpReq(connId); return r ? r.uri : null; };
+    getPath = function(connId) { var r = this.hpReq(connId); return r ? r.path : null; };
+    getQuery = function(connId) { var r = this.hpReq(connId); return r ? r.query : null; };
+    getBody = function(connId) { var r = this.hpReq(connId); return r ? r.body : ""; };
+    getHost = function(connId) { return this.getHeader(connId, "host"); };
+    getContentType = function(connId) { return this.getHeader(connId, "content-type"); };
+    getContentLength = function(connId) { var r = this.hpReq(connId); return r ? r.contentLength : 0; };
+
+    getHeader = function(connId, name) {
+        var r = this.hpReq(connId);
+        if(!r || !name) return null;
+        return r.headers[_lower(name)];
+    };
+
+    getAllHeaders = function(connId) {
+        var r = this.hpReq(connId);
+        return r ? r.headers : {};
+    };
+
+    isKeepAlive = function(connId) {
+        var r = this.hpReq(connId);
+        return r ? !!r.keepAlive : false;
+    };
+
+    isUpgrade = function(connId) {
+        var e = this.hpConns[connId];
+        return !!(e && e.isWs);
+    };
+
+    getWsSecAccept = function(connId) {
+        var key = this.getHeader(connId, "sec-websocket-key");
+        return key ? _wsAcceptKey(key) : null;
+    };
+
+    sendResponse = function(connId, body, headers, statusCode, desc) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var code = statusCode : 200;
+        var reason = desc : (hpStatusText[code] : "OK");
+        var bodyStr = (body !== null) ? ..tostring(body) : "";
+        var hasCL = false;
+        var hasCT = false;
+        var hasConn = false;
+        var lines = { "HTTP/1.1 " ++ ..tostring(code) ++ " " ++ reason };
+
+        if(_type(headers) == "table") {
+            for(k, v in headers) {
+                var lk = _lower(..tostring(k));
+                if(lk == "content-length") hasCL = true;
+                elseif(lk == "content-type") hasCT = true;
+                elseif(lk == "connection") hasConn = true;
+                _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+            }
+        }
+        if(!hasCT) _push(lines, "Content-Type: text/plain; charset=utf-8");
+        if(!hasCL) _push(lines, "Content-Length: " ++ ..tostring(#bodyStr));
+        if(!hasConn) {
+            var ka = (e.httpReq && e.httpReq.keepAlive) ? "keep-alive" : "close";
+            _push(lines, "Connection: " ++ ka);
+        }
+        _push(lines, "");
+        _push(lines, bodyStr);
+        var rawResp = _join(lines, '\r\n');
+        var sent = e.conn.send(rawResp);
+        if(sent === null || sent < 0) return false;
+        e.responded = true;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    sendJson = function(connId, objOrStr, statusCode) {
+        var payload = (_type(objOrStr) == "string")
+            ? objOrStr
+            : ((..JSON && ..JSON.stringify) ? ..JSON.stringify(objOrStr) : ..tostring(objOrStr));
+        return this.sendResponse(connId, payload, {
+            ["Content-Type"] = "application/json; charset=utf-8";
+        }, statusCode : 200);
+    };
+
+    sendLocalFile = function(connId, filepath, headers, statusCode, desc) {
+        var data = _aio.readFile(filepath);
+        if(data === null) {
+            return this.sendResponse(connId, "Not Found", null, 404, "Not Found");
+        }
+        var hdrs = {};
+        if(_type(headers) == "table") {
+            for(k, v in headers) hdrs[k] = v;
+        }
+        if(!hdrs["Content-Type"] && !hdrs["content-type"]) {
+            var dot = ..string.lastIndexOf(filepath, ".");
+            var ext = dot ? _lower(_slice(filepath, dot)) : "";
+            hdrs["Content-Type"] = _mimeByExt[ext] : "application/octet-stream";
+        }
+        return this.sendResponse(connId, data, hdrs, statusCode : 200, desc);
+    };
+
+    sendWsSwitchingProtocols = function(connId, extraHeaders, protocol) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var accept = this.getWsSecAccept(connId);
+        if(!accept) return false;
+        var lines = {
+            "HTTP/1.1 101 Switching Protocols";
+            "Upgrade: websocket";
+            "Connection: Upgrade";
+            "Sec-WebSocket-Accept: " ++ accept;
+        };
+        if(protocol) _push(lines, "Sec-WebSocket-Protocol: " ++ ..tostring(protocol));
+        if(_type(extraHeaders) == "table") {
+            for(k, v in extraHeaders) _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+        }
+        _push(lines, "");
+        _push(lines, "");
+        var sent = e.conn.send(_join(lines, '\r\n'));
+        if(sent === null || sent < 0) return false;
+        e.isWs = true;
+        e.responded = true;
+        return true;
+    };
+
+    sendWsMessage = function(connId, data, opCode, fin) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn || !e.isWs) return false;
+        var frame = _encodeWsFrame(data, opCode !== null ? opCode : 1, fin);
+        var sent = e.conn.send(frame);
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    broadcastWs = function(data, opCode, excludeConnId) {
+        var ids = this.getAllConnectionIds();
+        var ok = 0;
+        for(i = 1; #ids; 1) {
+            var cid = ids[i];
+            var e = this.hpConns[cid];
+            if(cid != excludeConnId && e && e.isWs) {
+                if(this.sendWsMessage(cid, data, opCode)) ok += 1;
+            }
+        }
+        return ok;
+    };
+
+    hpServeWs = function(cid, entry, buf) {
+        var me = this;
+        var conn = entry.conn;
+        while(!entry.closed && me.hpState == _hp.SS_STARTED) {
+            while(#buf < 2) {
+                var more = conn.recv(4096);
+                if(more === null || #more == 0) return;
+                buf = buf ++ more;
+            }
+            var b0 = buf[1];
+            var b1 = buf[2];
+            var opCode = b0 & 0x0F;
+            var masked = (b1 & 0x80) != 0;
+            var plen = b1 & 0x7F;
+            var pos = 3;
+            if(plen == 126) {
+                while(#buf < 4) {
+                    var more = conn.recv(4096);
+                    if(more === null || #more == 0) return;
+                    buf = buf ++ more;
+                }
+                plen = (buf[3] << 8) | buf[4];
+                pos = 5;
+            } elseif(plen == 127) {
+                while(#buf < 10) {
+                    var more = conn.recv(4096);
+                    if(more === null || #more == 0) return;
+                    buf = buf ++ more;
+                }
+                plen = (buf[7] << 24) | (buf[8] << 16) | (buf[9] << 8) | buf[10];
+                pos = 11;
+            }
+            if(plen > me.maxBodyBytes) return;
+            var need = pos - 1 + (masked ? 4 : 0) + plen;
+            while(#buf < need) {
+                var more = conn.recv(4096);
+                if(more === null || #more == 0) return;
+                buf = buf ++ more;
+            }
+            var payload;
+            if(masked) {
+                var mask = { buf[pos]; buf[pos + 1]; buf[pos + 2]; buf[pos + 3] };
+                pos += 4;
+                payload = plen > 0 ? _unmask(_slice(buf, pos, pos + plen - 1), mask) : "";
+            } else {
+                payload = plen > 0 ? _slice(buf, pos, pos + plen - 1) : "";
+            }
+            buf = (#buf > need) ? _slice(buf, need + 1) : "";
+
+            if(me.markSilence) entry.activeMs = _hp.nowMs();
+            if(opCode == 0x8) { // Close
+                me.sendWsMessage(cid, "", 0x8, true);
+                return;
+            } elseif(opCode == 0x9) { // Ping -> Pong
+                me.sendWsMessage(cid, payload, 0xA, true);
+            } elseif(opCode == 0xA) { // Pong
+                // ignore
+            } else {
+                var hr = _hp.hpEmit(me.onWsMessage, me, cid, payload, opCode);
+                if(hr == _hp.HR_ERROR) return;
+            }
+        }
+    };
+
+    hpServeConn = function(cid, entry) {
+        var me = this;
+        var conn = entry.conn;
+        var buf = "";
+
+        while(!entry.closed && me.hpState == _hp.SS_STARTED) {
+            // 1. 读满 HTTP 请求头 (\r\n\r\n)
+            var hdrEnd = _idxOf(buf, '\r\n\r\n');
+            while(!hdrEnd) {
+                if(#buf > me.maxHeaderBytes) {
+                    me.hpCloseConn(cid, _hp.SO_RECEIVE, 431);
+                    return;
+                }
+                var more = conn.recv(4096);
+                if(more === null || #more == 0) {
+                    me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+                    return;
+                }
+                buf = (#buf == 0) ? more : (buf ++ more);
+                hdrEnd = _idxOf(buf, '\r\n\r\n');
+            }
+
+            var hdrBlock = _slice(buf, 1, hdrEnd - 1);
+            buf = (#buf >= hdrEnd + 4) ? _slice(buf, hdrEnd + 4) : "";
+
+            // 2. 解析请求行与请求头
+            var lines = ..string.split(hdrBlock, '<\r\n>');
+            var reqLine = lines[1] : "";
+            var method, uri, ver = ..string.match(reqLine, "^(\S+)\s+(\S+)\s*(\S*)$");
+            if(!method || !uri) {
+                me.sendResponse(cid, "Bad Request", null, 400);
+                break;
+            }
+            var qPos = _idxOf(uri, "?");
+            var path = qPos ? _slice(uri, 1, qPos - 1) : uri;
+            var query = qPos ? _slice(uri, qPos + 1) : "";
+
+            var headers = {};
+            for(i = 2; #lines; 1) {
+                var ln = lines[i];
+                var cp = _idxOf(ln, ":");
+                if(cp && cp > 1) {
+                    var k = _lower(_trim(_slice(ln, 1, cp - 1)));
+                    var v = _trim(_slice(ln, cp + 1));
+                    headers[k] = v;
+                }
+            }
+
+            var cl = ..tonumber(headers["content-length"] : "0") : 0;
+            if(cl < 0 || cl > me.maxBodyBytes) {
+                me.sendResponse(cid, "Payload Too Large", null, 413);
+                break;
+            }
+            while(#buf < cl) {
+                var more = conn.recv(4096);
+                if(more === null || #more == 0) {
+                    me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+                    return;
+                }
+                buf = buf ++ more;
+            }
+            var body = "";
+            if(cl > 0) {
+                body = _slice(buf, 1, cl);
+                buf = (#buf > cl) ? _slice(buf, cl + 1) : "";
+            }
+
+            var connHdr = _lower(headers["connection"] : "");
+            var keepAlive = (ver == "HTTP/1.0") ? (_idxOf(connHdr, "keep-alive") !== null)
+                                                 : (_idxOf(connHdr, "close") === null);
+
+            var req = {
+                method = method;
+                uri = uri;
+                path = path;
+                query = query;
+                version = ver : "HTTP/1.1";
+                headers = headers;
+                contentLength = cl;
+                body = body;
+                keepAlive = keepAlive;
+            };
+            entry.httpReq = req;
+            entry.responded = false;
+            if(me.markSilence) entry.activeMs = _hp.nowMs();
+
+            // 3. WebSocket Upgrade 检测
+            var upg = _lower(headers["upgrade"] : "");
+            if(upg == "websocket" && headers["sec-websocket-key"]) {
+                if(_type(me.onUpgrade) == "function") {
+                    if(me.onUpgrade(me, cid, 1) == _hp.HR_ERROR) break;
+                }
+                if(!entry.isWs) {
+                    me.sendWsSwitchingProtocols(cid);
+                }
+                if(entry.isWs) {
+                    me.hpServeWs(cid, entry, buf);
+                }
+                break;
+            }
+
+            // 4. 分发普通 HTTP 请求
+            var hr = _hp.HR_OK;
+            if(_type(me.onRequest) == "function") {
+                hr = me.onRequest(me, cid, req);
+            } elseif(_type(me.onMessageComplete) == "function") {
+                hr = me.onMessageComplete(me, cid);
+            } else {
+                me.sendResponse(cid, "DIT hpsocket.httpServer OK", null, 200);
+            }
+            if(hr == _hp.HR_ERROR) break;
+            if(!keepAlive) break;
+        }
+
+        me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+    };
+}
+
+// 导出内部 RFC 6455 计算函数供自测与高级用法复用
+httpServer.wsAcceptKey = _wsAcceptKey;

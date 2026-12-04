@@ -1,0 +1,287 @@
+// DIT 标准库 [第 0 阶段目标：核心启动层]：builtin.thread（x86/x64 统一实现）
+
+namespace builtin.thread;
+
+var _waitMulti   = ..__waitForMultipleObjects;
+var _closeHandle = ..raw.closehandle;
+var _create      = ..thread.create;
+var _get         = ..thread.get;
+var _set         = ..thread.set;
+var _lock        = ..thread.lock;
+
+// 8.1 Wait primitives
+var parseWaitArgs = function(...) {
+    var args = { ... };
+    var handles = {};
+    var timeout = 0xFFFFFFFF;
+    var n = #args;
+    // Trailing numeric timeout if last arg is number and preceded by handle(s)
+    if(n >= 2 && type(args[n]) == "number") {
+        timeout = args[n];
+        n -= 1;
+    }
+    for(i = 1; n; 1) {
+        var h = args[i];
+        if(type(h) == "table") {
+            for(j = 1; #h; 1) {
+                if(h[j]) ..table.push(handles, h[j]);
+            }
+        } elseif(h) {
+            ..table.push(handles, h);
+        }
+    }
+    return handles, timeout;
+};
+
+..thread.wait = function(handle, ms) {
+    if(!handle) return false, "failed", 0;
+    var tm = ms === null ? 0xFFFFFFFF : ms;
+    var r = _waitMulti(tm, true, { handle });
+    if(r === null || r === false || r == 0xFFFFFFFF) {
+        return false, "failed", ::GetLastError ? ::GetLastError() : 0;
+    }
+    if(r == 0x102) return false, "timeout", 0x102;
+    if(r >= 0x80 && r < 0x100) return true, "abandoned";
+    return true;
+};
+
+..thread.waitOne = function(...) {
+    var handles, timeout = parseWaitArgs(...);
+    if(#handles == 0) return null, "failed", 0;
+    var r = _waitMulti(timeout, false, handles);
+    if(r === null || r === false || r == 0xFFFFFFFF) {
+        return null, "failed", ::GetLastError ? ::GetLastError() : 0;
+    }
+    if(r == 0x102) return null, "timeout", 0x102;
+    if(r >= 0x80 && r < 0x100) return (r - 0x80) + 1, "abandoned";
+    return r + 1;
+};
+
+..thread.waitAll = function(...) {
+    var handles, timeout = parseWaitArgs(...);
+    var total = #handles;
+    if(total == 0) return true;
+    var infinite = (timeout == 0xFFFFFFFF);
+    var startTick = infinite ? 0 : (..time && ..time.tick ? ..time.tick() : 0);
+    var idx = 1;
+    while(idx <= total) {
+        var batch = {};
+        var stopIdx = idx + 63;
+        if(stopIdx > total) stopIdx = total;
+        for(k = idx; stopIdx; 1) {
+            ..table.push(batch, handles[k]);
+        }
+        var rem = timeout;
+        if(!infinite) {
+            var nowTick = (..time && ..time.tick) ? ..time.tick() : startTick;
+            var elapsed = nowTick - startTick;
+            rem = (elapsed >= timeout) ? 0 : (timeout - elapsed);
+        }
+        var r = _waitMulti(rem, true, batch);
+        if(r === null || r === false || r == 0xFFFFFFFF) {
+            return false, "failed", ::GetLastError ? ::GetLastError() : 0;
+        }
+        if(r == 0x102) return false, "timeout", 0x102;
+        idx = stopIdx + 1;
+    }
+    return true;
+};
+
+..thread.waitClose = function(...) {
+    var handles, timeout = parseWaitArgs(...);
+    var total = #handles;
+    if(total == 0) return true;
+    var ok, reason, code = ..thread.waitAll(handles, timeout);
+    for(i = 1; total; 1) {
+        if(handles[i]) _closeHandle(handles[i]);
+    }
+    if(!ok) return false, reason, code;
+    return true;
+};
+
+// 8.2 Thread execution helpers
+..thread.invoke = function(fn, ...) {
+    var h, tid = _create(fn, ...);
+    if(!h) error("thread.invoke failed to create worker thread", 2);
+    _closeHandle(h);
+    return tid;
+};
+
+..thread.invokeEx = function(fn, ...) {
+    var h = _create(fn, ...);
+    if(!h) error("thread.invokeEx failed to create worker thread", 2);
+    ..thread.waitClose(h);
+};
+
+..thread.add = function(name, delta) {
+    return _lock("__dit_thr_add_" ++ tostring(name), function() {
+        var cur = _get(name);
+        var next = (type(cur) == "number" ? cur : 0) + (delta : 0);
+        _set(name, next);
+        return next;
+    });
+};
+
+..thread.invokeAndWait = function(fn, ...) {
+    var seq = ..thread.add("__dit_iaw_seq", 1);
+    var resKey = "__dit_iaw_res_" ++ tostring(..thread.getId()) ++ "_" ++ tostring(seq);
+    var errKey = "__dit_iaw_err_" ++ tostring(..thread.getId()) ++ "_" ++ tostring(seq);
+    var wrapper = function(rk, ek, targetFn, ...) {
+        var ok, r1, r2, r3, r4, r5, r6, r7, r8 = pcall(targetFn, ...);
+        if(ok) {
+            thread.set(rk, { r1; r2; r3; r4; r5; r6; r7; r8 });
+        } else {
+            thread.set(ek, tostring(r1));
+        }
+    };
+    var h = _create(wrapper, resKey, errKey, fn, ...);
+    if(!h) return null, "failed to create worker thread";
+    ..thread.waitClose(h);
+    var errMsg = _get(errKey);
+    _set(errKey, null);
+    var res = _get(resKey);
+    _set(resKey, null);
+    if(errMsg !== null) return null, errMsg;
+    if(type(res) == "table") {
+        var last = 0;
+        for(i = 1; 8; 1) {
+            if(res[i] !== null) last = i;
+        }
+        if(last == 0) return null;
+        return ..table.unpack(res, 1, last);
+    }
+    return null;
+};
+
+..thread.createSuspended = function(suspended, cb, ...) {
+    var prev = ..thread.create_suspended;
+    ..thread.create_suspended = suspended ? true : false;
+    if(type(cb) == "function") {
+        var ok, r1, r2 = pcall(cb, ...);
+        ..thread.create_suspended = prev;
+        if(!ok) error(r1, 2);
+        return r1, r2;
+    }
+    return prev;
+};
+
+..thread.setAffinity = function(cpu, h) {
+    if(!::Kernel32) return 0;
+    var fnCur = ::Kernel32.api("GetCurrentThread", "pointer()");
+    var fnSet = ::Kernel32.api("SetThreadAffinityMask", "ADDR(pointer hThread, ADDR mask)");
+    return fnSet(h : fnCur(), cpu : 1);
+};
+
+..thread.stillActive = function(handle) {
+    if(!handle) return false;
+    var code = ..thread.getExitCode(handle);
+    return code == 259; // STILL_ACTIVE
+};
+
+// 8.3 Shared variables & thread.var proxy
+..thread.init = function(k, v) {
+    _lock("__dit_thr_init_" ++ tostring(k), function() {
+        if(_get(k) === null) _set(k, v);
+    });
+};
+
+..thread.acquire = function(n, timeoutMs) {
+    var deadline = timeoutMs !== null ? (..time.tick() + timeoutMs) : null;
+    while(true) {
+        var v = _get(n);
+        if(v !== null) return v;
+        if(deadline !== null && ..time.tick() >= deadline) return null;
+        ..thread.delay(10);
+    }
+};
+
+var threadVarMeta = {
+    _type = "thread.var";
+    _call = function(v) {
+        if(v !== null) { owner.set(v); return v; }
+        return owner.get();
+    };
+    _tostring = function() { return tostring(owner.get()); };
+    _tonumber = function() { return tonumber(owner.get()); };
+    _json = function() { return owner.get(); };
+    _serialize = function() {
+        return ..string.format("return thread.var(%q)", owner.name);
+    };
+};
+
+var _tvSeq = 0;
+..thread.var = function(name, initVal) {
+    var key = name;
+    if(!key) {
+        _tvSeq += 1;
+        key = "__dit_tvar_" ++ tostring(..thread.getId()) ++ "_" ++ tostring(_tvSeq);
+    }
+    if(initVal !== null) _set(key, initVal);
+    var obj = {
+        name = key;
+        get = function() { return _get(owner.name); };
+        set = function(v) { _set(owner.name, v); return owner; };
+        add = function(delta) { return ..thread.add(owner.name, delta); };
+        release = function() {
+            var old = _get(owner.name);
+            _set(owner.name, null);
+            return old;
+        };
+    };
+    obj@ = threadVarMeta;
+    return obj;
+};
+
+..thread.isVar = function(v) {
+    return type(v) == "table" && v@ == threadVarMeta;
+};
+
+// 8.4 Cross-thread window & callable object serialization proxies
+..thread.callWndMeta = {
+    _serialize = function(kernelCall) {
+        return ..thread.serializeForm(owner, kernelCall);
+    };
+    _get = function(k, ownerCall) {
+        var hwnd = owner.hwnd;
+        if(ownerCall) {
+            if(..string.startsWith(tostring(k), "each")) {
+                owner[[k]] = ..thread.getWnd(hwnd, k);
+                return owner[[k]];
+            }
+            return function(...) {
+                return ..thread.callWnd(hwnd, k, ...);
+            };
+        }
+        var v = ..thread.getWnd(hwnd, k);
+        if(type(v) == "table" && v[["hwnd"]]) owner[[k]] = v;
+        return v;
+    };
+    _set = function(k, v) {
+        if(k == "text") v = (v !== null ? tostring(v) : "");
+        ..thread.setWnd(owner.hwnd, k, v);
+    };
+};
+
+..thread.serializeForm = function(form, kernelCall) {
+    var hwnd = type(form) == "table" ? (form.hwnd : 0) : (form : 0);
+    if(kernelCall) {
+        return ..string.format("return { hwnd = %d; @thread.callWndMeta }", tonumber(hwnd) : 0);
+    }
+    return ..string.format("return { hwnd = %d }", tonumber(hwnd) : 0);
+};
+
+..thread._callableSerialize = function(kernelCall) {
+    if(type(owner) != "table") error("thread._callableSerialize requires a table", 2);
+    return ..string.format("return thread.get(%q)", tostring(owner.__dit_callable_key : ""));
+};
+
+..thread.callable = function(obj) {
+    if(type(obj) != "table") return null;
+    var mt = obj@;
+    if(!mt) { mt = {}; obj@ = mt; }
+    mt._serialize = ..thread._callableSerialize;
+    return true;
+};
+
+// Alias
+..thread.delay = ..sleep;

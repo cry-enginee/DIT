@@ -1,0 +1,312 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：string.wordsSegmenter（x86/x64 统一实现）
+
+import util.metaProperty;
+import win.guid;
+import string.wordBreaker;
+
+namespace string.wordsSegmenter;
+
+var combase = null;
+var rtApi = null;
+
+try {
+    combase = ..raw.loadDll("combase.dll");
+    if(combase) {
+        rtApi = {
+            RoInitialize            = combase.api("RoInitialize", "int(int initType)");
+            RoGetActivationFactory  = combase.api("RoGetActivationFactory", "int(pointer activatableClassId, struct iid, pointer& factory)");
+            WindowsCreateString     = combase.api("WindowsCreateString", "int(pointer sourceString, INT length, pointer& hstring)");
+            WindowsDeleteString     = combase.api("WindowsDeleteString", "int(pointer hstring)");
+            WindowsGetStringRawBuffer = combase.api("WindowsGetStringRawBuffer", "pointer(pointer hstring, INT& length)");
+        };
+    }
+}
+
+var iidFactory = ..win.guid.fromString("{E6977274-FC35-455C-8BFB-6D7F4653CA97}");
+
+var normFormatNames = {
+    [0] = "NotNormalized";
+    [1] = "Number";
+    [3] = "Currency";
+    [4] = "Date";
+    [5] = "Time";
+};
+
+var comRelease = function(pObj) {
+    if(!pObj) return;
+    ..raw.vtableFn(pObj, 2, "INT()")();
+};
+
+var makeHString = function(str) {
+    if(!rtApi) return null;
+    if(!str || #str == 0) return null;
+    var u16 = ..string.toUtf16(str);
+    var charLen = ..math.floor(#u16 / 2);
+    var buf = ..raw.buffer(u16);
+    var hr, hs = rtApi.WindowsCreateString(buf, charLen, null);
+    if(hr < 0) return null;
+    return hs;
+};
+
+var readHString = function(hs) {
+    if(!hs || !rtApi) return "";
+    var pBuf, charLen = rtApi.WindowsGetStringRawBuffer(hs, 0);
+    if(!pBuf || !charLen || charLen <= 0) return "";
+    return ..string.fromUtf16(pBuf, 65001, charLen);
+};
+
+var freeHString = function(hs) {
+    if(hs && rtApi) rtApi.WindowsDeleteString(hs);
+};
+
+var normalizeText = function(text) {
+    if(text === null) return "";
+    if(type(text) !== "string") return null, "参数 text 必须为字符串或 null。";
+    return text;
+};
+
+var readWordSegment = function(pSeg) {
+    var fnGetText = ..raw.vtableFn(pSeg, 6, "int(pointer& hstr)");
+    var fnGetRange = ..raw.vtableFn(pSeg, 7, "int(struct& seg)");
+    var fnGetAltForms = ..raw.vtableFn(pSeg, 8, "int(pointer& vecView)");
+
+    var hrT, hText = fnGetText(null);
+    var text = "";
+    if(hrT >= 0 && hText) {
+        text = readHString(hText);
+        freeHString(hText);
+    }
+
+    var segRange = { INT startPosition = 0; INT length = 0 };
+    var hrR, outRange = fnGetRange(segRange);
+    if(hrR >= 0 && outRange) segRange = outRange;
+
+    var forms = {};
+    var hrA, pAltVec = fnGetAltForms(null);
+    if(hrA >= 0 && pAltVec) {
+        var fnAltSize = ..raw.vtableFn(pAltVec, 7, "int(INT& sz)");
+        var fnAltGetAt = ..raw.vtableFn(pAltVec, 6, "int(INT idx, pointer& item)");
+        var hrSz, altCount = fnAltSize(0);
+        if(hrSz >= 0 && altCount && altCount > 0) {
+            for(k = 0; altCount - 1; 1) {
+                var hrIt, pAlt = fnAltGetAt(k, null);
+                if(hrIt >= 0 && pAlt) {
+                    var fnARange = ..raw.vtableFn(pAlt, 6, "int(struct& seg)");
+                    var fnAText = ..raw.vtableFn(pAlt, 7, "int(pointer& hstr)");
+                    var fnAFmt = ..raw.vtableFn(pAlt, 8, "int(INT& fmt)");
+
+                    var aRange = { INT startPosition = 0; INT length = 0 };
+                    var hrAR, outAR = fnARange(aRange);
+                    if(hrAR >= 0 && outAR) aRange = outAR;
+
+                    var hrAT, hAlt = fnAText(null);
+                    var altText = "";
+                    if(hrAT >= 0 && hAlt) {
+                        altText = readHString(hAlt);
+                        freeHString(hAlt);
+                    }
+
+                    var hrAF, fmtVal = fnAFmt(0);
+                    comRelease(pAlt);
+
+                    ..table.push(forms, {
+                        alternateText = altText;
+                        normalizationFormat = (hrAF >= 0 && normFormatNames[fmtVal]) ? normFormatNames[fmtVal] : "NotNormalized";
+                        startPosition = aRange.startPosition;
+                        length = aRange.length;
+                    });
+                }
+            }
+        }
+        comRelease(pAltVec);
+    }
+
+    return {
+        text = text;
+        startPosition = segRange.startPosition;
+        length = segRange.length;
+        alternateForms = forms;
+    };
+};
+
+var calcLlmTokens = function(str) {
+    var words = owner.getWords(str);
+    if(!words) return 0;
+
+    var count = #words;
+    if(count == 0) return 0;
+    count = count + count * 0.34;
+
+    var logBaseValue = 10.65;
+    if(count < 20000) logBaseValue = 4.5;
+
+    var logVal = ..math.log(count / 180) / ..math.log(logBaseValue);
+    var adjustment = 0.58 / (1 + logVal / 14);
+    return ..math.round(count * (1.05 + adjustment));
+};
+
+var createNativeSegmenter = function(language) {
+    if(!rtApi) return null;
+
+    rtApi.RoInitialize(0/*RO_INIT_SINGLETHREADED*/);
+
+    var hClass = makeHString("Windows.Data.Text.WordsSegmenter");
+    if(!hClass) return null;
+    var hrF, pFactory = rtApi.RoGetActivationFactory(hClass, iidFactory, null);
+    freeHString(hClass);
+    if(hrF < 0 || !pFactory) return null;
+
+    var fnCreateWithLang = ..raw.vtableFn(pFactory, 6, "int(pointer hLang, pointer& pSeg)");
+    var hLang = makeHString(language);
+    var hrC, pSeg = fnCreateWithLang(hLang, null);
+    freeHString(hLang);
+    comRelease(pFactory);
+    if(hrC < 0 || !pSeg) return null;
+
+    var fnGetResolved = ..raw.vtableFn(pSeg, 6, "int(pointer& hLang)");
+    var fnGetTokenAt = ..raw.vtableFn(pSeg, 7, "int(pointer hText, INT startIdx, pointer& pWord)");
+    var fnGetTokens = ..raw.vtableFn(pSeg, 8, "int(pointer hText, pointer& pVec)");
+
+    var resolvedLanguage = language;
+    var hrRes, hRes = fnGetResolved(null);
+    if(hrRes >= 0 && hRes) {
+        resolvedLanguage = readHString(hRes);
+        freeHString(hRes);
+    }
+
+    var holder = { ptr = pSeg };
+    holder.release = function() {
+        if(owner.ptr) {
+            comRelease(owner.ptr);
+            owner.ptr = null;
+        }
+    };
+    ..table.gc(holder, "release");
+
+    var result = {
+        getWords = function(text) {
+            var norm, err = normalizeText(text);
+            if(norm === null) return null, err;
+            if(#norm == 0) return {};
+            if(!holder.ptr) return null, "分词器已释放";
+
+            var hText = makeHString(norm);
+            var hrV, pVec = fnGetTokens(hText, null);
+            freeHString(hText);
+            if(hrV < 0 || !pVec) return null, "GetTokens 调用失败";
+
+            var fnSize = ..raw.vtableFn(pVec, 7, "int(INT& sz)");
+            var fnGetAt = ..raw.vtableFn(pVec, 6, "int(INT idx, pointer& item)");
+            var hrSz, cnt = fnSize(0);
+            var words = {};
+            if(hrSz >= 0 && cnt && cnt > 0) {
+                for(i = 0; cnt - 1; 1) {
+                    var hrI, pWord = fnGetAt(i, null);
+                    if(hrI >= 0 && pWord) {
+                        var fnTxt = ..raw.vtableFn(pWord, 6, "int(pointer& hstr)");
+                        var hrT, hW = fnTxt(null);
+                        if(hrT >= 0 && hW) {
+                            ..table.push(words, readHString(hW));
+                            freeHString(hW);
+                        }
+                        comRelease(pWord);
+                    }
+                }
+            }
+            comRelease(pVec);
+            return words;
+        };
+
+        getTokens = function(text) {
+            var norm, err = normalizeText(text);
+            if(norm === null) return null, err;
+            if(#norm == 0) return {};
+            if(!holder.ptr) return null, "分词器已释放";
+
+            var hText = makeHString(norm);
+            var hrV, pVec = fnGetTokens(hText, null);
+            freeHString(hText);
+            if(hrV < 0 || !pVec) return null, "GetTokens 调用失败";
+
+            var fnSize = ..raw.vtableFn(pVec, 7, "int(INT& sz)");
+            var fnGetAt = ..raw.vtableFn(pVec, 6, "int(INT idx, pointer& item)");
+            var hrSz, cnt = fnSize(0);
+            var tokens = {};
+            if(hrSz >= 0 && cnt && cnt > 0) {
+                for(i = 0; cnt - 1; 1) {
+                    var hrI, pWord = fnGetAt(i, null);
+                    if(hrI >= 0 && pWord) {
+                        ..table.push(tokens, readWordSegment(pWord));
+                        comRelease(pWord);
+                    }
+                }
+            }
+            comRelease(pVec);
+            return tokens;
+        };
+
+        getTokenAt = function(text, startIndex) {
+            var norm, err = normalizeText(text);
+            if(norm === null) return null, err;
+            if(type(startIndex) !== "number") return null, "startIndex 必须为从 0 开始的 UTF-16 单位索引。";
+            if(!(startIndex >= 0 && startIndex <= 0x7FFFFFFF) || (startIndex % 1) != 0) {
+                return null, "startIndex 必须为 0 到 2147483647 范围内的整数。";
+            }
+            var u16Len = ..math.floor(#..string.toUtf16(norm) / 2);
+            if(startIndex >= u16Len) return null, "startIndex 超出文本 UTF-16 长度范围。";
+            if(!holder.ptr) return null, "分词器已释放";
+
+            var hText = makeHString(norm);
+            var hrW, pWord = fnGetTokenAt(hText, startIndex, null);
+            freeHString(hText);
+            if(hrW < 0) return null, "GetTokenAt 调用失败";
+            if(!pWord) return null;
+
+            var tok = readWordSegment(pWord);
+            comRelease(pWord);
+            return tok;
+        };
+
+        llmTokens = calcLlmTokens;
+    };
+
+    result@ = ..util.metaProperty({
+        language = { _get = function() { return language; } };
+        resolvedLanguage = { _get = function() { return resolvedLanguage; } };
+    });
+
+    return result;
+};
+
+create = function(language) {
+    if(language === null) language = "zh-CN";
+    if(type(language) !== "string" || #language == 0) {
+        return null, "参数 language 必须为非空的 BCP-47 语言标记，例如 zh-CN、en-US 或 und。";
+    }
+
+    var seg = createNativeSegmenter(language);
+    if(seg) return seg;
+
+    // 回退到纯脚本分词器（兼容非 Win10+ 或无 WinRT 环境）
+    var fallback, err = ..string.wordBreaker.create(language);
+    if(!fallback) return null, err;
+
+    var resolvedLang = fallback.resolvedLanguage : language;
+    var wrapped = {
+        getWords = function(text) { return fallback.getWords(text); };
+        getTokens = function(text) { return fallback.getTokens(text); };
+        getTokenAt = function(text, startIndex) { return fallback.getTokenAt(text, startIndex); };
+        llmTokens = calcLlmTokens;
+    };
+    wrapped@ = ..util.metaProperty({
+        language = { _get = function() { return language; } };
+        resolvedLanguage = { _get = function() { return resolvedLang; } };
+    });
+    return wrapped;
+};
+
+self@ = {
+    _call = function(language) {
+        return create(language);
+    };
+};

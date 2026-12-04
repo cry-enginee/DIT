@@ -1,0 +1,877 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.tcp.simpleHttpServer（x86/x64 统一实现）
+
+import inet.url;
+import wsock.tcp.server;
+import wsock.tcp.httpUtil;
+import thread.works;
+
+namespace wsock.tcp;
+
+class simpleHttpServer {
+    ctor(ip, port, backlog) {{
+        if(..request && ..response && !..response.closed) {
+            error("在响应 HTTP 请求时不应启动 HTTP 服务端\n", 2);
+        }
+
+        var errMsg;
+        this, errMsg = ..wsock.tcp.server(ip, port, backlog);
+        if(!this) return null, errMsg;
+
+        this.getUrl = function(netIp) {
+            var lip, lport = this.getLocalIp();
+            if(lip == "0.0.0.0") {
+                lip = netIp ? ..wsock.tcp.client.getLocalIp() : "localhost";
+            }
+            return ..string.format("http://%s:%d", lip, lport);
+        };
+
+        this.defaultDocument = "main.aardio";
+        this.threadNum = 2;
+
+        this.run = function(app, appCallback) {
+            var docRootFull = ..io.fullpath(this.documentRoot : "\");
+            var resRootFull = this.resourceRoot ? ..io.fullpath(this.resourceRoot) : null;
+
+            var works = ..thread.works(
+                this.threadNum,
+                function(acceptSocket) {
+                    var httpUtil = ..wsock.tcp.httpUtil;
+                    var socketClient = ..wsock.tcp.client(null, acceptSocket);
+                    if(!socketClient) return;
+
+                    var rawHeaderBlock = socketClient.readTo('\r\n\r\n');
+                    if(!rawHeaderBlock || #rawHeaderBlock == 0) {
+                        socketClient.close();
+                        return;
+                    }
+
+                    var headerLines = ..string.splitEx(rawHeaderBlock, "\r\n");
+                    var startLine = headerLines[1];
+                    var startRequestLine = startLine ? ..string.splitEx(startLine, "\s+", 3) : null;
+                    if(!startRequestLine || #startRequestLine != 3) {
+                        socketClient.close();
+                        return;
+                    }
+                    if(!..string.startsWith(startRequestLine[3], "HTTP/")) {
+                        socketClient.close();
+                        return;
+                    }
+
+                    var environ = {};
+                    var localIp, localPort = socketClient.getLocalIp();
+                    var remoteIp, remotePort = socketClient.getRemoteIp();
+                    environ.SERVER_NAME = localIp : "127.0.0.1";
+                    environ.SERVER_PORT = localPort ? tostring(localPort) : "80";
+                    environ.REMOTE_ADDR = remoteIp : "";
+                    environ.REMOTE_PORT = remotePort ? tostring(remotePort) : "";
+                    environ.REMOTE_HOST = environ.REMOTE_ADDR;
+                    environ.REQUEST_METHOD = startRequestLine[1];
+                    environ.REQUEST_URI = startRequestLine[2];
+                    environ.SERVER_PROTOCOL = startRequestLine[3];
+                    environ.SERVER_SOFTWARE = "aardio server/1.0";
+                    environ.GATEWAY_INTERFACE = "CGI/1.1";
+                    environ.DOCUMENT_ROOT = _SIMPLEHTTPSRV_DOCUMENT_ROOT;
+                    environ.HTTPS = "off";
+                    environ.REQUEST_SCHEME = "http";
+
+                    if(environ.REQUEST_URI[1] != '/'#) {
+                        environ.REQUEST_URI = "/" ++ environ.REQUEST_URI;
+                    }
+
+                    var uriParts = ..string.split(environ.REQUEST_URI, "?", 2);
+                    environ.PATH_INFO = uriParts[1];
+                    environ.QUERY_STRING = uriParts[2] : "";
+
+                    environ.PATH_INFO = ..inet.url.decode(environ.PATH_INFO);
+                    if(!environ.PATH_INFO) {
+                        socketClient.write(environ.SERVER_PROTOCOL ++ ' 400 Bad Request\r\nConnection: close\r\n\r\n');
+                        socketClient.close();
+                        return;
+                    }
+
+                    environ.PATH_INFO = ..string.replace(environ.PATH_INFO, "\\", "/");
+                    var basePrefix = _SIMPLEHTTPSRV_DOCUMENT_BASE ? ..string.trim(..string.replace(_SIMPLEHTTPSRV_DOCUMENT_BASE, "\\", "/"), "/") : "";
+                    var relPathInfo = ..string.trimLeft(environ.PATH_INFO, "/");
+                    var combinedRel = (#basePrefix > 0) ? (basePrefix ++ "/" ++ relPathInfo) : relPathInfo;
+                    environ.PATH_TRANSLATED = ..io.fullpath(..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_ROOT, combinedRel));
+
+                    // Default document / directory trailing-slash redirect
+                    if(environ.PATH_INFO[#environ.PATH_INFO] == '/'#) {
+                        if(_SIMPLEHTTPSRV_DEFAULT_DOCUMENT) {
+                            environ.PATH_INFO = ..string.replace(..io.joinpath(environ.PATH_INFO, _SIMPLEHTTPSRV_DEFAULT_DOCUMENT), "\\", "/");
+                            relPathInfo = ..string.trimLeft(environ.PATH_INFO, "/");
+                            combinedRel = (#basePrefix > 0) ? (basePrefix ++ "/" ++ relPathInfo) : relPathInfo;
+                            environ.PATH_TRANSLATED = ..io.fullpath(..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_ROOT, combinedRel));
+                        }
+                    } elseif(..io.exists(environ.PATH_TRANSLATED, 0) && !..io.exists(environ.PATH_TRANSLATED, 4) && ..fsys.path.isDir(environ.PATH_TRANSLATED)) {
+                        socketClient.write(environ.SERVER_PROTOCOL ++ ' 301 Moved Permanently\r\nLocation: ' ++ environ.PATH_INFO ++ '/\r\nConnection: close\r\n\r\n');
+                        socketClient.close();
+                        return;
+                    }
+
+                    environ.PATH_INFO = ..string.replace(environ.PATH_INFO, "\\", "/");
+                    environ.PATH_TRANSLATED = ..string.replace(environ.PATH_TRANSLATED, "/", "\\");
+
+                    if(_SIMPLEHTTPSRV_CODE_FILE_MODE != "static") {
+                        if(..string.endsWith(environ.PATH_INFO, ".aardio", true)) {
+                            environ.SCRIPT_NAME = environ.PATH_INFO;
+                            environ.SCRIPT_FILENAME = environ.PATH_TRANSLATED;
+                        } else {
+                            var sname = ..string.match(environ.PATH_INFO, "(.*?\.aardio)/");
+                            if(sname && #sname > 0) {
+                                environ.SCRIPT_NAME = sname;
+                                var srel = ..string.trimLeft(sname, "/");
+                                var scomb = (#basePrefix > 0) ? (basePrefix ++ "/" ++ srel) : srel;
+                                environ.SCRIPT_FILENAME = ..io.fullpath(..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_ROOT, scomb));
+                            }
+                        }
+                    }
+
+                    var httpHeaders = {};
+                    var lastHeaderKey;
+                    for(i = 2; #headerLines; 1) {
+                        var line = headerLines[i];
+                        if(!line || #line == 0) continue;
+                        if(line[1] == ' '# || line[1] == '\t'#) {
+                            if(lastHeaderKey) {
+                                httpHeaders[lastHeaderKey] = httpHeaders[lastHeaderKey] ++ ..string.trimLeft(line);
+                            }
+                            continue;
+                        }
+                        var colonPos = ..string.indexOf(line, ":");
+                        if(!colonPos || colonPos <= 1) {
+                            socketClient.close();
+                            return;
+                        }
+                        var hk = ..string.lower(..string.trim(..string.slice(line, 1, colonPos - 1)));
+                        var hv = ..string.trim(..string.slice(line, colonPos + 1));
+                        lastHeaderKey = hk;
+                        httpHeaders[hk] = hv;
+                        environ["HTTP_" ++ ..string.replace(..string.upper(hk), "-", "_")] = hv;
+                        ..table.push(httpHeaders, { hk; hv });
+                    }
+                    httpHeaders@ = { _type = "object" };
+
+                    environ.URL = environ.PATH_INFO;
+                    environ.CONTENT_LENGTH = httpHeaders["content-length"];
+                    environ.CONTENT_TYPE = httpHeaders["content-type"];
+
+                    var cookies = environ.HTTP_COOKIE ? ..inet.url.splitParameters(environ.HTTP_COOKIE, "\;\s*") : {};
+                    var queryString = ..inet.url.splitParameters(environ.QUERY_STRING : "", "\&\s*");
+
+                    var response, request, session;
+                    var reqPath = _SIMPLEHTTPSRV_DOCUMENT_BASE ? ..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_BASE, environ.PATH_INFO) : environ.PATH_INFO;
+                    reqPath = ..string.replace(reqPath, "\\", "/");
+                    if(reqPath[1] != '/'#) reqPath = "/" ++ reqPath;
+
+                    request = {
+                        headers = httpHeaders;
+                        environ = environ;
+                        cookies = cookies;
+                        get = queryString;
+                        files = {};
+                        documentRoot = environ.DOCUMENT_ROOT;
+                        contentType = environ.CONTENT_TYPE;
+                        contentLength = tonumber(environ.CONTENT_LENGTH : "0", 10) : 0;
+                        method = environ.REQUEST_METHOD;
+                        protocol = environ.SERVER_PROTOCOL;
+                        host = environ.HTTP_HOST;
+                        serverPort = tonumber(environ.SERVER_PORT : "80", 10) : 80;
+                        remoteAddr = environ.REMOTE_ADDR;
+                        documentBase = _SIMPLEHTTPSRV_DOCUMENT_BASE;
+                        path = reqPath;
+                        pathInfo = environ.PATH_INFO;
+                        uri = environ.REQUEST_URI;
+                        scheme = environ.REQUEST_SCHEME;
+                        sessionId = cookies.aardiosessid;
+                        createSessionId = function() {
+                            var pid = ::Kernel32 ? ::Kernel32.GetCurrentProcessId() : 0;
+                            owner.sessionId = ..crypt.md5(..string.format("%d|%.15s|%d|%d|%d|%0.8f",
+                                tonumber(..time()),
+                                environ.REMOTE_ADDR : environ.HTTP_USER_AGENT : "",
+                                pid, ..time.tick(), 1, ..math.random()));
+                        };
+                        auth = function(validateCallback, realm, method) {
+                            if(session["authorized"]) return true;
+                            if(httpUtil.checkAuth(method, request, response, validateCallback, realm)) {
+                                session["authorized"] = request.username;
+                                session["authorizedTime"] = ..time();
+                                return true;
+                            }
+                            return false;
+                        };
+                        postData = function() {
+                            if(owner._raw_stdin_data !== null) return owner._raw_stdin_data;
+                            if(request.contentLength && request.contentLength > 0) {
+                                owner._raw_stdin_data = socketClient.readEx(request.contentLength);
+                            }
+                            return owner._raw_stdin_data;
+                        };
+                        postJson = function() {
+                            if(environ.CONTENT_TYPE && ..string.find(environ.CONTENT_TYPE, "<@@text@>|<@@application@>/<@@json@>!\W")) {
+                                var data = owner.postData();
+                                if(data) return ..JSON.tryParse(data);
+                            }
+                        };
+                        postFileData = function() {
+                            if(!(environ.CONTENT_TYPE && environ.CONTENT_LENGTH)) return;
+                            if(owner._raw_stdin_data !== null || owner._raw_file_data) return owner._raw_file_data;
+                            if(..string.startsWith(environ.CONTENT_TYPE, "multipart/form-data", true)) {
+                                owner._raw_stdin_data = "";
+                                var boundary = ..string.match(environ.CONTENT_TYPE, "boundary\s*=\s*(\S+)");
+                                if(!boundary) {
+                                    response.status = "400 Bad Request";
+                                    response.write("Missing boundary in multipart/form-data!");
+                                    response.close();
+                                    return;
+                                }
+                                boundary = ..string.trim(boundary, '"');
+
+                                var hostDir = ..string.match(request.host : "localhost", "[^\:]+") : "localhost";
+                                var tempDir = ..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_ROOT, "config", "temp", hostDir);
+                                if(!..io.createDir(tempDir)) error("Unable to create directory:" ++ tempDir, 2);
+
+                                var pid = ::Kernel32 ? ::Kernel32.GetCurrentProcessId() : 0;
+                                var tempPathId = ..time.tick();
+                                var tempPath = ..io.joinpath(tempDir, tostring(pid) ++ "_" ++ tostring(tempPathId));
+                                while(..io.exists(tempPath)) {
+                                    tempPathId = tempPathId + 1;
+                                    tempPath = ..io.joinpath(tempDir, tostring(pid) ++ "_" ++ tostring(tempPathId));
+                                }
+
+                                var file, err = ..io.file(tempPath, "w+b");
+                                if(!file) error(..string.concat("Upload failed: ", err), 2);
+
+                                var remain = request.contentLength;
+                                var bufferSize = socketClient.bufferSize;
+                                var outBuffer = ..raw.buffer(bufferSize);
+                                while(remain > 0) {
+                                    var readSize = socketClient.readBuffer(outBuffer, ..math.min(remain, bufferSize));
+                                    if(!readSize || readSize <= 0) break;
+                                    file.writeBuffer(outBuffer, readSize);
+                                    remain = remain - readSize;
+                                }
+                                file.close();
+
+                                tempPath = ..io.fullpath(tempPath);
+                                request.tempUploadPath = tempPath;
+                                owner._raw_file_data = httpUtil.parseMultipartFormData(tempPath, boundary);
+                                if(owner._raw_file_data) return owner._raw_file_data;
+
+                                response.status = "400 Bad Request";
+                                response.write("Request format is invalid: multipart/form-data!");
+                                response.close();
+                            }
+                        };
+                        eachPost = function() {
+                            if(owner._raw_stdin_data !== null) error("Request body has already been read", 2);
+                            owner._raw_stdin_data = "";
+                            var remain = request.contentLength;
+                            var bufferSize = socketClient.bufferSize;
+                            var outBuffer = ..raw.buffer(bufferSize);
+                            return function() {
+                                if(remain <= 0) return;
+                                var readSize = socketClient.readBuffer(outBuffer, ..math.min(remain, bufferSize));
+                                if(readSize && readSize > 0) {
+                                    remain = remain - readSize;
+                                    return outBuffer, readSize;
+                                }
+                            };
+                        };
+                        query = function(k) {
+                            return queryString[k] || (request.post ? request.post[k] : null);
+                        };
+                    };
+
+                    if(!request.host) {
+                        request.host = environ.SERVER_NAME;
+                        if(request.serverPort != 80) {
+                            request.host = request.host ++ ":" ++ tostring(request.serverPort);
+                        }
+                    }
+                    request.url = request.scheme ++ "://" ++ request.host ++ request.pathInfo;
+
+                    if(!request.sessionId) request.createSessionId();
+
+                    var sesData, sesHandler, sesExpires;
+                    session = {
+                        start = function(expires) {
+                            if(..sessionHandler) {
+                                for(name, handler in ..sessionHandler) {
+                                    if(name == "default") continue;
+                                    if(type(handler) == "table" && handler[["startSession"]]) {
+                                        sesHandler = handler;
+                                        break;
+                                    }
+                                }
+                                if(!sesHandler && ..sessionHandler.default) {
+                                    sesHandler = ..sessionHandler.default;
+                                }
+                            }
+                            if(!sesHandler) sesHandler = httpUtil.createDefaultSessionHandler(request);
+                            sesData = sesHandler.startSession(expires);
+                            sesExpires = expires;
+                        };
+                        clear = function() {
+                            sesData = {};
+                            if(sesHandler) sesHandler.clearSession();
+                            else session.start();
+                        };
+                        save = function() {
+                            if(sesHandler) sesHandler.saveSession(sesData, sesExpires);
+                        };
+                        @{
+                            _set = function(k, v) {
+                                if(!sesHandler) session.start();
+                                sesData[[k]] = v;
+                                sesHandler.updateSession(sesData, k, v);
+                            };
+                            _get = function(k) {
+                                if(!sesHandler) session.start();
+                                return sesData[[k]];
+                            };
+                        }
+                    };
+
+                    var resolveDiskPath = function(p) {
+                        if(!p) return null;
+                        if(..fsys.path.isAbs(p)) {
+                            return ..io.fullpath(p);
+                        }
+                        var rel = ..string.trimLeft(..string.replace(p, "\\", "/"), "/");
+                        return ..io.fullpath(..io.joinpath(_SIMPLEHTTPSRV_DOCUMENT_ROOT, rel));
+                    };
+
+                    response = {
+                        headers = {};
+                        cookies = {};
+                        contentType = "text/html";
+                        close = function(continueRunning) {
+                            if(owner.closed) {
+                                if((!continueRunning) && (!response.continueRunning)) {
+                                    owner._aborted = true;
+                                    error(null);
+                                }
+                                return;
+                            }
+                            response.open();
+                            socketClient.close();
+                            owner.closed = true;
+
+                            if(request.tempUploadPath) {
+                                ..io.remove(request.tempUploadPath);
+                                request.tempUploadPath = null;
+                            }
+                            if((!continueRunning) && (!response.continueRunning)) {
+                                owner._aborted = true;
+                                error(null);
+                            }
+                        };
+                        open = function() {
+                            if(owner._headersWritten) return;
+                            owner._headersWritten = true;
+
+                            owner.status = httpUtil.formatStatus(owner.status);
+                            socketClient.write(environ.SERVER_PROTOCOL, " ", owner.status, '\r\n');
+
+                            if(owner.preheaders) {
+                                socketClient.write(httpUtil.joinHeaders(owner.preheaders));
+                            }
+
+                            var ct = owner.contentType : "text/html";
+                            if(owner.charset != "") {
+                                socketClient.write("Content-Type: ", ct, "; charset=", owner.charset : "UTF-8", '\r\n');
+                            } else {
+                                socketClient.write("Content-Type: ", ct, '\r\n');
+                            }
+
+                            owner.headers.Connection = "close";
+                            if(!owner.headers.Date) owner.headers.Date = httpUtil.formatHttpDate();
+
+                            for(k, v in owner.headers) {
+                                if(type(v) != "table") {
+                                    socketClient.write(k, ": ", tostring(v), '\r\n');
+                                } else {
+                                    for(i = 1; #v; 1) {
+                                        socketClient.write(k, ": ", tostring(v[i]), '\r\n');
+                                    }
+                                }
+                            }
+
+                            if(owner.cookies) {
+                                if(!owner.cookieDomain) owner.cookieDomain = ..string.match(request.host, "[^\:]+");
+                                if(!owner.cookiePath) owner.cookiePath = "/";
+                                var push = ..table.push;
+                                for(k, v in owner.cookies) {
+                                    if(type(v) == "table") {
+                                        if(!v.value) {
+                                            socketClient.write("Set-Cookie: ", ..inet.url.encode(k), "=deleted; expires=", httpUtil.formatHttpDate(1), '\r\n');
+                                        } else {
+                                            var s = { ..inet.url.encode(tostring(v.value)) };
+                                            if(v.expires && ..time.is(v.expires)) {
+                                                push(s, "expires=" ++ httpUtil.formatHttpDate(v.expires));
+                                            } elseif(v.maxAge) {
+                                                push(s, "max-age=" ++ tostring(v.maxAge));
+                                            }
+                                            push(s, "domain=" ++ (v.domain : owner.cookieDomain));
+                                            push(s, "path=" ++ (v.path : owner.cookiePath));
+                                            if(v.httpOnly || ((v.httpOnly === null) && owner.cookieHttpOnly)) push(s, "HttpOnly");
+                                            if(v.secure || ((v.secure === null) && owner.cookieSecure)) push(s, "Secure");
+                                            socketClient.write("Set-Cookie: ", ..inet.url.encode(k), "=", ..string.join(s, "; "), '\r\n');
+                                        }
+                                    } else {
+                                        if(v == "") {
+                                            socketClient.write("Set-Cookie: ", ..inet.url.encode(k), "=deleted; expires=", httpUtil.formatHttpDate(1), '\r\n');
+                                        } else {
+                                            socketClient.write("Set-Cookie: ", ..inet.url.encode(k), "=", ..inet.url.encode(tostring(v)),
+                                                "; domain=", owner.cookieDomain, "; path=", owner.cookiePath, '\r\n');
+                                        }
+                                    }
+                                }
+                            }
+
+                            if(request.sessionId) {
+                                var cd = owner.cookieDomain : ..string.match(request.host, "[^\:]+");
+                                socketClient.write("Set-Cookie: AARDIOSESSID=", request.sessionId, "; domain=", cd, '; path=/; HttpOnly\r\n');
+                            }
+                            socketClient.write('\r\n');
+                        };
+                        flush = function() {};
+                        writeBuffer = function(buffer, len) {
+                            if(buffer === null) return;
+                            if(owner.closed) return;
+                            if(!owner._headersWritten) owner.open();
+                            return socketClient.writeBuffer(buffer, len);
+                        };
+                        write = function(s, ...) {
+                            if(s === null) return;
+                            if(response.closed) return;
+                            if(!response._headersWritten) response.open();
+
+                            var ts = type(s);
+                            if(ts == "table") {
+                                if(s[["_struct"]]) {
+                                    if(s@ && s@[["_tostring"]]) s = tostring(s);
+                                    else s = ..raw.buffer(s);
+                                } else {
+                                    s = ..JSON.stringify(s, owner.jsonPrettyPrint);
+                                }
+                            } elseif((ts != "string") && (ts != "buffer")) {
+                                s = tostring(s);
+                            }
+
+                            var ok, err = socketClient.write(s);
+                            if(!ok) return ok, err;
+                            if(... === null) return true;
+                            return owner.write(...);
+                        };
+                        eventStream = function(e) {
+                            response.contentType = "text/event-stream";
+                            response.write(httpUtil.formatEventStream(e));
+                        };
+                        redirect = function(url, status) {
+                            owner.status = status : "302 Moved Temporarily";
+                            if(!..inet.url.is(url, 0)) {
+                                url = ..inet.url.joinpath(request.scheme ++ "://" ++ request.host ++ request.path, url);
+                            }
+                            owner.headers["Location"] = url;
+                            owner.close();
+                        };
+                        error = function(s, ...) {
+                            if(s === null) return;
+                            if(owner.closed) return;
+                            response.status = "500 Internal Server Error";
+                            if(!owner._headersWritten) owner.open();
+
+                            if(type(s) == "table") s = ..JSON.stringify(s, true);
+                            else s = tostring(s);
+                            socketClient.write(s);
+
+                            if(... === null) return owner.close();
+                            return owner.error(...);
+                        };
+                        customErrors = _SIMPLEHTTPSRV_CUSTOM_ERRORS : {};
+                        errorStatus = function(status, msg, continueRunning) {
+                            var handler = response.customErrors[status];
+                            if(handler && !response["errorStatusHandled"]) {
+                                response["errorStatusHandled"] = true;
+                                if(type(handler) == "string") response.loadcode(handler);
+                                else handler(response, request, session);
+                            } else {
+                                response.status = httpUtil.formatStatus(status);
+                                response.write(msg : response.status);
+                            }
+                            response.close(continueRunning);
+                        };
+                        loadcode = function(path, ...) {
+                            if(request.method == "OPTIONS") return;
+                            if(!path) path = request.path;
+
+                            var fullPath = resolveDiskPath(path);
+                            if(!fullPath) return response.errorStatus(403);
+
+                            var allowed = ..fsys.path.contains(_SIMPLEHTTPSRV_DOCUMENT_ROOT, fullPath);
+                            if(!allowed && _SIMPLEHTTPSRV_RESOURCE_ROOT) {
+                                allowed = ..fsys.path.contains(_SIMPLEHTTPSRV_RESOURCE_ROOT, fullPath);
+                            }
+                            if(!allowed) {
+                                return response.errorStatus(403);
+                            }
+
+                            if(!..io.exists(fullPath, 4) || ..fsys.path.isDir(fullPath)) {
+                                if(_SIMPLEHTTPSRV_DEFAULT_DOCUMENT && ..fsys.path.isDir(fullPath)) {
+                                    var docFull = ..io.fullpath(..io.joinpath(fullPath, _SIMPLEHTTPSRV_DEFAULT_DOCUMENT));
+                                    if(..io.exists(docFull, 4) && !..fsys.path.isDir(docFull)) {
+                                        fullPath = docFull;
+                                        if(!..string.endsWith(request.path, "/")) request.path = request.path ++ "/";
+                                    } else {
+                                        return response.errorStatus(404);
+                                    }
+                                } else {
+                                    return response.errorStatus(404);
+                                }
+                            }
+
+                            if((_SIMPLEHTTPSRV_CODE_FILE_MODE == "static") || !..string.endsWith(fullPath, ".aardio", true)) {
+                                if(..io._exepath && ..fsys.path.cmp(fullPath, ..io._exepath) == 0) {
+                                    return response.errorStatus(403);
+                                }
+
+                                response.contentType = httpUtil.mimeFromFile(fullPath);
+                                var file = ..fsys.file(fullPath, "rb");
+                                if(!file) return response.errorStatus(404);
+                                var contentSize, tmWrite, tmWriteNum, ftKey = httpUtil.getFileMeta(file);
+                                var rangeBegin, rangeEnd = 0, contentSize - 1;
+                                file.close();
+
+                                var etag = httpUtil.computeEtag(fullPath, ftKey, contentSize);
+                                if(request.headers["if-none-match"] == etag) {
+                                    return response.errorStatus(304);
+                                }
+                                response.headers["Etag"] = etag;
+
+                                var since = request.headers["if-modified-since"];
+                                if(since && tmWriteNum > 0) {
+                                    var sinceNum = httpUtil.parseHttpDate(since);
+                                    if(sinceNum && sinceNum >= tmWriteNum) {
+                                        return response.errorStatus(304);
+                                    }
+                                }
+                                if(tmWrite) response.headers["Last-Modified"] = httpUtil.formatHttpDate(tmWrite);
+                                response.headers["Accept-Ranges"] = "bytes";
+
+                                var range = request.headers.range;
+                                if(range && contentSize > 0) {
+                                    var rangeMatch, rangeSince;
+                                    var rangeTest = request.headers["if-range"];
+                                    if(rangeTest) {
+                                        if(..string.find(rangeTest, '^<W/>?\"')) {
+                                            rangeMatch = rangeTest;
+                                        } else {
+                                            rangeSince = httpUtil.parseHttpDate(rangeTest);
+                                        }
+                                    }
+                                    if(!rangeMatch) rangeMatch = request.headers["if-match"];
+                                    if(!rangeSince) {
+                                        var s = request.headers["if-unmodified-since"] || request.headers["unless-modified-since"];
+                                        if(s) rangeSince = httpUtil.parseHttpDate(s);
+                                    }
+
+                                    if((!rangeMatch || rangeMatch == etag) && (!rangeSince || rangeSince >= tmWriteNum)) {
+                                        var b, e = ..string.match(range, "bytes\s*=\s*(\d*)\-(\d*)");
+                                        if(b !== null) {
+                                            b = (#b > 0) ? tonumber(b) : null;
+                                            e = (e && #e > 0) ? tonumber(e) : null;
+
+                                            if(b === null && e !== null) {
+                                                if(e <= 0) {
+                                                    response.headers["Content-Range"] = ..string.format("bytes */%.0f", contentSize);
+                                                    return response.errorStatus(416);
+                                                }
+                                                b = ..math.max(0, contentSize - e);
+                                                e = rangeEnd;
+                                            }
+                                            if(b === null || b > rangeEnd || (e !== null && e < b)) {
+                                                response.headers["Content-Range"] = ..string.format("bytes */%.0f", contentSize);
+                                                return response.errorStatus(416);
+                                            }
+                                            if(e === null || e > rangeEnd) e = rangeEnd;
+                                            rangeBegin = b;
+                                            rangeEnd = e;
+                                            response.status = 206;
+                                        }
+                                    }
+                                }
+
+                                var remainSize = (contentSize > 0) ? (rangeEnd - rangeBegin + 1) : 0;
+                                response.headers["Content-Length"] = remainSize;
+                                if(remainSize <= 0) return;
+
+                                if(response.status == 206) {
+                                    response.headers["Content-Range"] = ..string.format("bytes %.0f-%.0f/%.0f", rangeBegin, rangeEnd, contentSize);
+                                }
+
+                                if(request.method != "HEAD") {
+                                    var file2, err = ..io.file(fullPath, "rb");
+                                    if(!file2) {
+                                        response.errorStatus(404);
+                                        return;
+                                    }
+                                    var buffer = ..raw.buffer(65535);
+                                    file2.seek("set", rangeBegin);
+                                    while(remainSize > 0) {
+                                        var want = (remainSize > 65535) ? 65535 : remainSize;
+                                        var readSize = file2.readBuffer(buffer, want);
+                                        if(!readSize || readSize <= 0) break;
+                                        if(!response.writeBuffer(buffer, readSize)) break;
+                                        remainSize = remainSize - readSize;
+                                    }
+                                    file2.close();
+                                }
+                                return;
+                            }
+
+                            if(_SIMPLEHTTPSRV_CODE_FILE_MODE == "deny") return response.errorStatus(404);
+
+                            var page, err = loadcode(fullPath);
+                            if(!page) {
+                                response.error(err);
+                                return;
+                            }
+                            invoke(page, ..., ...);
+                        };
+                    };
+
+                    if(environ.REQUEST_METHOD == "POST") {
+                        if(environ.CONTENT_TYPE && ..string.find(environ.CONTENT_TYPE, "@@application/x-www-form-urlencoded")) {
+                            var pd = request.postData();
+                            if(pd) request.post = ..inet.url.splitParameters(pd, "\&");
+                        }
+                    }
+
+                    if(request.method == "OPTIONS") {
+                        response.headers["Allow"] = "OPTIONS, GET, HEAD, POST, PUT, DELETE, PATCH";
+                        response.headers["Public"] = "OPTIONS, GET, HEAD, POST, PUT, DELETE, PATCH";
+                    }
+
+                    ..response = response;
+                    ..request = request;
+                    ..session = session;
+
+                    if(..string.startsWith(request.path, "/config/", true) || ..string.startsWith(request.path, "/lib/", true)) {
+                        var f403 = ..fiber.create(function() {
+                            callex(null, function() { response.errorStatus(403); }, null);
+                        });
+                        ..fiber.resume(f403);
+                    } else {
+                        var savedPrint = global.print;
+                        global.print = function(...) { response.write(...); };
+
+                        var err;
+                        var f = ..fiber.create(
+                            function(resp, req, ses) {
+                                var r, e = callex(null, _SIMPLEHTTPSRV_APP, null, resp, req, ses, _SIMPLEHTTPSRV_APP_CALLBACK);
+                                if(!r) err = e;
+                                ses.save();
+                            }, request.documentRoot
+                        );
+
+                        ..fiber.resume(f, response, request, session);
+                        global.print = savedPrint;
+                        response.continueRunning = true;
+
+                        if(err && !response._aborted) {
+                            if(environ.REMOTE_ADDR == "127.0.0.1") {
+                                response.error('<!doctype html><html><head><meta charset="utf-8"></head><body><pre>', err, '</pre></body></html>');
+                            } else {
+                                response.error('<!doctype html><html><head><meta charset="utf-8"></head><body><pre>服务器错误/内部错误</pre></body></html>');
+                            }
+                            ..io.stderr.write(tostring(err), '\r\n');
+                        }
+                    }
+
+                    response.close(true);
+                },
+                20,
+                function(appFn, appCb, codeFileMode, documentRoot, documentBase, defaultDocument, customErrors, onThreadCreated, threadGlobal, urlRoot, resourceRoot) {
+                    import wsock.tcp.client;
+                    import wsock.tcp.httpUtil;
+                    import inet.url;
+                    import fsys.file;
+                    import fsys.path;
+                    import JSON;
+                    import crypt;
+
+                    if(type(threadGlobal) == "table") {
+                        ..table.assign(global, threadGlobal);
+                    }
+
+                    _SIMPLEHTTPSRV_APP = appFn;
+                    _SIMPLEHTTPSRV_APP_CALLBACK = appCb;
+                    _SIMPLEHTTPSRV_CODE_FILE_MODE = codeFileMode;
+                    _SIMPLEHTTPSRV_DOCUMENT_ROOT = ..io.fullpath(documentRoot : "\");
+                    _SIMPLEHTTPSRV_DOCUMENT_BASE = documentBase;
+                    _SIMPLEHTTPSRV_RESOURCE_ROOT = resourceRoot;
+                    _SIMPLEHTTPSRV_DEFAULT_DOCUMENT = defaultDocument;
+                    _SIMPLEHTTPSRV_CUSTOM_ERRORS = customErrors;
+
+                    if(onThreadCreated) onThreadCreated(_SIMPLEHTTPSRV_DOCUMENT_ROOT, urlRoot);
+                },
+                app, appCallback, this.codeFileMode, docRootFull, this.documentBase, this.defaultDocument,
+                this.customErrors, this.onThreadCreated, this.threadGlobal, this.getUrl(), resRootFull
+            );
+
+            this._beforeClose = function() {
+                works.waitClose();
+            };
+
+            this.forever(function(acceptSocket) {
+                works.push(acceptSocket);
+            });
+        };
+    }};
+}
+
+namespace simpleHttpServer {
+
+    class mainThread {
+        ctor(app) {
+            this.httpHandle = app;
+            this.customErrors = {};
+            ..table.gc(this, "stop");
+        };
+        getLocalIp = function() {
+            return this.serverIp, this.serverPort;
+        };
+        getUrl = function(path, localIp) {
+            var ip, port = this.serverIp, this.serverPort;
+            if(!(ip && port)) return;
+
+            if(ip == "0.0.0.0") ip = localIp ? ..wsock.getLocalIp() : "localhost";
+            var url = ..string.format("http://%s:%d", ip, port);
+            if(path) {
+                path = ..string.replace(path, "\\", "/");
+                if(path[1] == '/'#) path = ..string.right(path, -2);
+                url = url ++ "/" ++ path;
+            }
+            return url;
+        };
+        stop = function() {
+            if(this.serverId) {
+                ..wsock.tcp.server.closeById(this.serverId);
+                this.serverId = null;
+                ..sleep(10);
+            }
+        };
+        start = function(startIp, startPort, startBacklog) {
+            if(..request && ..response && !..response.closed) {
+                error("请求路径不能指向服务器启动代码\n", 2);
+            }
+
+            this.stop();
+
+            var infoKey = "wsock.simpleHttpServer.info$" ++ tostring(..time.tick()) ++ "$" ++ tostring(..math.random(10000, 99999));
+            var serverInfo = ..thread.var(infoKey);
+            ..thread.invoke(
+                function(infoKey, startIp, startPort, startBacklog, httpHandle, threadNum, codeFileMode, documentRoot, documentBase, defaultDocument, customErrors, onThreadCreated, threadGlobal) {
+                    import wsock.tcp.simpleHttpServer;
+                    var server, errMsg = ..wsock.tcp.simpleHttpServer(startIp, startPort, startBacklog);
+                    if(!server) {
+                        ..thread.set(infoKey, { err = true; message = errMsg; });
+                        return;
+                    }
+
+                    server.codeFileMode = codeFileMode;
+                    server.documentRoot = documentRoot;
+                    server.documentBase = documentBase;
+                    server.defaultDocument = defaultDocument;
+                    server.customErrors = customErrors;
+                    server.onThreadCreated = onThreadCreated;
+                    server.threadGlobal = threadGlobal;
+                    server.threadNum = threadNum : 2;
+                    if(!httpHandle) {
+                        httpHandle = function(response, request, session) {
+                            response.loadcode(request.path);
+                        };
+                    }
+
+                    var ip, port = server.getLocalIp();
+                    ..thread.set(infoKey, { id = server.id; ip = ip; port = port; });
+                    server.run(httpHandle);
+                },
+                infoKey, startIp, startPort : this.startPort, startBacklog,
+                this.httpHandle, this.threadNum, this.codeFileMode,
+                this.documentRoot, this.documentBase, this.defaultDocument : "main.aardio",
+                this.customErrors, this.onThreadCreated, this.threadGlobal
+            );
+
+            while(!serverInfo.get()) {
+                ..sleep(10);
+            }
+
+            var info = serverInfo.get();
+            serverInfo.set(null);
+            if(info.err) {
+                return false, info.message;
+            }
+
+            this.serverId = info.id;
+            this.serverIp = info.ip;
+            this.serverPort = info.port;
+            return true;
+        };
+    }
+
+    var serverMain = null;
+    stopUrl = function() {
+        if(serverMain) {
+            serverMain.stop();
+            serverMain = null;
+        }
+    };
+
+    self.customErrors = {};
+
+    startSpaUrl = function(indexUrl, documentBase, app) {
+        var indexPath, extraInfo = ..string.match(indexUrl, "([^\#\?]*)(.*)");
+        if(indexPath[1] != '/'# && indexPath[1] != '\\'#) indexPath = "/" ++ indexPath;
+        self.customErrors[404] = indexPath;
+
+        var f = ..string.match(indexPath, "[^\\/.]+\.[^\\/.]+$");
+        if(f) self.defaultDocument = f;
+        if(type(documentBase) == "string") self.documentBase = documentBase;
+
+        var target = documentBase ? "/" : indexPath;
+        return startUrl(..string.concat(target, extraInfo), null, app);
+    };
+
+    startUrl = function(path, documentRoot, app) {
+        if(type(path) == "function") {
+            app = path;
+            path = null;
+        }
+        if(documentRoot) self.documentRoot = documentRoot;
+
+        if(!serverMain) {
+            serverMain = mainThread(app);
+            serverMain.codeFileMode = self.codeFileMode;
+            serverMain.documentRoot = self.documentRoot;
+            serverMain.documentBase = self.documentBase;
+            serverMain.defaultDocument = self.defaultDocument;
+            serverMain.customErrors = self.customErrors;
+            serverMain.onThreadCreated = self.onThreadCreated;
+            serverMain.threadGlobal = self.threadGlobal;
+            serverMain.threadNum = self.threadNum;
+            serverMain.start(self.startIp : "127.0.0.1", self.startPort);
+        }
+        return serverMain.getUrl(path, false);
+    };
+
+    if(..subscribe) {
+        ..subscribe("beforeUnload", function() {
+            if(serverMain) serverMain.stop();
+        });
+    }
+
+    getUrl = startUrl;
+}

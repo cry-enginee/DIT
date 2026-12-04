@@ -1,0 +1,328 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.ui.ctrl.tab（x86/x64 统一实现）
+
+import win;
+import gdi;
+import win.ui;
+import win.backend;
+import win.ui.ctrl.metaProperty;
+import util.metaProperty;
+
+..win.backend.ensureInitControls(0x897F);
+
+var _type = ..type;
+var _tonumber = ..tonumber;
+var _table = ..table;
+var _string = ..string;
+var _drvWnd = ..win.backend.current.wnd;
+
+// Import-time static binding to shared Direct FFI aliases (zero wrapper overhead)
+var apiSendMsgInt    = _drvWnd.sendMsgI32;
+var apiSendMsgAddr   = _drvWnd.sendMsgInt;
+var apiSendMsgStruct = _drvWnd.sendMsgStructI32;
+var _ptInRect        = _drvWnd.ptInRect;
+var _moveWindow      = _drvWnd.moveWindow;
+
+var makeCtrlMeta = ..win.ui.ctrl.metaProperty;
+
+namespace win.ui.ctrl;
+
+class tab {
+    ctor(parent, tParam) {
+        if(!tParam) {
+            error("该控件不能附加到外部窗口", 2);
+        }
+        tParam.cls = "SysTabControl32";
+        tParam.style := 0;
+        tParam.exstyle := 0;
+        tParam.style = tParam.style | 0x40000000/*_WS_CHILD*/ | 0x10000000/*_WS_VISIBLE*/;
+        if(tParam.ownerDraw) {
+            tParam.style = tParam.style | 0x2000/*_TCS_OWNERDRAWFIXED*/ | 0x400/*_TCS_FIXEDWIDTH*/;
+        }
+        if(tParam.multiline) {
+            tParam.style = tParam.style | 0x0200/*_TCS_MULTILINE*/;
+        }
+        this._forms = {};
+        this._history = {};
+    };
+    @_metaProperty;
+}
+
+namespace tab {
+    // Unified x86/x64 TCITEMW (28 bytes on x86, 40 bytes on x64)
+    class TCITEM {
+        INT mask = 0x0001 | 0x0002; // TCIF_TEXT | TCIF_IMAGE
+        INT dwState;
+        INT dwStateMask;
+        ustring pszText;
+        int cchTextMax;
+        int iImage = -1;
+        addr lParam;
+    }
+
+    var tcItemCls = TCITEM;
+
+    _metaProperty = makeCtrlMeta({
+        forms = {
+            _get = function() {
+                return owner._forms;
+            };
+        };
+        _afterDpiChanged = function(scaleX, scaleY) {
+            if(!owner._forms) return;
+            for(i = 1; #owner._forms; 1) {
+                var frm = owner._forms[i];
+                if(frm && _type(frm.enableDpiScaling) == "function") {
+                    frm.enableDpiScaling(scaleX, scaleY);
+                }
+            }
+        };
+        selIndex = {
+            _get = function() {
+                if(!owner.hwnd) return 0;
+                return apiSendMsgInt(owner.hwnd, 0x130B/*_TCM_GETCURSEL*/, 0, 0) + 1;
+            };
+            _set = function(v) {
+                if(!owner.hwnd) return;
+                apiSendMsgInt(owner.hwnd, 0x130C/*_TCM_SETCURSEL*/, (_tonumber(v) : 1) - 1, 0);
+                owner._onChange();
+            };
+        };
+        getItemRect = function(i) {
+            var rcTab = ::RECT();
+            if(owner.hwnd) {
+                var _;
+                _, rcTab = apiSendMsgStruct(owner.hwnd, 0x130A/*_TCM_GETITEMRECT*/, (_tonumber(i) : 1) - 1, rcTab);
+            }
+            return rcTab;
+        };
+        hitTest = function(x, y, screen = false) {
+            if(!owner.hwnd) return null;
+            if(!(x && y)) {
+                x, y = ..win.getMessagePos();
+                screen = true;
+            }
+            if(screen) x, y = ..win.toClient(owner.hwnd, x, y);
+            for(i = 1; #owner._forms; 1) {
+                var rcTab = owner.getItemRect(i);
+                if(_ptInRect(rcTab, x, y)) {
+                    return i;
+                }
+            }
+            return null;
+        };
+        loadForm = function(code, ...) {
+            var thisCtrl = owner;
+            if((_type(code) == "table") || (code === null)) {
+                return thisCtrl.add(code);
+            }
+            var ret, wb = ..win.loadForm(code, function(tParam) {
+                return thisCtrl.add(tParam);
+            }, owner, ...);
+
+            if(owner.lastForm && owner.lastForm != owner.form) {
+                owner.lastForm.show(false);
+            }
+            owner.adjustRect();
+            return ret, wb;
+        };
+        loadcode = function(...) {
+            return owner.loadForm(...);
+        };
+        add = function(tParam) {
+            if(_type.isString(tParam) || tParam === null) {
+                return owner.add({ text = tParam : "选项卡" });
+            }
+            if(!owner.hwnd) return null, "选项卡窗口句柄无效";
+
+            var titleText = tostring(tParam.text : "");
+            var tci = tcItemCls();
+            tci.pszText = titleText;
+            var formParam = _table.assign({}, tParam);
+            formParam.text = null;
+            formParam.parent = owner;
+            formParam.mode = "child";
+            formParam.exmode = "none";
+            formParam.border = "none";
+            formParam.title = false;
+            if(!(formParam.right && formParam.bottom)) {
+                var rc = owner.getClientRect();
+                formParam.right = rc.right > 0 ? rc.right : 200;
+                formParam.bottom = rc.bottom > 0 ? rc.bottom : 120;
+            }
+
+            var wf = ..win.form(formParam);
+            if(!wf) return null, "创建窗口失败";
+
+            var index = _table.push(owner._forms, wf) - 1;
+            apiSendMsgStruct(owner.hwnd, 0x133E/*_TCM_INSERTITEMW*/, index, tci);
+            apiSendMsgInt(owner.hwnd, 0x0005/*_WM_SIZE*/, 0, 0);
+            owner.lastForm = wf;
+
+            var thisTab = owner;
+            wf._onDestroyInTabs = function() {
+                var idx = _table.find(thisTab._forms, wf);
+                if(idx) thisTab.delete(idx);
+            };
+
+            if(index == 0) {
+                owner.form = wf;
+                owner.form.show(true);
+                owner.adjustRect();
+            } else {
+                wf.show(false);
+                owner.adjustRect();
+            }
+            return wf;
+        };
+        delete = function(i) {
+            assert(owner._forms[i], "错误的索引");
+            if(owner.form == owner._forms[i]) {
+                owner.form = null;
+                _table.pop(owner._history);
+                if(#owner._history > 0) {
+                    var prevForm = _table.pop(owner._history);
+                    for(k = 1; #owner._forms; 1) {
+                        if(owner._forms[k] == prevForm) {
+                            owner.selIndex = k;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            var frm = _table.remove(owner._forms, i);
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x1308/*_TCM_DELETEITEM*/, i - 1, 0);
+            if(frm && _type(frm.close) == "function") frm.close();
+
+            if(!owner.selIndex && #owner._forms > 0) {
+                owner.selIndex = #owner._forms;
+            }
+        };
+        clear = function() {
+            if(owner._forms) {
+                for(i = #owner._forms; 1; -1) {
+                    var frm = owner._forms[i];
+                    if(frm && frm[["hwnd"]] && ..win.isWindow(frm[["hwnd"]])) {
+                        apiSendMsgInt(frm[["hwnd"]], 0x0010/*_WM_CLOSE*/, 0, 0);
+                    }
+                    _table.remove(owner._forms, i);
+                }
+            }
+            owner.form = null;
+            if(owner._history && #owner._history > 0) {
+                _table.pop(owner._history, #owner._history);
+            }
+            if(owner.hwnd) apiSendMsgInt(owner.hwnd, 0x1309/*_TCM_DELETEALLITEMS*/, 0, 0);
+        };
+        setItem = function(i, tci) {
+            if(!owner.hwnd) return false;
+            var ok = apiSendMsgStruct(owner.hwnd, 0x133D/*_TCM_SETITEMW*/, (_tonumber(i) : 1) - 1, tci);
+            owner._onChange();
+            return ok != 0;
+        };
+        getItem = function(i, tci) {
+            tci := tcItemCls();
+            if(owner.hwnd) {
+                var _;
+                _, tci = apiSendMsgStruct(owner.hwnd, 0x133C/*_TCM_GETITEMW*/, (_tonumber(i) : 1) - 1, tci);
+            }
+            return tci;
+        };
+        getItemText = function(i, len = 100) {
+            if(!owner.hwnd) return "";
+            var buf = ..raw.buffer(len * 2);
+            var rawTci = {
+                INT mask = 0x0001/*_TCIF_TEXT*/;
+                INT dwState;
+                INT dwStateMask;
+                pointer pszText = buf;
+                int cchTextMax = len;
+                int iImage = -1;
+                addr lParam;
+            };
+            var ok;
+            ok, rawTci = apiSendMsgStruct(owner.hwnd, 0x133C/*_TCM_GETITEMW*/, (_tonumber(i) : 1) - 1, rawTci);
+            if(ok) {
+                return _string.fromUtf16(buf, 65001, -1);
+            }
+            return "";
+        };
+        setItemText = function(i, text) {
+            if(!owner.hwnd) return false;
+            var s = tostring(text : "");
+            var tci = tcItemCls();
+            tci.mask = 0x0001/*_TCIF_TEXT*/;
+            tci.pszText = s;
+            tci.cchTextMax = #s;
+            var ok = apiSendMsgStruct(owner.hwnd, 0x133D/*_TCM_SETITEMW*/, (_tonumber(i) : 1) - 1, tci);
+            owner._onChange();
+            return ok != 0;
+        };
+        adjustRect = function() {
+            if(!owner.hwnd) return;
+            var rc = owner.getClientRect();
+            var _;
+            _, rc = apiSendMsgStruct(owner.hwnd, 0x1328/*_TCM_ADJUSTRECT*/, 0, rc);
+            if(owner.form && owner.form.hwnd) {
+                var w = rc.right - rc.left + 2;
+                var h = rc.bottom - rc.top;
+                if(w < 0) w = 0;
+                if(h < 0) h = 0;
+                _moveWindow(owner.form.hwnd, rc.left - 2, rc.top, w, h, true);
+                apiSendMsgInt(owner.form.hwnd, 0x0005/*_WM_SIZE*/, 0, ::MAKELONG(w, h));
+            }
+        };
+        _preadjust = function() {
+            owner.adjustRect();
+        };
+        _onDestroy = function() {
+            owner.clear();
+        };
+        _prenotify = {
+            [0xFFFFFDD9/*_TCN_SELCHANGE*/] = function(id, code, nmdr) {
+                owner._onChange();
+                var f = owner.onSelChange || owner.onSelChanged || owner.onSelchange;
+                if(f) {
+                    var sel = apiSendMsgInt(owner.hwnd, 0x130B/*_TCM_GETCURSEL*/, 0, 0) + 1;
+                    ..invoke(f, owner, sel, owner.form);
+                }
+            };
+        };
+        _onChange = function() {
+            if(!owner.hwnd) return;
+            var sel = apiSendMsgInt(owner.hwnd, 0x130B/*_TCM_GETCURSEL*/, 0, 0) + 1;
+            if(!sel || sel <= 0) return;
+
+            for(i = 1; #owner._forms; 1) {
+                if(owner._forms[i] && _type(owner._forms[i].show) == "function") {
+                    owner._forms[i].show(false);
+                }
+            }
+            owner.form = owner._forms[sel];
+            if(owner.form) {
+                owner.adjustRect();
+                owner.form.show(true);
+            }
+            _table.push(owner._history, owner.form);
+            if(#owner._history > #owner._forms) {
+                _table.remove(owner._history, 1);
+            }
+        };
+        count = {
+            _get = function(ownerCall) {
+                if(ownerCall) return function() { return #owner._forms; };
+                return #owner._forms;
+            };
+        };
+        getForm = function(i) {
+            return owner._forms[i];
+        };
+    });
+
+    _metaProperty[["addPage"]] = _metaProperty[["add"]];
+    _metaProperty[["remove"]] = _metaProperty[["delete"]];
+    _metaProperty[["deleteAll"]] = _metaProperty[["clear"]];
+    _metaProperty[["removeAll"]] = _metaProperty[["clear"]];
+    _metaProperty[["items"]] = _metaProperty[["forms"]];
+    _metaProperty[["getChild"]] = _metaProperty[["getForm"]];
+}

@@ -1,0 +1,301 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.tcpServer（零 DLL / Proactor PUSH 模型）
+
+import hpsocket;
+
+namespace hpsocket;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _type  = ..type;
+var _push  = ..table.push;
+
+class tcpServer {
+    ctor(opt) {
+        this.hpState = _hp.SS_STOPPED;
+        this.hpSrv = null;
+        this.hpListenIp = "0.0.0.0";
+        this.hpListenPort = 0;
+        this.hpNextCid = 1;
+        this.hpConns = {};
+        this.hpConnCount = 0;
+        this.hpLastErr = 0;
+        this.hpLastErrDesc = "";
+        this.hpReadChunk = (opt && opt.readChunk) ? opt.readChunk : 4096;
+        this.maxConnectionCount = (opt && opt.maxConnectionCount) ? opt.maxConnectionCount : 10000;
+        this.workerThreadCount = 1;
+        this.markSilence = true;
+
+        // 兼容事件回调槽位
+        this.onPrepareListen = null;
+        this.onAccept = null;
+        this.onHandShake = null;
+        this.onSend = null;
+        this.onReceive = null;
+        this.onClose = null;
+        this.onShutdown = null;
+    };
+
+    lasterr = function() {
+        return this.hpLastErr, this.hpLastErrDesc;
+    };
+
+    hasStarted = function() {
+        return this.hpState == _hp.SS_STARTED || this.hpState == _hp.SS_STARTING;
+    };
+
+    getState = function() {
+        return this.hpState;
+    };
+
+    getConnectionCount = function() {
+        return this.hpConnCount;
+    };
+
+    getAllConnectionIds = function() {
+        var ids = {};
+        for(cid, entry in this.hpConns) {
+            if(entry && !entry.closed) _push(ids, cid);
+        }
+        return ids;
+    };
+
+    getListenAddress = function() {
+        if(this.hpSrv) {
+            var ip, p = this.hpSrv.localAddr();
+            if(ip) return ip, p;
+        }
+        return this.hpListenIp, this.hpListenPort;
+    };
+
+    getRemoteAddress = function(connId) {
+        var e = this.hpConns[connId];
+        if(!e) return null, 0;
+        return e.remoteIp, e.remotePort;
+    };
+
+    getLocalAddress = function(connId) {
+        var e = this.hpConns[connId];
+        if(!e) return null, 0;
+        return e.localIp, e.localPort;
+    };
+
+    getConnectPeriod = function(connId) {
+        var e = this.hpConns[connId];
+        if(!e) return 0;
+        var dt = _hp.nowMs() - e.connectMs;
+        return dt > 0 ? dt : 0;
+    };
+
+    getSilencePeriod = function(connId) {
+        var e = this.hpConns[connId];
+        if(!e) return 0;
+        var dt = _hp.nowMs() - e.activeMs;
+        return dt > 0 ? dt : 0;
+    };
+
+    setConnectionExtra = function(connId, val) {
+        var e = this.hpConns[connId];
+        if(!e) return false;
+        e.extra = val;
+        return true;
+    };
+
+    getConnectionExtra = function(connId) {
+        var e = this.hpConns[connId];
+        return e ? e.extra : null;
+    };
+
+    hpCloseConn = function(connId, enOp, errCode) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed) return false;
+        e.closed = true;
+        this.hpConns[connId] = null;
+        if(this.hpConnCount > 0) this.hpConnCount -= 1;
+        if(e.conn) e.conn.close();
+        _hp.hpEmit(this.onClose, this, connId, enOp : _hp.SO_CLOSE, errCode : 0);
+        return true;
+    };
+
+    disconnect = function(connId, force) {
+        return this.hpCloseConn(connId, _hp.SO_CLOSE, 0);
+    };
+
+    disconnectLongConnections = function(periodMs, force) {
+        var now = _hp.nowMs();
+        var ids = this.getAllConnectionIds();
+        var n = 0;
+        for(i = 1; #ids; 1) {
+            var e = this.hpConns[ids[i]];
+            if(e && (now - e.connectMs) >= (periodMs : 0)) {
+                this.hpCloseConn(ids[i], _hp.SO_CLOSE, 0);
+                n += 1;
+            }
+        }
+        return n;
+    };
+
+    disconnectSilenceConnections = function(periodMs, force) {
+        var now = _hp.nowMs();
+        var ids = this.getAllConnectionIds();
+        var n = 0;
+        for(i = 1; #ids; 1) {
+            var e = this.hpConns[ids[i]];
+            if(e && (now - e.activeMs) >= (periodMs : 0)) {
+                this.hpCloseConn(ids[i], _hp.SO_CLOSE, 0);
+                n += 1;
+            }
+        }
+        return n;
+    };
+
+    send = function(connId, data, length) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var payload = _hp.hpSliceSend(data, length, 1);
+        if(#payload == 0) return true;
+        var sent = e.conn.send(payload);
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        if(_type(this.onSend) == "function") {
+            this.onSend(this, connId, payload, #payload);
+        }
+        return true;
+    };
+
+    sendPart = function(connId, data, length, offset) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var payload = _hp.hpSliceSend(data, length, offset : 1);
+        if(#payload == 0) return true;
+        var sent = e.conn.send(payload);
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        if(_type(this.onSend) == "function") {
+            this.onSend(this, connId, payload, #payload);
+        }
+        return true;
+    };
+
+    broadcast = function(data, excludeConnId) {
+        var ids = this.getAllConnectionIds();
+        var ok = 0;
+        for(i = 1; #ids; 1) {
+            if(ids[i] != excludeConnId) {
+                if(this.send(ids[i], data)) ok += 1;
+            }
+        }
+        return ok;
+    };
+
+    hpServeConn = function(cid, entry) {
+        var me = this;
+        var conn = entry.conn;
+        var chunk = me.hpReadChunk;
+        while(!entry.closed && me.hpState == _hp.SS_STARTED) {
+            var data = conn.recv(chunk);
+            if(data === null || #data == 0) break;
+            if(me.markSilence) entry.activeMs = _hp.nowMs();
+            var hr = _hp.hpEmit(me.onReceive, me, cid, data, #data);
+            if(hr == _hp.HR_ERROR) break;
+        }
+        me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+    };
+
+    start = function(ip, port, backlog) {
+        if(this.hasStarted()) {
+            this.hpLastErr = 1;
+            this.hpLastErrDesc = "server already started";
+            return false;
+        }
+        this.hpState = _hp.SS_STARTING;
+        var bindIp = ip ? ..tostring(ip) : "0.0.0.0";
+        var bindPort = port ? ..tonumber(port) : 0;
+        var srv = _aio.listen(bindIp, bindPort, backlog : 256);
+        if(!srv) {
+            this.hpState = _hp.SS_STOPPED;
+            this.hpLastErr = 2;
+            this.hpLastErrDesc = "listen failed on " ++ bindIp ++ ":" ++ ..tostring(bindPort);
+            return false;
+        }
+        this.hpSrv = srv;
+        var lip, lport = srv.localAddr();
+        this.hpListenIp = lip : bindIp;
+        this.hpListenPort = lport : srv.port();
+        this.hpState = _hp.SS_STARTED;
+        this.hpLastErr = 0;
+        this.hpLastErrDesc = "";
+
+        _hp.hpEmit(this.onPrepareListen, this, this.hpListenPort);
+
+        var me = this;
+        _aio.spawn(function() {
+            while(me.hpState == _hp.SS_STARTED && me.hpSrv) {
+                var c = me.hpSrv.accept();
+                if(!c) break;
+                if(me.hpState != _hp.SS_STARTED) {
+                    c.close();
+                    break;
+                }
+                if(me.hpConnCount >= me.maxConnectionCount) {
+                    c.close();
+                    continue;
+                }
+                var cid = me.hpNextCid;
+                me.hpNextCid += 1;
+                var rip, rport = c.remoteAddr();
+                var cip, cport = c.localAddr();
+                var now = _hp.nowMs();
+                var entry = {
+                    id = cid;
+                    conn = c;
+                    closed = false;
+                    remoteIp = rip : "";
+                    remotePort = rport : 0;
+                    localIp = cip : me.hpListenIp;
+                    localPort = cport : me.hpListenPort;
+                    connectMs = now;
+                    activeMs = now;
+                    extra = null;
+                };
+                me.hpConns[cid] = entry;
+                me.hpConnCount += 1;
+
+                var hr = _hp.hpEmit(me.onAccept, me, cid, entry.remoteIp, entry.remotePort);
+                if(hr == _hp.HR_ERROR) {
+                    me.hpCloseConn(cid, _hp.SO_ACCEPT, 0);
+                    continue;
+                }
+                if(_type(me.onHandShake) == "function") {
+                    if(me.onHandShake(me, cid) == _hp.HR_ERROR) {
+                        me.hpCloseConn(cid, _hp.SO_ACCEPT, 0);
+                        continue;
+                    }
+                }
+                _aio.spawn(function(id, ent) {
+                    me.hpServeConn(id, ent);
+                }, cid, entry);
+            }
+        });
+        return true;
+    };
+
+    stop = function() {
+        if(this.hpState == _hp.SS_STOPPED) return true;
+        this.hpState = _hp.SS_STOPPING;
+        if(this.hpSrv) {
+            this.hpSrv.close();
+            this.hpSrv = null;
+        }
+        var ids = this.getAllConnectionIds();
+        for(i = 1; #ids; 1) {
+            this.hpCloseConn(ids[i], _hp.SO_CLOSE, 0);
+        }
+        this.hpState = _hp.SS_STOPPED;
+        _hp.hpEmit(this.onShutdown, this);
+        return true;
+    };
+
+    destroy = function() {
+        return this.stop();
+    };
+}

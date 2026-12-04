@@ -1,0 +1,628 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：zlib.unzip（x86/x64 统一纯 aardio 实现，零外部 DLL）
+import util.metaProperty;
+import zlib;
+import fsys;
+import fsys.file;
+import string.builder;
+
+if(..type(..global.zlib) == "function") ..global.zlib = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.zlib); elseif(..type(..global.zlib) != "table" && ..type(..global.zlib) != "class") ..global.zlib = {};
+if(..type(..global.zlib.unzip) == "function") ..global.zlib.unzip = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.zlib.unzip); elseif(..type(..global.zlib.unzip) != "table" && ..type(..global.zlib.unzip) != "class") ..global.zlib.unzip = {};
+
+namespace ..zlib;
+
+var rdU16 = function(s, p) {
+    return s[p] | (s[p + 1] << 8);
+};
+
+var rdU32 = function(s, p) {
+    var v = s[p] + s[p + 1] * 256.0 + s[p + 2] * 65536.0 + s[p + 3] * 16777216.0;
+    return v;
+};
+
+var rdI32 = function(s, p) {
+    return s[p] | (s[p + 1] << 8) | (s[p + 2] << 16) | (s[p + 3] << 24);
+};
+
+var rdU64 = function(s, p) {
+    var lo = rdU32(s, p);
+    var hi = rdU32(s, p + 4);
+    return lo + hi * 4294967296.0;
+};
+
+var parseCentralDirEntries = function(cdBuf, totalEntries) {
+    var entries = {};
+    var byName = {};
+    var byLower = {};
+    var pos = 1;
+    var cdEnd = #cdBuf;
+
+    while(pos + 45 <= cdEnd && #entries < totalEntries) {
+        if(cdBuf[pos] != 0x50 || cdBuf[pos + 1] != 0x4B || cdBuf[pos + 2] != 0x01 || cdBuf[pos + 3] != 0x02) {
+            return null, "corrupt zip central directory header";
+        }
+        var flags = rdU16(cdBuf, pos + 8);
+        var method = rdU16(cdBuf, pos + 10);
+        var dosTime = rdU16(cdBuf, pos + 12);
+        var dosDate = rdU16(cdBuf, pos + 14);
+        var crcInt = rdI32(cdBuf, pos + 16);
+        var crcU32 = rdU32(cdBuf, pos + 16);
+        var compSize = rdU32(cdBuf, pos + 20);
+        var uncompSize = rdU32(cdBuf, pos + 24);
+        var nameLen = rdU16(cdBuf, pos + 28);
+        var extraLen = rdU16(cdBuf, pos + 30);
+        var cmtLen = rdU16(cdBuf, pos + 32);
+        var extAttr = rdU32(cdBuf, pos + 38);
+        var localOff = rdU32(cdBuf, pos + 42);
+
+        if(pos + 45 + nameLen + extraLen + cmtLen > cdEnd) return null, "truncated zip central directory entry";
+        var name = nameLen > 0 ? ..string.sub(cdBuf, pos + 46, pos + 45 + nameLen) : "";
+
+        // Parse ZIP64 extra field if needed
+        if(extraLen > 0 && (compSize == 0xFFFFFFFF || uncompSize == 0xFFFFFFFF || localOff == 0xFFFFFFFF)) {
+            var ep = pos + 46 + nameLen;
+            var epEnd = ep + extraLen - 1;
+            while(ep + 3 <= epEnd) {
+                var hid = rdU16(cdBuf, ep);
+                var dsz = rdU16(cdBuf, ep + 2);
+                if(hid == 0x0001) {
+                    var fp = ep + 4;
+                    if(uncompSize == 0xFFFFFFFF && fp + 7 <= ep + 3 + dsz) { uncompSize = rdU64(cdBuf, fp); fp += 8; }
+                    if(compSize == 0xFFFFFFFF && fp + 7 <= ep + 3 + dsz) { compSize = rdU64(cdBuf, fp); fp += 8; }
+                    if(localOff == 0xFFFFFFFF && fp + 7 <= ep + 3 + dsz) { localOff = rdU64(cdBuf, fp); fp += 8; }
+                    break;
+                }
+                ep += 4 + dsz;
+            }
+        }
+
+        // Normalize backslashes for lookup while keeping original name
+        var normName = ..string.replace(name, "\\", "/");
+        var rec = {
+            index = #entries + 1;
+            name = normName;
+            rawName = name;
+            flags = flags;
+            method = method;
+            dosTime = dosTime;
+            dosDate = dosDate;
+            crc = crcU32;
+            crcInt = crcInt;
+            compressedSize = compSize;
+            uncompressedSize = uncompSize;
+            externalAttr = extAttr;
+            localOffset = localOff;
+            isDir = (..string.endWith(normName, "/")) ? true : false;
+        };
+        ..table.push(entries, rec);
+        byName[normName] = rec;
+        byLower[..string.lower(normName)] = rec;
+
+        pos += 46 + nameLen + extraLen + cmtLen;
+    }
+    return entries, byName, byLower;
+};
+
+var parseZipBytes = function(raw) {
+    if(!raw || #raw < 22) return null, "invalid or truncated zip archive";
+    var n = #raw;
+    // Scan backwards for End of Central Directory (PK\x05\x06)
+    var minPos = n - 65557;
+    if(minPos < 1) minPos = 1;
+    var eocdPos = null;
+    for(p = n - 21; minPos; -1) {
+        if(raw[p] == 0x50 && raw[p + 1] == 0x4B && raw[p + 2] == 0x05 && raw[p + 3] == 0x06) {
+            var cmtLen = rdU16(raw, p + 20);
+            if(p + 21 + cmtLen == n) {
+                eocdPos = p;
+                break;
+            }
+        }
+    }
+    if(!eocdPos) return null, "zip end-of-central-directory not found";
+
+    var totalEntries = rdU16(raw, eocdPos + 10);
+    var cdSize = rdU32(raw, eocdPos + 12);
+    var cdOffset = rdU32(raw, eocdPos + 16);
+
+    // Check ZIP64 EOCD Locator (20 bytes before EOCD)
+    if((totalEntries == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF) && eocdPos > 20) {
+        var locPos = eocdPos - 20;
+        if(raw[locPos] == 0x50 && raw[locPos + 1] == 0x4B && raw[locPos + 2] == 0x06 && raw[locPos + 3] == 0x07) {
+            var z64Off = rdU64(raw, locPos + 8);
+            var z64Pos = z64Off + 1;
+            if(z64Pos >= 1 && z64Pos + 55 <= n && raw[z64Pos] == 0x50 && raw[z64Pos + 1] == 0x4B && raw[z64Pos + 2] == 0x06 && raw[z64Pos + 3] == 0x06) {
+                totalEntries = rdU64(raw, z64Pos + 32);
+                cdSize = rdU64(raw, z64Pos + 40);
+                cdOffset = rdU64(raw, z64Pos + 48);
+            }
+        }
+    }
+
+    var cdEnd = cdOffset + cdSize;
+    if(cdEnd > n) cdEnd = n;
+    var cdBuf = (cdOffset < n && cdSize > 0) ? ..string.sub(raw, cdOffset + 1, cdEnd) : "";
+    var entries, byName, byLower = parseCentralDirEntries(cdBuf, totalEntries);
+    if(!entries) return null, byName;
+
+    return {
+        raw = raw;
+        filePath = null;
+        fileSize = n;
+        entries = entries;
+        byName = byName;
+        byLower = byLower;
+    };
+};
+
+// On-demand seek-based Central Directory parser for large ZIP files (keeps RAM < 2MB on 100MB+ archives)
+var STREAM_THRESHOLD = 2 * 1024 * 1024;
+
+var parseZipFileOnDemand = function(full) {
+    var f = ..io.open(full, "rb");
+    if(!f) return null, "unable to read zip file: " ++ full;
+    var fileSize = f.seek("end", 0);
+    if(!fileSize || fileSize < 22) {
+        f.close();
+        return null, "invalid or truncated zip archive";
+    }
+    if(fileSize <= STREAM_THRESHOLD) {
+        f.seek("set", 0);
+        var bytes = f.read(fileSize);
+        f.close();
+        if(!bytes) return null, "unable to read zip file: " ++ full;
+        return parseZipBytes(bytes);
+    }
+
+    var tailLen = fileSize;
+    if(tailLen > 65557) tailLen = 65557;
+    var tailOff = fileSize - tailLen;
+    f.seek("set", tailOff);
+    var tail = f.read(tailLen);
+    if(!tail || #tail < 22) {
+        f.close();
+        return null, "unable to read zip tail";
+    }
+
+    var tn = #tail;
+    var eocdPos = null;
+    for(p = tn - 21; 1; -1) {
+        if(tail[p] == 0x50 && tail[p + 1] == 0x4B && tail[p + 2] == 0x05 && tail[p + 3] == 0x06) {
+            var cmtLen = rdU16(tail, p + 20);
+            if(p + 21 + cmtLen == tn) {
+                eocdPos = p;
+                break;
+            }
+        }
+    }
+    if(!eocdPos) {
+        f.close();
+        return null, "zip end-of-central-directory not found";
+    }
+
+    var totalEntries = rdU16(tail, eocdPos + 10);
+    var cdSize = rdU32(tail, eocdPos + 12);
+    var cdOffset = rdU32(tail, eocdPos + 16);
+
+    if((totalEntries == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF) && eocdPos > 20) {
+        var locPos = eocdPos - 20;
+        if(tail[locPos] == 0x50 && tail[locPos + 1] == 0x4B && tail[locPos + 2] == 0x06 && tail[locPos + 3] == 0x07) {
+            var z64Off = rdU64(tail, locPos + 8);
+            f.seek("set", z64Off);
+            var z64 = f.read(56);
+            if(z64 && #z64 == 56 && z64[1] == 0x50 && z64[2] == 0x4B && z64[3] == 0x06 && z64[4] == 0x06) {
+                totalEntries = rdU64(z64, 33);
+                cdSize = rdU64(z64, 41);
+                cdOffset = rdU64(z64, 49);
+            }
+        }
+    }
+
+    var cdBuf = "";
+    if(cdSize > 0 && cdOffset < fileSize) {
+        f.seek("set", cdOffset);
+        cdBuf = f.read(cdSize) : "";
+    }
+    f.close();
+
+    var entries, byName, byLower = parseCentralDirEntries(cdBuf, totalEntries);
+    if(!entries) return null, byName;
+
+    return {
+        raw = null;
+        filePath = full;
+        fileSize = fileSize;
+        entries = entries;
+        byName = byName;
+        byLower = byLower;
+    };
+};
+
+var extractEntryRaw = function(arch, rec) {
+    if(!arch || !rec) return null, "entry not found";
+    if(arch.raw !== null) {
+        var raw = arch.raw;
+        var lh = rec.localOffset + 1;
+        if(lh < 1 || lh + 29 > #raw) return null, "invalid local file header offset";
+        if(raw[lh] != 0x50 || raw[lh + 1] != 0x4B || raw[lh + 2] != 0x03 || raw[lh + 3] != 0x04) {
+            return null, "corrupt local file header";
+        }
+        var lNameLen = rdU16(raw, lh + 26);
+        var lExtraLen = rdU16(raw, lh + 28);
+        var dataStart = lh + 30 + lNameLen + lExtraLen;
+        var dataEnd = dataStart + rec.compressedSize - 1;
+        if(rec.compressedSize == 0) return "";
+        if(dataEnd > #raw) return null, "truncated compressed entry payload";
+        return ..string.sub(raw, dataStart, dataEnd), dataStart, dataEnd;
+    }
+
+    // On-demand seek read (immediately closes handle to avoid Windows file locks)
+    var f = ..io.open(arch.filePath, "rb");
+    if(!f) return null, "unable to reopen zip file";
+    f.seek("set", rec.localOffset);
+    var lhdr = f.read(30);
+    if(!lhdr || #lhdr < 30 || lhdr[1] != 0x50 || lhdr[2] != 0x4B || lhdr[3] != 0x03 || lhdr[4] != 0x04) {
+        f.close();
+        return null, "corrupt local file header";
+    }
+    var lNameLen = rdU16(lhdr, 27);
+    var lExtraLen = rdU16(lhdr, 29);
+    if(rec.compressedSize == 0) {
+        f.close();
+        return "";
+    }
+    f.seek("set", rec.localOffset + 30 + lNameLen + lExtraLen);
+    var payload = f.read(rec.compressedSize);
+    f.close();
+    if(!payload || #payload < rec.compressedSize) return null, "truncated compressed entry payload";
+    return payload, 1, #payload;
+};
+
+var decompressEntry = function(arch, rec, maxSize) {
+    if(!arch || !rec) return null, "entry not found";
+    if((rec.flags & 1) != 0) return null, "encrypted zip entry is not supported";
+    if(maxSize !== null && rec.uncompressedSize > maxSize) return null, "entry exceeds maxSize limit";
+    if(rec.uncompressedSize == 0 && rec.compressedSize == 0) return "";
+
+    var out, err;
+    if(arch.raw !== null) {
+        var raw = arch.raw;
+        var lh = rec.localOffset + 1;
+        if(lh < 1 || lh + 29 > #raw) return null, "invalid local file header offset";
+        if(raw[lh] != 0x50 || raw[lh + 1] != 0x4B || raw[lh + 2] != 0x03 || raw[lh + 3] != 0x04) {
+            return null, "corrupt local file header";
+        }
+        var lNameLen = rdU16(raw, lh + 26);
+        var lExtraLen = rdU16(raw, lh + 28);
+        var dataStart = lh + 30 + lNameLen + lExtraLen;
+        var dataEnd = dataStart + rec.compressedSize - 1;
+        if(dataEnd > #raw) return null, "truncated compressed entry payload";
+
+        if(rec.method == 0) {
+            out = rec.compressedSize == 0 ? "" : ..string.sub(raw, dataStart, dataEnd);
+        } elseif(rec.method == 8) {
+            out, err = ..zlib.inflateRaw(raw, dataStart, dataEnd, rec.uncompressedSize);
+            if(out === null) return null, err;
+        } else {
+            return null, "unsupported zip compression method: " ++ ..tostring(rec.method);
+        }
+    } else {
+        var payload, perr = extractEntryRaw(arch, rec);
+        if(payload === null) return null, perr;
+        if(rec.method == 0) {
+            out = payload;
+        } elseif(rec.method == 8) {
+            out, err = ..zlib.inflateRaw(payload, 1, #payload, rec.uncompressedSize);
+            if(out === null) return null, err;
+        } else {
+            return null, "unsupported zip compression method: " ++ ..tostring(rec.method);
+        }
+    }
+
+    if(#out != rec.uncompressedSize) {
+        return null, "zip entry uncompressed size mismatch";
+    }
+    var actualCrc = ..zlib.crc32Int(out);
+    if(actualCrc != rec.crcInt) {
+        return null, "zip entry CRC32 mismatch";
+    }
+    return out;
+};
+
+var prev_unzip = ..type(self.unzip) == "table" ? self.unzip : null;
+class unzip {
+    ctor(path, extractDir) {
+        this.props = {};
+        this.curIndex = 0;
+        this.arch = null;
+        this.path = null;
+        this.extractDir = extractDir ? ..io.fullpath(..tostring(extractDir)) : null;
+        this.codepage = 65001;
+        this.lastError = null;
+        this.globalInfo = { number_entry = 0; size_comment = 0; };
+        if(..type(path) == "table" && path.rawBytes !== null) {
+            var arch, err = parseZipBytes(path.rawBytes);
+            if(!arch) return null, err;
+            this.arch = arch;
+            this.globalInfo = { number_entry = #arch.entries; size_comment = 0; };
+            this.curIndex = (#arch.entries > 0) ? 1 : 0;
+        } elseif(path !== null) {
+            var full = ..io.fullpath(..tostring(path));
+            var arch, err = parseZipFileOnDemand(full);
+            if(!arch) return null, err;
+            this.arch = arch;
+            this.path = full;
+            this.globalInfo = { number_entry = #arch.entries; size_comment = 0; };
+            this.curIndex = (#arch.entries > 0) ? 1 : 0;
+        }
+        ..table.gc(this, "close");
+        this@ = _metaProperty;
+    };
+}
+if(prev_unzip) { for(k, v in prev_unzip) if(unzip[k] === null) unzip[k] = v; }
+
+namespace unzip {
+    self.fromString = function(bytes) {
+        return ..zlib.unzip({ rawBytes = bytes });
+    };
+
+    var buildFileInfo = function(rec) {
+        return {
+            fileName = rec.name;
+            name = rec.name;
+            compression_method = rec.method;
+            method = rec.method;
+            flag = rec.flags;
+            flags = rec.flags;
+            crc = rec.crc;
+            compressed_size = rec.compressedSize;
+            compressed_size_high = 0;
+            uncompressed_size = rec.uncompressedSize;
+            uncompressed_size_high = 0;
+            size_filename = #rec.name;
+            disk_num_start = 0;
+            external_fa = rec.externalAttr : 0;
+            dosDate = rec.dosDate;
+            dosTime = rec.dosTime;
+            isDir = rec.isDir;
+        };
+    };
+
+    self._metaProperty = ..util.metaProperty({
+        getCurrentFileInfo = function(fileInfo) {
+            if(!owner || !owner.arch) return null;
+            var rec = owner.arch.entries[owner.curIndex];
+            if(!rec) return null;
+            var info = buildFileInfo(rec);
+            var extPath = owner.extractDir ? ..io.joinpath(owner.extractDir, ..string.replace(rec.name, "/", '\\')) : null;
+            if(rec.isDir) return rec.name, null, extPath, info;
+            return null, rec.name, extPath, info;
+        };
+        locate = function(fileName, caseSensitivity) {
+            if(!owner || !owner.arch || !fileName) return null, "archive closed or empty fileName";
+            var norm = ..string.replace(..tostring(fileName), "\\", "/");
+            var rec = owner.arch.byName[norm];
+            if(!rec && (caseSensitivity == 2 || caseSensitivity === false)) {
+                rec = owner.arch.byLower[..string.lower(norm)];
+            }
+            if(!rec) {
+                owner.lastError = "entry not found: " ++ norm;
+                return null, owner.lastError;
+            }
+            owner.curIndex = rec.index;
+            return true;
+        };
+        readCurrentFile = function(password, maxSize) {
+            if(!owner || !owner.arch) return null, "archive closed";
+            var rec = owner.arch.entries[owner.curIndex];
+            if(!rec) return null, "no current entry";
+            var data, err = decompressEntry(owner.arch, rec, maxSize);
+            if(data === null) owner.lastError = err;
+            return data, err;
+        };
+        readFile = function(fileName, maxSize) {
+            if(!owner || !owner.arch || !fileName) return null, "entry not found";
+            var norm = ..string.replace(..tostring(fileName), "\\", "/");
+            var rec = owner.arch.byName[norm] || owner.arch.byLower[..string.lower(norm)];
+            if(!rec) return null, "entry not found: " ++ norm;
+            var data, err = decompressEntry(owner.arch, rec, maxSize);
+            if(data === null) owner.lastError = err;
+            return data, err;
+        };
+        readRawEntry = function(fileName) {
+            if(!owner || !owner.arch || !fileName) return null, "entry not found";
+            var norm = ..string.replace(..tostring(fileName), "\\", "/");
+            var rec = owner.arch.byName[norm] || owner.arch.byLower[..string.lower(norm)];
+            if(!rec) return null, "entry not found: " ++ norm;
+            var rawPayload, err = extractEntryRaw(owner.arch, rec);
+            if(rawPayload === null) return null, err;
+            return {
+                name = rec.name;
+                method = rec.method;
+                crc = rec.crc;
+                crcInt = rec.crcInt;
+                compressedSize = rec.compressedSize;
+                uncompressedSize = rec.uncompressedSize;
+                dosDate = rec.dosDate;
+                dosTime = rec.dosTime;
+                flags = rec.flags & (~8); // clear data-descriptor bit since header has exact sizes
+                rawData = rawPayload;
+            };
+        };
+        listEntries = function() {
+            if(!owner || !owner.arch) return {};
+            var res = {};
+            for(i = 1; #owner.arch.entries; 1) {
+                var r = owner.arch.entries[i];
+                ..table.push(res, {
+                    name = r.name;
+                    method = r.method;
+                    crc = r.crc;
+                    compressedSize = r.compressedSize;
+                    uncompressedSize = r.uncompressedSize;
+                    isDir = r.isDir;
+                });
+            }
+            return res;
+        };
+        eachFile = function() {
+            if(!owner || !owner.arch) return function() { return null; };
+            var selfObj = owner;
+            var entries = owner.arch.entries;
+            var idx = 0;
+            return function() {
+                idx += 1;
+                if(idx > #entries) return null;
+                selfObj.curIndex = idx;
+                var rec = entries[idx];
+                return rec.name, buildFileInfo(rec);
+            };
+        };
+        eachReadCurrentFile = function(password, bufSize) {
+            var data, err = owner ? owner.readCurrentFile(password) : null;
+            if(data === null) return null, err;
+            var step = (bufSize && bufSize > 0) ? bufSize : 0xA00000;
+            var pos = 1;
+            var total = #data;
+            var emittedEmpty = false;
+            return function() {
+                if(total == 0) {
+                    if(emittedEmpty) return null;
+                    emittedEmpty = true;
+                    return "";
+                }
+                if(pos > total) return null;
+                var endP = pos + step - 1;
+                if(endP > total) endP = total;
+                var chunk = ..string.sub(data, pos, endP);
+                pos = endP + 1;
+                return chunk;
+            };
+        };
+        getPos = function() {
+            if(!owner || !owner.arch) return null, "archive closed";
+            var rec = owner.arch.entries[owner.curIndex];
+            if(!rec) return null, "no current entry";
+            return {
+                directoryOffset = rec.localOffset;
+                fileNumber = owner.curIndex;
+                index = owner.curIndex;
+            };
+        };
+        setPos = function(pos) {
+            if(!owner || !owner.arch) return null, "archive closed";
+            var idx = ..type(pos) == "table" ? (pos.fileNumber || pos.index) : pos;
+            if(..type(idx) == "number" && idx >= 1 && idx <= #owner.arch.entries) {
+                owner.curIndex = ..math.floor(idx);
+                return true;
+            }
+            return null, "invalid zip entry position";
+        };
+        close = function() {
+            if(owner) {
+                owner.arch = null;
+                owner.curIndex = 0;
+                owner.handle = null;
+                owner.pObject = null;
+            }
+            return true;
+        };
+    });
+}
+
+namespace ..zlib.unzip;
+
+// Preserve standard struct & helper symbols
+var prev_unz_file_info64 = ..type(self.unz_file_info64) == "table" ? self.unz_file_info64 : null;
+class unz_file_info64 {
+    ctor(...) {};
+    INT version;
+    INT version_needed;
+    INT flag;
+    INT compression_method;
+    INT dosDate;
+    int crc;
+    INT compressed_size;
+    INT compressed_size_high;
+    INT uncompressed_size;
+    INT uncompressed_size_high;
+    INT size_filename;
+    INT size_file_extra;
+    INT size_file_comment;
+    INT disk_num_start;
+    INT internal_fa;
+    INT external_fa;
+    struct tmu_date = {
+        INT second;
+        INT minute;
+        INT hour;
+        INT day;
+        INT month;
+        INT year;
+    };
+}
+if(prev_unz_file_info64) { for(k, v in prev_unz_file_info64) if(unz_file_info64[k] === null) unz_file_info64[k] = v; }
+
+var prev_unz_global_info64 = ..type(self.unz_global_info64) == "table" ? self.unz_global_info64 : null;
+class unz_global_info64 {
+    ctor(...) {};
+    LONG number_entry;
+    INT size_comment;
+}
+if(prev_unz_global_info64) { for(k, v in prev_unz_global_info64) if(unz_global_info64[k] === null) unz_global_info64[k] = v; }
+
+self.extract = function(path, extractDir, proc, password, initProc) {
+    var u, err = ..zlib.unzip(path);
+    if(!u) return false, err;
+    var entries = u.listEntries();
+    if(initProc) initProc(#entries);
+    var outBase = extractDir ? ..io.fullpath(extractDir) : ..io.splitpath(path).dir;
+    ..fsys.createDir(outBase);
+    for(name, info in u.eachFile()) {
+        if(..string.indexOf(name, "..") != null) continue;
+        var target = ..io.joinpath(outBase, ..string.replace(name, "/", '\\'));
+        if(info.isDir) {
+            var okDir = true;
+            if(proc) {
+                var r = proc(name, target, info, null, null, null);
+                if(r === false) okDir = false;
+                elseif(..type(r) == "string") target = r;
+            }
+            if(okDir) ..fsys.createDir(target);
+        } else {
+            var dir = ..io.splitpath(target).dir;
+            if(dir) ..fsys.createDir(dir);
+            var okSave = true;
+            if(proc) {
+                var r = proc(name, target, info, info.uncompressed_size, info.uncompressed_size, "B");
+                if(r === false) okSave = false;
+                elseif(..type(r) == "string") target = r;
+            }
+            if(okSave) {
+                var data, rerr = u.readCurrentFile(password);
+                if(data === null) { u.close(); return false, rerr; }
+                ..string.save(target, data);
+            }
+        }
+    }
+    u.close();
+    return true;
+};
+
+self.getErrorMessage = function(err) {
+    return err ? ..tostring(err) : "ok";
+};
+
+// Preserve FFI symbol slots
+if(..global.zlib.unzip.unzClose === null) ..global.zlib.unzip.unzClose = function(...) { return 0; };
+if(..global.zlib.unzip.unzCloseCurrentFile === null) ..global.zlib.unzip.unzCloseCurrentFile = function(...) { return 0; };
+if(..global.zlib.unzip.unzGetCurrentFileInfo64 === null) ..global.zlib.unzip.unzGetCurrentFileInfo64 = function(...) { return 0; };
+if(..global.zlib.unzip.unzGetCurrentFileInfo64P === null) ..global.zlib.unzip.unzGetCurrentFileInfo64P = function(...) { return 0; };
+if(..global.zlib.unzip.unzGetFilePos64 === null) ..global.zlib.unzip.unzGetFilePos64 = function(...) { return 0; };
+if(..global.zlib.unzip.unzGetGlobalInfo64 === null) ..global.zlib.unzip.unzGetGlobalInfo64 = function(...) { return 0; };
+if(..global.zlib.unzip.unzGoToFilePos64 === null) ..global.zlib.unzip.unzGoToFilePos64 = function(...) { return 0; };
+if(..global.zlib.unzip.unzGoToFirstFile === null) ..global.zlib.unzip.unzGoToFirstFile = function(...) { return 0; };
+if(..global.zlib.unzip.unzGoToNextFile === null) ..global.zlib.unzip.unzGoToNextFile = function(...) { return 0; };
+if(..global.zlib.unzip.unzLocateFile === null) ..global.zlib.unzip.unzLocateFile = function(...) { return 0; };
+if(..global.zlib.unzip.unzOpen64 === null) ..global.zlib.unzip.unzOpen64 = function(...) { return null; };
+if(..global.zlib.unzip.unzOpenCurrentFilePassword === null) ..global.zlib.unzip.unzOpenCurrentFilePassword = function(...) { return 0; };
+if(..global.zlib.unzip.unzReadCurrentFile === null) ..global.zlib.unzip.unzReadCurrentFile = function(...) { return 0; };

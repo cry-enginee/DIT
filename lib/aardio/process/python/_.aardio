@@ -1,0 +1,621 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.python（x86/x64 统一实现）
+
+import fsys;
+import process;
+import process.popen;
+import JSON;
+import JSON.rpcStream;
+import win.reg;
+import inet.http;
+import inet.httpFile;
+import zlib.unzip;
+
+var searchPathPython = function() {
+    var pathEnv = ..string.getenv("PATH");
+    if(!pathEnv || #pathEnv == 0) return null;
+    var parts = ..string.split(pathEnv, ";");
+    for(i = 1; #parts; 1) {
+        var dir = ..string.trim(parts[i], ' \t\r\n"');
+        if(#dir > 0) {
+            var lowerDir = ..string.lower(dir);
+            if(..string.indexOf(lowerDir, "windowsapps")) continue;
+            var cand = ..io.joinpath(dir, "python.exe");
+            if(..io.exists(cand)) return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+var JSONRPYC_PY = `# coding: utf-8
+import sys
+import json
+import threading
+
+class RPC(object):
+    def __init__(self, target=None, stdin=None, stdout=None, watch=True, **kwargs):
+        self.target = target
+        self.stdin = sys.stdin if stdin is None else stdin
+        self.stdout = sys.stdout if stdout is None else stdout
+        self._lock = threading.Lock()
+        self._thread = None
+        if watch and self.stdin is not False:
+            self._thread = threading.Thread(target=self._watch_loop)
+            self._thread.daemon = False
+            self._thread.start()
+
+    def _resolve(self, method):
+        obj = self.target
+        for part in str(method).split("."):
+            if obj is None:
+                return None
+            obj = getattr(obj, part, None)
+        return obj
+
+    def _handle_one(self, req):
+        if not isinstance(req, dict) or "method" not in req:
+            return {"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None,
+                    "error": {"code": -32600, "message": "Invalid Request"}}
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params")
+        fn = self._resolve(method)
+        if not callable(fn):
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32601, "message": "Method not found: " + str(method)}}
+        try:
+            if isinstance(params, dict) and ("args" in params or "kwargs" in params):
+                args = params.get("args") or []
+                kwargs = params.get("kwargs") or {}
+                res = fn(*args, **kwargs)
+            elif isinstance(params, list):
+                res = fn(*params)
+            elif isinstance(params, dict):
+                res = fn(**params)
+            elif params is None:
+                res = fn()
+            else:
+                res = fn(params)
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id, "result": res}
+        except Exception as e:
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32603, "message": str(e)}}
+
+    def dispatch(self, message):
+        if isinstance(message, (bytes, bytearray)):
+            message = message.decode("utf-8", errors="replace")
+        if isinstance(message, str):
+            try:
+                data = json.loads(message)
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "Parse error: " + str(e)}}
+        else:
+            data = message
+        if isinstance(data, list):
+            out = []
+            for item in data:
+                r = self._handle_one(item)
+                if r is not None:
+                    out.append(r)
+            return out if out else None
+        return self._handle_one(data)
+
+    def _watch_loop(self):
+        while True:
+            line = self.stdin.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            resp = self.dispatch(line)
+            if resp is not None and self.stdout is not False:
+                with self._lock:
+                    self.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                    self.stdout.flush()
+`;
+
+var createPythonRpcClient = function(prcs) {
+    if(!prcs) return null, "无效的 Python 进程管道";
+    prcs.codepage = 65001;
+    var stream = ..JSON.rpcStream();
+
+    var rpcObj = {
+        process = prcs;
+        charset = "UTF-8";
+        version = "2.0";
+        varargs = true;
+        kwargs = false;
+        strict = false;
+        autoRestart = false;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastResponseData = null;
+        lastDelivery = "not_sent";
+        lastStdout = "";
+        lastStderr = "";
+
+        setStrictMode = function(ms) {
+            if(ms === null) ms = 30000;
+            if(ms <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.autoRestart = false;
+            owner.timeoutMs = ms;
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            owner.lastDelivery = "not_sent";
+            if(!owner.process) return null, "RPC 客户端已关闭";
+
+            var jsonData = ..JSON.stringify(reqData);
+            if(owner.afterJsonStringify) {
+                jsonData = owner.afterJsonStringify(jsonData);
+                if(!jsonData) return null;
+            }
+            owner.lastDelivery = "unknown";
+            if(!owner.process.writeUtf8(jsonData, '\n')) {
+                return null, "目标进程已关闭标准输入";
+            }
+            if(reqData.id === null) return true;
+
+            var proc = owner.process;
+            var repData, recvErr = stream.receive(reqData, function() {
+                var out, errOut = proc.peek(0);
+                return out, errOut;
+            }, owner.timeoutMs, owner.beforeJsonParse);
+
+            owner.lastResponseData = stream.lastResponseData;
+            owner.lastStdout = stream.lastStdout;
+            owner.lastStderr = stream.lastStderr;
+
+            if(!repData) {
+                return null, recvErr : stream.lastStderr : "RPC 调用无响应";
+            }
+            owner.lastDelivery = "responded";
+            if(repData[["error"]]) {
+                return repData, ..JSON.stringify(repData[["error"]], true);
+            }
+            return repData;
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                params = owner.varargs ? { ... } : ...;
+            };
+            if(owner.beforeRequest) reqData = owner.beforeRequest(reqData);
+            var _, err = owner.postData(reqData);
+            if(!err) return true;
+            return null, err;
+        };
+
+        xcall = function(method, ...) {
+            owner.requestSequence += 1;
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = owner.strict ? ("aardio-" ++ tostring(owner.requestSequence)) : owner.requestSequence;
+                params = owner.varargs ? { ... } : ...;
+            };
+            if(owner.beforeRequest) reqData = owner.beforeRequest(reqData);
+            return owner.postData(reqData);
+        };
+
+        stillActive = function() { return owner.process ? owner.process.stillActive() : false; };
+        suspend = function() { if(owner.process) return owner.process.suspend(); };
+        resume = function() { if(owner.process) return owner.process.resume(); };
+        getExitCode = function() { return owner.process ? owner.process.getExitCode() : null; };
+        wait = function(t) { return owner.process ? owner.process.wait(t) : null; };
+        waitOne = function(t) { return owner.process ? owner.process.waitOne(t) : null; };
+        ctrlEvent = function(e) { if(owner.process) return owner.process.ctrlEvent(e); };
+        terminate = function() { if(owner.process) owner.process.terminate(); };
+        close = function() {
+            if(owner.process) {
+                owner.process.close();
+                owner.process = null;
+            }
+        };
+    };
+
+    var clientMeta;
+    clientMeta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @clientMeta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    return { rpc = rpcObj; @clientMeta };
+};
+
+var ensurePythonHelperFile = function(pyExePath, fileName) {
+    var primary = ..fsys.path.replaceFile(pyExePath, fileName);
+    if(..io.exists(primary)) return primary;
+    if(..string.save(primary, JSONRPYC_PY)) return primary;
+
+    var fallbackDir = ..io.appData("aardio/std/python");
+    ..io.createDir(fallbackDir);
+    var fallbackFile = ..io.joinpath(fallbackDir, fileName);
+    if(!..io.exists(fallbackFile)) {
+        var ok, err = ..string.save(fallbackFile, JSONRPYC_PY);
+        if(!ok) return null, err;
+    }
+    var curPyPath = ..string.getenv("PYTHONPATH") : "";
+    if(!..string.indexOf(..string.lower(curPyPath), ..string.lower(fallbackDir))) {
+        ..string.setenv("PYTHONPATH", #curPyPath > 0 ? (fallbackDir ++ ";" ++ curPyPath) : fallbackDir);
+    }
+    return fallbackFile;
+};
+
+var githubToRawUrl = function(url) {
+    if(!url || #url == 0) return null;
+    if(..string.startsWith(url, "https://raw.githubusercontent.com/", true)) return url;
+    if(!..string.startsWith(url, "http://", true) && !..string.startsWith(url, "https://", true)) {
+        url = "https://github.com/" ++ ..string.trimLeft(url, "/");
+    }
+    var owner, repo, branch, rest = ..string.match(url, "^https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$");
+    if(owner && repo && branch && rest) {
+        return "https://raw.githubusercontent.com/" ++ owner ++ "/" ++ repo ++ "/" ++ branch ++ "/" ++ rest;
+    }
+    var owner2, repo2, branch2, rest2 = ..string.match(url, "^https?://github\.com/([^/]+)/([^/]+)/raw/([^/]+)/(.+)$");
+    if(owner2 && repo2 && branch2 && rest2) {
+        return "https://raw.githubusercontent.com/" ++ owner2 ++ "/" ++ repo2 ++ "/" ++ branch2 ++ "/" ++ rest2;
+    }
+    return url;
+};
+
+namespace process {
+
+    class python {
+        ctor(...) {{
+            var pyPath, err = checkPath();
+            if(!pyPath) error(err : "未找到 Python 解释器", 2);
+
+            var cmdArgs = ..process.cmdArgs(...);
+            if(cmdArgs !== null) cmdArgs = tostring(cmdArgs);
+            this, err = start(pyPath, cmdArgs, {
+                workDir = workDir;
+                environment = environment;
+                codepage = codepage;
+            });
+            if(!this) error(err : "启动 Python 进程失败", 2);
+        }};
+    }
+
+    namespace python {
+
+        // Explicit interpreter: no discovery, download, or mutation of python.path
+        start = function(executable, cmdArgs, startInfo) {
+            var exePath = executable ? ..io.exists(executable) : null;
+            if(!exePath) return null, "Python 可执行文件不存在";
+            var p, err = ..process.popen(exePath, cmdArgs !== null ? cmdArgs : {}, startInfo);
+            if(!p) return null, err;
+            p.codepage = 65001;
+            if(startInfo && startInfo[["codepage"]] !== null) {
+                p.codepage = startInfo.codepage;
+            }
+            p.assignToJobObject(..process.job.limitKill);
+            return p;
+        };
+
+        var makeArguments = function(prefix, param, ...) {
+            var args = ..process.cmdArgs(param, ...);
+            if(args !== null) args = tostring(args);
+            if(args && #args > 0) return prefix ++ " " ++ args;
+            return prefix;
+        };
+
+        command = function(code, ...) {
+            if(type.isString(code) && ..string.find(code, '^<\xEF\xBB\xBF>?\\s*<\\?\\>>|<\\<\\?>')) {
+                var rendered, err = ..string.loadcode(code);
+                if(err) error(err, 2);
+                code = rendered;
+            }
+            var args = makeArguments("-c " ++ ..process.escapeArgument(tostring(code)), ...);
+            return ..process.python(args);
+        };
+
+        module = function(name, ...) {
+            var args = makeArguments("-m " ++ ..process.escapeArgument(tostring(name)), ...);
+            return ..process.python(args);
+        };
+
+        execfile = function(filePath, ...) {
+            var args = makeArguments(..process.escapeArgument(..io.fullpath(filePath)), ...);
+            return ..process.python(args);
+        };
+
+        exec = function(code, ...) {
+            var args = makeArguments("-", ...);
+            var py = ..process.python(args);
+
+            if(type.isString(code)) {
+                if(#code < 0x410 && !..string.find(code, "[\r\n]") && ..io.exists(code)) {
+                    if(..string.endsWith(code, ".aardio", true)) {
+                        code = ..string.loadcode(code);
+                    } else {
+                        code = ..string.load(code);
+                    }
+                } elseif(..string.find(code, '^<\xEF\xBB\xBF>?\\s*<\\?\\>>|<\\<\\?>')) {
+                    code = ..string.loadcode(code);
+                }
+            }
+
+            py.writeClose(code);
+            return py;
+        };
+
+        github = function(url, ...) {
+            var rawUrl = githubToRawUrl(url);
+            if(!rawUrl) return null, "无效的 GitHub 地址";
+            var http = ..inet.http();
+            var code, err = http.get(rawUrl);
+            http.close();
+            if(code && #code > 0) {
+                return exec(code, ...);
+            }
+            return null, err : "获取 GitHub 代码失败，请检查网络连接";
+        };
+
+        test = function(code, ...) {
+            var py = command(code, ...);
+            if(!py) return null;
+            py.writeClose();
+            for(all, out, err in py.each()) {}
+            var exitCode, exited = py.getExitCode();
+            py.close();
+            return !!exited && exitCode === 0;
+        };
+
+        jsonRpc = function(code, ...) {
+            var pyPath, err = checkPath();
+            if(!pyPath) return null, err;
+
+            var helper, herr = ensurePythonHelperFile(pyPath, "jsonrpyc.py");
+            if(!helper) return null, herr;
+
+            var prcs, perr;
+            var isShortPath = type.isString(code) && #code < 0x410 && !..string.find(code, "[\r\n]");
+            if(isShortPath && ..string.endsWith(code, ".py", true) && ..io.exists(code)) {
+                prcs, perr = execfile(code, ...);
+            } elseif(isShortPath && ..string.endsWith(code, ".aardio", true) && ..io.exists(code)) {
+                var rendered, rerr = ..string.loadcode(code);
+                if(rendered === null) return null, rerr;
+                prcs, perr = command(rendered, ...);
+            } elseif(isShortPath && ..string.match(code, "^\w+[\.\w]*$")) {
+                prcs, perr = module(code, ...);
+            } else {
+                prcs, perr = command(code, ...);
+            }
+            if(!prcs) return null, perr;
+
+            var client, cerr = createPythonRpcClient(prcs);
+            if(!client) return null, cerr;
+            client.rpc.varargs = true;
+            client.rpc.beforeRequest = function(reqData) {
+                if(owner.kwargs && owner.varargs) {
+                    var params = reqData.params;
+                    var arg1 = params ? params[1] : null;
+                    if(type(arg1) == "table" && #params == 1) {
+                        var kwargs = {};
+                        for(k, v in ..table.eachName(arg1)) {
+                            kwargs[k] = v;
+                        }
+                        if(..table.next(kwargs)) {
+                            reqData.params = { args = ..table.append({}, arg1); kwargs = kwargs };
+                            return reqData;
+                        }
+                    }
+                }
+                reqData.params = { args = reqData.params; kwargs = {} };
+                return reqData;
+            };
+            return client;
+        };
+
+        jsonRpc2 = function(code, ...) {
+            var pyPath, err = checkPath();
+            if(!pyPath) return null, err;
+            var helper, herr = ensurePythonHelperFile(pyPath, "jsonrpyc2.py");
+            if(!helper) return null, herr;
+
+            var client, cerr = jsonRpc(code, ...);
+            if(!client) return null, cerr;
+            client.rpc.setStrictMode();
+            return client;
+        };
+
+        path = "/py/python.exe";
+        version = "3.8.10";
+        codepage = 65001;
+        win32 = null;
+        userBase = ..io.fullpath("/py/lib");
+        workDir = ..io.fullpath("/");
+        environment = null;
+        cdnUrl = "https://cdn.npmmirror.com/binaries/python/";
+
+        var findPythonInReg = function(regPath, pyMap, samDesired) {
+            if(!pyMap) pyMap = {};
+            var reg = ..win.reg(regPath, true, null, samDesired);
+            if(!reg) return pyMap;
+
+            for(sysVersion in reg.eachKey()) {
+                var sysVersionKey = reg.open(sysVersion, true);
+                if(sysVersionKey) {
+                    var installPathKey = sysVersionKey.open("InstallPath", true);
+                    if(installPathKey) {
+                        var exe = installPathKey.queryValue("ExecutablePath");
+                        if(!exe) {
+                            var baseDir = installPathKey.queryValue("");
+                            if(baseDir) exe = ..io.joinpath(baseDir, "python.exe");
+                        }
+                        if(exe && ..io.exists(exe)) {
+                            pyMap[sysVersion] = exe;
+                        }
+                        installPathKey.close();
+                    }
+                    sysVersionKey.close();
+                }
+            }
+            reg.close();
+            return pyMap;
+        };
+
+        getInstallPath = function(ver, wantWin32) {
+            var pyMap = {};
+            findPythonInReg("HKEY_LOCAL_MACHINE\SOFTWARE\Python\PythonCore", pyMap, 0x20019);
+            findPythonInReg("HKEY_LOCAL_MACHINE\SOFTWARE\Python\PythonCore", pyMap, 0x20019 | 0x0100);
+            findPythonInReg("HKEY_CURRENT_USER\SOFTWARE\Python\PythonCore", pyMap, 0x20019);
+
+            if(ver) {
+                var sysVer = ..string.match(ver, "\d+\.\d+");
+                if(sysVer) {
+                    if(wantWin32) {
+                        for(k, v in pyMap) {
+                            if(k === (sysVer ++ "-32") && ..io.exists(v)) return v;
+                        }
+                    }
+                    for(k, v in pyMap) {
+                        if(k === sysVer && ..io.exists(v)) return v;
+                    }
+                    if(!wantWin32) {
+                        for(k, v in pyMap) {
+                            if(k === (sysVer ++ "-32") && ..io.exists(v)) return v;
+                        }
+                    }
+
+                    var majorStr, minorStr = ..string.match(sysVer, "(\d+)\.(\d+)");
+                    var reqMaj = tonumber(majorStr);
+                    var reqMin = tonumber(minorStr);
+                    var bestPath = null;
+                    var bestMin = -1;
+                    for(k, v in pyMap) {
+                        if(..io.exists(v)) {
+                            var majReg, minReg = ..string.match(k, "(\d+)\.(\d+)");
+                            if(majReg && minReg && tonumber(majReg) == reqMaj && tonumber(minReg) >= reqMin) {
+                                var mNum = tonumber(minReg);
+                                if(mNum > bestMin) {
+                                    bestMin = mNum;
+                                    bestPath = v;
+                                }
+                            }
+                        }
+                    }
+                    if(bestPath) return bestPath;
+                }
+                return searchPathPython();
+            }
+
+            if(!..table.next(pyMap)) {
+                var inPath = searchPathPython();
+                if(inPath) pyMap["PATH"] = inPath;
+            }
+            return pyMap;
+        };
+
+        checkPath = function() {
+            var majorStr, minorStr = ..string.match(self.version, "(\d+)\.(\d+)");
+            var majorVer = majorStr ? tonumber(majorStr) : null;
+            var minorVer = minorStr ? tonumber(minorStr) : null;
+            if(majorVer === null || minorVer === null) {
+                error("process.python.version 指定的版本号错误", 2);
+            }
+
+            var isPy35Later = (majorVer == 3 && minorVer >= 5) || majorVer > 3;
+
+            if(..string.cmp(self.path, "python.exe") == 0) {
+                var sysPath = getInstallPath(self.version, self.win32);
+                if(sysPath && ..io.exists(sysPath)) {
+                    return sysPath;
+                }
+                return null, "未找到符合版本要求的系统 Python (" ++ tostring(self.version) ++ ")";
+            } else {
+                if(self.userBase) {
+                    ..string.setenv("PYTHONUSERBASE", self.userBase);
+                }
+
+                if(!..io.exists(self.path)) {
+                    if(!isPy35Later) {
+                        error("process.python.version 指定的版本号过低，Python 3.5 才有嵌入版（embed 版）", 2);
+                    }
+
+                    var pyRoot = ..io.splitpath(self.path).dir;
+                    var archTag = (_WIN_64 && !self.win32) ? "amd64" : "win32";
+                    var downUrl = self.cdnUrl ++ self.version ++ "/python-" ++ self.version ++ "-embed-" ++ archTag ++ ".zip";
+
+                    var http = ..inet.http();
+                    var headOk = http.head(downUrl);
+                    http.close();
+                    if(!headOk) {
+                        downUrl = "https://www.python.org/ftp/python/" ++ self.version ++ "/python-" ++ self.version ++ "-embed-" ++ archTag ++ ".zip";
+                    }
+
+                    var tmpDir = ..io.joinpath(pyRoot, "~download~dit");
+                    ..io.createDir(tmpDir);
+                    ..io.createDir(pyRoot);
+                    var zipPath = ..io.joinpath(tmpDir, "python-embed.zip");
+                    var dl = ..inet.httpFile(downUrl, zipPath);
+                    var ok, dlErr, errCode = dl.download();
+                    dl.close();
+                    var extracted = false;
+                    if(ok) {
+                        var uok, uerr = ..zlib.unzip.extract(zipPath, pyRoot);
+                        extracted = uok ? true : false;
+                        if(!uok) dlErr = uerr;
+                    }
+                    ..fsys.delete(tmpDir);
+                    if(!extracted) {
+                        ..io.remove(self.path);
+                        return null, dlErr : "Python 下载或解压未完成", errCode;
+                    }
+                    if(!..io.exists(self.path)) {
+                        return null, "Python 解压完成，但未找到指定的解释器：" ++ self.path;
+                    }
+
+                    ..fsys.enum(pyRoot, "*._pth", function(dirname, filename, fullpath) {
+                        if(filename) {
+                            if(..fsys.replace(fullpath, "\N+\s*import\s+site", '../pip\r\n./Lib\r\nimport site')) {
+                                return false;
+                            }
+                        }
+                    }, false);
+                }
+                return self.path;
+            }
+        };
+
+        script = exec;
+        load = execfile;
+    }
+}
+
+..string.setenv("PYTHONIOENCODING", "utf-8");
+
+{
+    var pyPath = ..string.getenv("PYTHONPATH");
+    var localPy = ..io.fullpath("/py");
+    if(pyPath && #pyPath > 0) {
+        ..string.setenv("PYTHONPATH", localPy ++ ";" ++ pyPath);
+    } else {
+        ..string.setenv("PYTHONPATH", localPy);
+    }
+}

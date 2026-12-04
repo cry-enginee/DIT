@@ -1,0 +1,257 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.audio.mixer（x86/x64 统一实现）
+
+import av.audio;
+import av.audio.sfx;
+
+namespace av.audio;
+
+class mixer {
+    ctor(duration, opt) {
+        opt = opt : {};
+        if(!duration || duration <= 0) ..error("请指定时长（秒）", 2);
+        this.sampleRate = opt.sampleRate : ..av.audio.sampleRate;
+        this.frames = ..math.round(duration * this.sampleRate);
+        this.duration = this.frames / this.sampleRate;
+        this.seed = opt.seed;
+        if(this.seed === null) this.seed = 1;
+        this.buses = {};
+        this.busOrder = {};
+        this.events = {};
+        this.sfxCount = {};
+    };
+    @_meta;
+}
+
+namespace mixer {
+    var math = ..math;
+
+    var num = function(v, def) {
+        if(v === null) return def;
+        return v;
+    };
+
+    var defaultBus = {
+        music = { gain = 0; duck = { amount = 4 } };
+    };
+
+    var methods = {
+        bus = function(name, opt) {
+            var b = owner.buses[name];
+            if(!b) {
+                b = { name = name; clip = ..av.audio.clip(0, 2, owner.sampleRate, owner.frames) };
+                if(defaultBus[name]) ..table.assign(b, defaultBus[name]);
+                owner.buses[name] = b;
+                ..table.push(owner.busOrder, name);
+            }
+            if(opt) ..table.assign(b, opt);
+            return b;
+        };
+
+        add = function(t, clip, opt) {
+            opt = opt : {};
+            var b = owner.bus(opt.bus : "sfx");
+            b.clip.mix(clip, t, { gain = opt.gain; pan = opt.pan });
+            var ev = {
+                t = t;
+                name = opt.name : clip.name;
+                bus = b.name;
+                source = opt.source;
+                gain = opt.gain;
+                start = t - clip.anchor;
+                ["end"] = t - clip.anchor + clip.duration;
+            };
+            ..table.push(owner.events, ev);
+            return ev;
+        };
+
+        sfx = function(t, name, opt) {
+            var o = ..table.assign({}, opt);
+            var n = (owner.sfxCount[name] : 0) + 1;
+            owner.sfxCount[name] = n;
+            if(o.seed === null) o.seed = owner.seed * 1000 + n;
+            var busName = o.bus;
+            var source = o.source;
+            o.bus = null;
+            o.source = null;
+            var c = ..av.audio.sfx(name, o);
+            owner.add(t, c, { bus = busName; name = name; source = source });
+            return c;
+        };
+
+        music = function(clip, opt) {
+            opt = opt : {};
+            var c = clip;
+            if(opt.fadeOut) {
+                var at = opt.at : 0;
+                var len = math.min(c.duration, owner.duration - at + c.anchor);
+                c = c.slice(0, len);
+                c.anchor = clip.anchor;
+                c.fade(0, opt.fadeOut);
+            }
+            return owner.add(opt.at : 0, c, { bus = "music"; gain = opt.gain; name = opt.name : "music"; source = "music" });
+        };
+
+        render = function(opt) {
+            opt = opt : {};
+            var sr = owner.sampleRate;
+            var n = owner.frames;
+            var report = { buses = {} };
+
+            var work = {};
+            for(i = 1; #owner.busOrder; 1) {
+                var name = owner.busOrder[i];
+                var b = owner.buses[name];
+                var c = b.clip.copy();
+                if(b.gain) c.gain(b.gain);
+                work[name] = c;
+            }
+
+            for(i = 1; #owner.busOrder; 1) {
+                var name = owner.busOrder[i];
+                var b = owner.buses[name];
+                var d = b.duck;
+                var st = { lufs = work[name].loudness(); peak = work[name].peak(); gain = num(b.gain, 0); duckReduction = 0 };
+                if(d) {
+                    var sc = ..av.audio.clip(0, 2, sr, n);
+                    var has = false;
+                    for(j = 1; #owner.busOrder; 1) {
+                        var other = owner.busOrder[j];
+                        var use = other != name;
+                        if(d.by) use = !!..table.find(d.by, other);
+                        if(use) {
+                            sc.mix(work[other], 0);
+                            has = true;
+                        }
+                    }
+                    if(has) {
+                        var c = work[name];
+                        st.duckReduction = ..av.audio.dsp.duck(c.buf[1], c.buf[2], n, sc.buf[1], sc.buf[2], num(d.threshold, -45), num(d.range, 15), num(d.amount, 4), num(d.attack, 0.01), num(d.release, 0.3), sr);
+                        st.duckAmount = num(d.amount, 4);
+                    }
+                }
+                st.afterDuckLufs = work[name].loudness();
+                st.duckDrop = st.lufs - st.afterDuckLufs;
+                report.buses[name] = st;
+            }
+
+            var master = ..av.audio.clip(0, 2, sr, n);
+            for(i = 1; #owner.busOrder; 1) master.mix(work[owner.busOrder[i]], 0);
+
+            var metricMix = null;
+            if(opt.eventMetrics) metricMix = master.copy();
+            var lc = num(opt.lowcut, 25);
+            if(lc) master.hp(lc);
+
+            var sourceCounts = {};
+            for(i = 1; #owner.events; 1) {
+                var ev = owner.events[i];
+                var source = ev.source;
+                if(source === null) source = ev.bus;
+                sourceCounts[source] = (sourceCounts[source] : 0) + 1;
+            }
+            report.eventsBySource = sourceCounts;
+            report.premixEvents = #owner.events;
+            var before = master.loudness();
+            report.inputLufs = before;
+
+            var target = opt.lufs;
+            if(target === null) target = -16;
+            var tp = opt.truePeak;
+            if(tp === null) tp = -1.5;
+            var maxLimit = num(opt.maxLimit, 6);
+
+            var out = master;
+            var gainVal = 0;
+            if(target !== false && before > -150) gainVal = target - before;
+            if(tp !== false) {
+                for(k = 1; 3; 1) {
+                    out = master.copy().gain(gainVal).limit({ ceiling = tp });
+                    if(target === false || before <= -150) break;
+                    var now = out.loudness();
+                    var diff = target - now;
+                    if(diff < 0.3) break;
+                    if(out.gainReduction >= maxLimit) {
+                        report.warning = "响度未达目标：限幅衰减已达 " ++ tostring(math.round(out.gainReduction * 10) / 10) ++ " dB";
+                        break;
+                    }
+                    gainVal = gainVal + diff;
+                }
+                report.limiter = math.round(out.gainReduction * 100) / 100;
+            } elseif(gainVal) {
+                out = master.copy().gain(gainVal);
+            }
+            report.gain = math.round(gainVal * 100) / 100;
+
+            var fo = num(opt.fadeOut, 0.05);
+            if(fo > 0) out.fade(0, fo);
+
+            var a = out.analyze();
+            report.lufs = a.lufs;
+            report.truePeak = a.truePeak;
+            report.peak = a.peak;
+            report.shortTermMax = a.shortTermMax;
+            report.events = #owner.events;
+
+            if(opt.bar && opt.bar > 0) {
+                report.bars = {};
+                var barStart = num(opt.barOffset, 0) % opt.bar;
+                if(barStart > 0) {
+                    var firstEnd = math.min(owner.duration, barStart);
+                    var first = out.slice(0, firstEnd);
+                    ..table.push(report.bars, { start = 0; ["end"] = firstEnd; lufs = first.loudness(); peak = first.peak() });
+                }
+                var cur = barStart;
+                while(cur < owner.duration) {
+                    var z = math.min(owner.duration, cur + opt.bar);
+                    var seg = out.slice(cur, z);
+                    ..table.push(report.bars, { start = cur; ["end"] = z; lufs = seg.loudness(); peak = seg.peak() });
+                    cur = z;
+                }
+            }
+
+            if(opt.eventMetrics) {
+                report.eventMetrics = {};
+                report.eventMetricStage = "post-duck/pre-master";
+                report.eventMetricScope = "window-all-nonmusic";
+                for(i = 1; #owner.events; 1) {
+                    var ev = owner.events[i];
+                    if(ev.bus == "music") continue;
+                    var aStart = math.max(0, ev.start - 0.08);
+                    var zEnd = math.min(owner.duration, ev["end"] + 0.08);
+                    if(zEnd <= aStart) continue;
+                    var all = metricMix.slice(aStart, zEnd);
+                    var busLufs = -200;
+                    var musicLufs = -200;
+                    if(work[ev.bus]) busLufs = work[ev.bus].slice(aStart, zEnd).loudness();
+                    if(work.music) musicLufs = work.music.slice(aStart, zEnd).loudness();
+                    var mixLufs = all.loudness();
+                    var delta = null;
+                    if(musicLufs > -150 && mixLufs > -150) delta = mixLufs - musicLufs;
+                    ..table.push(report.eventMetrics, {
+                        t = ev.t;
+                        name = ev.name;
+                        bus = ev.bus;
+                        source = ev.source;
+                        start = aStart;
+                        ["end"] = zEnd;
+                        busLufs = busLufs;
+                        musicLufs = musicLufs;
+                        mixLufs = mixLufs;
+                        delta = delta;
+                        musicPresent = musicLufs > -150;
+                    });
+                }
+            }
+
+            out.report = report;
+            owner.output = out;
+            return out;
+        };
+    };
+
+    _meta = {
+        _get = function(k) {
+            return methods[k];
+        };
+    };
+}

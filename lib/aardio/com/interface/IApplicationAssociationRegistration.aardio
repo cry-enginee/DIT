@@ -1,0 +1,361 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：com.interface.IApplicationAssociationRegistration（x86/x64 统一实现）
+import win.reg;
+import com.interface;
+import com.activeX;
+import string.cmdline;
+import fsys.path;
+
+namespace com.interface;
+
+::Ole32 := ..raw.loadDll("Ole32.dll");
+::Shell32 := ..raw.loadDll("Shell32.dll");
+var apiCoTaskMemFree = ::Ole32.api("CoTaskMemFree", "void(pointer pv)");
+var apiSHChangeNotify = ::Shell32.api("SHChangeNotify", "void(int wEventId, INT uFlags, pointer dwItem1, pointer dwItem2)");
+
+class IApplicationAssociationRegistration {
+    ctor() {
+        this = ..com.interface.IUnknown();
+    };
+    pointer QueryCurrentDefault = "int(ustring pszQuery, int atQueryType, int alQueryLevel, pointer& ppszAssociation)";
+    pointer QueryAppIsDefault = "int(ustring pszQuery, int atQueryType, int alQueryLevel, ustring pszAppRegistryName, bool& pfDefault)";
+    pointer QueryAppIsDefaultAll = "int(int alQueryLevel, ustring pszAppRegistryName, bool& pfDefault)";
+    pointer SetAppAsDefault = "int(ustring pszAppRegistryName, ustring pszSet, int atSetType)";
+    pointer SetAppAsDefaultAll = "int(ustring pszAppRegistryName)";
+    pointer ClearUserAssociations = "int()";
+}
+
+IApplicationAssociationRegistration.IID = "{4e530b0a-e611-4c77-a3ac-9031d022281b}";
+IApplicationAssociationRegistration.CLSID = "{591209c7-767b-42b2-9fba-44ee4615f2c7}";
+
+var getAssociationInfoLocal = function(appName, query, queryType) {
+    if(query === null) query = "http";
+    if(queryType === null) queryType = (query[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+
+    var reg = ..win.regReader("HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications");
+    if(!reg) return null;
+
+    var assocName = null;
+    var regPath = reg.queryValue(appName);
+    reg.close();
+    if(regPath && #regPath) {
+        var regApp = null;
+        if(queryType == 1/*_AT_URLPROTOCOL*/) {
+            regApp = ..win.regReader("HKEY_LOCAL_MACHINE\" ++ regPath ++ "\URLAssociations");
+        } elseif(queryType == 0/*_AT_FILEEXTENSION*/) {
+            regApp = ..win.regReader("HKEY_LOCAL_MACHINE\" ++ regPath ++ "\FileAssociations");
+        }
+        if(regApp) {
+            assocName = regApp.queryValue(query);
+            regApp.close();
+        }
+    }
+
+    if(!assocName) {
+        if(appName == "Internet Explorer") {
+            if(queryType == 1/*_AT_URLPROTOCOL*/) {
+                if(..string.cmp(query, "http") == 0) {
+                    assocName = "IE.HTTP";
+                } elseif(..string.cmp(query, "https") == 0) {
+                    assocName = "IE.HTTPS";
+                } elseif(..string.cmp(query, "ftp") == 0) {
+                    assocName = "IE.FTP";
+                }
+            }
+            if(!assocName) assocName = "htmlfile";
+        } else {
+            return null;
+        }
+    }
+
+    var shCmdline = null;
+    var assocIcon = null;
+    var regCmd = ..win.regReader("HKEY_CLASSES_ROOT\" ++ assocName ++ "\shell\open\command");
+    if(regCmd) {
+        shCmdline = regCmd.queryValue("");
+        regCmd.close();
+    }
+
+    var regIco = ..win.regReader("HKEY_CLASSES_ROOT\" ++ assocName ++ "\DefaultIcon");
+    if(regIco) {
+        assocIcon = regIco.queryValue("");
+        regIco.close();
+    }
+
+    if(assocName && shCmdline) {
+        return { name = assocName; command = shCmdline; icon = assocIcon };
+    }
+    return null;
+};
+
+var setAppAsDefaultLocal = function(appName, pszSet, setType, predkey) {
+    if(pszSet === null) pszSet = "http";
+    if(setType === null) setType = (pszSet[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+
+    var assocInfo = getAssociationInfoLocal(appName, pszSet, setType);
+    if(!assocInfo) return null;
+
+    if(setType == 1/*_AT_URLPROTOCOL*/) {
+        var regCmd = ..win.reg(predkey ++ "\" ++ pszSet ++ "\shell\open\command");
+        if(regCmd) {
+            regCmd.setSzValue("", assocInfo.command);
+            regCmd.close();
+        }
+
+        if(assocInfo.icon) {
+            var regIco = ..win.reg(predkey ++ "\" ++ pszSet ++ "\DefaultIcon");
+            if(regIco) {
+                var ico = assocInfo.icon;
+                if(..string.indexOf(ico, "%")) {
+                    var args = ..string.cmdline(assocInfo.command);
+                    if(args && args[0]) ico = ..string.format('"%s",0', args[0]);
+                }
+                regIco.setSzValue("", ico);
+                regIco.close();
+            }
+        }
+
+        var regDde = ..win.reg(predkey ++ "\" ++ pszSet ++ "\shell\open\ddeexec");
+        if(regDde) {
+            if("Internet Explorer" == appName) {
+                regDde.setSzValue("", '"%1",,-1,0,,,,');
+            } else {
+                regDde.setSzValue("", "");
+            }
+            regDde.close();
+        }
+    } elseif(setType == 0/*_AT_FILEEXTENSION*/) {
+        var regExt = ..win.reg(predkey ++ "\" ++ pszSet);
+        if(regExt) {
+            regExt.setSzValue("", assocInfo.name);
+            regExt.close();
+        }
+    }
+    return true;
+};
+
+var lstBrowserLocal = function() {
+    var apps = {};
+    var regClients = ..win.regReader("HKEY_LOCAL_MACHINE\SOFTWARE\Clients\StartMenuInternet");
+    if(regClients) {
+        for(keyname, writetime in regClients.eachKey()) {
+            var regBrowser = regClients.openReg(keyname, true);
+            if(regBrowser) {
+                var appName = regBrowser.queryValue("");
+                if(appName) {
+                    var regCommand = regBrowser.openReg("shell\open\command", true);
+                    if(regCommand) {
+                        var path = regCommand.queryValue("");
+                        if(path) {
+                            var cmdline = ..string.cmdline(path);
+                            if(cmdline && cmdline[0] && ..io.exists(cmdline[0])) {
+                                apps[appName] = cmdline[0];
+                            } elseif(..io.exists(path)) {
+                                apps[appName] = path;
+                            }
+                        }
+                        regCommand.close();
+                    }
+                }
+                regBrowser.close();
+            }
+        }
+        regClients.close();
+    }
+
+    if(!apps["Internet Explorer"]) {
+        var regApps = ..win.regReader("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\IEXPLORE.EXE");
+        if(regApps) {
+            var iePath = regApps.queryValue("");
+            if(iePath) apps["Internet Explorer"] = iePath;
+            regApps.close();
+        }
+    }
+    return apps;
+};
+
+var changeNotifyLocal = function() {
+    apiSHChangeNotify(0x8000000/*_SHCNE_ASSOCCHANGED*/, 0, null, null);
+};
+
+IApplicationAssociationRegistration.create = function() {
+    var asso = null;
+    try {
+        asso = ..com.interface.create("{591209c7-767b-42b2-9fba-44ee4615f2c7}", IApplicationAssociationRegistration);
+    }
+
+    if(!asso) {
+        return {
+            changeNotify = changeNotifyLocal;
+            getAssociationInfo = getAssociationInfoLocal;
+            lstBrowser = lstBrowserLocal;
+            queryAppIsDefault = function(query, queryType, queryLevel, appName) {
+                if(query === null) query = "http";
+                if(queryType === null) queryType = (query[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+                if(queryLevel === null) queryLevel = 1/*_AL_EFFECTIVE*/;
+
+                var predkey = "HKEY_CLASSES_ROOT";
+                if(queryLevel == 2/*_AL_USER*/) predkey = "HKEY_CURRENT_USER\Software\Classes";
+                elseif(queryLevel == 0/*_AL_MACHINE*/) predkey = "HKEY_LOCAL_MACHINE\SOFTWARE\Classes";
+
+                var assocInfo = getAssociationInfoLocal(appName, query, queryType);
+                if(!assocInfo) return false;
+
+                if(queryType == 0/*_AT_FILEEXTENSION*/) {
+                    var regExt = ..win.reg(predkey ++ "\" ++ query, true);
+                    if(regExt) {
+                        var assocName = regExt.queryValue("");
+                        regExt.close();
+                        if(assocName && #assocName) query = assocName;
+                        if(assocName && ..string.cmp(assocName, assocInfo.name) == 0) return true;
+                    }
+                }
+
+                var curShellCmd = null;
+                var regCmd = ..win.reg(predkey ++ "\" ++ query ++ "\shell\open\command", true);
+                if(regCmd) {
+                    curShellCmd = regCmd.queryValue("");
+                    regCmd.close();
+                }
+                if(!curShellCmd || !#curShellCmd) return false;
+                if(..string.cmp(curShellCmd, assocInfo.command) == 0) return true;
+
+                var argsCur = ..string.cmdline(curShellCmd);
+                var argsApp = ..string.cmdline(assocInfo.command);
+                if(argsCur && argsApp && argsCur[0] && argsApp[0]) {
+                    if(..fsys.path.cmp(argsCur[0], argsApp[0]) == 0) return true;
+                }
+                return false;
+            };
+            queryAppIsDefaultAll = function(level, appName) {
+                return owner.queryAppIsDefault(".htm", null, level, appName)
+                    && owner.queryAppIsDefault(".html", null, level, appName)
+                    && owner.queryAppIsDefault("http", null, level, appName)
+                    && owner.queryAppIsDefault("https", null, level, appName)
+                    && owner.queryAppIsDefault("ftp", null, level, appName);
+            };
+            queryCurrentDefault = function(query, queryType, queryLevel) {
+                if(query === null) query = "http";
+                if(queryType === null) queryType = (query[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+                if(queryLevel === null) queryLevel = 1/*_AL_EFFECTIVE*/;
+
+                var predkey = "HKEY_CLASSES_ROOT";
+                if(queryLevel == 2/*_AL_USER*/) predkey = "HKEY_CURRENT_USER\Software\Classes";
+                elseif(queryLevel == 0/*_AL_MACHINE*/) predkey = "HKEY_LOCAL_MACHINE\SOFTWARE\Classes";
+
+                if(queryType == 1/*_AT_URLPROTOCOL*/) {
+                    var reg = ..win.reg(predkey ++ "\" ++ query ++ "\shell\open\command", true);
+                    if(reg) {
+                        var path = reg.queryValue("");
+                        reg.close();
+                        return path;
+                    }
+                    return null;
+                } elseif(queryType == 0/*_AT_FILEEXTENSION*/) {
+                    var reg = ..win.reg(predkey ++ "\" ++ query, true);
+                    if(reg) {
+                        var path = reg.queryValue("");
+                        reg.close();
+                        return path;
+                    }
+                    return null;
+                }
+            };
+            setAppAsDefault = function(appName, pszSet, setType, pred) {
+                if(pred) pred = ..string.trimRight(pred, "\");
+                return setAppAsDefaultLocal(appName, pszSet, setType, pred : "HKEY_CURRENT_USER\Software\Classes");
+            };
+            setAppAsDefaultAll = function(appName, pred) {
+                if(pred) pred = ..string.trimRight(pred, "\");
+                var base = pred : "HKEY_CURRENT_USER\Software\Classes";
+                setAppAsDefaultLocal(appName, ".htm", 0/*_AT_FILEEXTENSION*/, base);
+                setAppAsDefaultLocal(appName, ".html", 0/*_AT_FILEEXTENSION*/, base);
+                setAppAsDefaultLocal(appName, "http", 1/*_AT_URLPROTOCOL*/, base);
+                setAppAsDefaultLocal(appName, "https", 1/*_AT_URLPROTOCOL*/, base);
+                setAppAsDefaultLocal(appName, "ftp", 1/*_AT_URLPROTOCOL*/, base);
+                if("Internet Explorer" == appName) {
+                    var reg = ..win.reg(base ++ "\InternetShortcut\shell\open\command");
+                    if(reg) {
+                        reg.setSzValue("", "rundll32.exe shdocvw.dll,OpenURL %l");
+                        reg.close();
+                    }
+                    ..com.activeX.install("shdocvw.dll", true);
+                }
+                owner.changeNotify();
+                return true;
+            };
+            clearUserAssociations = function() {
+                var reg = ..win.reg("HKEY_CURRENT_USER\Software\Classes", true);
+                if(!reg) return false;
+                reg.delKeyTree(".htm");
+                reg.delKeyTree(".html");
+                reg.delKeyTree("http");
+                reg.delKeyTree("https");
+                reg.delKeyTree("ftp");
+                reg.close();
+                owner.changeNotify();
+                return true;
+            };
+        };
+    }
+
+    asso.changeNotify = changeNotifyLocal;
+    asso.getAssociationInfo = getAssociationInfoLocal;
+    asso.lstBrowser = lstBrowserLocal;
+
+    asso.queryCurrentDefault = function(query, queryType, queryLevel) {
+        if(query === null) query = "http";
+        if(queryType === null) queryType = (query[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+        if(queryLevel === null) queryLevel = 1/*_AL_EFFECTIVE*/;
+
+        var hr, ptr = owner.QueryCurrentDefault(query, queryType, queryLevel, null);
+        if(hr < 0/*_FAILED*/) return null;
+        if(ptr) {
+            var prog = ..string.fromUtf16(ptr, 65001, -1);
+            apiCoTaskMemFree(ptr);
+            return prog;
+        }
+        return null;
+    };
+
+    asso.queryAppIsDefault = function(query, queryType, queryLevel, appName) {
+        if(query === null) query = "http";
+        if(queryType === null) queryType = (query[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+        if(queryLevel === null) queryLevel = 1/*_AL_EFFECTIVE*/;
+
+        var hr, isDef = owner.QueryAppIsDefault(query, queryType, queryLevel, appName, false);
+        if(hr < 0/*_FAILED*/) return null;
+        return isDef;
+    };
+
+    asso.queryAppIsDefaultAll = function(queryLevel, appName) {
+        if(queryLevel === null) queryLevel = 1/*_AL_EFFECTIVE*/;
+
+        var hr, isDef = owner.QueryAppIsDefaultAll(queryLevel, appName, false);
+        if(hr < 0/*_FAILED*/) return null;
+        return isDef;
+    };
+
+    asso.setAppAsDefault = function(appName, pszSet, setType) {
+        if(pszSet === null) pszSet = "http";
+        if(setType === null) setType = (pszSet[1] != '.'#) ? 1/*_AT_URLPROTOCOL*/ : 0/*_AT_FILEEXTENSION*/;
+
+        var hr = owner.SetAppAsDefault(appName, pszSet, setType);
+        if(hr >= 0/*_SUCCEEDED*/) return true;
+        return null, hr;
+    };
+
+    asso.setAppAsDefaultAll = function(appName) {
+        var hr = owner.SetAppAsDefaultAll(appName);
+        if(hr >= 0/*_SUCCEEDED*/) return true;
+        return null, hr;
+    };
+
+    asso.clearUserAssociations = function() {
+        var hr = owner.ClearUserAssociations();
+        return hr >= 0/*_SUCCEEDED*/;
+    };
+
+    return asso;
+};
+
+IApplicationAssociationRegistration.Create = IApplicationAssociationRegistration.create;

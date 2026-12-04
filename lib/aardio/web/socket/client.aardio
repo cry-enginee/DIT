@@ -1,0 +1,517 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.socket.client（x86/x64 统一实现）
+import crypt;
+import base64;
+import inet.url;
+import wsock.tcp.asyncClient;
+
+namespace web.socket;
+
+var joinHeaders = function(baseHdrs, extra) {
+    var map = {};
+    var order = {};
+    var setPair = function(k, v) {
+        if(!k || v === null) return;
+        var lk = ..string.lower(..string.trim(..tostring(k)));
+        if(!map[lk]) ..table.push(order, lk);
+        map[lk] = { key = ..string.trim(..tostring(k)); val = ..string.trim(..tostring(v)) };
+    };
+    var addSrc = function(src) {
+        if(!src) return;
+        if(..type(src) == "string") {
+            var lines = ..string.split(src, '\n');
+            for(i = 1; #lines; 1) {
+                var line = ..string.trim(lines[i]);
+                if(#line > 0) {
+                    var k, v = ..string.match(line, "^([^:]+)\s*:\s*(.*)$");
+                    if(k) setPair(k, v);
+                }
+            }
+        } elseif(..type(src) == "table") {
+            for(i = 1; #src; 1) {
+                if(..type(src[i]) == "string") {
+                    var k, v = ..string.match(src[i], "^([^:]+)\s*:\s*(.*)$");
+                    if(k) setPair(k, v);
+                }
+            }
+            for(k, v in src) {
+                if(..type(k) == "string") setPair(k, v);
+            }
+        }
+    };
+    addSrc(baseHdrs);
+    addSrc(extra);
+    var out = {};
+    for(i = 1; #order; 1) {
+        var item = map[order[i]];
+        if(item) ..table.push(out, item.key ++ ": " ++ item.val);
+    }
+    return ..string.join(out, '\r\n') ++ '\r\n';
+};
+
+class client {
+    ctor() {
+        this.readyState = 0;
+        this.secKey = getSecKey();
+        this.heartbeatInterval = 30;
+        this.heartbeatData = "";
+        this.userAgent = "Mozilla/5.0";
+        this.protocol = "chat";
+        ..table.gc(this, "close");
+    };
+
+    close = function(code, reason) {
+        if(this.socket) {
+            if(this.readyState != 3 && this.readyState != 2) {
+                if(code && reason) {
+                    this.sendData({
+                        WORD code = ..raw.swap(code, "WORD");
+                        BYTE reason[] = reason;
+                    }, 8);
+                } else {
+                    this.sendData("", 8);
+                }
+                this.readyState = 2;
+            }
+            this.socket.shutdown();
+        }
+    };
+
+    connect = function(url, certData, certPassword) {
+        if(!url) url = this.url;
+        if(!url) ..error("请指定连接网址,例如 ws://localhost:7511", 2);
+
+        if(this.isConnected()) {
+            this.close();
+            ..win.delay(100);
+        }
+
+        this.readyState = 0;
+        this.socket = ..wsock.tcp.asyncClient();
+        this.socket.bufferSize = 1024 * 10;
+
+        this.webSocketCloseCode = null;
+        this.webSocketCloseReason = null;
+
+        var targetHost = null;
+        var targetPort = null;
+        var uri = ..inet.url.split(url);
+        if(!uri) {
+            ..error("错误的 URL", 2);
+        } else {
+            targetHost = uri.host;
+            targetPort = uri.port || 80;
+        }
+
+        if(..string.cmp(uri.scheme, "wss") == 0) {
+            var sslTunnel = ..table.get("dotNet.sslTunnel.client");
+            if(sslTunnel) {
+                this.tunnel = sslTunnel();
+                this.socket.sslTunnel = this.tunnel;
+                this.tunnel.onError = function(err) {
+                    if(this.onError) this.onError(err);
+                };
+                if(certData) {
+                    this.tunnel.loadCertificate(certData, certPassword);
+                }
+                var localPort, err = this.tunnel.start(0, uri.host, uri.port || 443);
+                if(!localPort) {
+                    err = "SSL tunnel error: " ++ (err : "");
+                    if(this.onError) this.onError(err);
+                    return false, err;
+                }
+                targetHost = "127.0.0.1";
+                targetPort = localPort;
+            } else {
+                ..error("必须提前导入 dotNet.sslTunnel.client 才能支持 wss 协议", 2);
+            }
+        } elseif(..string.cmp(uri.scheme, "ws") != 0) {
+            ..error("错误的 URL 协议:" ++ ..tostring(uri.scheme), 2);
+        }
+        this.url = url;
+
+        this.socket.onConnect = function(err) {
+            if(err) {
+                if(this.onError) this.onError(..wsock.err.lasterr(err));
+                this.close();
+                return;
+            }
+
+            var host = uri.host;
+            if(uri.port) host = host ++ ":" ++ ..tostring(uri.port);
+            if(!this.originUrl) {
+                this.originUrl = "http://" ++ host ++ "/";
+            }
+
+            var hdrs = joinHeaders({
+                ["Host"] = host;
+                ["User-Agent"] = this.userAgent;
+                ["Pragma"] = "no-cache";
+                ["Accept"] = "*/*;";
+                ["Upgrade"] = "websocket";
+                ["Connection"] = "Upgrade";
+                ["Origin"] = this.originUrl;
+                ["Sec-WebSocket-Version"] = "13";
+                ["Sec-WebSocket-Protocol"] = this.protocol;
+                ["Sec-WebSocket-Key"] = this.secKey;
+            }, this.headers);
+
+            var reqPath = (uri.path && #uri.path > 0) ? uri.path : "/";
+            if(uri.extraInfo) reqPath = reqPath ++ uri.extraInfo;
+            var ret = this.socket.write("GET " ++ reqPath ++ ' HTTP/1.1\r\n' ++ hdrs ++ '\r\n');
+            if(!ret) {
+                if(this.onError) this.onError("Handshake failure");
+                this.close();
+                return;
+            }
+        };
+
+        this.socket.onRead = this._onReadHttpHeader;
+
+        this.socket.onClose = function(err) {
+            if(this.socket == owner) {
+                this.readyState = 2;
+                this.recvMessage = null;
+
+                if(this.onClose) {
+                    if(err) {
+                        this.onClose({
+                            code = 1006;
+                            reason = ..wsock.err.lasterr(err);
+                        });
+                    } else {
+                        this.onClose({
+                            code = this.webSocketCloseCode : 1000;
+                            reason = this.webSocketCloseReason;
+                        });
+                    }
+                }
+
+                if(this.socket == owner && this.readyState == 2) {
+                    this.webSocketCloseCode = null;
+                    this.webSocketCloseReason = null;
+                    this.readyState = 3;
+                    this.socket = null;
+                }
+            }
+
+            owner.close();
+            if(owner.sslTunnel) {
+                owner.sslTunnel.close();
+                owner.sslTunnel = null;
+            }
+        };
+
+        return this.socket.connect(targetHost, targetPort);
+    };
+
+    isClosed = function() {
+        if(this.readyState == 3) return true;
+        if(!this.socket || !this.socket[["hSocket"]]) return true;
+        return false;
+    };
+
+    isConnected = function() {
+        return (this.readyState == 1) && this.socket && (this.socket[["hSocket"]] ? true : false);
+    };
+
+    waitForConnected = function(hwnd, timeout) {
+        ..win.delay(100);
+        return ..win.wait(
+            function() {
+                if(this.readyState > 1) return false;
+                if(this.readyState == 1) return true;
+            },
+            hwnd,
+            timeout,
+            100
+        );
+    };
+
+    _beginTranslateMessage = function(msg) {
+        if(this.onMessage) this.onMessage(msg);
+        if(this._translateMessage) this._translateMessage(msg);
+    };
+
+    _onReadMessage = function(err) {
+        if(err) {
+            if(this.onError) this.onError(..wsock.err.lasterr(err));
+            this.close();
+            return;
+        }
+
+        var msg = this._beginRecvMessage();
+        if(!msg) return;
+
+        // Control frames (bit 3 set)
+        if((msg.type & 0x8) != 0) {
+            if(msg.type == 8) {
+                if(#msg.data >= 2) {
+                    var codeSt = ..raw.convert(msg.data, { WORD code });
+                    this.webSocketCloseCode = ..raw.swap(codeSt.code, "WORD");
+                    this.webSocketCloseReason = ..raw.tostring(msg.data, 3);
+                } else {
+                    this.webSocketCloseCode = 1005;
+                    this.webSocketCloseReason = null;
+                }
+                this.close();
+            } elseif(msg.type == 9) {
+                this.sendData(msg.data, 10);
+            }
+            return;
+        }
+
+        if(msg.fin) {
+            if(msg.type != 0) {
+                if(msg.type == 1) msg.data = ..raw.tostring(msg.data);
+                this._beginTranslateMessage(msg);
+            } else {
+                if(this.onFragment) {
+                    this.onFragment(msg);
+                } elseif(this.cacheFragment) {
+                    ..table.push(this.cacheFragment.data, msg.data);
+                    this.cacheFragment.length = this.cacheFragment.length + #msg.data;
+                    this.cacheFragment.data = ..raw.join(this.cacheFragment.data);
+                    if(this.cacheFragment.type == 1) {
+                        this.cacheFragment.data = ..raw.tostring(this.cacheFragment.data);
+                    }
+                    var assembled = this.cacheFragment;
+                    this.cacheFragment = null;
+                    this._beginTranslateMessage(assembled);
+                }
+            }
+        } else {
+            if(msg.type != 0) {
+                if(this.onFragment) {
+                    this.onFragment(msg);
+                } else {
+                    this.cacheFragment = msg;
+                    this.cacheFragment.data = { msg.data };
+                    this.cacheFragment.length = #msg.data;
+                }
+            } else {
+                if(this.onFragment) {
+                    this.onFragment(msg);
+                } elseif(this.cacheFragment) {
+                    ..table.push(this.cacheFragment.data, msg.data);
+                    this.cacheFragment.length = this.cacheFragment.length + #msg.data;
+                }
+            }
+        }
+    };
+
+    _onReadHttpHeader = function(err) {
+        if(err) {
+            if(this.onError) this.onError(..wsock.err.lasterr(err));
+            this.close();
+            return;
+        }
+
+        var responseHead = this.socket.readTo('\r\n\r\n');
+        if(!responseHead) return;
+
+        var httpHeaders = ..string.split(responseHead, '<\r\n>');
+        var statusLine = httpHeaders[1] ? ..string.splitEx(httpHeaders[1], "\s+", 3) : null;
+        if(statusLine && statusLine[1] && ..string.startsWith(statusLine[1], "HTTP/", true)) {
+            this.status = statusLine[2];
+            if(this.status == "101") {
+                ..table.shift(httpHeaders, 1);
+                this.responseHeaders = {};
+                for(i = #httpHeaders; 1; -1) {
+                    var h = ..string.splitEx(httpHeaders[i], "\:\s*", 2);
+                    if(h && h[1]) {
+                        this.responseHeaders[..string.lower(..string.trim(h[1]))] = h[2] ? ..string.trim(h[2]) : "";
+                    }
+                }
+
+                if(this.responseHeaders["sec-websocket-accept"] != getSecAccept(this.secKey)) {
+                    if(this.onError) this.onError('Incorrect "Sec-WebSocket-Accept" header value');
+                    this.close();
+                    return;
+                }
+
+                this.readyState = 1;
+                if(this.onOpen) this.onOpen();
+                this.socket.onRead = this._onReadMessage;
+
+                if(this.heartbeatInterval > 0 && this.socket && this.socket._form) {
+                    var d = this.heartbeatData;
+                    var t = this.heartbeatType;
+                    if(t === null) {
+                        if(d === "") t = 9;
+                        elseif(..type(d) === "string") t = 1;
+                        else t = 2;
+                    }
+                    this.socket.heartbeatTimerId = this.socket._form.setInterval(
+                        function(hwnd, msg, id, tick) {
+                            if(!this.sendData(d, t)) {
+                                if(this.onError) this.onError("Heartbeat failed");
+                                if(this.socket) this.socket.shutdown();
+                            }
+                        },
+                        this.heartbeatInterval * 1000
+                    );
+                }
+            } else {
+                if(this.onError) this.onError("Unexpected response code:" ++ ..tostring(this.status));
+                this.close();
+            }
+        } else {
+            if(this.onError) this.onError("Invalid status line");
+            this.close();
+        }
+    };
+
+    send = function(data) {
+        var t = ..type(data);
+        if(t == "string") return this.sendData(data, 1);
+        if(t == "buffer") return this.sendData(data, 2);
+        if(t == "table" && data[["_struct"]]) return this.sendData(..raw.buffer(data), 2);
+    };
+
+    sendData = function(data, opcode, fin, mask, rsv1, rsv2, rsv3) {
+        if(opcode === null) opcode = 1;
+        if(fin === null) fin = 1;
+        if(mask === null) mask = 1;
+        if(rsv1 === null) rsv1 = 0;
+        if(rsv2 === null) rsv2 = 0;
+        if(rsv3 === null) rsv3 = 0;
+
+        if(this.readyState != 1 || !this.socket) {
+            if(this.onError) this.onError('Failed to execute "send/sendData"');
+            return false;
+        }
+
+        if(..type(data) == "table" && data[["_struct"]]) {
+            data = ..raw.buffer(data);
+        } elseif(data === null) {
+            data = "";
+        }
+
+        var len = #data;
+        var buf = ..raw.buffer(len + 14);
+        buf[1] = (fin << 7) | (rsv1 << 6) | (rsv2 << 5) | (rsv3 << 4) | opcode;
+
+        var w = 2;
+        if(len <= 125) {
+            buf[2] = (mask << 7) | len;
+        } elseif(len < 65536) {
+            buf[2] = (mask << 7) | 126;
+            ..raw.convert({ WORD v = ..raw.swap(len, "WORD") }, buf, 2);
+            w = 4;
+        } else {
+            buf[2] = (mask << 7) | 127;
+            ..raw.convert({ LONG v = ..math.size64(len).swap() }, buf, 2);
+            w = 10;
+        }
+
+        if(mask != 0) {
+            var k = ..string.random(4);
+            ..raw.copy(topointer(buf, w), k, 4);
+            w += 4;
+            for(i = 1; len; 1) {
+                var ki = (i % 4);
+                if(ki == 0) ki = 4;
+                buf[w + i] = data[i] ^ k[ki];
+            }
+        } else {
+            if(len > 0) ..raw.copy(topointer(buf, w), data, len);
+        }
+
+        if(!this.socket.writeBuffer(buf, w + len)) {
+            if(this.onError) this.onError(..wsock.err.lasterr());
+            this.socket.shutdown();
+            return false;
+        }
+        return true;
+    };
+
+    _endRecvMessage4 = function() {
+        var len = this.recvMessage.dataSize;
+        if(len > 0) {
+            var buf = ..raw.buffer(len);
+            if(!this.socket.readBuffer(buf)) return null;
+            var maskKey = this.recvMessage.maskKey;
+            if(maskKey) {
+                for(i = 1; len; 1) {
+                    var ki = (i % 4);
+                    if(ki == 0) ki = 4;
+                    buf[i] = buf[i] ^ maskKey[ki];
+                }
+            }
+            this.recvMessage.data = buf;
+        } else {
+            this.recvMessage.data = "";
+        }
+
+        var msg = this.recvMessage;
+        this.recvMessage = null;
+        return msg;
+    };
+
+    _recvMessageMaskKey3 = function() {
+        var msg = this.recvMessage;
+        if(msg.maskKey) return this._endRecvMessage4();
+        if(msg.mask != 0) {
+            msg.maskKey = this.socket.read(4);
+            if(!msg.maskKey) return null;
+        }
+        return this._endRecvMessage4();
+    };
+
+    _recvMessageDataSize2 = function() {
+        var msg = this.recvMessage;
+        if(msg.dataSize !== null) return this._recvMessageMaskKey3();
+
+        var len = msg.len;
+        if(len == 126) {
+            var s = this.socket.read({ WORD v });
+            if(!s) return null;
+            msg.dataSize = ..raw.swap(s.v, "WORD");
+        } elseif(len == 127) {
+            var s = this.socket.read({ LONG size64 = ..math.size64() });
+            if(!s) return null;
+            msg.dataSize = ..tonumber(s.size64.swap());
+        } else {
+            msg.dataSize = len;
+        }
+
+        return this._recvMessageMaskKey3();
+    };
+
+    _beginRecvMessage = function() {
+        if(!this.socket) return null;
+        if(this.recvMessage) return this._recvMessageDataSize2();
+
+        var h = this.socket.read(2);
+        if(!h) return null;
+
+        var h1 = h[1];
+        var h2 = h[2];
+        this.recvMessage = {
+            type = h1 & 0x0F;
+            fin = (h1 >> 7) & 1;
+            rsv1 = (h1 >> 6) & 1;
+            rsv2 = (h1 >> 5) & 1;
+            rsv3 = (h1 >> 4) & 1;
+            mask = (h2 >> 7) & 1;
+            len = h2 & 0x7F;
+        };
+
+        return this._recvMessageDataSize2();
+    };
+}
+
+namespace client {
+    sha1 = function(data) {
+        var rawHash = ..crypt.sha1(data : "", false, false);
+        return ..base64.encode(rawHash, 0);
+    };
+
+    getSecAccept = function(data) {
+        return sha1(..string.trim(..tostring(data : "")) ++ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    };
+
+    getSecKey = function() {
+        return ..base64.encode(..string.random(16), 0);
+    };
+}

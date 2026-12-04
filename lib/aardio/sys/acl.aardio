@@ -1,0 +1,258 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.acl（x86/x64 统一实现）
+
+namespace sys.acl;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+
+var apiGetLengthSid = ::Advapi32.api("GetLengthSid", "INT(pointer pSid)");
+var apiAllocateAndInitializeSid = ::Advapi32.api(
+    "AllocateAndInitializeSid",
+    "bool(struct pIdentifierAuthority, BYTE nSubAuthorityCount, INT nSubAuthority0, INT nSubAuthority1, INT nSubAuthority2, INT nSubAuthority3, INT nSubAuthority4, INT nSubAuthority5, INT nSubAuthority6, INT nSubAuthority7, pointer& pSid)"
+);
+var apiFreeSid = ::Advapi32.api("FreeSid", "pointer(pointer pSid)");
+var apiConvertStringSidToSidW = ::Advapi32.api("ConvertStringSidToSidW", "bool(ustring StringSid, pointer& Sid)");
+var apiConvertSidToStringSidW = ::Advapi32.api("ConvertSidToStringSidW", "bool(pointer Sid, pointer& StringSid)");
+var apiCreateWellKnownSid = ::Advapi32.api("CreateWellKnownSid", "bool(int WellKnownSidType, pointer DomainSid, pointer pSid, INT& cbSid)");
+var apiLookupAccountNameW = ::Advapi32.api(
+    "LookupAccountNameW",
+    "bool(ustring lpSystemName, ustring lpAccountName, pointer Sid, INT& cbSid, pointer ReferencedDomainName, INT& cchReferencedDomainName, int& peUse)"
+);
+var apiLookupAccountSidW = ::Advapi32.api(
+    "LookupAccountSidW",
+    "bool(ustring lpSystemName, pointer Sid, pointer Name, INT& cchName, pointer ReferencedDomainName, INT& cchReferencedDomainName, int& peUse)"
+);
+var apiSetNamedSecurityInfoW = ::Advapi32.api(
+    "SetNamedSecurityInfoW",
+    "INT(ustring pObjectName, int ObjectType, INT SecurityInfo, pointer psidOwner, pointer psidGroup, pointer pDacl, pointer pSacl)"
+);
+var apiSetEntriesInAclW = ::Advapi32.api(
+    "SetEntriesInAclW",
+    "INT(INT cCountOfExplicitEntries, struct pListOfExplicitEntries, pointer OldAcl, pointer& NewAcl)"
+);
+var apiGetUserNameW = ::Advapi32.api("GetUserNameW", "bool(pointer lpBuffer, INT& pcbBuffer)");
+var apiLocalFree = ::Kernel32.api("LocalFree", "pointer(pointer hMem)");
+
+sidLength = function(pSid) {
+    if(!pSid) return 0;
+    return apiGetLengthSid(pSid);
+};
+
+sidBuffer = function(pSid) {
+    if(!pSid) return null;
+    var size = apiGetLengthSid(pSid);
+    if(size && size > 0) return ..raw.buffer(size, pSid);
+    return null;
+};
+
+sidCreate = function(identifierAuthority, ...) {
+    var subAuth = { ... };
+    var sidAuthWorld = { BYTE Value[6] = identifierAuthority };
+    var ok, pSid = apiAllocateAndInitializeSid(
+        sidAuthWorld,
+        #subAuth,
+        subAuth[1] : 0, subAuth[2] : 0, subAuth[3] : 0, subAuth[4] : 0,
+        subAuth[5] : 0, subAuth[6] : 0, subAuth[7] : 0, subAuth[8] : 0,
+        null
+    );
+    if(!ok || !pSid) {
+        if(pSid) apiFreeSid(pSid);
+        return null, "AllocateAndInitializeSid error";
+    }
+    var sidBuf = sidBuffer(pSid);
+    apiFreeSid(pSid);
+    return sidBuf;
+};
+
+sidEveryone = function() {
+    return sidCreate({ 0; 0; 0; 0; 0; 1 }, 0);
+};
+
+sidAdmin = function() {
+    return sidCreate({ 0; 0; 0; 0; 0; 5 }, 0x20/*_SECURITY_BUILTIN_DOMAIN_RID*/);
+};
+
+sidFromString = function(sidStr) {
+    if(!type.isString(sidStr)) return null;
+    var ok, pSid = apiConvertStringSidToSidW(sidStr, null);
+    if(ok && pSid) {
+        var sidBuf = sidBuffer(pSid);
+        apiLocalFree(pSid);
+        return sidBuf;
+    }
+    return null;
+};
+
+sidToString = function(sid) {
+    if(!sid) return null;
+    var ok, pStr = apiConvertSidToStringSidW(sid, null);
+    if(!ok || !pStr) return null;
+    var ret = ..string.fromUtf16(pStr, 65001, -1);
+    apiLocalFree(pStr);
+    return ret;
+};
+
+sidWellKnown = function(sidType, domainSid) {
+    var ok, sidSize = apiCreateWellKnownSid(sidType, domainSid, null, 0);
+    if(!sidSize || sidSize <= 0) return null;
+    var sid = ..raw.buffer(sidSize);
+    var ok2 = apiCreateWellKnownSid(sidType, domainSid, sid, sidSize);
+    if(ok2) return sid;
+    return null;
+};
+
+getUserName = function() {
+    var buf = ..raw.buffer(514);
+    var ok, sz = apiGetUserNameW(buf, 257);
+    if(ok) {
+        if(sz && sz > 1) return ..string.trimRight(..string.fromUtf16(buf, 65001, sz - 1), '\0');
+        return ..string.fromUtf16(buf, 65001, -1);
+    }
+    if(sz && sz > 1) {
+        var buf2 = ..raw.buffer(sz * 2);
+        var ok2, sz2 = apiGetUserNameW(buf2, sz);
+        if(ok2) return ..string.trimRight(..string.fromUtf16(buf2, 65001, (sz2 && sz2 > 1) ? (sz2 - 1) : -1), '\0');
+    }
+    return null;
+};
+
+sidFromUserName = function(userName, systemName) {
+    if(!userName) userName = getUserName();
+    if(!userName) return null;
+    var ok, sidSize, domainSize, nameUse = apiLookupAccountNameW(systemName, userName, null, 0, null, 0, 0);
+    if(!sidSize || sidSize <= 0) return null;
+
+    var sid = ..raw.buffer(sidSize);
+    var domChars = (domainSize && domainSize > 0) ? domainSize : 1;
+    var domainBuf = ..raw.buffer(domChars * 2);
+    var ok2, sidSize2, domainSize2, nameUse2 = apiLookupAccountNameW(systemName, userName, sid, sidSize, domainBuf, domChars, 0);
+    if(ok2) {
+        var domainStr = ..string.trimRight(..string.fromUtf16(domainBuf, 65001, -1), '\0');
+        return sid, domainStr, nameUse2;
+    }
+    return null;
+};
+
+sidToUserName = function(sid, systemName) {
+    if(!sid) return null;
+    var ok, nameSize, domainSize, nameUse = apiLookupAccountSidW(systemName, sid, null, 0, null, 0, 0);
+    if(!nameSize || nameSize <= 0) return null;
+
+    var nameBuf = ..raw.buffer(nameSize * 2);
+    var domChars = (domainSize && domainSize > 0) ? domainSize : 1;
+    var domainBuf = ..raw.buffer(domChars * 2);
+    var ok2, nameSize2, domainSize2, nameUse2 = apiLookupAccountSidW(systemName, sid, nameBuf, nameSize, domainBuf, domChars, 0);
+    if(ok2) {
+        var nameStr = ..string.trimRight(..string.fromUtf16(nameBuf, 65001, -1), '\0');
+        var domainStr = ..string.trimRight(..string.fromUtf16(domainBuf, 65001, -1), '\0');
+        return nameStr, domainStr, nameUse2;
+    }
+    return null;
+};
+
+sidStringToUserName = function(sidStr, systemName) {
+    var sid = sidFromString(sidStr);
+    if(sid) return sidToUserName(sid, systemName);
+    return null;
+};
+
+sidStringFromUserName = function(userName, systemName) {
+    if(!userName) userName = getUserName();
+    var sid = sidFromUserName(userName, systemName);
+    if(sid) return sidToString(sid);
+    return null;
+};
+
+takeOwnBySid = function(sid, objName, objType) {
+    if(!objName) error("Object name argument required", 2);
+    if(objType === null) objType = 1/*_SE_FILE_OBJECT*/;
+    if(objType == 1) {
+        objName = ..io.exists(objName) : objName;
+    }
+    if(!..setprivilege("SeTakeOwnershipPrivilege", true)) {
+        return null, "You must be logged on as Administrator.";
+    }
+    var res = apiSetNamedSecurityInfoW(objName, objType, 1/*_OWNER_SECURITY_INFORMATION*/, sid, null, null, null);
+    ..setprivilege("SeTakeOwnershipPrivilege", false);
+
+    if(res == 5/*_ERROR_ACCESS_DENIED*/) {
+        return null, "The requested operation requires elevation";
+    } elseif(res != 0/*_ERROR_SUCCESS*/) {
+        return null, "Could not set owner.";
+    }
+    return true;
+};
+
+takeOwnBySidString = function(sidStr, objName, objType) {
+    var sid = sidFromString(sidStr);
+    if(sid) return takeOwnBySid(sid, objName, objType);
+    return null;
+};
+
+takeOwnByAdmin = function(objName, objType) {
+    var sid = sidAdmin();
+    if(sid) return takeOwnBySid(sid, objName, objType);
+    return null;
+};
+
+takeOwnByUserName = function(userName, objName, objType) {
+    var sid = sidFromUserName(userName);
+    if(sid) return takeOwnBySid(sid, objName, objType);
+    return null;
+};
+
+class EXPLICIT_ACCESS {
+    INT grfAccessPermissions = 0;
+    int grfAccessMode = 2/*_SET_ACCESS*/;
+    INT grfInheritance = 0;
+    struct Trustee = {
+        pointer pMultipleTrustee;
+        int MultipleTrusteeOperation = 0;
+        int TrusteeForm = 0;
+        int TrusteeType = 0;
+        pointer ptstrName;
+    };
+}
+
+daclGrant = function(sid, objName, objType, trusteeType, permissions) {
+    if(!objName) error("Object name argument required", 2);
+    if(objType === null) objType = 1/*_SE_FILE_OBJECT*/;
+    if(permissions === null) permissions = 0x10000000/*_GENERIC_ALL*/;
+
+    var ea = EXPLICIT_ACCESS();
+    ea.grfAccessPermissions = permissions;
+    ea.Trustee.TrusteeType = trusteeType : 0;
+
+    var nameKeep = null;
+    if(type(sid) == "string") {
+        ea.Trustee.TrusteeForm = 1/*_TRUSTEE_IS_NAME*/;
+        nameKeep = ..string.toUtf16(sid ++ '\0');
+        ea.Trustee.ptstrName = ..raw.toPointer(nameKeep);
+    } elseif(type(sid) == "buffer") {
+        ea.Trustee.TrusteeForm = 0/*_TRUSTEE_IS_SID*/;
+        ea.Trustee.ptstrName = ..raw.toPointer(sid);
+    } else {
+        ea.Trustee.TrusteeForm = 0/*_TRUSTEE_IS_SID*/;
+        ea.Trustee.ptstrName = sid;
+    }
+
+    var err, newAcl = apiSetEntriesInAclW(1, ea, null, null);
+    if(err != 0/*_ERROR_SUCCESS*/ || !newAcl) {
+        return false, "Failed SetEntriesInAcl";
+    }
+
+    var res = apiSetNamedSecurityInfoW(objName, objType, 4/*_DACL_SECURITY_INFORMATION*/, null, null, newAcl, null);
+    apiLocalFree(newAcl);
+
+    if(res != 0/*_ERROR_SUCCESS*/) {
+        return false, "SetNamedSecurityInfo failed";
+    }
+    return true;
+};
+
+daclGrantAdmin = function(objName, objType, permissions) {
+    return daclGrant(sidAdmin(), objName, objType, 2/*_TRUSTEE_IS_GROUP*/, permissions);
+};
+
+daclGrantEveryone = function(objName, objType, permissions) {
+    return daclGrant(sidEveryone(), objName, objType, 5/*_TRUSTEE_IS_WELL_KNOWN_GROUP*/, permissions);
+};

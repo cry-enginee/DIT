@@ -1,0 +1,399 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.socks5Server（RFC 1928/1929 零 DLL 异步 Proactor SOCKS5 代理服务器）
+import hpsocket;
+import hpsocket.socks5;
+import hpsocket.socks5Client;
+
+namespace hpsocket;
+
+var _aio   = ..aio;
+var _hp    = ..hpsocket;
+var _s5    = ..hpsocket.socks5;
+var _type  = ..type;
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+
+var kVer           = 0x05;
+var kAuthNone      = 0x00;
+var kAuthUserPass  = 0x02;
+var kAuthNoAccept  = 0xFF;
+var kUserPassVer   = 0x01;
+var kCmdConnect    = 0x01;
+var kCmdUdpAssoc   = 0x03;
+var kRepOk         = 0x00;
+var kRepGenFail    = 0x01;
+var kRepNotAllowed = 0x02;
+var kRepHostUnr    = 0x04;
+var kRepConnRef    = 0x05;
+var kRepCmdUnsup   = 0x07;
+var kRepAtypUnsup  = 0x08;
+
+var srvRecvExact = function(conn, rx, need) {
+    while(#rx.buf < need) {
+        var d = conn.recv(4096);
+        if(d === null || #d == 0) return null;
+        rx.buf = (#rx.buf == 0) ? d : (rx.buf ++ d);
+    }
+    var out = _slice(rx.buf, 1, need);
+    rx.buf = (#rx.buf > need) ? _slice(rx.buf, need + 1) : "";
+    return out;
+};
+
+var sendReply = function(conn, repCode, bindIp, bindPort) {
+    var addr = _s5.encodeAddr(bindIp : "0.0.0.0", bindPort : 0);
+    conn.send(_pack(kVer, repCode, 0x00) ++ addr);
+};
+
+class socks5Server {
+    ctor(opt) {
+        var o = opt : {};
+        this.hpState = _hp.SS_STOPPED;
+        this.hpSrv = null;
+        this.listenIp = o.ip : "127.0.0.1";
+        this.listenPort = o.port : 0;
+        this.user = o.user : o.username;
+        this.password = o.password : o.pwd;
+        this.users = o.users; // optional map { username = password }
+        this.allowUdp = true;
+        if(o.allowUdp !== null) this.allowUdp = !!o.allowUdp;
+        this.upstream = null; // optional chained SOCKS5 proxy { host, port, user, password }
+        this.dnsClient = o.dns; // optional custom dns.client (Do53/DoT/DoH)
+
+        // Optional policy & telemetry callbacks
+        this.onAuth = o.onAuth;       // function(user, pass, clientIp) -> bool
+        this.onConnect = o.onConnect; // function(targetHost, targetPort, clientIp) -> bool
+        this.onClose = o.onClose;
+
+        this.activeConns = 0;
+        this.totalConns = 0;
+        this.bytesIn = 0;
+        this.bytesOut = 0;
+        this.lastErr = "";
+    };
+
+    lasterr = function() { return this.lastErr; };
+    hasStarted = function() { return this.hpState == _hp.SS_STARTED; };
+    getListenAddress = function() {
+        if(this.hpSrv) {
+            var ip, p = this.hpSrv.localAddr();
+            if(ip) return ip, p;
+        }
+        return this.listenIp, this.listenPort;
+    };
+    getUrl = function() {
+        var ip, p = this.getListenAddress();
+        var auth = (this.user && #this.user > 0) ? (this.user ++ ":" ++ (this.password : "") ++ "@") : "";
+        return "socks5h://" ++ auth ++ ip ++ ":" ++ ..tostring(p);
+    };
+    getStats = function() {
+        return {
+            activeConns = this.activeConns;
+            totalConns  = this.totalConns;
+            bytesIn     = this.bytesIn;
+            bytesOut    = this.bytesOut;
+        };
+    };
+
+    setAuth = function(user, pwd) {
+        this.user = user;
+        this.password = pwd;
+        return true;
+    };
+
+    setUpstreamProxy = function(hostOrUrl, port, user, pwd) {
+        if(!hostOrUrl) { this.upstream = null; return true; }
+        if(..type(hostOrUrl) == "string" && ..string.indexOf(hostOrUrl, "://")) {
+            this.upstream = _s5.parseUrl(hostOrUrl);
+        } elseif(..type(hostOrUrl) == "table") {
+            this.upstream = hostOrUrl;
+        } else {
+            this.upstream = { host = hostOrUrl; port = port : 1080; user = user; password = pwd };
+        }
+        return true;
+    };
+
+    requiresAuth = function() {
+        return (this.user !== null && #..tostring(this.user) > 0)
+            || (_type(this.users) == "table")
+            || (_type(this.onAuth) == "function");
+    };
+
+    verifyCredentials = function(u, p, clientIp) {
+        if(_type(this.onAuth) == "function") return !!this.onAuth(u, p, clientIp);
+        if(_type(this.users) == "table") return this.users[u] !== null && this.users[u] == p;
+        if(this.user !== null) return u == ..tostring(this.user) && p == ..tostring(this.password : "");
+        return true;
+    };
+
+    handleUdpAssociate = function(ctrlConn, clientIp) {
+        var me = this;
+        var bindIp = (this.listenIp == "0.0.0.0") ? "0.0.0.0" : this.listenIp;
+        var udp = _aio.udpBind(bindIp, 0);
+        if(!udp) {
+            sendReply(ctrlConn, kRepGenFail, "0.0.0.0", 0);
+            return;
+        }
+        var uip, uport = udp.localAddr();
+        if(!uip || uip == "0.0.0.0") uip = (this.listenIp == "0.0.0.0") ? "127.0.0.1" : this.listenIp;
+        sendReply(ctrlConn, kRepOk, uip, uport);
+
+        var alive = true;
+        var cliPeerIp = null;
+        var cliPeerPort = 0;
+
+        // Forward UDP datagrams in background fiber until TCP control socket closes
+        _aio.spawn(function() {
+            while(alive && me.hpState == _hp.SS_STARTED) {
+                var data, pip, pport = udp.recvFrom(65535);
+                if(data === null) break;
+                if(cliPeerIp === null || (pip == cliPeerIp && pport == cliPeerPort)) {
+                    // Client -> Remote target
+                    cliPeerIp = pip;
+                    cliPeerPort = pport;
+                    var dec = _s5.decodeUdpPacket(data);
+                    if(dec) {
+                        var dstHost = dec.host;
+                        if(me.dnsClient && me.dnsClient.resolveA) {
+                            var resolved = me.dnsClient.resolveA(dstHost);
+                            if(resolved) dstHost = resolved;
+                        }
+                        me.bytesIn += #dec.data;
+                        udp.sendTo(dstHost, dec.port, dec.data);
+                    }
+                } else {
+                    // Remote target -> Client (wrap in RFC 1928 UDP header)
+                    if(cliPeerIp) {
+                        var wrapped = _s5.encodeUdpPacket(pip, pport, data);
+                        if(wrapped) {
+                            me.bytesOut += #data;
+                            udp.sendTo(cliPeerIp, cliPeerPort, wrapped);
+                        }
+                    }
+                }
+            }
+            udp.close();
+        });
+
+        // Hold TCP control channel open; per RFC 1928 §7 closing TCP terminates UDP association
+        while(alive && me.hpState == _hp.SS_STARTED) {
+            var d = ctrlConn.recv(256);
+            if(d === null || #d == 0) break;
+        }
+        alive = false;
+        udp.close();
+    };
+
+    handleClient = function(conn) {
+        var me = this;
+        this.totalConns += 1;
+        this.activeConns += 1;
+        var clientIp = conn.remoteAddr() : "unknown";
+        var rx = { buf = "" };
+
+        // 1. Greeting: VER || NMETHODS || METHODS
+        var g = srvRecvExact(conn, rx, 2);
+        if(!g || g[1] != kVer) {
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+        var nmethods = g[2];
+        var methods = srvRecvExact(conn, rx, nmethods);
+        if(!methods) { conn.close(); this.activeConns -= 1; return; }
+
+        var needAuth = this.requiresAuth();
+        var chosen = kAuthNoAccept;
+        for(i = 1; nmethods; 1) {
+            if(needAuth && methods[i] == kAuthUserPass) { chosen = kAuthUserPass; break; }
+            if(!needAuth && methods[i] == kAuthNone)    { chosen = kAuthNone; break; }
+        }
+        conn.send(_pack(kVer, chosen));
+        if(chosen == kAuthNoAccept) { conn.close(); this.activeConns -= 1; return; }
+
+        // 2. RFC 1929 Username/Password subnegotiation
+        if(chosen == kAuthUserPass) {
+            var ah = srvRecvExact(conn, rx, 2);
+            if(!ah || ah[1] != kUserPassVer) { conn.close(); this.activeConns -= 1; return; }
+            var uname = (ah[2] > 0) ? srvRecvExact(conn, rx, ah[2]) : "";
+            var pl = srvRecvExact(conn, rx, 1);
+            if(!uname || !pl) { conn.close(); this.activeConns -= 1; return; }
+            var pwd = (pl[1] > 0) ? srvRecvExact(conn, rx, pl[1]) : "";
+            if(pwd === null) { conn.close(); this.activeConns -= 1; return; }
+            var authOk = this.verifyCredentials(uname, pwd, clientIp);
+            var authCode = 0x01;
+            if(authOk) authCode = 0x00;
+            conn.send(_pack(kUserPassVer, authCode));
+            if(!authOk) { conn.close(); this.activeConns -= 1; return; }
+        }
+
+        // 3. Request: VER || CMD || RSV || ATYP || DST.ADDR || DST.PORT
+        var rh = srvRecvExact(conn, rx, 4);
+        if(!rh || rh[1] != kVer) { conn.close(); this.activeConns -= 1; return; }
+        var cmd = rh[2];
+        var atyp = rh[4];
+        var addrRaw = _pack(atyp);
+        if(atyp == 1) {
+            var r = srvRecvExact(conn, rx, 6);
+            if(!r) { conn.close(); this.activeConns -= 1; return; }
+            addrRaw = addrRaw ++ r;
+        } elseif(atyp == 3) {
+            var lb = srvRecvExact(conn, rx, 1);
+            if(!lb) { conn.close(); this.activeConns -= 1; return; }
+            var r = srvRecvExact(conn, rx, lb[1] + 2);
+            if(!r) { conn.close(); this.activeConns -= 1; return; }
+            addrRaw = addrRaw ++ lb ++ r;
+        } elseif(atyp == 4) {
+            var r = srvRecvExact(conn, rx, 18);
+            if(!r) { conn.close(); this.activeConns -= 1; return; }
+            addrRaw = addrRaw ++ r;
+        } else {
+            sendReply(conn, kRepAtypUnsup, "0.0.0.0", 0);
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+        var targetHost, targetPort = _s5.decodeAddr(addrRaw, 1);
+        if(!targetHost) {
+            sendReply(conn, kRepAtypUnsup, "0.0.0.0", 0);
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+
+        if(cmd == kCmdUdpAssoc) {
+            if(!this.allowUdp) {
+                sendReply(conn, kRepCmdUnsup, "0.0.0.0", 0);
+            } else {
+                this.handleUdpAssociate(conn, clientIp);
+            }
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+
+        if(cmd != kCmdConnect) {
+            sendReply(conn, kRepCmdUnsup, "0.0.0.0", 0);
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+
+        // Policy ACL hook
+        if(_type(this.onConnect) == "function") {
+            if(!this.onConnect(targetHost, targetPort, clientIp)) {
+                sendReply(conn, kRepNotAllowed, "0.0.0.0", 0);
+                conn.close();
+                this.activeConns -= 1;
+                return;
+            }
+        }
+
+        // 4. Dial upstream target (directly or through chained upstream SOCKS5 proxy)
+        var remote = null;
+        var remotePre = "";
+        if(this.upstream) {
+            var uc = ..hpsocket.socks5Client(this.upstream);
+            var uok = uc.connectAsync(targetHost, targetPort);
+            if(uok) remote, remotePre = uc.takeAioConn();
+        } else {
+            var dialHost = targetHost;
+            if(this.dnsClient && this.dnsClient.resolveA) {
+                var resolved = this.dnsClient.resolveA(targetHost);
+                if(resolved) dialHost = resolved;
+            }
+            remote = _aio.connect(dialHost, targetPort);
+        }
+
+        if(!remote) {
+            sendReply(conn, kRepConnRef, "0.0.0.0", 0);
+            conn.close();
+            this.activeConns -= 1;
+            return;
+        }
+
+        var bip, bport = remote.localAddr();
+        sendReply(conn, kRepOk, bip : "0.0.0.0", bport : 0);
+
+        // Flush any pipelined bytes received right after handshake
+        if(#rx.buf > 0) {
+            me.bytesIn += #rx.buf;
+            remote.send(rx.buf);
+            rx.buf = "";
+        }
+        if(#remotePre > 0) {
+            me.bytesOut += #remotePre;
+            conn.send(remotePre);
+            remotePre = "";
+        }
+
+        // 5. Bidirectional async Proactor tunnel
+        var closed = false;
+        var closeBoth = function() {
+            if(!closed) {
+                closed = true;
+                conn.close();
+                remote.close();
+            }
+        };
+
+        _aio.spawn(function() {
+            while(!closed) {
+                var d = remote.recv(16384);
+                if(d === null || #d == 0) break;
+                me.bytesOut += #d;
+                if(conn.send(d) === null) break;
+            }
+            closeBoth();
+        });
+
+        while(!closed) {
+            var d = conn.recv(16384);
+            if(d === null || #d == 0) break;
+            me.bytesIn += #d;
+            if(remote.send(d) === null) break;
+        }
+        closeBoth();
+        this.activeConns -= 1;
+        if(_type(this.onClose) == "function") this.onClose(targetHost, targetPort, clientIp);
+    };
+
+    start = function(ip, port) {
+        if(this.hpState == _hp.SS_STARTED) return true;
+        if(ip !== null) this.listenIp = ..tostring(ip);
+        if(port !== null) this.listenPort = ..tonumber(port) : 0;
+        var srv = _aio.listen(this.listenIp, this.listenPort, 128);
+        if(!srv) {
+            this.lastErr = "listen failed on " ++ this.listenIp ++ ":" ++ ..tostring(this.listenPort);
+            return false;
+        }
+        this.hpSrv = srv;
+        var lip, lp = srv.localAddr();
+        if(lip) this.listenIp = lip;
+        if(lp) this.listenPort = lp;
+        this.hpState = _hp.SS_STARTED;
+        this.lastErr = "";
+
+        var me = this;
+        _aio.spawn(function() {
+            while(me.hpState == _hp.SS_STARTED && me.hpSrv == srv) {
+                var c = srv.accept();
+                if(!c) break;
+                _aio.spawn(function(conn) {
+                    me.handleClient(conn);
+                }, c);
+            }
+        });
+        return true;
+    };
+
+    stop = function() {
+        if(this.hpState == _hp.SS_STOPPED) return true;
+        this.hpState = _hp.SS_STOPPED;
+        if(this.hpSrv) {
+            this.hpSrv.close();
+            this.hpSrv = null;
+        }
+        return true;
+    };
+
+    destroy = function() { return this.stop(); };
+}

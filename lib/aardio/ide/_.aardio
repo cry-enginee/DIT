@@ -1,0 +1,541 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ide（x86/x64 统一实现）
+import win;
+import win.ui;
+import winex;
+import JSON;
+
+if(_STUDIO_INVOKED === null) {
+    if(..thread && ..thread.getId && ..thread.getMainId && ..thread.getId() != ..thread.getMainId()) {
+        _STUDIO_INVOKED = "external";
+    }
+}
+
+namespace ide;
+
+var _k32 = ::Kernel32;
+var _u32 = ::User32;
+
+var _apiCreateMutexW       = null;
+var _apiWaitForSingleObj   = null;
+var _apiReleaseMutex       = null;
+var _apiCloseHandle        = null;
+var _apiGetLastError       = null;
+var _apiCreateFileMappingW = null;
+var _apiMapViewOfFile      = null;
+var _apiUnmapViewOfFile    = null;
+var _apiSendCopyData       = null;
+var _apiChangeMsgFilterEx  = null;
+var _apiSendMsgInt         = null;
+var _apiSetFocus           = null;
+
+if(_k32) {
+    _apiCreateMutexW       = _k32.api("CreateMutexW", "pointer(pointer lpAttr, bool bInitialOwner, ustring lpName)");
+    _apiWaitForSingleObj   = _k32.api("WaitForSingleObject", "INT(pointer hHandle, INT dwMilliseconds)");
+    _apiReleaseMutex       = _k32.api("ReleaseMutex", "bool(pointer hMutex)");
+    _apiCloseHandle        = _k32.api("CloseHandle", "bool(pointer hObject)");
+    _apiGetLastError       = _k32.api("GetLastError", "INT()");
+    _apiCreateFileMappingW = _k32.api("CreateFileMappingW", "pointer(pointer hFile, pointer lpAttr, INT flProtect, INT dwMaxHigh, INT dwMaxLow, ustring lpName)");
+    _apiMapViewOfFile      = _k32.api("MapViewOfFile", "pointer(pointer hMap, INT dwAccess, INT dwOffHigh, INT dwOffLow, ADDR dwBytes)");
+    _apiUnmapViewOfFile    = _k32.api("UnmapViewOfFile", "bool(pointer lpBase)");
+}
+
+if(_u32) {
+    _apiSendCopyData = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, struct lParam)");
+    _apiSendMsgInt   = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, ADDR wParam, addr lParam)");
+    _apiSetFocus     = _u32.api("SetFocus", "addr(addr hwnd)");
+    try {
+        _apiChangeMsgFilterEx = _u32.api("ChangeWindowMessageFilterEx", "bool(addr hwnd, INT msg, INT flag, struct& chgFilter)");
+    }
+}
+
+var _sendCopyDataPayload = function(hwnd, data, dataType) {
+    if(!_apiSendCopyData || !hwnd) return 0;
+    var payload = type(data) == "table" ? ..JSON.stringify(data) : tostring(data : "");
+    var buf = ..raw.buffer(payload);
+    var cds = {
+        ADDR dwData = dataType !== null ? dataType : 0x44495443;
+        INT cbData = #buf;
+        pointer lpData = buf;
+    };
+    return _apiSendCopyData(hwnd, 0x4A/*_WM_COPYDATA*/, 0, cds);
+};
+
+// Lightweight unified x86/x64 shared-memory + named-mutex backing for ide.command
+var _openNamedMutex = function(name) {
+    if(!_apiCreateMutexW) return null, false;
+    var h = _apiCreateMutexW(null, false, name);
+    if(!h) return null, false;
+    var alreadyExists = (_apiGetLastError && _apiGetLastError() == 183/*ERROR_ALREADY_EXISTS*/) ? true : false;
+    return {
+        handle = h;
+        conflict = alreadyExists;
+        waitOne = function(ms) {
+            if(!owner.handle) return false;
+            var r = _apiWaitForSingleObj(owner.handle, ms !== null ? ms : 0xFFFFFFFF);
+            return (r == 0 || r == 0x80);
+        };
+        release = function() {
+            if(owner.handle) return _apiReleaseMutex(owner.handle);
+            return false;
+        };
+        close = function() {
+            if(owner.handle) {
+                _apiCloseHandle(owner.handle);
+                owner.handle = null;
+            }
+        };
+    };
+};
+
+var _openSharedMap = function(name, size) {
+    if(!_apiCreateFileMappingW || !_apiMapViewOfFile) return null;
+    var mapSize = (size && size >= 4096) ? size : 0x100000;
+    var hMap = _apiCreateFileMappingW(topointer(-1), null, 0x04/*PAGE_READWRITE*/, 0, mapSize, name);
+    if(!hMap) return null;
+    var view = _apiMapViewOfFile(hMap, 0x000F001F/*FILE_MAP_ALL_ACCESS*/, 0, 0, mapSize);
+    if(!view) {
+        _apiCloseHandle(hMap);
+        return null;
+    }
+
+    var obj = {
+        handle = hMap;
+        view = view;
+        size = mapSize;
+    };
+
+    obj.readTable = function() {
+        if(!owner.view) return null;
+        var hdr = ..raw.convert(owner.view, { INT len });
+        if(!hdr || hdr.len <= 0 || hdr.len > owner.size - 4) return null;
+        var jsonStr = ..raw.tostring(topointer(owner.view, 4), 1, hdr.len);
+        if(!jsonStr || !#jsonStr) return null;
+        var parsed = ..JSON.tryParse(jsonStr, true);
+        return type(parsed) == "table" ? parsed : null;
+    };
+
+    obj.writeTable = function(tbl) {
+        if(!owner.view) return false;
+        var jsonStr = ..JSON.stringify(tbl : {});
+        var n = #jsonStr;
+        if(n > owner.size - 4) return false;
+        var hdr = { INT len = n };
+        ::CopyMemoryByStruct(owner.view, hdr, 4);
+        if(n > 0) {
+            ::CopyMemory(topointer(owner.view, 4), jsonStr, n);
+        }
+        return true;
+    };
+
+    obj.close = function() {
+        if(owner.view) {
+            _apiUnmapViewOfFile(owner.view);
+            owner.view = null;
+        }
+        if(owner.handle) {
+            _apiCloseHandle(owner.handle);
+            owner.handle = null;
+        }
+    };
+
+    return obj;
+};
+
+var _cmdMutex = null;
+var _cmdMmap = null;
+var _cmdGroupName = null;
+
+class command {
+    ctor(winform, changeMsgFilter) {
+        if(!winform) {
+            winform = ..win.form({});
+            if(winform.messageOnly) winform.messageOnly();
+        }
+        this._form = winform;
+        this._commands = {};
+
+        if(winform.onCopyData) {
+            error("目标窗口已指定 onCopyData 事件，不能创建进程命令管理器！", 2);
+        }
+
+        if(changeMsgFilter && _apiChangeMsgFilterEx && this._form.hwnd) {
+            var flt = { INT cbSize = 8; INT ExtStatus = 0; };
+            _apiChangeMsgFilterEx(this._form.hwnd, 0x4A/*_WM_COPYDATA*/, 1/*_MSGFLT_ALLOW*/, flt);
+        }
+
+        winform.onCopyData = function(args) {
+            var parsed = args;
+            if(type(parsed) == "string") {
+                parsed = ..JSON.tryParse(parsed, true);
+            }
+            if(type(parsed) != "table") return;
+            var method = this._commands[parsed[1]];
+            if(type(method) == "function") {
+                var _, argc = ..table.range(parsed);
+                var ret = ..invoke(method, this._commands, ..table.unpack(parsed, 2, argc));
+                if(ret !== null) return ..ide.command.pushReturnValue(ret);
+            }
+        };
+
+        ..table.gc(this, function() {
+            for(name in this._commands) {
+                this[name] = null;
+            }
+        });
+    };
+    @_meta;
+}
+
+namespace command {
+    var joinTest = function(name, size) {
+        if(!name || !#name) name = "{B5B96695-F51A-4FCC-813E-9FA9A7A55500}";
+        if(_cmdGroupName) {
+            if(_cmdGroupName != name) {
+                error("该线程已加入其他进程群组：" ++ _cmdGroupName ++ '\n不能再加入群组：' ++ name, 2);
+            }
+            return true;
+        }
+        _cmdMutex = _openNamedMutex(name ++ ".mutex");
+        _cmdMmap = _openSharedMap(name ++ ".commands", size);
+        if(_cmdMutex && _cmdMmap) {
+            _cmdGroupName = name;
+            return true;
+        }
+        if(_cmdMutex) { _cmdMutex.close(); _cmdMutex = null; }
+        if(_cmdMmap) { _cmdMmap.close(); _cmdMmap = null; }
+        return false;
+    };
+
+    self.joined = function() {
+        return !!_cmdGroupName;
+    };
+
+    self.groupName = function() {
+        return _cmdGroupName;
+    };
+
+    self.join = function(name, size = 0x100000) {
+        for(i = 1; 5; 1) {
+            if(joinTest(name, size)) return true;
+            ..sleep(200);
+        }
+        error("注册进程群组失败：" ++ tostring(name), 2);
+    };
+
+    self.each = function() {
+        var aardioWindows = {};
+        if(..win && ..win.eachChild) {
+            for(hwnd in ..win.eachChild(null, "Afx\:[\x\:]+")) {
+                if(..win.findEx && ..win.findEx(hwnd, null, "MDIClient")) {
+                    var tid, pid = ..win.getThreadProcessId(hwnd);
+                    var gId = "{5D345FB2-C8CC-4EA6-B762-FCB2A40CE799}.aardio.ide[" ++ tostring(pid) ++ "]";
+                    var mtx = _openNamedMutex(gId ++ ".mutex");
+                    if(mtx) {
+                        if(mtx.conflict) {
+                            ..table.push(aardioWindows, { hwnd = hwnd; gId = gId; });
+                        }
+                        mtx.close();
+                    }
+                }
+            }
+        }
+        var idx = 0;
+        return function() {
+            idx += 1;
+            var item = aardioWindows[idx];
+            if(item) return item.hwnd, item.gId;
+        };
+    };
+
+    self.pushReturnValue = function(v) {
+        if(!_cmdMutex || !_cmdMmap) return null;
+        if(!_cmdMutex.waitOne(10000)) return null;
+        var tbl = _cmdMmap.readTable() : {};
+        if(!tbl["__ret__"]) tbl["__ret__"] = {};
+        var ret = ..table.push(tbl["__ret__"], v);
+        _cmdMmap.writeTable(tbl);
+        _cmdMutex.release();
+        return ret;
+    };
+
+    self.getReturnValue = function(idx) {
+        if(!_cmdMutex || !_cmdMmap) return null;
+        if(!_cmdMutex.waitOne(10000)) return null;
+        var tbl = _cmdMmap.readTable() : {};
+        var ret = null;
+        if(tbl["__ret__"] && tbl["__ret__"][idx] !== null) {
+            ret = ..table.remove(tbl["__ret__"], idx);
+            _cmdMmap.writeTable(tbl);
+        }
+        _cmdMutex.release();
+        return ret;
+    };
+
+    self._meta = {
+        _set = function(k, v) {
+            if(!_cmdMutex || !_cmdMmap) error("进程必须调用 ide.command.join() 函数初始化", 2);
+            if(k == -1 || k == "__ret__") error("命令名不能使用保留值", 2);
+            if(!_cmdMutex.waitOne(10000)) return;
+            var tbl = _cmdMmap.readTable() : {};
+            var sk = tostring(k);
+            if(!tbl[sk]) tbl[sk] = {};
+            tbl[sk][tostring(owner._form.hwnd)] = v ? true : null;
+            _cmdMmap.writeTable(tbl);
+            owner._commands[k] = v;
+            _cmdMutex.release();
+        };
+    };
+
+    self.sendPid = function(pidDst, method, ...) {
+        if(!_cmdMutex || !_cmdMmap) error("进程必须调用 ide.command.join() 函数初始化", 2);
+        if(!_cmdMutex.waitOne(10000)) return null;
+        var tbl = _cmdMmap.readTable() : {};
+        var subscribe = tbl[tostring(method)];
+        _cmdMutex.release();
+        if(!subscribe) return null;
+
+        var sendTable = { method; ... };
+        for(hKey in subscribe) {
+            var h = tonumber(hKey);
+            if(h) {
+                var tid, pid = ..win.getThreadProcessId(h);
+                if(pid == pidDst) {
+                    var ret = _sendCopyDataPayload(h, sendTable);
+                    if(ret) return self.getReturnValue(ret);
+                }
+            }
+        }
+        return null;
+    };
+
+    self.send = function(hwnd, method, ...) {
+        if(!_cmdMutex || !_cmdMmap) error("进程必须调用 ide.command.join() 函数初始化", 2);
+        var t = type(hwnd);
+        if(t == "string") {
+            var realName = hwnd;
+            var sendTable = { realName; method; ... };
+            if(!_cmdMutex.waitOne(10000)) return null;
+            var tbl = _cmdMmap.readTable() : {};
+            var subscribe = tbl[realName];
+            _cmdMutex.release();
+            if(!subscribe) return null;
+
+            for(hKey in subscribe) {
+                var h = tonumber(hKey);
+                if(h) {
+                    var ret = _sendCopyDataPayload(h, sendTable);
+                    if(ret) return self.getReturnValue(ret);
+                }
+            }
+            return null;
+        } elseif(t == "number") {
+            var sendTable = { method; ... };
+            var ret = _sendCopyDataPayload(hwnd, sendTable);
+            if(ret) return self.getReturnValue(ret);
+        }
+        return null;
+    };
+
+    self.post = function(...) {
+        var grp = _cmdGroupName;
+        var args = { ... };
+        ..thread.invoke(function(g, packed) {
+            import ide;
+            if(g && !..ide.command.joined()) ..ide.command.join(g);
+            ..ide.command.send(..table.unpack(packed));
+        }, grp, args);
+    };
+
+    self.invoke = function(...) {
+        var grp = _cmdGroupName;
+        var args = { ... };
+        return ..thread.invokeAndWait(function(g, packed) {
+            import ide;
+            if(g && !..ide.command.joined()) ..ide.command.join(g);
+            return ..ide.command.send(..table.unpack(packed));
+        }, grp, args);
+    };
+
+    self.dispatchIdeCommand = function(name, ...) {
+        if(!self.joined()) return null;
+        return self.send("dispatchIdeCommand", name, ...);
+    };
+
+    self@ = {
+        _get = function(k) {
+            if(type.isString(k) && k[1] != 0x5F) {
+                self[[k]] = function(...) {
+                    return self.send(k, ...);
+                };
+                return self[[k]];
+            }
+            return null;
+        };
+    };
+}
+
+external = true;
+
+var _mainHwnd = null;
+
+self.getMainHwnd = function() {
+    return _mainHwnd;
+};
+
+self.isConnected = function() {
+    return self.command.joined();
+};
+
+self.connect = function() {
+    if(self.command.joined()) return true, _mainHwnd;
+
+    var fg = ..win.getForeground ? ..win.getForeground() : null;
+    for(hwnd, groupId in self.command.each()) {
+        if(fg && hwnd == fg) {
+            if(self.command.join(groupId)) {
+                _mainHwnd = hwnd;
+                return true, hwnd;
+            }
+        }
+    }
+
+    for(hwnd, groupId in self.command.each()) {
+        if(..win.isIconic && !..win.isIconic(hwnd)) {
+            if(self.command.join(groupId)) {
+                _mainHwnd = hwnd;
+                return true, hwnd;
+            }
+        }
+    }
+
+    for(hwnd, groupId in self.command.each()) {
+        if(self.command.join(groupId)) {
+            _mainHwnd = hwnd;
+            return true, hwnd;
+        }
+    }
+
+    return false, null;
+};
+
+// Auto-discover and attach to a running IDE window on import
+self.connect();
+
+var _wrapCodeEditor = function(hEdit) {
+    var ctrl = {
+        hwnd = hEdit;
+        getsel = function() {
+            if(!owner.hwnd || !_apiSendMsgInt) return 0, 0;
+            var res = _apiSendMsgInt(owner.hwnd, 0x00B0/*EM_GETSEL*/, 0, 0);
+            var startPos = res & 0xFFFF;
+            var endPos = (res >> 16) & 0xFFFF;
+            return startPos, endPos;
+        };
+        setsel = function(s, e) {
+            if(!owner.hwnd || !_apiSendMsgInt) return;
+            _apiSendMsgInt(owner.hwnd, 0x00B1/*EM_SETSEL*/, s : 0, e !== null ? e : -1);
+        };
+        setFocus = function() {
+            if(owner.hwnd && _apiSetFocus) return _apiSetFocus(owner.hwnd);
+            return null;
+        };
+        redraw = function() {
+            if(owner.hwnd && ..win.apiInvalidateRect) {
+                ..win.apiInvalidateRect(owner.hwnd, null, true);
+                ..win.apiUpdateWindow(owner.hwnd);
+            }
+        };
+    };
+    ctrl@ = {
+        _get = function(k) {
+            if(k == "text") return ..winex.getText(owner.hwnd) : "";
+            if(k == "selText") {
+                var txt = ..winex.getText(owner.hwnd) : "";
+                var s, e = owner.getsel();
+                if(e > s) return ..string.slice(txt, s + 1, e);
+                return "";
+            }
+            return null;
+        };
+        _set = function(k, v) {
+            if(k == "text") {
+                ..winex.setText(owner.hwnd, tostring(v : ""));
+                return;
+            }
+            owner[[k]] = v;
+        };
+    };
+    return ctrl;
+};
+
+self.getActiveViewHwnd = function() {
+    if(self.command.joined()) {
+        var h = self.command.dispatchIdeCommand("getActiveViewHwnd");
+        if(h) return h;
+    }
+    var hMain = self.getMainHwnd();
+    if(hMain) {
+        var hMdi = ..win.findEx(hMain, null, "MDIClient");
+        if(hMdi && _apiSendMsgInt) {
+            var activeChild = _apiSendMsgInt(hMdi, 0x0229/*WM_MDIGETACTIVE*/, 0, 0);
+            if(activeChild) return activeChild;
+        }
+        return hMain;
+    }
+    return null;
+};
+
+self.getActiveCodeEditor = function() {
+    var hView = self.getActiveViewHwnd();
+    if(hView) {
+        var hEdit = ..winex.findEx(hView, null, "AardioCodeEditor.+");
+        if(hEdit) return _wrapCodeEditor(hEdit);
+    }
+    return null;
+};
+
+self.importFile = function(libName, libUrl, ...) {
+    if(!libName || !#tostring(libName)) return false;
+    if(libUrl === null && .._IMPORTURL && .._IMPORTURL[libName]) {
+        libUrl = .._IMPORTURL[libName];
+    }
+
+    if(self.command.joined()) {
+        if(self.command.dispatchIdeCommand("importFile", libName, libUrl, ...)) {
+            if(..io.libpath && ..io.libpath(libName)) {
+                ..global.import(libName);
+                return true;
+            }
+        }
+    }
+
+    var ok = call(function() {
+        ..global.import(libName);
+        return true;
+    });
+    return ok ? true : false;
+};
+
+self.installLib = function(libName, libUrl, askTitle) {
+    return self.importFile(libName, libUrl, askTitle : "", true);
+};
+
+self@ = {
+    _get = function(name, ownerCall) {
+        if(type.isString(name) && name[1] != 0x5F) {
+            if(self.command.joined()) {
+                self[[name]] = function(...) {
+                    return self.command.dispatchIdeCommand(name, ...);
+                };
+                return self[[name]];
+            }
+            return function(...) {
+                if(self.connect()) {
+                    return self.command.dispatchIdeCommand(name, ...);
+                }
+                return null;
+            };
+        }
+        return null;
+    };
+};

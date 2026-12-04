@@ -1,0 +1,182 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dns（统一 DNS 客户端：Do53 / DoT / DoH + TTL 缓存 + hosts）
+import hpsocket;
+import dns.message;
+import dns.do53;
+import dns.dot;
+import dns.doh;
+
+namespace dns;
+
+var _hp   = ..hpsocket;
+var _msg  = ..dns.message;
+var _do53 = ..dns.do53;
+var _dot  = ..dns.dot;
+var _doh  = ..dns.doh;
+
+var kTypeA     = _msg.TYPE_A;
+var kTypeAAAA  = _msg.TYPE_AAAA;
+TYPE_A     = kTypeA;
+TYPE_AAAA  = kTypeAAAA;
+TYPE_CNAME = _msg.TYPE_CNAME;
+TYPE_MX    = _msg.TYPE_MX;
+TYPE_TXT   = _msg.TYPE_TXT;
+TYPE_SRV   = _msg.TYPE_SRV;
+TYPE_NS    = _msg.TYPE_NS;
+TYPE_PTR   = _msg.TYPE_PTR;
+
+var isIpv4 = function(s) {
+    if(!s || #s < 7 || #s > 15) return false;
+    var parts = ..string.split(s, ".");
+    if(#parts != 4) return false;
+    for(i = 1; 4; 1) {
+        var n = ..tonumber(parts[i]);
+        if(n === null || n < 0 || n > 255) return false;
+    }
+    return true;
+};
+
+var parseServerUrl = function(srv) {
+    if(..type(srv) == "table") return srv;
+    var s = ..string.trim(..tostring(srv : "udp://223.5.5.5:53"));
+    var scheme = "udp";
+    var rest = s;
+    var idx = ..string.indexOf(s, "://");
+    if(idx) {
+        scheme = ..string.lower(..string.slice(s, 1, idx - 1));
+        rest = ..string.slice(s, idx + 3);
+    }
+    var slash = ..string.indexOf(rest, "/");
+    var hostPort = slash ? ..string.slice(rest, 1, slash - 1) : rest;
+    var path = slash ? ..string.slice(rest, slash) : "/dns-query";
+    var colon = ..string.indexOf(hostPort, ":");
+    var host = colon ? ..string.slice(hostPort, 1, colon - 1) : hostPort;
+    var defPort = (scheme == "tls" || scheme == "dot") ? 853
+                : ((scheme == "https" || scheme == "doh") ? 443 : 53);
+    var port = colon ? (..tonumber(..string.slice(hostPort, colon + 1)) : defPort) : defPort;
+    return { scheme = scheme; host = host; port = port; path = path };
+};
+
+class client {
+    ctor(opt) {
+        var o = opt : {};
+        this.servers = o.servers : { "udp://223.5.5.5:53"; "udp://1.1.1.1:53" };
+        if(o.server) this.servers = { o.server };
+        this.timeout = o.timeout : 4000;
+        this.verify  = (o.verify !== null) ? !!o.verify : true;
+        this.caFile  = o.caFile;
+        this.useCache = (o.useCache !== null) ? !!o.useCache : true;
+        this.cache = {};
+        this.cacheCount = 0;
+    };
+
+    clearCache = function() {
+        this.cache = {};
+        this.cacheCount = 0;
+    };
+
+    query = function(domain, qtype) {
+        var qt = _msg.typeCode(qtype : kTypeA);
+        var key = ..string.lower(..tostring(domain)) ++ ":" ++ ..tostring(qt);
+        var now = _hp.nowMs();
+        if(this.useCache && this.cache[key]) {
+            var ce = this.cache[key];
+            if(ce.expireMs > now) return ce.resp;
+            this.cache[key] = null;
+        }
+
+        var wire, txid = _msg.encodeQuery(domain, qt);
+        if(!wire) return null, txid;
+
+        var lastErr = "no DNS server configured";
+        for(i = 1; #this.servers; 1) {
+            var ep = parseServerUrl(this.servers[i]);
+            var resp, err;
+            var sc = ep.scheme : "udp";
+            if(sc == "udp" || sc == "do53") {
+                resp, err = _do53.queryUdp(ep.host, ep.port : 53, wire, txid, this.timeout);
+            } elseif(sc == "tcp") {
+                resp, err = _do53.queryTcp(ep.host, ep.port : 53, wire, this.timeout);
+            } elseif(sc == "tls" || sc == "dot") {
+                resp, err = _dot.query(ep.ip : ep.host, ep.port : 853, wire, {
+                    serverName = ep.sni : ep.serverName : ep.host;
+                    verify = (ep.verify !== null) ? ep.verify : this.verify;
+                    caFile = ep.caFile : this.caFile;
+                    timeout = this.timeout;
+                });
+            } elseif(sc == "https" || sc == "doh") {
+                resp, err = _doh.query(ep.ip : ep.host, ep.port : 443, ep.path : "/dns-query", wire, {
+                    serverName = ep.sni : ep.serverName : ep.host;
+                    host = ep.hostHeader : ep.sni : ep.host;
+                    method = ep.method : "POST";
+                    verify = (ep.verify !== null) ? ep.verify : this.verify;
+                    caFile = ep.caFile : this.caFile;
+                    timeout = this.timeout;
+                });
+            } else {
+                err = "unsupported DNS scheme: " ++ sc;
+            }
+            if(resp) {
+                if(resp.id !== null && resp.id != txid) {
+                    lastErr = "DNS transaction ID mismatch";
+                    continue;
+                }
+                if(this.useCache && resp.answers && #resp.answers > 0) {
+                    var minTtl = 60;
+                    for(j = 1; #resp.answers; 1) {
+                        var t = resp.answers[j].ttl : 60;
+                        if(t < minTtl) minTtl = t;
+                    }
+                    if(minTtl > 0) {
+                        if(this.cacheCount >= 1024) {
+                            this.cache = {};
+                            this.cacheCount = 0;
+                        }
+                        if(!this.cache[key]) this.cacheCount += 1;
+                        this.cache[key] = { resp = resp; expireMs = now + minTtl * 1000 };
+                    }
+                }
+                return resp;
+            }
+            lastErr = err : "DNS query failed";
+        }
+        return null, lastErr;
+    };
+
+    resolve = function(domain, qtype) {
+        var d = ..string.trim(..tostring(domain : ""));
+        var qt = _msg.typeCode(qtype : kTypeA);
+        if(d == "localhost") return { "127.0.0.1" };
+        if(qt == kTypeA && isIpv4(d)) return { d };
+        var resp, err = this.query(d, qt);
+        if(!resp) return null, err;
+        var out = {};
+        for(i = 1; #resp.answers; 1) {
+            var a = resp.answers[i];
+            if(a.type == qt) ..table.push(out, a.data);
+        }
+        return out, resp;
+    };
+
+    resolveA = function(domain) {
+        var ips, err = this.resolve(domain, kTypeA);
+        if(!ips || #ips == 0) return null, err : "no A record";
+        return ips[1], ips;
+    };
+
+    resolveAAAA = function(domain) {
+        var ips, err = this.resolve(domain, kTypeAAAA);
+        if(!ips || #ips == 0) return null, err : "no AAAA record";
+        return ips[1], ips;
+    };
+}
+
+// Convenience presets
+presets = {
+    alidns_udp     = "udp://223.5.5.5:53";
+    alidns_dot     = { scheme = "tls";   ip = "223.5.5.5"; port = 853; sni = "dns.alidns.com" };
+    alidns_doh     = { scheme = "https"; ip = "223.5.5.5"; port = 443; sni = "dns.alidns.com"; path = "/dns-query" };
+    cloudflare_dot = { scheme = "tls";   ip = "1.1.1.1";   port = 853; sni = "cloudflare-dns.com" };
+    cloudflare_doh = { scheme = "https"; ip = "1.1.1.1";   port = 443; sni = "cloudflare-dns.com"; path = "/dns-query" };
+    google_dot     = { scheme = "tls";   ip = "8.8.8.8";   port = 853; sni = "dns.google" };
+    google_doh     = { scheme = "https"; ip = "8.8.8.8";   port = 443; sni = "dns.google"; path = "/dns-query" };
+};

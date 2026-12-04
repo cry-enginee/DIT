@@ -1,0 +1,661 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：service（x86/x64 统一实现）
+import process;
+namespace service;
+
+::Advapi32 := ..raw.loadDll("Advapi32.dll");
+::Wtsapi32 := ..raw.loadDll("Wtsapi32.dll");
+
+var apiGetLastError = ::Kernel32.api("GetLastError", "INT()");
+var apiWTSGetActiveConsoleSessionId = ::Kernel32.api("WTSGetActiveConsoleSessionId", "INT()");
+
+var apiOpenSCManagerW = ::Advapi32.api("OpenSCManagerW", "pointer(ustring lpMachineName, ustring lpDatabaseName, INT dwDesiredAccess)");
+var apiOpenServiceW = ::Advapi32.api("OpenServiceW", "pointer(pointer hSCManager, ustring lpServiceName, INT dwDesiredAccess)");
+var apiCreateServiceW = ::Advapi32.api("CreateServiceW", "pointer(pointer hSCManager, ustring lpServiceName, ustring lpDisplayName, INT dwDesiredAccess, INT dwServiceType, INT dwStartType, INT dwErrorControl, ustring lpBinaryPathName, ustring lpLoadOrderGroup, pointer lpdwTagId, ustring lpDependencies, ustring lpServiceStartName, ustring lpPassword)");
+var apiCloseServiceHandle = ::Advapi32.api("CloseServiceHandle", "bool(pointer hSCObject)");
+var apiStartServiceW = ::Advapi32.api("StartServiceW", "bool(pointer hService, INT dwNumServiceArgs, pointer lpServiceArgVectors)");
+var apiControlService = ::Advapi32.api("ControlService", "bool(pointer hService, INT dwControl, struct &lpServiceStatus)");
+var apiDeleteService = ::Advapi32.api("DeleteService", "bool(pointer hService)");
+var apiQueryServiceStatusEx = ::Advapi32.api("QueryServiceStatusEx", "bool(pointer hService, int InfoLevel, struct &lpBuffer, INT cbBufSize, struct &pcbBytesNeeded)");
+var apiChangeServiceConfigW = ::Advapi32.api("ChangeServiceConfigW", "bool(pointer hService, INT dwServiceType, INT dwStartType, INT dwErrorControl, ustring lpBinaryPathName, ustring lpLoadOrderGroup, pointer lpdwTagId, ustring lpDependencies, ustring lpServiceStartName, ustring lpPassword, ustring lpDisplayName)");
+var apiChangeServiceConfig2W = ::Advapi32.api("ChangeServiceConfig2W", "bool(pointer hService, INT dwInfoLevel, struct lpInfo)");
+var apiQueryServiceConfig2W = ::Advapi32.api("QueryServiceConfig2W", "bool(pointer hService, INT dwInfoLevel, pointer lpBuffer, INT cbBufSize, struct &pcbBytesNeeded)");
+var apiQueryServiceConfigW = ::Advapi32.api("QueryServiceConfigW", "bool(pointer hService, pointer lpServiceConfig, INT cbBufSize, struct &pcbBytesNeeded)");
+var apiEnumServicesStatusExW = ::Advapi32.api("EnumServicesStatusExW", "bool(pointer hSCManager, int InfoLevel, INT dwServiceType, INT dwServiceState, pointer lpServices, INT cbBufSize, struct &pcbBytesNeeded, struct &lpServicesReturned, struct &lpResumeHandle, ustring pszGroupName)");
+var apiEnumDependentServicesW = ::Advapi32.api("EnumDependentServicesW", "bool(pointer hService, INT dwServiceState, pointer lpServices, INT cbBufSize, struct &pcbBytesNeeded, struct &lpServicesReturned)");
+var apiStartServiceCtrlDispatcherW = ::Advapi32.api("StartServiceCtrlDispatcherW", "bool(struct lpServiceStartTable)");
+var apiRegisterServiceCtrlHandlerExW = ::Advapi32.api("RegisterServiceCtrlHandlerExW", "pointer(ustring lpServiceName, pointer lpHandlerProc, pointer lpContext)");
+var apiSetServiceStatus = ::Advapi32.api("SetServiceStatus", "bool(pointer hServiceStatus, struct lpServiceStatus)");
+
+var apiWTSEnumerateSessionsW = ::Wtsapi32.api("WTSEnumerateSessionsW", "bool(pointer hServer, INT Reserved, INT Version, struct &ppSessionInfo, struct &pCount)");
+var apiWTSFreeMemory = ::Wtsapi32.api("WTSFreeMemory", "void(pointer pMemory)");
+var apiWTSSendMessageW = ::Wtsapi32.api("WTSSendMessageW", "bool(pointer hServer, INT SessionId, ustring pTitle, INT TitleLength, ustring pMessage, INT MessageLength, INT Style, INT Timeout, struct &pResponse, bool bWait)");
+
+class manager {
+    ctor(desiredAccess, machineName, databaseName) {
+        this.handle = apiOpenSCManagerW(machineName, databaseName, desiredAccess : 1/*_SC_MANAGER_CONNECT*/);
+        ..table.gc(this, "close");
+    };
+    create = function(binaryPathName, serviceName, displayName, desiredAccess, serviceType, startType, errorControl, loadOrderGroup, tagId, dependencies, serviceStartName, password) {
+        if(!this.handle) return;
+        if(type(binaryPathName) != type.string || !#binaryPathName) error("请指定服务启动程序,参数@1错误", 2);
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名,参数@2错误", 2);
+        if(desiredAccess === null) desiredAccess = 0x10/*_SERVICE_START*/;
+        if(serviceType === null) serviceType = 0x10/*_SERVICE_WIN32_OWN_PROCESS*/;
+        if(startType === null) startType = 0x2/*_SERVICE_AUTO_START*/;
+        if(errorControl === null) errorControl = 0x0/*_SERVICE_ERROR_IGNORE*/;
+        if(displayName === null) displayName = serviceName;
+
+        if(..io.localpath(binaryPathName)) binaryPathName = ..io.localpath(binaryPathName);
+        var hService = apiCreateServiceW(this.handle, serviceName, displayName, desiredAccess, serviceType, startType, errorControl, binaryPathName, loadOrderGroup, tagId, dependencies, serviceStartName, password);
+        if(hService) {
+            var ret = apiStartServiceW(hService, 0, null);
+            apiCloseServiceHandle(hService);
+            return !!ret;
+        }
+    };
+    open = function(serviceName, desiredAccess) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        if(desiredAccess === null) desiredAccess = 4/*_SERVICE_QUERY_STATUS*/;
+        return apiOpenServiceW(this.handle, serviceName, desiredAccess);
+    };
+    start = function(serviceName, ...) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, 0x10/*_SERVICE_START*/);
+        if(hService) {
+            var args = null;
+            var len = 0;
+            if(... !== null) {
+                var arr = { ustring v[] = { serviceName; ... } };
+                args = ..raw.buffer(arr);
+                len = #arr.v;
+            }
+            var ret = apiStartServiceW(hService, len, args);
+            apiCloseServiceHandle(hService);
+            return !!ret;
+        }
+    };
+    control = function(serviceName, desiredAccess, ctrlCode) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, desiredAccess);
+        if(hService) {
+            var status = SERVICE_STATUS();
+            var ret = apiControlService(hService, ctrlCode, status);
+            apiCloseServiceHandle(hService);
+            return !!ret, status;
+        }
+    };
+    stop = function(serviceName, term) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        if(!this.control(serviceName, 0x20/*_SERVICE_STOP*/, 0x1/*_SERVICE_CONTROL_STOP*/)) {
+            if(this.isStopped(serviceName)) return true;
+            return term ? this.terminate(serviceName) : false;
+        }
+        return true;
+    };
+    terminate = function(serviceName) {
+        var status = this.queryStatus(serviceName);
+        if(status && status.processId) {
+            var prcs = ..process(status.processId);
+            if(prcs) {
+                prcs.terminate();
+                prcs.free();
+                return true;
+            }
+        }
+        if(this.isStopped(serviceName)) return true;
+    };
+    pause = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        return this.control(serviceName, 0x40/*_SERVICE_PAUSE_CONTINUE*/, 0x2/*_SERVICE_CONTROL_PAUSE*/);
+    };
+    resume = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        return this.control(serviceName, 0x40/*_SERVICE_PAUSE_CONTINUE*/, 0x3/*_SERVICE_CONTROL_CONTINUE*/);
+    };
+    restart = function(serviceName, stopSec, startSec) {
+        this.stop(serviceName, true);
+
+        var sec = 0;
+        while(!this.isStopped(serviceName)) {
+            ..thread.delay(1000);
+            sec++;
+            if((stopSec !== null) && (stopSec < sec)) {
+                this.terminate(serviceName);
+                break;
+            }
+        }
+
+        if(!this.start(serviceName)) {
+            if(this.terminate(serviceName)) this.start(serviceName);
+        }
+
+        sec = 0;
+        while(!this.isRunning(serviceName)) {
+            ..thread.delay(1000);
+            sec++;
+            if((startSec !== null) && (startSec < sec)) return false;
+        }
+        this.close();
+        return true;
+    };
+    delete = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        this.stop(serviceName);
+
+        var hService = this.open(serviceName, 0x10000/*_DELETE*/);
+        if(hService) {
+            var ret = apiDeleteService(hService);
+            apiCloseServiceHandle(hService);
+            return !!ret;
+        }
+    };
+    isExist = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, 4/*_SERVICE_QUERY_STATUS*/);
+        if(hService) {
+            apiCloseServiceHandle(hService);
+            return true;
+        }
+        return false;
+    };
+    queryStatus = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, 4/*_SERVICE_QUERY_STATUS*/);
+        if(hService) {
+            var status = SERVICE_STATUS_PROCESS();
+            var cbBytesNeeded = { INT value };
+            if(!apiQueryServiceStatusEx(hService, 0/*_SC_STATUS_PROCESS_INFO*/, status, ..raw.sizeof(status), cbBytesNeeded)) {
+                status = null;
+            } else {
+                status.state = STATE_TEXT[status.currentState];
+            }
+
+            apiCloseServiceHandle(hService);
+            return status;
+        }
+    };
+    wait = function(serviceName, state) {
+        state = state : 4/*_SERVICE_RUNNING*/;
+        while(var status = this.queryStatus(serviceName)) {
+            if(status.currentState == state) return status;
+            ..thread.delay(100);
+        }
+    };
+    startAndWait = function(serviceName, desiredAccess) {
+        if(!this.isRunning(serviceName)) {
+            if(!this.start(serviceName)) return;
+        }
+
+        var status = this.wait(serviceName);
+        if(status && status[["processId"]]) {
+            return ..process(status.processId, desiredAccess);
+        }
+    };
+    isStopped = function(serviceName) {
+        var status = this.queryStatus(serviceName);
+        return status ? (status.currentState == 1/*_SERVICE_STOPPED*/) : false;
+    };
+    isRunning = function(serviceName) {
+        var status = this.queryStatus(serviceName);
+        return status ? (status.currentState == 0x4/*_SERVICE_RUNNING*/) : false;
+    };
+    changeDescription = function(serviceName, desc) {
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        return this.changeConfig2(serviceName, 0x1/*_SERVICE_CONFIG_DESCRIPTION*/, { ustring value = desc });
+    };
+    queryDescription = function(serviceName) {
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var out = { ustring value };
+        if(this.queryConfig2(serviceName, 0x1/*_SERVICE_CONFIG_DESCRIPTION*/, out)) {
+            return out.value;
+        }
+    };
+    queryBinaryPathName = function(serviceName) {
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var cfg = this.queryConfig(serviceName);
+        if(cfg) return cfg.binaryPathName;
+    };
+    startDelayed = function(serviceName, delayed) {
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        return this.startAutomatic(serviceName) ? this.changeConfig2(serviceName, 3/*_SERVICE_CONFIG_DELAYED_AUTO_START_INFO*/, { bool delayed = !!delayed }) : false;
+    };
+    startManual = function(serviceName) {
+        return this.changeConfig(serviceName, , 0x3/*_SERVICE_DEMAND_START*/);
+    };
+    startAutomatic = function(serviceName) {
+        return this.changeConfig(serviceName, , 0x2/*_SERVICE_AUTO_START*/);
+    };
+    startDisabled = function(serviceName) {
+        return this.changeConfig(serviceName, , 0x4/*_SERVICE_DISABLED*/);
+    };
+    changeConfig = function(serviceName, serviceType, startType, errorControl, binaryPathName, loadOrderGroup, tagId, dependencies, serviceStartName, password, displayName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        if(startType === null) startType = 0x2/*_SERVICE_AUTO_START*/;
+        if(serviceType === null) serviceType = 0xFFFFFFFF/*_SERVICE_NO_CHANGE_INT*/;
+        if(errorControl === null) errorControl = 0xFFFFFFFF/*_SERVICE_NO_CHANGE_INT*/;
+
+        var hService = this.open(serviceName, 0x2/*_SERVICE_CHANGE_CONFIG*/);
+        if(hService) {
+            if(!tagId || !tagId[["_struct"]]) tagId = null;
+            var ret = apiChangeServiceConfigW(hService, serviceType, startType, errorControl, binaryPathName, loadOrderGroup, tagId, dependencies, serviceStartName, password, displayName);
+            apiCloseServiceHandle(hService);
+            return !!ret;
+        }
+    };
+    changeConfig2 = function(serviceName, infoLevel, structVal) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        if(!structVal || !structVal[["_struct"]]) error("参数@3必须是结构体", 2);
+        var hService = this.open(serviceName, 0x2/*_SERVICE_CHANGE_CONFIG*/);
+        if(hService) {
+            var ret = apiChangeServiceConfig2W(hService, infoLevel, structVal);
+            apiCloseServiceHandle(hService);
+            return !!ret;
+        }
+    };
+    queryConfig2 = function(serviceName, infoLevel, structVal) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        if(!structVal || !structVal[["_struct"]]) error("参数@3必须是结构体", 2);
+        var hService = this.open(serviceName, 1/*_SERVICE_QUERY_CONFIG*/);
+        if(hService) {
+            var needSize = { INT size };
+            apiQueryServiceConfig2W(hService, infoLevel, null, 0, needSize);
+            if(needSize.size <= 0) {
+                apiCloseServiceHandle(hService);
+                return false;
+            }
+            var buffer = ..raw.buffer(needSize.size);
+            var ret = apiQueryServiceConfig2W(hService, infoLevel, buffer, #buffer, needSize);
+            apiCloseServiceHandle(hService);
+            if(ret) {
+                ..raw.convert(buffer, structVal);
+            }
+            return !!ret;
+        }
+    };
+    queryConfig = function(serviceName) {
+        if(!this.handle) return;
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, 0x1/*_SERVICE_QUERY_CONFIG*/);
+        if(hService) {
+            var cfg;
+            var cbBytesNeeded = { INT value };
+            apiQueryServiceConfigW(hService, null, 0, cbBytesNeeded);
+            if(apiGetLastError() != 0x7A/*_ERROR_INSUFFICIENT_BUFFER*/ || cbBytesNeeded.value <= 0) {
+                apiCloseServiceHandle(hService);
+                return null;
+            }
+
+            var buf = ..raw.buffer(cbBytesNeeded.value);
+            if(apiQueryServiceConfigW(hService, buf, cbBytesNeeded.value, cbBytesNeeded)) {
+                cfg = ..raw.convert(buf, QUERY_SERVICE_CONFIG());
+            }
+
+            apiCloseServiceHandle(hService);
+            return cfg;
+        }
+    };
+    each = function(serviceType, serviceState, groupName) {
+        if(serviceType === null) serviceType = 0x30/*_SERVICE_WIN32*/;
+        if(serviceState === null) serviceState = 0x3/*_SERVICE_STATE_ALL*/;
+
+        if(!this.handle) return function() {};
+
+        var cbBytesNeeded = { INT size };
+        var servicesReturned = { INT size };
+        var resumeHandle = { INT handle };
+
+        var ok = apiEnumServicesStatusExW(this.handle, 0/*_SC_ENUM_PROCESS_INFO*/, serviceType, serviceState, null, 0, cbBytesNeeded, servicesReturned, resumeHandle, groupName);
+        if(ok || (apiGetLastError() != 0xEA/*_ERROR_MORE_DATA*/) || cbBytesNeeded.size <= 0) {
+            return function() {};
+        }
+
+        var buffer = ..raw.buffer(cbBytesNeeded.size);
+        resumeHandle.handle = 0;
+        ok = apiEnumServicesStatusExW(this.handle, 0/*_SC_ENUM_PROCESS_INFO*/, serviceType, serviceState, buffer, cbBytesNeeded.size, cbBytesNeeded, servicesReturned, resumeHandle, groupName);
+        if(!ok) {
+            return function() {};
+        }
+
+        var offset = 0;
+        var count = servicesReturned.size;
+        var info = {
+            ustring serviceName;
+            ustring displayName;
+            struct svrStatusProcess = SERVICE_STATUS_PROCESS();
+        };
+        var infoSize = ..raw.sizeof(info);
+
+        return function() {
+            if(!count || count <= 0) return;
+            ..raw.convert(buffer, info, offset);
+            offset = offset + infoSize;
+            count--;
+
+            info.svrStatusProcess.state = STATE_TEXT[info.svrStatusProcess.currentState];
+            return info.serviceName, info.displayName, info.svrStatusProcess;
+        };
+    };
+    eachDependent = function(serviceName, serviceState) {
+        if(serviceState === null) serviceState = 0x3/*_SERVICE_STATE_ALL*/;
+
+        if(!this.handle) return function() {};
+        if(type(serviceName) != type.string || !#serviceName) error("请指定服务名", 2);
+        var hService = this.open(serviceName, 8/*_SERVICE_ENUMERATE_DEPENDENTS*/);
+        if(!hService) return function() {};
+
+        var cbBytesNeeded = { INT size };
+        var servicesReturned = { INT size };
+        var ok = apiEnumDependentServicesW(hService, serviceState, null, 0, cbBytesNeeded, servicesReturned);
+        if(ok || (apiGetLastError() != 0xEA/*_ERROR_MORE_DATA*/) || cbBytesNeeded.size <= 0) {
+            apiCloseServiceHandle(hService);
+            return function() {};
+        }
+
+        var buffer = ..raw.buffer(cbBytesNeeded.size);
+        ok = apiEnumDependentServicesW(hService, serviceState, buffer, cbBytesNeeded.size, cbBytesNeeded, servicesReturned);
+        if(!ok) {
+            apiCloseServiceHandle(hService);
+            return function() {};
+        }
+
+        var offset = 0;
+        var count = servicesReturned.size;
+        var info = {
+            ustring serviceName;
+            ustring displayName;
+            struct serviceStatus = SERVICE_STATUS();
+        };
+        var infoSize = ..raw.sizeof(info);
+
+        return function() {
+            if(!count || count <= 0) return;
+            ..raw.convert(buffer, info, offset);
+            offset = offset + infoSize;
+            count--;
+
+            info.serviceStatus.state = STATE_TEXT[info.serviceStatus.currentState];
+            return info.serviceName, info.displayName, info.serviceStatus;
+        }, function() {
+            apiCloseServiceHandle(hService);
+        };
+    };
+    close = function() {
+        if(this.handle) {
+            apiCloseServiceHandle(this.handle);
+            this.handle = null;
+        }
+    };
+}
+
+namespace manager {
+
+    class QUERY_SERVICE_CONFIG {
+        INT serviceType;
+        INT startType;
+        INT errorControl;
+        ustring binaryPathName;
+        ustring loadOrderGroup;
+        INT tagId;
+        ustring dependencies;
+        ustring serviceStartName;
+        ustring displayName;
+    }
+
+    class SERVICE_STATUS_PROCESS {
+        INT serviceType;
+        INT currentState;
+        INT controlsAccepted;
+        INT win32ExitCode;
+        INT serviceSpecificExitCode;
+        INT checkPoint;
+        INT waitHint;
+        INT processId;
+        INT serviceFlags;
+    }
+
+    class SERVICE_STATUS {
+        INT serviceType;
+        INT currentState;
+        INT controlsAccepted;
+        INT win32ExitCode;
+        INT serviceSpecificExitCode;
+        INT checkPoint;
+        INT waitHint;
+    }
+
+    STATE_TEXT = {
+        [5] = "CONTINUE_PENDING";
+        [6] = "PAUSE_PENDING";
+        [7] = "PAUSED";
+        [4] = "RUNNING";
+        [2] = "START_PENDING";
+        [3] = "STOP_PENDING";
+        [1] = "STOPPED";
+    };
+}
+
+isExist = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.isExist(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+start = function(serviceName, ...) {
+    var srvMgr = manager();
+    var ret = srvMgr.start(serviceName, ...);
+    srvMgr.close();
+    return ret;
+};
+
+pause = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.pause(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+resume = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.resume(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+stop = function(serviceName, term) {
+    var srvMgr = manager();
+    var ret = srvMgr.stop(serviceName, term);
+    srvMgr.close();
+    return ret;
+};
+
+terminate = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.terminate(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+restart = function(serviceName, stopSec, startSec) {
+    var srvMgr = manager();
+    var ret = srvMgr.restart(serviceName, stopSec, startSec);
+    srvMgr.close();
+    return ret;
+};
+
+isStopped = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.isStopped(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+isRunning = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.isRunning(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+delete = function(serviceName) {
+    var srvMgr = manager();
+    var ret = srvMgr.delete(serviceName);
+    srvMgr.close();
+    return ret;
+};
+
+create = function(binaryPathName, serviceName, displayName, description, ...) {
+    if(binaryPathName === null) binaryPathName = ..io._exepath;
+    if(type(binaryPathName) != type.string || !#binaryPathName) error("请指定服务启动程序,参数@1错误", 2);
+    if(type(serviceName) != type.string || !#serviceName) error("请指定服务名,参数@2错误", 2);
+
+    var srvMgr = manager(0x2/*_SC_MANAGER_CREATE_SERVICE*/);
+    var ret = srvMgr.create(binaryPathName, serviceName, displayName, ...);
+    if(ret && description) {
+        srvMgr.changeDescription(serviceName, description);
+    }
+    srvMgr.close();
+    return ret;
+};
+
+each = function(serviceType, serviceState, groupName) {
+    var serviceMgr = manager(0x4/*_SC_MANAGER_ENUMERATE_SERVICE*/);
+    return serviceMgr.each(serviceType, serviceState, groupName), function() {
+        serviceMgr.close();
+    };
+};
+
+_serviceTableEntry = {};
+startDispatchThread = function(disp) {
+    if(type(disp) != "table") {
+        if(type(disp) == "boolean") {
+            error("service.startDispatchThread 函数接收到的参数类型错误，参数表的首个键名如果放在下标操作符 [] 内，则不能省略包围表的 { } 符号。", 2);
+        } else {
+            error("service.startDispatchThread 函数的参数必须是表对象", 2);
+        }
+    }
+
+    for(serviceName, serviceProc in disp) {
+        ..table.push(_serviceTableEntry, {
+            ustring serviceName = serviceName;
+            pointer lpServiceProc = ..thread.tostdcall(
+                function(argc, argv) {
+                    import service;
+                    service.serviceName = owner.serviceName;
+                    if(argc) {
+                        argv = ..raw.convertArray(argv, argc, "ustring");
+                    }
+                    return owner.serviceProc(owner.serviceName, argv);
+                }, "void(int,pointer)", { serviceProc = serviceProc; serviceName = serviceName }
+            );
+        });
+    }
+    ..table.push(_serviceTableEntry, { ustring serviceName; pointer lpServiceProc });
+    return apiStartServiceCtrlDispatcherW({ struct entry[] = _serviceTableEntry });
+};
+
+_serviceCtrlHandler = {};
+registerCtrlThread = function(serviceName, handler) {
+    if(type(serviceName) != type.string || !#serviceName) error("请指定服务名,参数@1错误", 2);
+    _serviceCtrlHandler[serviceName] = ..thread.tostdcall(handler, "int(int,int,ptr,ptr)", { serviceName = serviceName });
+
+    var hServiceStatus = apiRegisterServiceCtrlHandlerExW(serviceName, _serviceCtrlHandler[serviceName], null);
+    if(hServiceStatus) {
+        var status = manager.SERVICE_STATUS();
+        status.serviceType = 0x30/*_SERVICE_WIN32*/;
+        status.currentState = 0x2/*_SERVICE_START_PENDING*/;
+        status.controlsAccepted = 0x1/*_SERVICE_ACCEPT_STOP*/;
+        status.hServiceStatus = hServiceStatus;
+        status.threadId = ..thread.getId();
+        ..thread.set("NT_SERVICE_STATUS(" ++ serviceName ++ ")", status);
+        return status;
+    }
+};
+
+updateStatus = function(status, serviceName) {
+    if(type(serviceName) != type.string || !#serviceName) error("请指定服务名,参数@2错误", 2);
+    if(status.threadId == ..thread.getId() && status._struct) {
+        ..thread.set("NT_SERVICE_STATUS(" ++ serviceName ++ ")", status);
+    } else {
+        var cur = ..thread.get("NT_SERVICE_STATUS(" ++ serviceName ++ ")");
+        if(cur) status = ..table.assign(cur, status);
+    }
+
+    return apiSetServiceStatus(status.hServiceStatus, status);
+};
+
+sessions = function(serverHandle) {
+    var infos = { ptr p };
+    var count = { INT v };
+    if(apiWTSEnumerateSessionsW(serverHandle, 0, 1, infos, count)) {
+        var ret = ..raw.convertArray(infos.p, count.v, {
+            INT sessionId;
+            ustring stationName;
+            int state;
+        });
+        apiWTSFreeMemory(infos.p);
+        return ret;
+    }
+};
+
+eachSession = function() {
+    var s = sessions() : {};
+    var i, v;
+    return function() {
+        i, v = ..table.next(s, i);
+        if(v) return v.sessionId, v.stationName, v.state;
+    };
+};
+
+activeSessionId = function() {
+    return apiWTSGetActiveConsoleSessionId();
+};
+
+msgbox = function(str, title, timeout, style, sid) {
+    if(sid === null) sid = activeSessionId();
+    if(sid === null) return;
+
+    var styleMap = {
+        error = 0x10;
+        stop = 0x10;
+        hand = 0x10;
+        question = 0x23;
+        confirm = 0x21;
+        test = 0x21;
+        warn = 0x30;
+        info = 0x40;
+    };
+    if(style === null) style = 0x40;
+    else style = styleMap[style] || tonumber(style) || 0;
+
+    if(type(str) == type.table) str = ..table.tostring(str);
+    var msgStr = tostring(str);
+    var titleStr = tostring(title : self.serviceName : "service");
+    var msgW = ..string.toUtf16(msgStr);
+    var titleW = ..string.toUtf16(titleStr);
+
+    var resp = { int v };
+    if(apiWTSSendMessageW(null, sid, titleStr, #titleW, msgStr, #msgW, style, timeout : 0, resp, timeout !== null)) {
+        return resp.v;
+    }
+};
+
+msgboxErr = function(str, title) {
+    return msgbox(str, title, null, 0x10/*_MB_ICONHAND*/);
+};
+
+msgboxTest = function(str, title, timeout) {
+    return msgbox(str, title, timeout : 10000, 0x1 | 0x20/*_MB_OKCANCEL|_MB_ICONQUESTION*/) == 1/*_IDOK*/;
+};

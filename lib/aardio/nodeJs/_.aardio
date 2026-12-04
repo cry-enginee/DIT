@@ -1,0 +1,800 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：nodeJs（x86/x64 统一实现）
+
+import win;
+import win.reg;
+import wsock;
+import process;
+import process.popen;
+import JSON;
+import JSON.rpcStream;
+import fsys;
+import inet.httpFile;
+import zlib.unzip;
+
+namespace nodeJs;
+
+var searchPathExe = function(filename) {
+    if(!filename || #filename == 0) return null;
+    var pathEnv = ..string.getenv("PATH");
+    if(!pathEnv || #pathEnv == 0) return null;
+    var parts = ..string.split(pathEnv, ";");
+    for(i = 1; #parts; 1) {
+        var dir = ..string.trim(parts[i], ' \t\r\n"');
+        if(#dir > 0) {
+            var cand = ..io.joinpath(dir, filename);
+            if(..io.exists(cand)) return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+var addEnvPath = function(dir) {
+    if(!dir || #dir == 0) return;
+    var full = ..io.fullpath(dir);
+    var cur = ..string.getenv("PATH") : "";
+    var parts = ..string.split(cur, ";");
+    var lowerFull = ..string.lower(..string.trimRight(full, "\/"));
+    for(i = 1; #parts; 1) {
+        var item = ..string.lower(..string.trimRight(..string.trim(parts[i], ' \t\r\n"'), "\/"));
+        if(item == lowerFull) return;
+    }
+    if(#cur > 0) ..string.setenv("PATH", full ++ ";" ++ cur);
+    else ..string.setenv("PATH", full);
+};
+
+var splitCommandTokens = function(str) {
+    var tokens = {};
+    if(!str || #str == 0) return tokens;
+    var n = #str;
+    var i = 1;
+    while(i <= n) {
+        while(i <= n && (str[i] == 0x20 || str[i] == 0x09 || str[i] == 0x0D || str[i] == 0x0A)) i += 1;
+        if(i > n) break;
+        var buf = {};
+        var inQuote = false;
+        while(i <= n) {
+            var c = str[i];
+            if(c == 0x22) {
+                inQuote = !inQuote;
+                i += 1;
+            } elseif(c == 0x5C && i < n && str[i + 1] == 0x22) {
+                ..table.push(buf, '"');
+                i += 2;
+            } elseif(!inQuote && (c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A)) {
+                break;
+            } else {
+                ..table.push(buf, ..string.slice(str, i, i));
+                i += 1;
+            }
+        }
+        ..table.push(tokens, ..string.join(buf));
+    }
+    return tokens;
+};
+
+var PROCESS_RPC_JS = `const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
+rl.on('line', function(line) {
+    let request;
+    try { request = JSON.parse(line); } catch (e) {
+        console.log(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null }));
+        return;
+    }
+    if (!request || !request.method) {
+        console.log(JSON.stringify({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid Request" }, id: request ? request.id : null }));
+        return;
+    }
+    const params = Array.isArray(request.params) ? request.params : (request.params !== undefined ? [request.params] : []);
+    try {
+        const parts = String(request.method).split('.');
+        let target = global;
+        let parent = global;
+        for (let i = 0; i < parts.length; i++) {
+            parent = target;
+            target = target ? target[parts[i]] : undefined;
+        }
+        if (typeof target === 'function') {
+            const result = target.apply(parent, params);
+            if (request.id !== undefined && request.id !== null) {
+                console.log(JSON.stringify({ jsonrpc: "2.0", result: result, id: request.id }));
+            }
+        } else {
+            if (request.id !== undefined && request.id !== null) {
+                console.log(JSON.stringify({ jsonrpc: "2.0", error: { code: -32601, message: "Method not found" }, id: request.id }));
+            }
+        }
+    } catch (e) {
+        if (request.id !== undefined && request.id !== null) {
+            console.log(JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: e && e.message ? e.message : String(e) }, id: request.id }));
+        }
+    }
+});
+`;
+
+var createStdioRpcClient = function(exePath, cmdArgs, startInfo) {
+    var prcs, err = ..process.popen(exePath, cmdArgs, startInfo);
+    if(!prcs) return null, err;
+    prcs.codepage = 65001;
+    prcs.killOnExit();
+
+    var stream = ..JSON.rpcStream();
+    var rpcObj = {
+        process = prcs;
+        charset = "UTF-8";
+        version = "2.0";
+        varargs = true;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastResponseData = null;
+
+        setStrictMode = function(ms) {
+            if(ms === null) ms = 30000;
+            if(ms <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.timeoutMs = ms;
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            if(!owner.process) return null, "RPC 客户端已关闭";
+            var jsonData = ..JSON.stringify(reqData);
+            if(owner.afterJsonStringify) {
+                jsonData = owner.afterJsonStringify(jsonData);
+                if(!jsonData) return null;
+            }
+            if(!owner.process.writeUtf8(jsonData, '\n')) {
+                return null, "目标进程已关闭标准输入";
+            }
+            if(reqData.id === null) return true;
+
+            var proc = owner.process;
+            var repData, recvErr = stream.receive(reqData, function() {
+                var out, errOut = proc.peek(0);
+                return out, errOut;
+            }, owner.timeoutMs);
+            owner.lastResponseData = stream.lastResponseData;
+            if(!repData) return null, recvErr : stream.lastStderr : "RPC 调用超时或无响应";
+            if(repData[["error"]]) {
+                return repData, ..JSON.stringify(repData[["error"]], true);
+            }
+            return repData;
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                params = owner.varargs ? { ... } : ...;
+            };
+            if(owner.beforeRequest) reqData = owner.beforeRequest(reqData);
+            var ok, postErr = owner.postData(reqData);
+            if(!postErr) return true;
+            return null, postErr;
+        };
+
+        xcall = function(method, ...) {
+            owner.requestSequence += 1;
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = owner.strict ? ("node-" ++ tostring(owner.requestSequence)) : owner.requestSequence;
+                params = owner.varargs ? { ... } : ...;
+            };
+            if(owner.beforeRequest) reqData = owner.beforeRequest(reqData);
+            return owner.postData(reqData);
+        };
+
+        stillActive = function() { return owner.process ? owner.process.stillActive() : false; };
+        getExitCode = function() { return owner.process ? owner.process.getExitCode() : null; };
+        wait = function(t) { return owner.process ? owner.process.wait(t) : null; };
+        waitOne = function(t) { return owner.process ? owner.process.waitOne(t) : null; };
+        terminate = function() { if(owner.process) owner.process.terminate(); };
+        close = function() {
+            if(owner.process) {
+                owner.process.close();
+                owner.process = null;
+            }
+        };
+    };
+
+    var clientMeta;
+    clientMeta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @clientMeta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    var client = { rpc = rpcObj; @clientMeta };
+    return client;
+};
+
+nodeDir = null;
+nodeExePath = null;
+npmCliJsPath = null;
+nodeModulesPath = null;
+localModulesPath = null;
+version = null;
+majorVersion = null;
+port = null;
+options = null;
+workDir = ..io.fullpath("/");
+
+getInstallPath = function() {
+    var envPath = ..string.getenv("NODE_EXE");
+    if(envPath && ..io.exists(envPath)) return ..io.fullpath(envPath);
+
+    var inPath = searchPathExe("node.exe");
+    if(inPath) return inPath;
+
+    var candidates = {
+        "C:\Program Files\nodejs\node.exe";
+        "D:\Program Files\nodejs\node.exe";
+        "C:\Program Files (x86)\nodejs\node.exe";
+    };
+    var localApp = ..string.getenv("LOCALAPPDATA");
+    if(localApp) {
+        ..table.push(candidates, ..io.joinpath(localApp, "Programs\nodejs\node.exe"));
+    }
+    for(i = 1; #candidates; 1) {
+        if(..io.exists(candidates[i])) return candidates[i];
+    }
+
+    var regDir = ..win.reg.queryWow64("HKEY_LOCAL_MACHINE\SOFTWARE\Node.js", "InstallPath")
+        || ..win.reg.query("HKEY_LOCAL_MACHINE\SOFTWARE\Node.js", "InstallPath");
+    if(regDir) {
+        var cand = ..io.joinpath(regDir, "node.exe");
+        if(..io.exists(cand)) return ..io.fullpath(cand);
+    }
+    return null;
+};
+
+var makeCmdLine = function(prefix, cmdArgs, ...) {
+    var out = {};
+    if(self.options !== null) {
+        var optStr = ..process.cmdArgs(self.options);
+        if(optStr && #optStr > 0) ..table.push(out, optStr);
+    }
+    if(prefix && #prefix > 0) ..table.push(out, prefix);
+    var argStr = ..process.cmdArgs(cmdArgs, ...);
+    if(argStr && #argStr > 0) ..table.push(out, argStr);
+    return ..string.join(out, " ");
+};
+
+var resolveWritableModulesDir = function() {
+    if(localModulesPath && ..io.isDir(localModulesPath)) return localModulesPath;
+    if(nodeModulesPath && ..io.isDir(nodeModulesPath)) {
+        var probe = ..io.joinpath(nodeModulesPath, ".dit_write_probe");
+        if(..string.save(probe, "")) {
+            ..io.remove(probe);
+            localModulesPath = nodeModulesPath;
+            return localModulesPath;
+        }
+    }
+    var fallback = ..io.appData("aardio/std/nodeJs/node_modules");
+    ..io.createDir(fallback);
+    localModulesPath = ..io.fullpath(fallback);
+    return localModulesPath;
+};
+
+install = function(portable) {
+    if(nodeExePath && ..io.exists(nodeExePath)) {
+        return true;
+    }
+
+    if(!portable) {
+        nodeExePath = getInstallPath();
+    }
+
+    if(nodeExePath && ..io.exists(nodeExePath)) {
+        nodeDir = ..fsys.getParentDir(nodeExePath);
+        npmCliJsPath = ..io.joinpath(nodeDir, "node_modules\npm\bin\npm-cli.js");
+
+        nodeDir = ..fsys.shortpath(nodeDir) : nodeDir;
+        nodeExePath = ..fsys.shortpath(nodeExePath) : nodeExePath;
+        if(..io.exists(npmCliJsPath)) {
+            npmCliJsPath = ..fsys.shortpath(npmCliJsPath) : npmCliJsPath;
+        }
+
+        var vOut = pget("-v");
+        if(vOut && #vOut > 0) {
+            if(vOut[1] == 'v'#) vOut = ..string.right(vOut, -2);
+            version = vOut;
+        }
+    } else {
+        if(!_WIN7_LATER) error("Node.js 已不支持 XP 系统！", 2);
+        var targetVer = type(portable) == "string" ? portable : (_WIN10_LATER ? "18.13.0" : "13.14.0");
+        var arch = _WIN_64 ? "x64" : "x86";
+        var baseDir = ..io.appData("aardio/std/nodeJs");
+        ..io.createDir(baseDir);
+        var extractDir = ..io.joinpath(baseDir, "node-v" ++ targetVer ++ "-win-" ++ arch);
+        var candidateExe = ..io.joinpath(extractDir, "node.exe");
+
+        if(!..io.exists(candidateExe)) {
+            if(!portable) return false;
+            var url = "https://cdn.npmmirror.com/binaries/node/v" ++ targetVer ++ "/node-v" ++ targetVer ++ "-win-" ++ arch ++ ".zip";
+            var zipPath = ..io.joinpath(baseDir, "node-v" ++ targetVer ++ ".zip");
+            var dl = ..inet.httpFile(url, zipPath);
+            var ok = dl.download();
+            dl.close();
+            if(ok) {
+                ..zlib.unzip.extract(zipPath, baseDir);
+                ..io.remove(zipPath);
+            } else {
+                ..io.remove(zipPath);
+                return false;
+            }
+        }
+
+        if(..io.exists(candidateExe)) {
+            version = targetVer;
+            nodeExePath = ..fsys.shortpath(candidateExe) : candidateExe;
+            nodeDir = ..fsys.shortpath(extractDir) : extractDir;
+            npmCliJsPath = ..io.joinpath(nodeDir, "node_modules\npm\bin\npm-cli.js");
+            ..string.setenv("NPM_CONFIG_PREFIX", nodeDir);
+            var npmrc = ..io.joinpath(nodeDir, ".npmrc");
+            if(!..io.exists(npmrc)) ..string.save(npmrc, "");
+            ..string.setenv("NPM_CONFIG_USERCONFIG", ..fsys.shortpath(npmrc) : npmrc);
+        }
+    }
+
+    if(nodeExePath && ..io.exists(nodeExePath) && nodeDir && ..io.exists(nodeDir)) {
+        if(version) {
+            var maj = ..string.match(version, "^\d+");
+            majorVersion = maj ? tonumber(maj) : 18;
+        } else {
+            majorVersion = 18;
+        }
+
+        addEnvPath(nodeDir);
+        ..string.setenv("NODE_EXE", nodeExePath);
+        if(npmCliJsPath) ..string.setenv("NPM_CLI_JS", npmCliJsPath);
+        ..string.setenv("NODE_SKIP_PLATFORM_CHECK", "1");
+
+        var globalPrefix = prefix();
+        var modsPath = globalPrefix ? ..io.joinpath(globalPrefix, "node_modules") : ..io.joinpath(nodeDir, "node_modules");
+        nodeModulesPath = modsPath;
+        var writableMods = resolveWritableModulesDir();
+
+        var npParts = {};
+        if(writableMods && #writableMods > 0) ..table.push(npParts, writableMods);
+        if(modsPath && #modsPath > 0 && ..string.cmp(modsPath, writableMods) != 0) ..table.push(npParts, modsPath);
+        var curNodePath = ..string.getenv("NODE_PATH");
+        if(curNodePath && #curNodePath > 0) ..table.push(npParts, curNodePath);
+        ..string.setenv("NODE_PATH", ..string.join(npParts, ";"));
+        if(modsPath && ..io.exists(modsPath)) addEnvPath(modsPath);
+
+        startEnviron({});
+        return true;
+    }
+    return false;
+};
+
+var resolveNodeCmd = function(filename) {
+    if(nodeDir) {
+        var c1 = ..io.joinpath(nodeDir, filename ++ ".cmd");
+        if(..io.exists(c1)) return c1;
+    }
+    var gPrefix = prefix();
+    if(gPrefix) {
+        var c2 = ..io.joinpath(gPrefix, filename ++ ".cmd");
+        if(..io.exists(c2)) return c2;
+    }
+    var inPath = searchPathExe(filename ++ ".cmd") || searchPathExe(filename ++ ".exe");
+    if(inPath) return inPath;
+    return filename;
+};
+
+cmd = function(filename, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var rest = { ... };
+    if(cmdArgs !== null || #rest > 0) {
+        cmdArgs = ..process.cmdArgs(cmdArgs, ...);
+    } elseif(filename) {
+        var tokens = splitCommandTokens(filename);
+        if(#tokens == 0) error("参数错误", 2);
+        filename = ..table.shift(tokens, 1);
+        cmdArgs = ..process.cmdArgs(tokens);
+    } else {
+        error("参数错误", 2);
+    }
+
+    var exe = resolveNodeCmd(filename);
+    var prcs, err = ..process(exe, cmdArgs, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.wait();
+        prcs.free();
+        return true;
+    }
+    return null, err;
+};
+
+execFile = function(path, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var line = makeCmdLine(..process.escapeArgument(..io.fullpath(path)), cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        return prcs;
+    }
+    return null, err;
+};
+
+exec = function(code, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+
+    if(code && majorVersion && majorVersion < 8) {
+        var tmp = ..io.tmpname("node", ".js");
+        ..string.save(tmp, code);
+        var prcs, err = execFile(tmp, cmdArgs, ...);
+        if(prcs) {
+            prcs.beforeClose = function() {
+                ..io.remove(tmp);
+            };
+        }
+        return prcs, err;
+    }
+
+    var line = makeCmdLine("-", cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        if(code) {
+            prcs.write(code);
+            prcs.writeClose();
+        }
+        return prcs;
+    }
+    return null, err;
+};
+
+execLimit = function(...) {
+    var prcs, err = exec(...);
+    if(prcs) prcs.killOnExit();
+    return prcs, err;
+};
+
+self.eval = function(js) {
+    if(!install()) return null, "未找到 Node.js";
+    var prcs, err = ..process.popen(nodeExePath, { "-p"; "JSON.stringify(" ++ tostring(js) ++ ")" }, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        var out, errOut = prcs.readAll();
+        if(out && #out > 0) {
+            var ret = ..JSON.tryParse(out);
+            if(ret !== null || out == "null") return ret;
+        }
+        if(errOut && #errOut > 0) return null, errOut;
+        return null;
+    }
+    return null, err;
+};
+
+start = function(path, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    if(!..io.exists(path)) {
+        var code = path;
+        path = ..io.tmpname("node", ".js");
+        ..string.save(path, tostring(code) ++ "; const __dit_fs = require('fs'); try { __dit_fs.unlinkSync(__filename); } catch(e) {}");
+    } else {
+        path = ..io.fullpath(path);
+    }
+
+    var args = makeCmdLine(..process.escapeArgument(path), ...);
+    var prcs, err = ..process.popen(nodeExePath, args, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) prcs.codepage = 65001;
+    return prcs, err;
+};
+
+startLimit = function(...) {
+    var prcs, err = start(...);
+    if(prcs) prcs.killOnExit();
+    return prcs, err;
+};
+
+startRpc = function(path, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var rpcDir = resolveWritableModulesDir();
+    var rpcJsPath = ..io.joinpath(rpcDir, "aardio\process\rpc.js");
+    ..fsys.createParentDir(rpcJsPath);
+    ..string.save(rpcJsPath, PROCESS_RPC_JS);
+    var escapedRpc = ..string.replace(rpcJsPath, "\\", "\\\\");
+
+    var scriptPath;
+    if(!..io.exists(path)) {
+        scriptPath = ..io.tmpname("node", ".js");
+        ..string.save(scriptPath, tostring(path)
+            ++ '\n' ++ "require('" ++ escapedRpc ++ "');" ++ '\n'
+            ++ "const __dit_fs = require('fs'); try { __dit_fs.unlinkSync(__filename); } catch(e) {}" ++ '\n');
+    } else {
+        scriptPath = ..io.tmpname("node", ".js");
+        var targetPath = ..string.replace(..io.fullpath(path), "\\", "\\\\");
+        ..string.save(scriptPath, "require('" ++ targetPath ++ "');" ++ '\n'
+            ++ "require('" ++ escapedRpc ++ "');" ++ '\n'
+            ++ "const __dit_fs = require('fs'); try { __dit_fs.unlinkSync(__filename); } catch(e) {}" ++ '\n');
+    }
+
+    var args = makeCmdLine(..process.escapeArgument(scriptPath), ...);
+    return createStdioRpcClient(nodeExePath, args, { workDir = ..io.fullpath(self.workDir) });
+};
+
+requireResolve = function(module) {
+    if(!module) return null;
+    if(..string.indexOf(module, "@", 2)) {
+        module = ..string.match(module, ".[^@]+");
+    }
+    return self.eval('require.resolve("' ++ tostring(module) ++ '")');
+};
+
+require = function(module, ...) {
+    if(!install()) return null;
+    var modules = { module; ... };
+    for(i = 1; #modules; 1) {
+        var m = modules[i];
+        if(m && !requireResolve(m)) {
+            cnpm("install", "-g", m);
+            if(m == "aardio") cnpm("install", "-g", "ws");
+        }
+    }
+    return true;
+};
+
+prequire = function(echo, module, ...) {
+    if(!install()) return null;
+    if(!type.isString(module)) error("参数 @2 必须指定模块名", 2);
+    var modules = { module; ... };
+    for(i = 1; #modules; 1) {
+        var m = modules[i];
+        if(m && !requireResolve(m)) {
+            pcnpm(echo, "install", "-g", m);
+            if(m == "aardio") pcnpm(echo, "install", "-g", "ws");
+        }
+    }
+    return true;
+};
+
+requireByJs = function(js) {
+    if(!install()) return null;
+    for(m in ..string.gmatch(js, `require\(\s*['"]([^'"\s``]+)`)) {
+        if(m == "startEnviron" || m == "aardio/process/rpc") continue;
+        if(!requireResolve(m)) {
+            cnpm("install", "-g", m);
+            if(m == "aardio") cnpm("install", "-g", "ws");
+        }
+    }
+    return true;
+};
+
+prequireByJs = function(echo, js) {
+    if(!install()) return null;
+    if(!type.isString(js)) error("参数 @2 必须是指定 JavaScript 代码的字符串", 2);
+    for(m in ..string.gmatch(js, `require\(\s*['"]([^'"\s``]+)`)) {
+        if(m == "startEnviron" || m == "aardio/process/rpc") continue;
+        if(!requireResolve(m)) {
+            pcnpm(echo, "install", "-g", m);
+            if(m == "aardio") pcnpm(echo, "install", "-g", "ws");
+        }
+    }
+    return true;
+};
+
+config = function(k, v) {
+    if(!install()) return null, "未找到 Node.js";
+    var cmdArgs;
+    if(k && v) cmdArgs = { npmCliJsPath; "config"; "set"; k; v };
+    elseif(k) cmdArgs = { npmCliJsPath; "config"; "get"; k };
+    else cmdArgs = { npmCliJsPath; "config"; "list" };
+
+    var prcs, err = ..process.popen(nodeExePath, cmdArgs, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        var out, errOut = prcs.readAll();
+        if(out && #out > 0) return ..string.trim(out);
+        if(errOut && #errOut > 0) return null, errOut;
+        return "";
+    }
+    return null, err;
+};
+
+prefix = function() {
+    if(!nodeExePath || !..io.exists(nodeExePath)) {
+        if(!install()) return null;
+    }
+    if(npmCliJsPath && ..io.exists(npmCliJsPath)) {
+        var p = config("prefix");
+        if(p && #p > 0) return p;
+    }
+    return nodeDir;
+};
+
+npm = function(cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var line = makeCmdLine(..process.escapeArgument(npmCliJsPath), cmdArgs, ...);
+    var prcs, err = ..process(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.waitOne();
+        return prcs;
+    }
+    return null, err;
+};
+
+pnpm = function(echo, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var line = makeCmdLine(..process.escapeArgument(npmCliJsPath), cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        prcs.logResponse(echo);
+        prcs.writeClose();
+        prcs.waitOne();
+        prcs.close();
+        return true;
+    }
+    return null, err;
+};
+
+cnpm = function(cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    if(!requireResolve("cnpm")) {
+        npm("install", "--force", "-g", "cnpm", "--registry=https://registry.npmmirror.com");
+    }
+    var cnpmBin = ..io.joinpath(prefix() : nodeDir, "node_modules\cnpm\bin\cnpm");
+    var target = ..io.exists(cnpmBin) ? (..fsys.shortpath(cnpmBin) : cnpmBin) : "cnpm";
+    var line = makeCmdLine(..process.escapeArgument(target), cmdArgs, ...);
+    var prcs, err = ..process(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.waitOne();
+        return prcs;
+    }
+    return null, err;
+};
+
+cnpmSync = function(module) {
+    return cnpm("sync", module);
+};
+
+pcnpm = function(echo, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    if(!requireResolve("cnpm")) {
+        pnpm(echo, "install", "-g", "--force", "cnpm", "--registry=https://registry.npmmirror.com");
+    }
+    var cnpmBin = ..io.joinpath(prefix() : nodeDir, "node_modules\cnpm\bin\cnpm");
+    var target = ..io.exists(cnpmBin) ? (..fsys.shortpath(cnpmBin) : cnpmBin) : "cnpm";
+    var line = makeCmdLine(..process.escapeArgument(target), cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        prcs.logResponse(echo);
+        prcs.writeClose();
+        prcs.waitOne();
+        prcs.close();
+        return true;
+    }
+    return null, err;
+};
+
+npmget = function(cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var line = makeCmdLine(..process.escapeArgument(npmCliJsPath), cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        var ret, errOut = prcs.readAll();
+        if(ret) ret = ..string.trim(ret);
+        if(errOut && (ret === null || #ret == 0)) return null, errOut;
+        return ret;
+    }
+    return null, err;
+};
+
+pcmd = function(filename, cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var rest = { ... };
+    if(cmdArgs !== null || #rest > 0) {
+        cmdArgs = ..process.cmdArgs(cmdArgs, ...);
+    } elseif(filename) {
+        var tokens = splitCommandTokens(filename);
+        if(#tokens == 0) error("参数错误", 2);
+        filename = ..table.shift(tokens, 1);
+        cmdArgs = ..process.cmdArgs(tokens);
+    } else {
+        error("参数错误", 2);
+    }
+
+    var line = makeCmdLine(null, cmdArgs);
+    var exe = resolveNodeCmd(filename);
+    var prcs, err = ..process.popen(exe, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        return prcs;
+    }
+    return null, err;
+};
+
+cmdget = function(filename, cmdArgs, ...) {
+    var prcs, err = pcmd(filename, cmdArgs, ...);
+    if(prcs) {
+        prcs.codepage = 65001;
+        var ret, errOut = prcs.readAll();
+        if(ret) ret = ..string.trim(ret);
+        if(errOut && (ret === null || #ret == 0)) return null, errOut;
+        return ret;
+    }
+    return null, err;
+};
+
+popen = function(cmdArgs, ...) {
+    if(!install()) return null, "未找到 Node.js";
+    var line = makeCmdLine(null, cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        return prcs;
+    }
+    return null, err;
+};
+
+pget = function(cmdArgs, ...) {
+    if(!nodeExePath || !..io.exists(nodeExePath)) {
+        if(!install()) return null, "未找到 Node.js";
+    }
+    var line = makeCmdLine(null, cmdArgs, ...);
+    var prcs, err = ..process.popen(nodeExePath, line, { workDir = ..io.fullpath(self.workDir) });
+    if(prcs) {
+        prcs.codepage = 65001;
+        var ret, errOut = prcs.readAll();
+        if(ret) ret = ..string.trim(ret);
+        if(errOut && (ret === null || #ret == 0)) return null, errOut;
+        return ret;
+    }
+    return null, err;
+};
+
+freePort = function() {
+    self.port = ..wsock.getFreePort();
+    if(self.port) {
+        ..string.setenv("PORT", tostring(self.port));
+    }
+    return self.port;
+};
+
+startEnviron = function(environ) {
+    if(!nodeExePath || !..io.exists(nodeExePath)) {
+        if(!install()) return null, "未找到 Node.js";
+    }
+    if(type(environ) != "table") error("参数必须指定一个表对象", 2);
+    environ.port = freePort();
+
+    var aarStartEnviron = ..string.getenv("aarStartEnviron");
+    if(aarStartEnviron && #aarStartEnviron > 0) {
+        var prev = ..JSON.tryParse(aarStartEnviron);
+        if(type(prev) == "table") {
+            environ = ..table.assign(prev, environ);
+        }
+    }
+
+    ..string.setenv("aarStartEnviron", ..JSON.stringify(environ));
+    var modsDir = resolveWritableModulesDir();
+    if(modsDir) {
+        var sePath = ..io.joinpath(modsDir, "startEnviron.js");
+        ..string.save(sePath, "module.exports = JSON.parse(process.env.aarStartEnviron || '{}');");
+
+        var rpcPath = ..io.joinpath(modsDir, "aardio\process\rpc.js");
+        ..fsys.createParentDir(rpcPath);
+        ..string.save(rpcPath, PROCESS_RPC_JS);
+    }
+    return environ;
+};
+
+freePort();

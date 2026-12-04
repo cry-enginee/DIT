@@ -1,0 +1,461 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：web.rest.polyHaven（x86/x64 统一实现）
+
+import web.rest.jsonLiteClient;
+import crypt;
+import fsys;
+import win.guid;
+
+namespace web.rest;
+
+var newUuid = function() {
+    var g = tostring(..win.guid.create());
+    g = ..string.replace(g, "[\{\}]", "");
+    return ..string.lower(g);
+};
+
+var getFileAttributesW = ::Kernel32.api("GetFileAttributesW", "INT(ustring lpFileName)");
+var moveFileExW = ::Kernel32.api("MoveFileExW", "int(ustring lpExistingFileName, ustring lpNewFileName, INT dwFlags)");
+
+class polyHaven {
+    ctor(config) {
+        if(type(config) == "string") config = { userAgent = config; };
+        config = ..table.assign({}, config);
+        if(!config.userAgent || !#config.userAgent) {
+            config.userAgent = "aardio-polyHaven/" ++ version;
+        }
+
+        this = ..web.rest.jsonLiteClient(config);
+        this.defaultUrlTemplate = "https://api.polyhaven.com";
+        this.defaultHttpMethod = "GET";
+
+        if(this._http) {
+            this._http.securityFlagIgnoreUnknownCa = false;
+            this._http.securityFlagIgnoreCertCnInvalid = false;
+            this._http.securityFlagIgnoreCertDateInvalid = false;
+            this._http.securityFlagIgnoreWrongUsage = false;
+            this._http.securityFlagIgnoreRevocation = false;
+        }
+    };
+
+    getTypes = function() {
+        return this.api().types.get();
+    };
+
+    getAssets = function(params) {
+        var query, err = queryParameters(params, "assets");
+        if(!query) return null, err;
+        return this.api().assets.get(query);
+    };
+
+    getInfo = function(id) {
+        if(!validId(id)) return null, "无效的 Poly Haven 资产 ID";
+        return this.api().info[id].get();
+    };
+
+    getFiles = function(id) {
+        if(!validId(id)) return null, "无效的 Poly Haven 资产 ID";
+        return this.api().files[id].get();
+    };
+
+    getAuthor = function(id) {
+        if(type(id) != "string" || !#..string.trim(id)) return null, "作者 ID 不能为空";
+        return this.api().author[id].get();
+    };
+
+    getCategories = function(assetType, within) {
+        if(assetType === null) assetType = "all";
+        if(type(assetType) != "string") return null, "资产类型必须是单个字符串";
+        var query, err = queryParameters({ ["in"] = within; }, "categories");
+        if(!query) return null, err;
+        return this.api().categories[assetType].get(query);
+    };
+
+    getTaxonomy = function(assetType) {
+        if(assetType) return this.api().taxonomy[assetType].get();
+        return this.api().taxonomy.get();
+    };
+
+    search = function(text, params) {
+        if(type(text) != "string" || !#..string.trim(text)) return null, "搜索词不能为空";
+        var query, err = queryParameters(params, "search");
+        if(!query) return null, err;
+        query.q = ..string.lower(..string.trim(text));
+        return this.api().search.get(query);
+    };
+
+    planDownload = function(id, options) {
+        var files, err, code = this.getFiles(id);
+        if(!files) return null, err, code;
+        return buildPlan(id, files, options);
+    };
+
+    download = function(plan, directory, options) {
+        return _download(this, plan, directory, options);
+    };
+
+    downloadAsset = function(id, directory, options) {
+        var plan, err, detail = this.planDownload(id, options);
+        if(!plan) return null, err, detail;
+        return this.download(plan, directory, options);
+    };
+}
+
+namespace polyHaven {
+    version = "0.1.1";
+
+    validId = function(id) {
+        return (type(id) == "string") && !!..string.match(id, "^[A-Za-z0-9_\-]+$") && (#id <= 180);
+    };
+
+    var assetScalarParams = {
+        type = true; t = true; category = true; cat = true;
+        collection = true; vault = true; future = true;
+    };
+
+    queryParameters = function(params, endpoint) {
+        if(params !== null && type(params) != "table") return null, "筛选参数必须为表";
+        var out = {};
+        if(params) {
+            for(k, v in params) {
+                if(type(k) != "string") return null, "筛选参数名必须为字符串";
+                if(type(v) == "table") {
+                    if(endpoint == "search" || (endpoint == "assets" && assetScalarParams[k])) {
+                        return null, "参数 " ++ k ++ " 只接受单个值，不支持数组或表";
+                    }
+                    if(!..table.isArrayLike(v) || !..table.len(v)) {
+                        return null, "参数 " ++ k ++ " 必须是非空数组或单个值";
+                    }
+                    var values = {};
+                    for(i, item in ..table.eachIndex(v)) {
+                        var typ = type(item);
+                        if(typ != "string" && typ != "number" && typ != "boolean") {
+                            return null, "参数 " ++ k ++ " 的数组元素必须是单个值";
+                        }
+                        ..table.push(values, tostring(item));
+                    }
+                    v = ..string.join(values, ",");
+                } elseif(type(v) == "boolean") {
+                    v = tostring(v);
+                }
+                out[k] = v;
+            }
+        }
+        return out;
+    };
+
+    var safeRelative = function(path) {
+        if(type(path) != "string" || !#path) return null, "相对路径不能为空";
+        path = ..string.replace(path, "@\", "/");
+        var parts = ..string.split(path, "/");
+        for(i, part in parts) {
+            if(!#part || part == "." || part == ".." || ..string.match(part, "[. ]$")
+                || !..string.match(part, "^[A-Za-z0-9_ .()\-]+$")) {
+                return null, "不安全的相对路径：" ++ path;
+            }
+            var stem = ..string.upper(..string.split(part, ".")[1]);
+            if(stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL"
+                || ..string.match(stem, "^<COM>|<LPT>[1-9]$")) {
+                return null, "Windows 保留文件名：" ++ path;
+            }
+        }
+        return path;
+    };
+
+    var fileNameFromUrl = function(url) {
+        if(type(url) != "string") return null, "文件 URL 缺失";
+        var host, path = ..string.match(url, "^https\://([^/]+)/([^?#]+)$");
+        if(host != "dl.polyhaven.org" && host != "dl.polyhaven.com" && host != "cdn.polyhaven.com") {
+            return null, "下载 URL 必须指向 Poly Haven 官方 HTTPS 文件节点";
+        }
+        var parts = ..string.split(path, "/");
+        return safeRelative(parts[#parts]);
+    };
+
+    var descriptor = function(file, relative) {
+        if(type(file) != "table") return null, "无效的文件描述";
+        var name, err = fileNameFromUrl(file.url);
+        if(!name) return null, err;
+        var path, e = safeRelative(relative : name);
+        if(!path) return null, e;
+        if(type(file.size) != "number" || file.size <= 0 || file.size != ..math.floor(file.size)) {
+            return null, "文件大小缺失或无效";
+        }
+        if(type(file.md5) != "string" || !..string.match(file.md5, "^[0-9a-fA-F]{32}$")) {
+            return null, "文件 MD5 缺失或无效";
+        }
+        return {
+            relativePath = path;
+            url = file.url;
+            size = file.size;
+            md5 = ..string.lower(file.md5);
+        };
+    };
+
+    selectFile = function(files, kind, resolution, format) {
+        if(type(files) != "table") return null, "文件清单必须为表";
+        if(resolution === null) resolution = "1k";
+        if(!kind) {
+            if(files.hdri) kind = "hdri";
+            else kind = "blend";
+        }
+        if(!format) {
+            if(kind == "hdri") format = "exr";
+            else format = kind;
+        }
+        var kindNode = files[[kind]];
+        var resNode = kindNode ? kindNode[[resolution]] : null;
+        var entry = resNode ? resNode[[format]] : null;
+        if(!entry || !entry[["url"]]) {
+            return null, "未提供文件变体：" ++ kind ++ "/" ++ resolution ++ "/" ++ format;
+        }
+        return entry;
+    };
+
+    buildPlan = function(id, files, options) {
+        if(!validId(id)) return null, "无效的 Poly Haven 资产 ID";
+        options = options : {};
+        var kind = options.kind;
+        if(!kind) {
+            if(files && files[["hdri"]]) kind = "hdri";
+            else kind = "blend";
+        }
+        var resolution = options.resolution : "1k";
+        var format = options.format;
+        if(!format) {
+            if(kind == "hdri") format = "exr";
+            else format = kind;
+        }
+
+        var file, err = selectFile(files, kind, resolution, format);
+        if(!file) return null, err;
+        var main, e = descriptor(file);
+        if(!main) return null, e;
+
+        var plan = {
+            assetId = id;
+            kind = kind;
+            resolution = resolution;
+            format = format;
+            mainRelativePath = main.relativePath;
+            files = { main };
+            totalSize = main.size;
+            source = "Poly Haven";
+            assetUrl = "https://polyhaven.com/a/" ++ id;
+        };
+
+        var seen = { [..string.lower(main.relativePath)] = true; };
+        var includes = file.include : {};
+        for(path, entry in ..table.eachName(includes)) {
+            if(entry && entry[["include"]]) return null, "暂不支持嵌套 include";
+            var dep, depErr = descriptor(entry, path);
+            if(!dep) return null, depErr;
+            var key = ..string.lower(dep.relativePath);
+            if(seen[key]) return null, "下载清单包含重复路径：" ++ dep.relativePath;
+            seen[key] = true;
+            ..table.push(plan.files, dep);
+            plan.totalSize = plan.totalSize + dep.size;
+        }
+        return plan;
+    };
+
+    verifyFile = function(path, file) {
+        if(!file || type(file[["size"]]) != "number" || type(file[["md5"]]) != "string") {
+            return null, "文件描述必须包含 size 和 md5";
+        }
+        if(!..fsys.isFile(path)) return null, "文件不存在";
+        if(tonumber(..io.getSize(path)) != file.size) return null, "文件大小不匹配";
+        var hash = ..crypt();
+        var md5, err = hash.hashFile(path, false);
+        hash.release();
+        if(!md5) return null, err;
+        if(..string.cmp(md5, file.md5) != 0) return null, "MD5 校验失败";
+        return true;
+    };
+
+    var safeTarget = function(root, relative) {
+        var current = root;
+        var parts = ..string.split(relative, "/");
+        for(i = 0; #parts; 1) {
+            if(i > 0) current = ..io.joinpath(current, parts[i]);
+            var attr = getFileAttributesW(current);
+            if(attr != 0xFFFFFFFF && attr != -1) {
+                if((attr & 0x400) != 0) return null, "拒绝写入重解析点：" ++ current;
+                if(i < #parts && (attr & 0x10) == 0) return null, "父路径不是目录：" ++ current;
+                if(i == #parts && (attr & 0x10) != 0) return null, "目标文件已是目录：" ++ current;
+            }
+        }
+        return current;
+    };
+
+    _download = function(client, plan, directory, options) {
+        options = options : {};
+        if(type(directory) != "string" || !#directory) return null, "请指定下载目录";
+        if(!plan || !validId(plan[["assetId"]]) || !..table.isArrayLike(plan[["files"]])) {
+            return null, "无效的下载计划";
+        }
+
+        var root = ..io.fullpath(directory);
+        var main, mainErr = safeRelative(plan.mainRelativePath);
+        if(!main) return null, mainErr;
+
+        var entries = {};
+        var seen = {};
+        var total = 0;
+        for(i, file in plan.files) {
+            var entry, err = descriptor(file, file.relativePath);
+            if(!entry) return null, err;
+            var key = ..string.lower(entry.relativePath);
+            if(seen[key]) return null, "下载清单包含重复路径";
+            seen[key] = true;
+            var path, e = safeTarget(root, entry.relativePath);
+            if(!path) return null, e;
+            entry.path = path;
+            total = total + entry.size;
+            ..table.push(entries, entry);
+        }
+
+        if(!seen[..string.lower(main)]) return null, "主文件不在下载计划内";
+
+        for(i, file in entries) {
+            var parts = ..string.split(file.relativePath, "/");
+            var prefix = "";
+            for(j = 1; #parts - 1; 1) {
+                if(j > 1) prefix = prefix ++ "/";
+                prefix = prefix ++ parts[j];
+                if(seen[..string.lower(prefix)]) return null, "文件与目录路径冲突：" ++ prefix;
+            }
+        }
+
+        var maxBytes = options.maxBytes;
+        if(maxBytes === null) maxBytes = 536870912;
+        if(type(maxBytes) != "number" || maxBytes < 0) return null, "maxBytes 必须是非负数";
+        if(total > maxBytes) return null, "下载计划超过 maxBytes 限制", { totalSize = total; maxBytes = maxBytes; };
+
+        var report = {
+            assetId = plan.assetId;
+            kind = plan.kind;
+            resolution = plan.resolution;
+            format = plan.format;
+            directory = root;
+            mainFile = ..io.joinpath(root, main);
+            files = {};
+            totalSize = total;
+            downloaded = 0;
+            cached = 0;
+            complete = false;
+            source = "Poly Haven";
+            assetUrl = "https://polyhaven.com/a/" ++ plan.assetId;
+        };
+
+        for(i, file in entries) {
+            if(..io.exist(file.path)) {
+                if(verifyFile(file.path, file)) {
+                    file.cached = true;
+                } elseif(options.overwrite !== true) {
+                    return null, "已有文件不同；未覆盖：" ++ file.path, report;
+                }
+            }
+        }
+
+        var completedBytes = 0;
+        var callbackError = null;
+        var notify = function(file, received, phase, chunkBytes) {
+            if(chunkBytes === null) chunkBytes = 0;
+            if(!options.onProgress) return true;
+            var cached = (file.cached === true);
+            var ok, value = ..call(options.onProgress, null, {
+                relativePath = file.relativePath;
+                path = file.path;
+                chunkBytes = chunkBytes;
+                fileBytes = received;
+                fileSize = file.size;
+                completedBytes = completedBytes;
+                overallBytes = completedBytes + (cached ? file.size : received);
+                cached = cached;
+                totalSize = total;
+                phase = phase;
+                index = #report.files + 1;
+                count = #entries;
+            });
+            if(!ok) {
+                callbackError = "进度回调出错：" ++ tostring(value);
+                return false;
+            }
+            return value;
+        };
+
+        for(i, file in entries) {
+            report.failedPath = file.path;
+            if(notify(file, 0, "begin", 0) === false) {
+                return null, callbackError : "下载已取消", report;
+            }
+            if(file.cached) {
+                report.cached = report.cached + 1;
+            } else {
+                var safe, err = safeTarget(root, file.relativePath);
+                if(!safe) return null, err, report;
+                ..fsys.createParentDir(file.path);
+
+                var temp = file.path ++ ".ph-" ++ newUuid() ++ ".part";
+                var cancelled = false;
+                var overflow = false;
+                var received = 0;
+                var prepared, e = client.receiveFile(temp, function(data, chunkBytes) {
+                    if(cancelled || overflow || callbackError) return false;
+                    received = received + chunkBytes;
+                    if(received > file.size) {
+                        overflow = true;
+                        return false;
+                    }
+                    if(notify(file, received, "download", chunkBytes) === false) {
+                        cancelled = true;
+                        return false;
+                    }
+                });
+                if(!prepared) return null, e, report;
+
+                var ok, downloadErr = client.get(file.url);
+                if(callbackError) {
+                    ok = null;
+                    downloadErr = callbackError;
+                } elseif(cancelled) {
+                    ok = null;
+                    downloadErr = "下载已取消";
+                } elseif(overflow) {
+                    ok = null;
+                    downloadErr = "响应超过清单文件大小";
+                }
+
+                if(ok) {
+                    ok, downloadErr = verifyFile(temp, file);
+                }
+                if(ok) {
+                    var safe2, e2 = safeTarget(root, file.relativePath);
+                    if(!safe2) {
+                        ok = null;
+                        downloadErr = e2;
+                    } else {
+                        var flags = 8;
+                        if(options.overwrite === true) flags = flags | 1;
+                        var mv = moveFileExW(temp, file.path, flags);
+                        if(!mv) {
+                            ok = null;
+                            downloadErr = ..lasterr();
+                        }
+                    }
+                }
+                if(!ok) {
+                    ..io.remove(temp);
+                    return null, downloadErr, report;
+                }
+                report.downloaded = report.downloaded + 1;
+            }
+            completedBytes = completedBytes + file.size;
+            ..table.push(report.files, file);
+        }
+
+        report.failedPath = null;
+        report.complete = true;
+        return report;
+    };
+}

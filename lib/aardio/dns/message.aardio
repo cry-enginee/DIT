@@ -1,0 +1,244 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：dns.message（RFC 1035 / EDNS0 报文编解码）
+namespace dns.message;
+
+var _pack  = ..string.pack;
+var _slice = ..string.slice;
+var _join  = ..string.join;
+var _push  = ..table.push;
+var _fmt   = ..string.format;
+
+TYPE_A     = 1;
+TYPE_NS    = 2;
+TYPE_CNAME = 5;
+TYPE_SOA   = 6;
+TYPE_PTR   = 12;
+TYPE_MX    = 15;
+TYPE_TXT   = 16;
+TYPE_AAAA  = 28;
+TYPE_SRV   = 33;
+TYPE_OPT   = 41;
+TYPE_HTTPS = 65;
+
+CLASS_IN   = 1;
+
+var _typeNames = {
+    [1]  = "A";    [2]  = "NS";   [5]  = "CNAME"; [6]  = "SOA";
+    [12] = "PTR";  [15] = "MX";   [16] = "TXT";   [28] = "AAAA";
+    [33] = "SRV";  [41] = "OPT";  [65] = "HTTPS";
+};
+
+var _nameTypes = {
+    A = 1; NS = 2; CNAME = 5; SOA = 6; PTR = 12;
+    MX = 15; TXT = 16; AAAA = 28; SRV = 33; HTTPS = 65;
+};
+
+typeCode = function(t) {
+    if(..type(t) == "number") return t;
+    return _nameTypes[..string.upper(..tostring(t : "A"))] : 1;
+};
+
+typeName = function(code) {
+    return _typeNames[code] : ("TYPE" ++ ..tostring(code));
+};
+
+var u16be = function(v) { return _pack((v >>> 8) & 0xFF, v & 0xFF); };
+var r16be = function(s, p) { return (s[p] << 8) | s[p + 1]; };
+var r32be = function(s, p) {
+    return s[p] * 16777216 + s[p + 1] * 65536 + s[p + 2] * 256 + s[p + 3];
+};
+
+encodeName = function(name) {
+    var out = {};
+    var s = ..string.trim(..tostring(name : ""));
+    if(#s > 0 && s[#s] == 0x2E) s = _slice(s, 1, #s - 1);
+    if(#s > 0) {
+        var pos = 1;
+        while(pos <= #s) {
+            var dot = ..string.indexOf(s, ".", pos);
+            var seg = dot ? _slice(s, pos, dot - 1) : _slice(s, pos);
+            if(#seg > 63) return null, "DNS label exceeds 63 bytes";
+            if(#seg > 0) {
+                _push(out, _pack(#seg));
+                _push(out, seg);
+            }
+            if(!dot) break;
+            pos = dot + 1;
+        }
+    }
+    _push(out, '\0');
+    return _join(out, "");
+};
+
+decodeName = function(buf, pos) {
+    var n = #buf;
+    var labels = {};
+    var cur = pos;
+    var endPos = null;
+    var hops = 0;
+    var terminated = false;
+    while(cur <= n) {
+        var b = buf[cur];
+        if(b == 0) {
+            if(endPos === null) endPos = cur + 1;
+            terminated = true;
+            break;
+        }
+        if((b & 0xC0) == 0xC0) {
+            if(cur + 1 > n) return null, cur, "truncated pointer";
+            var ptr = (((b & 0x3F) << 8) | buf[cur + 1]) + 1;
+            if(ptr < 1 || ptr > n) return null, cur, "out-of-bounds pointer";
+            if(endPos === null) endPos = cur + 2;
+            cur = ptr;
+            hops += 1;
+            if(hops > 32) return null, cur, "pointer compression loop";
+        } else {
+            if(b > 63 || cur + b > n) return null, cur, "invalid label length";
+            _push(labels, _slice(buf, cur + 1, cur + b));
+            cur = cur + 1 + b;
+        }
+    }
+    if(!terminated) return null, cur, "unterminated DNS name";
+    if(endPos === null) endPos = cur;
+    return _join(labels, "."), endPos;
+};
+
+var formatIpv6 = function(buf, pos) {
+    var parts = {};
+    for(i = 0; 7; 1) {
+        var w = r16be(buf, pos + i * 2);
+        _push(parts, _fmt("%x", w));
+    }
+    return _join(parts, ":");
+};
+
+encodeQuery = function(domain, qtype, txid, ednsSize) {
+    var id = txid;
+    if(id === null) {
+        var r = ..crypto.randomBytes(2);
+        id = (r[1] << 8) | r[2];
+    }
+    var qt = typeCode(qtype : TYPE_A);
+    var qname, err = encodeName(domain);
+    if(!qname) return null, err;
+    var useEdns = (ednsSize === null || ednsSize > 0);
+    var arcount = useEdns ? 1 : 0;
+    // Header: ID, Flags=0x0100 (RD=1), QD=1, AN=0, NS=0, AR=arcount
+    var parts = {
+        u16be(id); u16be(0x0100); u16be(1); u16be(0); u16be(0); u16be(arcount);
+        qname; u16be(qt); u16be(CLASS_IN);
+    };
+    if(useEdns) {
+        // EDNS0 OPT RR: root(0), TYPE=41, UDP payload=1232, extRCODE/ver/flags=0, RDLEN=0
+        var psz = (ednsSize && ednsSize >= 512) ? ednsSize : 1232;
+        _push(parts, '\0' ++ u16be(TYPE_OPT) ++ u16be(psz) ++ '\0\0\0\0' ++ u16be(0));
+    }
+    return _join(parts, ""), id;
+};
+
+var decodeRdata = function(buf, pos, rtype, rdlen) {
+    if(rtype == TYPE_A && rdlen == 4) {
+        return _fmt("%d.%d.%d.%d", buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+    }
+    if(rtype == TYPE_AAAA && rdlen == 16) {
+        return formatIpv6(buf, pos);
+    }
+    if(rtype == TYPE_CNAME || rtype == TYPE_NS || rtype == TYPE_PTR) {
+        var nm, _, nerr = decodeName(buf, pos);
+        if(nerr) return null;
+        return nm;
+    }
+    if(rtype == TYPE_MX && rdlen >= 3) {
+        var pref = r16be(buf, pos);
+        var ex, _, nerr = decodeName(buf, pos + 2);
+        if(nerr) return null;
+        return { preference = pref; exchange = ex };
+    }
+    if(rtype == TYPE_SRV && rdlen >= 7) {
+        var prio = r16be(buf, pos);
+        var weight = r16be(buf, pos + 2);
+        var port = r16be(buf, pos + 4);
+        var target, _, nerr = decodeName(buf, pos + 6);
+        if(nerr) return null;
+        return { priority = prio; weight = weight; port = port; target = target };
+    }
+    if(rtype == TYPE_TXT) {
+        var chunks = {};
+        var cur = pos;
+        var stop = pos + rdlen - 1;
+        while(cur <= stop) {
+            var slen = buf[cur];
+            cur += 1;
+            if(slen > 0 && cur + slen - 1 <= stop) {
+                _push(chunks, _slice(buf, cur, cur + slen - 1));
+            }
+            cur += slen;
+        }
+        return _join(chunks, "");
+    }
+    return _slice(buf, pos, pos + rdlen - 1);
+};
+
+decodeResponse = function(buf) {
+    if(!buf || #buf < 12) return null, "DNS response too short";
+    var id      = r16be(buf, 1);
+    var flags   = r16be(buf, 3);
+    var qdcount = r16be(buf, 5);
+    var ancount = r16be(buf, 7);
+    var nscount = r16be(buf, 9);
+    var arcount = r16be(buf, 11);
+
+    var msg = {
+        id = id;
+        qr = ((flags >>> 15) & 1) == 1;
+        tc = ((flags >>> 9) & 1) == 1;
+        ra = ((flags >>> 7) & 1) == 1;
+        rcode = flags & 0x0F;
+        questions = {};
+        answers = {};
+        authorities = {};
+        additionals = {};
+    };
+
+    var pos = 13;
+    for(i = 1; qdcount; 1) {
+        var qname, nextPos, derr = decodeName(buf, pos);
+        if(derr || nextPos + 3 > #buf) return null, derr : "truncated question";
+        var qtype = r16be(buf, nextPos);
+        var qclass = r16be(buf, nextPos + 2);
+        _push(msg.questions, { name = qname; type = qtype; typeName = typeName(qtype); ["class"] = qclass });
+        pos = nextPos + 4;
+    }
+
+    var parseRRs = function(cnt, dst) {
+        for(i = 1; cnt; 1) {
+            if(pos > #buf) return false, "truncated RR";
+            var nm, nextPos, derr = decodeName(buf, pos);
+            if(derr || nextPos + 9 > #buf) return false, derr : "truncated RR header";
+            var rtype  = r16be(buf, nextPos);
+            var rclass = r16be(buf, nextPos + 2);
+            var ttl    = r32be(buf, nextPos + 4);
+            var rdlen  = r16be(buf, nextPos + 8);
+            var rstart = nextPos + 10;
+            if(rstart + rdlen - 1 > #buf) return false, "truncated RDATA";
+            var val = (rdlen > 0) ? decodeRdata(buf, rstart, rtype, rdlen) : "";
+            _push(dst, {
+                name = nm;
+                type = rtype;
+                typeName = typeName(rtype);
+                ["class"] = rclass;
+                ttl = ttl;
+                data = val;
+            });
+            pos = rstart + rdlen;
+        }
+        return true;
+    };
+
+    var ok, perr = parseRRs(ancount, msg.answers);
+    if(!ok) return null, perr;
+    ok, perr = parseRRs(nscount, msg.authorities);
+    if(!ok) return null, perr;
+    ok, perr = parseRRs(arcount, msg.additionals);
+    if(!ok) return null, perr;
+    return msg;
+};

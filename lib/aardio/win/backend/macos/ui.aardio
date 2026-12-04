@@ -1,0 +1,343 @@
+// DIT 标准库：win.ui.macos_impl（macOS M1 高层 win.form + 事件分发实现）
+
+import win;
+import win.backend;
+
+namespace win.ui;
+
+var _win   = ..win;
+var _mac   = ..macos;
+var _drv   = ..win.backend.current;
+var _app   = _drv.app;
+var _wnd   = _drv.wnd;
+var _style = _drv.style;
+var _type  = ..type;
+
+var EV_CLOSE       = 1;
+var EV_DESTROY     = 2;
+var EV_RESIZE      = 3;
+var EV_MOVE        = 4;
+var EV_ACTIVATE    = 5;
+var EV_TIMER       = 6;
+var EV_DISPATCH    = 7;
+var EV_WV_MESSAGE  = 8;
+var EV_WV_NAV_DONE = 9;
+var EV_COMMAND     = 10;
+var EV_MENU        = 11;
+
+var formByHwnd   = {};
+var ctrlByHwnd   = {};
+var menuCbs      = {};
+var timerCbs     = {};
+var dispatchCbs  = {};
+var wvHandlers   = {};
+var nextDispTok  = 1;
+var evRegistered = false;
+
+_registerMenuCallback = function(itemId, fn) {
+    menuCbs[itemId] = fn;
+};
+
+_unregisterMenuCallback = function(itemId) {
+    menuCbs[itemId] = null;
+};
+
+_registerWebViewHandler = function(wvId, tbl) {
+    wvHandlers[wvId] = tbl;
+};
+
+_unregisterWebViewHandler = function(wvId) {
+    wvHandlers[wvId] = null;
+};
+
+var ensureEventBridge = function() {
+    if(evRegistered) return;
+    evRegistered = true;
+    _app.init();
+    _mac.setEventCallback(function(kind, hid, p1, p2, text) {
+        if(kind == EV_CLOSE) {
+            var f = formByHwnd[hid];
+            if(f && _type(f.onClose) == "function") {
+                var r = f.onClose(hid, 0x10, 0, 0);
+                if(r === false || r === 0) return false;
+            }
+            return true;
+        }
+        if(kind == EV_DESTROY) {
+            var f = formByHwnd[hid];
+            if(f) {
+                f._closed = true;
+                if(_type(f.onDestroy) == "function") f.onDestroy();
+                formByHwnd[hid] = null;
+                _win.forms[hid] = null;
+            }
+            return true;
+        }
+        if(kind == EV_RESIZE) {
+            var f = formByHwnd[hid];
+            if(f) {
+                if(f._layoutControls) f._layoutControls(p1, p2);
+                if(_type(f.adjust) == "function") f.adjust(p1, p2, 0);
+                if(_type(f.onResize) == "function") f.onResize(p1, p2);
+            }
+            return true;
+        }
+        if(kind == EV_COMMAND) {
+            var c = ctrlByHwnd[hid];
+            if(c && _type(c.oncommand) == "function") {
+                c.oncommand(c.id || 0, 0);
+            }
+            return true;
+        }
+        if(kind == EV_MENU) {
+            var mfn = menuCbs[p1];
+            if(_type(mfn) == "function") mfn(p1);
+            return true;
+        }
+        if(kind == EV_TIMER) {
+            var entry = timerCbs[hid];
+            if(entry) {
+                if(!entry.repeat) timerCbs[hid] = null;
+                var ret = entry.fn();
+                if(entry.repeat && ret === false) {
+                    timerCbs[hid] = null;
+                    _app.killTimer(hid);
+                }
+            }
+            return true;
+        }
+        if(kind == EV_DISPATCH) {
+            var fn = dispatchCbs[hid];
+            dispatchCbs[hid] = null;
+            if(fn) fn();
+            return true;
+        }
+        if(kind == EV_WV_MESSAGE) {
+            var h = wvHandlers[hid];
+            if(h && _type(h.onMessage) == "function") h.onMessage(text);
+            return true;
+        }
+        if(kind == EV_WV_NAV_DONE) {
+            var h = wvHandlers[hid];
+            if(h && _type(h.onNavDone) == "function") h.onNavDone(text);
+            return true;
+        }
+        return true;
+    });
+};
+
+var formMeta = {
+    _get = function(k) {
+        if(k == "text")      return _wnd.getText(owner.hwnd) || "";
+        if(k == "visible")   return _wnd.isVisible(owner.hwnd);
+        if(k == "hide")      return !_wnd.isVisible(owner.hwnd);
+        if(k == "disabled")  return !_wnd.isEnabled(owner.hwnd);
+        if(k == "bgcolor")   return owner[["(bgcolor)"]];
+        if(k == "valid")     return (!owner._closed) && _wnd.isWindow(owner.hwnd);
+        if(k == "left" || k == "top" || k == "right" || k == "bottom" || k == "width" || k == "height") {
+            var rc = _wnd.getRect(owner.hwnd);
+            return rc ? rc[k] : 0;
+        }
+        return null;
+    };
+    _set = function(k, v) {
+        if(k == "text")     { _wnd.setText(owner.hwnd, v !== null ? tostring(v) : ""); return; }
+        if(k == "visible")  { _wnd.showWindow(owner.hwnd, v ? 1 : 0); return; }
+        if(k == "hide")     { _wnd.showWindow(owner.hwnd, v ? 0 : 1); return; }
+        if(k == "disabled") { _wnd.enableWindow(owner.hwnd, !v); return; }
+        if(k == "bgcolor")  { _style.setCtrlBgColor(owner, v); return; }
+        owner[[k]] = v;
+    };
+};
+
+var createForm = function(cfg) {
+    ensureEventBridge();
+    cfg = cfg || {};
+    var title  = (cfg.text !== null) ? tostring(cfg.text) : "DIT Form";
+    var left   = (cfg.left !== null) ? cfg.left : -1;
+    var top    = (cfg.top  !== null) ? cfg.top  : -1;
+    var w      = (cfg.right !== null) ? (cfg.right - (left >= 0 ? left : 0)) : (cfg.width || 640);
+    var h      = (cfg.bottom !== null) ? (cfg.bottom - (top >= 0 ? top : 0)) : (cfg.height || 480);
+    if(w <= 0) w = 640;
+    if(h <= 0) h = 480;
+
+    var flags = 0;
+    if(cfg.border == "none") flags = flags | 1;
+    if(cfg.border == "dialog frame" || cfg.border == "thin" || cfg.max === false) flags = flags | 2;
+
+    var hwnd = _wnd.createWindow(title, left, top, w, h, flags);
+    if(!hwnd) error("macos.ui.createWindow failed", 2);
+
+    var form;
+    form = {
+        hwnd = hwnd;
+        isForm = true;
+        _closed = false;
+        show = function(flag) {
+            if(flag === null || flag === true) flag = 1;
+            elseif(flag === false) flag = 0;
+            return _wnd.showWindow(hwnd, flag);
+        };
+        close = function() { return _wnd.destroyWindow(hwnd); };
+        center = function() { return _wnd.center(hwnd); };
+        redraw = function() { return _wnd.invalidateNull(hwnd); };
+        getClientRect = function() { return _wnd.getClientRect(hwnd); };
+        getRect = function() { return _wnd.getRect(hwnd); };
+        setPos = function(x, y, cx, cy) { return _win.setPos(hwnd, x, y, cx, cy); };
+        msgbox = function(text, cap, st) { return _win.msgbox(text, cap || title, st, hwnd); };
+        setTimeout = function(fn, ms, ...) {
+            var args = { ... };
+            var tid = _app.createTimer(hwnd, ms || 1, 0);
+            timerCbs[tid] = {
+                repeat = false;
+                fn = function() { fn(..table.unpack(args)); };
+            };
+            return tid;
+        };
+        setInterval = function(fn, ms, ...) {
+            var args = { ... };
+            var tid = _app.createTimer(hwnd, ms || 16, 1);
+            timerCbs[tid] = {
+                repeat = true;
+                fn = function() { return fn(..table.unpack(args)); };
+            };
+            return tid;
+        };
+        clearInterval = function(tid) {
+            timerCbs[tid] = null;
+            return _app.killTimer(tid);
+        };
+        clearTimeout = function(tid) {
+            timerCbs[tid] = null;
+            return _app.killTimer(tid);
+        };
+        invoke = function(fn, ...) {
+            var args = { ... };
+            var tok = nextDispTok;
+            nextDispTok += 1;
+            dispatchCbs[tok] = function() { fn(..table.unpack(args)); };
+            return _app.dispatchMain(tok);
+        };
+        _ctrls = {};
+        _initW = w;
+        _initH = h;
+        _layoutControls = function(nw, nh) {
+            var dw = nw - form._initW;
+            var dh = nh - form._initH;
+            for(name, c in form._ctrls) {
+                var sp = c._spec;
+                if(sp && c.hwnd) {
+                    var nl = sp.left;
+                    var nt = sp.top;
+                    var nr = sp.right;
+                    var nb = sp.bottom;
+                    if(sp.dr && !sp.dl) { nl += dw; nr += dw; }
+                    elseif(sp.dr && sp.dl) { nr += dw; }
+                    if(sp.db && !sp.dt) { nt += dh; nb += dh; }
+                    elseif(sp.db && sp.dt) { nb += dh; }
+                    _wnd.setRect(c.hwnd, nl, nt, nr - nl, nb - nt, true);
+                }
+            }
+        };
+        add = function(tbl) {
+            if(_type(tbl) != "table") return {};
+            var created = {};
+            var _cops = _drv.ctrls;
+            for(name, spec in tbl) {
+                if(_type(spec) != "table") continue;
+                var cls = spec.cls || "static";
+                var cl = spec.left || 0;
+                var ct = spec.top || 0;
+                var cw = (spec.right !== null) ? (spec.right - cl) : (spec.width || 100);
+                var ch = (spec.bottom !== null) ? (spec.bottom - ct) : (spec.height || 28);
+                var chnd = _wnd.createControl(hwnd, cls, spec.text ? tostring(spec.text) : "", cl, ct, cw, ch, 0);
+                var ctrlObj = {
+                    hwnd = chnd;
+                    cls = cls;
+                    parent = form;
+                    _parentForm = form;
+                    _spec = {
+                        left = cl; top = ct; right = cl + cw; bottom = ct + ch;
+                        dl = spec.dl; dt = spec.dt; dr = spec.dr; db = spec.db;
+                    };
+                    oncommand = spec.oncommand;
+                    add = function(s) { return _cops.combobox.addString(chnd, tostring(s || "")); };
+                    clear = function() { return _cops.combobox.clear(chnd); };
+                    setRange = function(lo, hi) { return _cops.progress.setRange(chnd, lo, hi); };
+                    close = function() {
+                        ctrlByHwnd[chnd] = null;
+                        form._ctrls[name] = null;
+                        return _wnd.destroyWindow(chnd);
+                    };
+                };
+                ctrlObj@ = {
+                    _get = function(k) {
+                        if(k == "text")     return _wnd.getText(owner.hwnd) || "";
+                        if(k == "checked")  return _cops.button.getChecked(owner.hwnd);
+                        if(k == "pos")      return _cops.progress.getPos(owner.hwnd);
+                        if(k == "selIndex") return _cops.combobox.getSelIdx(owner.hwnd);
+                        if(k == "count")    return _cops.combobox.getCount(owner.hwnd);
+                        if(k == "visible")  return _wnd.isVisible(owner.hwnd);
+                        if(k == "hide")     return !_wnd.isVisible(owner.hwnd);
+                        if(k == "disabled") return !_wnd.isEnabled(owner.hwnd);
+                        return null;
+                    };
+                    _set = function(k, v) {
+                        if(k == "text")     { _wnd.setText(owner.hwnd, v !== null ? tostring(v) : ""); return; }
+                        if(k == "checked")  { _cops.button.setChecked(owner.hwnd, v ? 1 : 0); return; }
+                        if(k == "pos")      { _cops.progress.setPos(owner.hwnd, tonumber(v) || 0); return; }
+                        if(k == "selIndex") { _cops.combobox.setSelIdx(owner.hwnd, tonumber(v) || 1); return; }
+                        if(k == "visible")  { _wnd.showWindow(owner.hwnd, v ? 1 : 0); return; }
+                        if(k == "hide")     { _wnd.showWindow(owner.hwnd, v ? 0 : 1); return; }
+                        if(k == "disabled") { _wnd.enableWindow(owner.hwnd, !v); return; }
+                        owner[[k]] = v;
+                    };
+                };
+                if(spec.items && _type(spec.items) == "table") {
+                    for(ii = 1; #spec.items; 1) _cops.combobox.addString(chnd, tostring(spec.items[ii]));
+                }
+                if(spec.checked) _cops.button.setChecked(chnd, 1);
+                if(spec.min !== null || spec.max !== null) {
+                    _cops.progress.setRange(chnd, spec.min || 0, spec.max || 100);
+                }
+                if(spec.pos !== null) _cops.progress.setPos(chnd, spec.pos);
+                form[[name]] = ctrlObj;
+                form._ctrls[name] = ctrlObj;
+                ctrlByHwnd[chnd] = ctrlObj;
+                created[name] = ctrlObj;
+            }
+            return created;
+        };
+        onClose = null;
+        onDestroy = null;
+        onResize = null;
+        adjust = null;
+    };
+
+    if(cfg.bgcolor !== null) _style.setCtrlBgColor(form, cfg.bgcolor);
+    form@ = formMeta;
+    formByHwnd[hwnd] = form;
+    _win.forms[hwnd] = form;
+    return form;
+};
+
+var winFormObj = {
+    _forms = formByHwnd;
+    destroyAll = function() {
+        var ids = {};
+        for(h in formByHwnd) ..table.push(ids, h);
+        for(i = 1; #ids; 1) _wnd.destroyWindow(ids[i]);
+    };
+    getForm = function(hwnd) { return formByHwnd[hwnd]; };
+};
+winFormObj@ = {
+    _call = function(cfg) { return createForm(cfg); };
+};
+
+..win.form  = winFormObj;
+..win._form = winFormObj;
+form        = winFormObj;
+
+isForm = function(v) {
+    return _type(v) == "table" && (v@ === formMeta || v.isForm === true);
+};

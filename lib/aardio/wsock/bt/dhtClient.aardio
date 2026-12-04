@@ -1,0 +1,316 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.bt.dhtClient（x86/x64 统一实现）
+
+import bencode;
+import crypt;
+import string.intSegments;
+import sys.upnp.nat;
+import wsock;
+import wsock.err;
+import wsock.udp.asyncClient;
+
+namespace wsock.bt;
+
+class dhtClient {
+    ctor(ports, routingTable) {
+        this.socket = ..wsock.udp.asyncClient();
+
+        var portList = ..string.intSegments(ports);
+        var natUpnp = ..sys.upnp.nat();
+        if(natUpnp && natUpnp.valid && natUpnp.valid()) {
+            var connected = false;
+            var localIp = ..wsock.udp.client.getLocalIp();
+            for(i, port in portList) {
+                if(..wsock.udp.client.testBindPort(port, localIp)) {
+                    if(natUpnp.add(port, "UDP", port, localIp)) {
+                        if(this.socket.bind("0.0.0.0", port)) {
+                            connected = true;
+                            break;
+                        } else {
+                            natUpnp.remove(port, "UDP");
+                        }
+                    }
+                }
+            }
+            if(!connected) {
+                if(!this.socket.bind("0.0.0.0", portList)) return null;
+            }
+        } elseif(!this.socket.bind("0.0.0.0", portList)) {
+            return null;
+        }
+
+        if(routingTable) {
+            routingTable.addBootstrapNodes({
+                { "router.bittorrent.com", 6881 },
+                { "dht.transmissionbt.com", 6881 },
+                { "router.utorrent.com", 6881 }
+            });
+            this.nodeId = routingTable.localNodeId;
+            this.onGetClosestNodes = function(infoHash) {
+                return routingTable.getClosestNodesAsBuffer(infoHash, 8);
+            };
+        } else {
+            this.nodeId = ..string.random(20);
+        }
+
+        this.transactionId = 0;
+        this.transactionMap = {};
+        this.transactionTimeout = 30000;
+        this.tokenSecret = ..string.random(20);
+        this.tokens = {};
+
+        this.cleanupTimer = this.socket.setInterval(function() {
+            var now = ..time.tick();
+            for(tid, item in this.transactionMap) {
+                if(item && (now - item.timestamp) > this.transactionTimeout) {
+                    this.transactionMap[tid] = null;
+                }
+            }
+            for(key, tokenData in this.tokens) {
+                if(tokenData && (now - tokenData.time) > 600000) {
+                    this.tokens[key] = null;
+                }
+            }
+        }, 10000);
+
+        this.generateToken = function(ip, port) {
+            var key = ip ++ ":" ++ tostring(port);
+            var token = ..crypt.md5(key ++ this.tokenSecret ++ tostring(..math.floor(..time.tick() / 600000)));
+            this.tokens[key] = { token = token; time = ..time.tick(); };
+            return token;
+        };
+
+        this.verifyToken = function(ip, port, token) {
+            var key = ip ++ ":" ++ tostring(port);
+            var stored = this.tokens[key];
+            if(stored && stored.token == token) {
+                if((..time.tick() - stored.time) < 600000) return true;
+            }
+            return false;
+        };
+
+        this.sendMessage = function(msg, ip, port) {
+            var data = ..bencode.encode(msg);
+            return this.socket.sendto(data, ip, port);
+        };
+
+        this.socket.onReceive = function(err) {
+            if(err) {
+                if(this.onSoketError) this.onSoketError(..wsock.err.lasterr(err));
+                return;
+            }
+            var data, ip, port = this.socket.recvfrom(2048);
+            if(data) {
+                var msg = ..bencode.decode(data);
+                if(!msg) return;
+                if(msg.y == "q") {
+                    this.handleQuery(msg, ip, port);
+                } elseif(msg.y == "r") {
+                    this.handleResponse(msg, ip, port);
+                } elseif(msg.y == "e" && msg.e) {
+                    if(this.onError) this.onError(msg.e[2], msg.e[1]);
+                }
+            }
+        };
+    };
+
+    bind = function(ip, port) {
+        return this.socket.bind(ip, port);
+    };
+
+    handleResponse = function(msg, ip, port) {
+        var transactionId = msg.t;
+        var item = this.transactionMap[transactionId];
+        if(item && item.callback) {
+            item.callback(msg, ip, port);
+            this.transactionMap[transactionId] = null;
+        }
+    };
+
+    handleQuery = function(msg, ip, port) {
+        var nodeId = msg.a && msg.a.id;
+        if(!nodeId) return;
+        if(this.onQuery) this.onQuery(ip, port, nodeId);
+
+        select(msg.q) {
+            case "ping" {
+                this.sendMessage({ t = msg.t; y = "r"; r = { id = this.nodeId; }; }, ip, port);
+            }
+            case "find_node" {
+                if(this.onGetClosestNodes) {
+                    var nodes = this.onGetClosestNodes(msg.a.target);
+                    if(nodes) {
+                        this.sendMessage({ t = msg.t; y = "r"; r = { id = this.nodeId; nodes = nodes; }; }, ip, port);
+                    }
+                }
+            }
+            case "get_peers" {
+                var infoHash = msg.a && msg.a.info_hash;
+                if(infoHash) {
+                    if(this.onGetPeers) this.onGetPeers(infoHash, ip, port);
+                    if(this.onTorrentDiscovered) this.onTorrentDiscovered(infoHash, ip, port);
+                }
+                if(this.onGetClosestNodes) {
+                    var nodes = this.onGetClosestNodes(infoHash);
+                    if(nodes) {
+                        var token = this.generateToken(ip, port);
+                        this.sendMessage({ t = msg.t; y = "r"; r = { id = this.nodeId; token = token; nodes = nodes; }; }, ip, port);
+                    }
+                }
+            }
+            case "announce_peer" {
+                var infoHash = msg.a && msg.a.info_hash;
+                var token = msg.a && msg.a.token;
+                if(!token || !this.verifyToken(ip, port, token)) {
+                    this.sendMessage({ t = msg.t; y = "e"; e = { 203, "Bad Token" }; }, ip, port);
+                    return;
+                }
+                if(infoHash) {
+                    if(this.onAnnouncePeer) this.onAnnouncePeer(infoHash, ip, port);
+                    if(this.onTorrentDiscovered) this.onTorrentDiscovered(infoHash, ip, port);
+                }
+                this.sendMessage({ t = msg.t; y = "r"; r = { id = this.nodeId; }; }, ip, port);
+            }
+        }
+    };
+
+    getTransactionId = function() {
+        this.transactionId = (this.transactionId + 1) % 65536;
+        return ..raw.tostring({ WORD char = this.transactionId; });
+    };
+
+    sendPing = function(ip, port, callback) {
+        var tid = this.getTransactionId();
+        var msg = { t = tid; y = "q"; q = "ping"; a = { id = this.nodeId; }; };
+        if(callback) {
+            this.transactionMap[tid] = { callback = callback; timestamp = ..time.tick(); };
+        }
+        return this.sendMessage(msg, ip, port);
+    };
+
+    sendFindNode = function(ip, port, target, callback) {
+        var tid = this.getTransactionId();
+        var msg = { t = tid; y = "q"; q = "find_node"; a = { id = this.nodeId; target = target; }; };
+        if(callback) {
+            this.transactionMap[tid] = {
+                callback = function(resp, rip, rport) {
+                    var compactNodesStr = resp[["r"]] ? resp[["r"]][["nodes"]] : null;
+                    if(compactNodesStr) {
+                        var nodes = {};
+                        var offset = 0;
+                        while(offset + 26 <= #compactNodesStr) {
+                            var node = ..raw.convert(compactNodesStr, {
+                                BYTE id[20];
+                                struct inAddr = ..wsock.in_addr();
+                                WORD port;
+                                _struct_aligned = 1;
+                            }, offset);
+                            ..table.push(nodes, {
+                                ip = tostring(node.inAddr);
+                                port = ..raw.swap(node.port, "WORD");
+                                nodeId = node.id;
+                                lastSeen = ..time();
+                            });
+                            offset = offset + 26;
+                        }
+                        if(#nodes > 0) callback(nodes, null, rip, rport);
+                    }
+                };
+                timestamp = ..time.tick();
+            };
+        }
+        return this.sendMessage(msg, ip, port);
+    };
+
+    sendGetPeers = function(ip, port, infoHash, callback) {
+        var tid = this.getTransactionId();
+        var msg = { t = tid; y = "q"; q = "get_peers"; a = { id = this.nodeId; info_hash = infoHash; }; };
+        if(callback) {
+            this.transactionMap[tid] = {
+                callback = function(resp, rip, rport) {
+                    var compactNodesStr = resp[["r"]] ? resp[["r"]][["nodes"]] : null;
+                    var peerList = resp[["r"]] ? resp[["r"]][["values"]] : null;
+                    if(peerList) {
+                        var peers = {};
+                        var cp = {
+                            struct inAddr = ..wsock.in_addr();
+                            WORD port;
+                            _struct_aligned = 1;
+                        };
+                        for(i, compactPeerStr in peerList) {
+                            ..raw.convert(compactPeerStr, cp);
+                            ..table.push(peers, {
+                                ip = tostring(cp.inAddr);
+                                port = ..raw.swap(cp.port, "WORD");
+                            });
+                        }
+                        if(#peers > 0) callback(null, peers, rip, rport, infoHash);
+                    } elseif(compactNodesStr) {
+                        var nodes = {};
+                        var offset = 0;
+                        while(offset + 26 <= #compactNodesStr) {
+                            var node = ..raw.convert(compactNodesStr, {
+                                BYTE id[20];
+                                struct inAddr = ..wsock.in_addr();
+                                WORD port;
+                                _struct_aligned = 1;
+                            }, offset);
+                            ..table.push(nodes, {
+                                ip = tostring(node.inAddr);
+                                port = ..raw.swap(node.port, "WORD");
+                                nodeId = node.id;
+                                lastSeen = ..time();
+                            });
+                            offset = offset + 26;
+                        }
+                        if(#nodes > 0) callback(nodes, null, rip, rport, infoHash);
+                    }
+                };
+                timestamp = ..time.tick();
+            };
+        }
+        return this.sendMessage(msg, ip, port);
+    };
+
+    sendAnnouncePeer = function(ip, port, infoHash, token, impliedPort, callback) {
+        var tid = this.getTransactionId();
+        var msg = {
+            t = tid;
+            y = "q";
+            q = "announce_peer";
+            a = {
+                id = this.nodeId;
+                info_hash = infoHash;
+                port = impliedPort ? 1 : (this.announcePort : 6881);
+                implied_port = impliedPort ? 1 : 0;
+                token = token;
+            };
+        };
+        if(callback) {
+            this.transactionMap[tid] = { callback = callback; timestamp = ..time.tick(); };
+        }
+        return this.sendMessage(msg, ip, port);
+    };
+
+    onError = function(msg, code) {
+        ..io.stderr.write("DHT Client error:", tostring(msg), tostring(code), '\n');
+    };
+
+    onSoketError = function(msg, code) {
+        ..io.stderr.write("DHT Client socket error:", tostring(msg), tostring(code), '\n');
+    };
+
+    close = function() {
+        if(this.cleanupTimer && this.cleanupTimer.close) {
+            this.cleanupTimer.close();
+            this.cleanupTimer = null;
+        }
+        if(this.socket) {
+            this.socket.close();
+            this.socket = null;
+        }
+    };
+
+    isValid = function() {
+        return !!(this.socket && this.socket.hSocket !== null && !..wsock.isInvalidSocket(this.socket.hSocket));
+    };
+}

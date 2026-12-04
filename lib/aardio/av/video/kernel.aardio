@@ -1,0 +1,1441 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：av.video.kernel（x86/x64 统一实现）
+
+namespace av.video.kernel;
+
+var math = ..math;
+var raw = ..raw;
+var pi = math.pi;
+
+var readU8 = function(p, n) {
+    if(!p || n <= 0) return {};
+    if(..type(p) == "buffer") {
+        return raw.convert(p, { BYTE v[] = { length = n } }).v;
+    }
+    return raw.convert(p, { BYTE v[] = { length = n } }).v;
+};
+
+var writeU8 = function(p, arr, n) {
+    if(!p || n <= 0) return;
+    raw.copy(p, { BYTE v[] = arr }, n);
+};
+
+var readF32 = function(p, n) {
+    if(!p || n <= 0) return {};
+    return raw.convert(p, { float v[] = { length = n } }).v;
+};
+
+var writeF32 = function(p, arr, n) {
+    if(!p || n <= 0) return;
+    raw.copy(p, { float v[] = arr }, n * 4);
+};
+
+var readU32 = function(p, n) {
+    if(!p || n <= 0) return {};
+    return raw.convert(p, { INT v[] = { length = n } }).v;
+};
+
+var writeU32 = function(p, arr, n) {
+    if(!p || n <= 0) return;
+    raw.copy(p, { INT v[] = arr }, n * 4);
+};
+
+var u32Mul = function(a, b) {
+    a = a & 0xFFFFFFFF;
+    b = b & 0xFFFFFFFF;
+    var aLo = a & 0xFFFF;
+    var aHi = (a >>> 16) & 0xFFFF;
+    var bLo = b & 0xFFFF;
+    var bHi = (b >>> 16) & 0xFFFF;
+    var lo = aLo * bLo;
+    var mid = (aHi * bLo + aLo * bHi) & 0xFFFF;
+    return (lo + (mid << 16)) & 0xFFFFFFFF;
+};
+
+var hash32 = function(x) {
+    x = x & 0xFFFFFFFF;
+    x = (x ^ (x >>> 16)) & 0xFFFFFFFF;
+    x = u32Mul(x, 0x7feb352d);
+    x = (x ^ (x >>> 15)) & 0xFFFFFFFF;
+    x = u32Mul(x, 0x846ca68b);
+    x = (x ^ (x >>> 16)) & 0xFFFFFFFF;
+    return x;
+};
+
+var hcell = function(cx, cy, sd) {
+    var k = (u32Mul(cx, 73856093) ^ u32Mul(cy, 19349663) ^ sd) & 0xFFFFFFFF;
+    return (hash32(k) & 0xFFFFFF) / 8388608.0 - 1.0;
+};
+
+var sstep = function(a, b, v) {
+    var p = (v - a) / (b - a);
+    if(p < 0) p = 0;
+    if(p > 1) p = 1;
+    return p * p * (3 - 2 * p);
+};
+
+var clampByte = function(v) {
+    var iv = math.floor(v);
+    if(iv < 0) return 0;
+    if(iv > 255) return 255;
+    return iv;
+};
+
+var numOr = function(v, def) {
+    if(v === null) return def;
+    return v;
+};
+
+// ---- Background & Grain ----
+
+background = function(buf, w, h, spec) {
+    if(!buf || w <= 0 || h <= 0) return;
+    spec = spec : {};
+    var stopsIn = spec.stops : { 0x000000 };
+    var n = #stopsIn;
+    var stops = {};
+    for(i = 1; n; 1) {
+        var s = stopsIn[i];
+        var pos;
+        var c;
+        if(..type(s) == "table") {
+            pos = s[1];
+            c = s[2];
+        } else {
+            c = s;
+            pos = n > 1 ? ((i - 1) / (n - 1)) : 0;
+        }
+        stops[i] = { pos; (c >> 16) & 0xFF; (c >> 8) & 0xFF; c & 0xFF };
+    }
+
+    var isRadial = (spec.type == "radial");
+    var angle = numOr(spec.angle, 90);
+    var cx = numOr(spec.cx, 0.5);
+    var cy = numOr(spec.cy, 0.42);
+    var radius = numOr(spec.radius, 1);
+    var vignette = numOr(spec.vignette, 0);
+    var grainAmt = numOr(spec.grain, 0);
+    var cell = numOr(spec.cell, 3);
+    var seed = numOr(spec.seed, 1);
+
+    var sd = (u32Mul(seed, 0x9E3779B9) + 0x632BE5AB) & 0xFFFFFFFF;
+    var ux = math.cos(angle * pi / 180.0);
+    var uy = math.sin(angle * pi / 180.0);
+    var cornersX = { 0; w; 0; w };
+    var cornersY = { 0; 0; h; h };
+    var pmin = 1e30;
+    var pmax = -1e30;
+    for(k = 1; 4; 1) {
+        var p = cornersX[k] * ux + cornersY[k] * uy;
+        if(p < pmin) pmin = p;
+        if(p > pmax) pmax = p;
+    }
+    var pspan = pmax - pmin;
+    if(pspan == 0) pspan = 1;
+
+    var ccx = cx * w;
+    var ccy = cy * h;
+    var radPx = radius * math.sqrt(w * w + h * h) * 0.5;
+    if(radPx < 1) radPx = 1;
+
+    var ic = math.floor(cell + 0.5);
+    if(ic < 1) ic = 1;
+    var ncx = math.floor(w / ic) + 3;
+
+    var fxs = {};
+    var cxs = {};
+    var vxs = {};
+    for(x = 0; w - 1; 1) {
+        var f = ((x % ic) + 0.5) / ic;
+        fxs[x + 1] = f * f * (3 - 2 * f);
+        cxs[x + 1] = math.floor(x / ic);
+        var dx = (x + 0.5 - w * 0.5) / (w * 0.5);
+        vxs[x + 1] = dx * dx;
+    }
+
+    var dst = {};
+    var h0 = {};
+    var h1 = {};
+    var outIdx = 1;
+
+    for(y = 0; h - 1; 1) {
+        var fy = y + 0.5;
+        var gcy = math.floor(y / ic);
+        var fsy = ((y % ic) + 0.5) / ic;
+        var sy = fsy * fsy * (3 - 2 * fsy);
+        var dvy = (fy - h * 0.5) / (h * 0.5);
+        dvy = dvy * dvy;
+
+        if(grainAmt > 0) {
+            for(k = 0; ncx - 1; 1) {
+                h0[k + 1] = hcell(k, gcy, sd);
+                h1[k + 1] = hcell(k, gcy + 1, sd);
+            }
+        }
+
+        for(x = 0; w - 1; 1) {
+            var fx = x + 0.5;
+            var t;
+            if(!isRadial) {
+                t = (fx * ux + fy * uy - pmin) / pspan;
+            } else {
+                var dx = fx - ccx;
+                var dy = fy - ccy;
+                t = math.sqrt(dx * dx + dy * dy) / radPx;
+            }
+            if(t < 0) t = 0;
+            if(t > 1) t = 1;
+
+            var cr;
+            var cg;
+            var cb;
+            if(n == 1 || t <= stops[1][1]) {
+                cr = stops[1][2]; cg = stops[1][3]; cb = stops[1][4];
+            } elseif(t >= stops[n][1]) {
+                cr = stops[n][2]; cg = stops[n][3]; cb = stops[n][4];
+            } else {
+                var si = 2;
+                while(si < n && t > stops[si][1]) si = si + 1;
+                var sa = stops[si - 1];
+                var sb = stops[si];
+                var p = (sb[1] > sa[1]) ? ((t - sa[1]) / (sb[1] - sa[1])) : 1;
+                cr = sa[2] + (sb[2] - sa[2]) * p;
+                cg = sa[3] + (sb[3] - sa[3]) * p;
+                cb = sa[4] + (sb[4] - sa[4]) * p;
+            }
+
+            var vf = 1;
+            if(vignette > 0) {
+                vf = 1 - vignette * sstep(0.25, 1.05, math.sqrt((vxs[x + 1] + dvy) * 0.5));
+            }
+            var gVal = 0;
+            if(grainAmt > 0) {
+                var gx = cxs[x + 1] + 1;
+                var sx = fxs[x + 1];
+                var a0 = h0[gx] + (h0[gx + 1] - h0[gx]) * sx;
+                var a1 = h1[gx] + (h1[gx + 1] - h1[gx]) * sx;
+                gVal = (a0 + (a1 - a0) * sy) * grainAmt;
+            }
+
+            dst[outIdx] = clampByte(cb * vf + gVal + 0.5);
+            dst[outIdx + 1] = clampByte(cg * vf + gVal + 0.5);
+            dst[outIdx + 2] = clampByte(cr * vf + gVal + 0.5);
+            dst[outIdx + 3] = 255;
+            outIdx = outIdx + 4;
+        }
+    }
+
+    writeU8(buf, dst, w * h * 4);
+};
+
+grain = function(buf, w, h, amount, cell, seed) {
+    if(!buf || w <= 0 || h <= 0 || !amount || amount <= 0) return;
+    if(cell === null) cell = 3;
+    if(seed === null) seed = 1;
+    var ic = math.floor(cell + 0.5);
+    if(ic < 1) ic = 1;
+    var sd = (u32Mul(seed, 0x9E3779B9) + 0x632BE5AB) & 0xFFFFFFFF;
+    var ncx = math.floor(w / ic) + 3;
+
+    var fxs = {};
+    var cxs = {};
+    for(x = 0; w - 1; 1) {
+        var f = ((x % ic) + 0.5) / ic;
+        fxs[x + 1] = f * f * (3 - 2 * f);
+        cxs[x + 1] = math.floor(x / ic);
+    }
+
+    var dst = readU8(buf, w * h * 4);
+    var h0 = {};
+    var h1 = {};
+    var idx = 1;
+
+    for(y = 0; h - 1; 1) {
+        var gcy = math.floor(y / ic);
+        var fsy = ((y % ic) + 0.5) / ic;
+        var sy = fsy * fsy * (3 - 2 * fsy);
+        for(k = 0; ncx - 1; 1) {
+            h0[k + 1] = hcell(k, gcy, sd);
+            h1[k + 1] = hcell(k, gcy + 1, sd);
+        }
+        for(x = 0; w - 1; 1) {
+            var gx = cxs[x + 1] + 1;
+            var sx = fxs[x + 1];
+            var a0 = h0[gx] + (h0[gx + 1] - h0[gx]) * sx;
+            var a1 = h1[gx] + (h1[gx + 1] - h1[gx]) * sx;
+            var gVal = (a0 + (a1 - a0) * sy) * amount;
+            dst[idx] = clampByte(dst[idx] + gVal + 0.5);
+            dst[idx + 1] = clampByte(dst[idx + 1] + gVal + 0.5);
+            dst[idx + 2] = clampByte(dst[idx + 2] + gVal + 0.5);
+            idx = idx + 4;
+        }
+    }
+    writeU8(buf, dst, w * h * 4);
+};
+
+// ---- Compositing & Geometry ----
+
+over = function(dst, src, w, h, opacity, rect) {
+    if(!dst || !src || w <= 0 || h <= 0) return;
+    if(opacity === null) opacity = 1;
+    var op = math.floor(opacity * 256 + 0.5);
+    if(op <= 0) return;
+    if(op > 256) op = 256;
+
+    var x0 = rect ? math.max(0, rect.x0) : 0;
+    var y0 = rect ? math.max(0, rect.y0) : 0;
+    var x1 = rect ? math.min(w, rect.x1) : w;
+    var y1 = rect ? math.min(h, rect.y1) : h;
+    if(x1 <= x0 || y1 <= y0) return;
+
+    var dArr = readU8(dst, w * h * 4);
+    var sArr = readU8(src, w * h * 4);
+
+    for(y = y0; y1 - 1; 1) {
+        var rowBase = y * w * 4;
+        for(x = x0; x1 - 1; 1) {
+            var p = rowBase + x * 4 + 1;
+            var sa = sArr[p + 3];
+            if(sa == 0) continue;
+            var c0 = (sArr[p] * op + 128) >> 8;
+            var c1 = (sArr[p + 1] * op + 128) >> 8;
+            var c2 = (sArr[p + 2] * op + 128) >> 8;
+            var c3 = (sa * op + 128) >> 8;
+            if(c3 >= 255) {
+                dArr[p] = c0;
+                dArr[p + 1] = c1;
+                dArr[p + 2] = c2;
+                dArr[p + 3] = 255;
+            } else {
+                var ia = 255 - c3;
+                dArr[p] = c0 + math.floor((dArr[p] * ia + 127) / 255);
+                dArr[p + 1] = c1 + math.floor((dArr[p + 1] * ia + 127) / 255);
+                dArr[p + 2] = c2 + math.floor((dArr[p + 2] * ia + 127) / 255);
+                dArr[p + 3] = c3 + math.floor((dArr[p + 3] * ia + 127) / 255);
+            }
+        }
+    }
+    writeU8(dst, dArr, w * h * 4);
+};
+
+bounds = function(buf, w, h) {
+    if(!buf || w <= 0 || h <= 0) return null;
+    var arr = readU8(buf, w * h * 4);
+    var x0 = w;
+    var y0 = h;
+    var x1 = 0;
+    var y1 = 0;
+    var n = 0;
+    for(y = 0; h - 1; 1) {
+        var rowBase = y * w * 4;
+        var first = -1;
+        for(x = 0; w - 1; 1) {
+            if(arr[rowBase + x * 4 + 4] > 0) {
+                first = x;
+                break;
+            }
+        }
+        if(first < 0) continue;
+        var last = first;
+        for(x = w - 1; first; -1) {
+            if(arr[rowBase + x * 4 + 4] > 0) {
+                last = x;
+                break;
+            }
+        }
+        if(first < x0) x0 = first;
+        if(last + 1 > x1) x1 = last + 1;
+        if(y < y0) y0 = y;
+        y1 = y + 1;
+        n = n + 1;
+    }
+    if(n > 0) return { x0 = x0; y0 = y0; x1 = x1; y1 = y1 };
+    return null;
+};
+
+clear = function(buf, w, h, rect) {
+    if(!buf || w <= 0 || h <= 0) return;
+    var x0 = rect ? math.max(0, rect.x0) : 0;
+    var y0 = rect ? math.max(0, rect.y0) : 0;
+    var x1 = rect ? math.min(w, rect.x1) : w;
+    var y1 = rect ? math.min(h, rect.y1) : h;
+    if(x1 <= x0 || y1 <= y0) return;
+
+    var rowBytes = (x1 - x0) * 4;
+    var zeros = raw.buffer(rowBytes);
+    for(y = y0; y1 - 1; 1) {
+        raw.copy2(buf, (y * w + x0) * 4, zeros, 0, rowBytes);
+    }
+};
+
+blend = function(dst, src, n, a) {
+    if(!dst || !src || n <= 0 || a <= 0) return;
+    var total = n * 4;
+    if(a >= 256) {
+        raw.copy2(dst, 0, src, 0, total);
+        return;
+    }
+    var dArr = readU8(dst, total);
+    var sArr = readU8(src, total);
+    for(i = 1; total; 1) {
+        dArr[i] = dArr[i] + (((sArr[i] - dArr[i]) * a) >> 8);
+    }
+    writeU8(dst, dArr, total);
+};
+
+blit = function(dst, dw, dh, src, sw, sh, dx, dy) {
+    if(!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    var x0 = dx < 0 ? -dx : 0;
+    var x1 = sw;
+    if(dx + x1 > dw) x1 = dw - dx;
+    var n = x1 - x0;
+    if(n <= 0) return;
+    var rowBytes = n * 4;
+    for(y = 0; sh - 1; 1) {
+        var ty = y + dy;
+        if(ty < 0 || ty >= dh) continue;
+        raw.copy2(dst, (ty * dw + dx + x0) * 4, src, (y * sw + x0) * 4, rowBytes);
+    }
+};
+
+// ---- Resampling (Separable Cubic / Bilinear + Coverage AA + Rounded Corners) ----
+
+var cubicK = function(x, bVal, cVal) {
+    x = math.abs(x);
+    if(x < 1) {
+        return ((12 - 9 * bVal - 6 * cVal) * x * x * x + (-18 + 12 * bVal + 6 * cVal) * x * x + (6 - 2 * bVal)) / 6.0;
+    }
+    if(x < 2) {
+        return ((-bVal - 6 * cVal) * x * x * x + (6 * bVal + 30 * cVal) * x * x + (-12 * bVal - 48 * cVal) * x + (8 * bVal + 24 * cVal)) / 6.0;
+    }
+    return 0;
+};
+
+var buildAxis = function(o0, o1, d0, d1, s0, s1, lo, hi, bVal, cVal) {
+    var scale = (d1 - d0) / (s1 - s0);
+    var fs = scale < 1 ? scale : 1;
+    var rad = 2.0 / fs;
+    var axis = {};
+    for(o = o0; o1 - 1; 1) {
+        var u = s0 + (o + 0.5 - d0) / scale;
+        var j0 = math.floor(u - rad - 0.5);
+        var j1 = math.ceil(u + rad - 0.5);
+        if(j0 < lo) j0 = lo;
+        if(j1 > hi - 1) j1 = hi - 1;
+        if(j1 < j0) j1 = j0;
+
+        var ws = {};
+        var wsum = 0;
+        var cnt = 0;
+        for(j = j0; j1; 1) {
+            var v = cubicK((j + 0.5 - u) * fs, bVal, cVal);
+            cnt = cnt + 1;
+            ws[cnt] = v;
+            wsum = wsum + v;
+        }
+        if(wsum == 0) {
+            ws = { 1 };
+            wsum = 1;
+            cnt = 1;
+        } else {
+            for(k = 1; cnt; 1) ws[k] = ws[k] / wsum;
+        }
+
+        var cv = math.min(o + 1, d1) - math.max(o, d0);
+        if(cv < 0) cv = 0;
+        if(cv > 1) cv = 1;
+        axis[o - o0 + 1] = { first = j0; count = cnt; w = ws; cov = cv };
+    }
+    return axis;
+};
+
+resample = function(dstBuf, dw, dh, srcBuf, sw, sh, dstRect, srcRect, opt) {
+    if(!dstBuf || !srcBuf || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 0;
+    srcRect = srcRect : { x = 0; y = 0; width = sw; height = sh };
+    opt = opt : {};
+    var op = opt.opacity !== null ? opt.opacity : 1;
+    var rad = opt.radius !== null ? opt.radius : 0;
+    var modeCopy = opt.copy ? true : false;
+    var filter = opt.filter : 0;
+
+    var sx0 = srcRect.x;
+    var sy0 = srcRect.y;
+    var sx1 = sx0 + srcRect.width;
+    var sy1 = sy0 + srcRect.height;
+    var dx0 = dstRect.x;
+    var dy0 = dstRect.y;
+    var dx1 = dx0 + dstRect.width;
+    var dy1 = dy0 + dstRect.height;
+
+    if(dx1 <= dx0 || dy1 <= dy0 || sx1 <= sx0 || sy1 <= sy0 || op <= 0) return 0;
+
+    var clip = opt.clip;
+    var clx0 = 0; var cly0 = 0; var clx1 = dw; var cly1 = dh;
+    if(clip) {
+        clx0 = math.floor(clip.x);
+        cly0 = math.floor(clip.y);
+        clx1 = math.ceil(clip.x + clip.width);
+        cly1 = math.ceil(clip.y + clip.height);
+    }
+
+    var ox0 = math.max(0, math.max(clx0, math.floor(dx0)));
+    var oy0 = math.max(0, math.max(cly0, math.floor(dy0)));
+    var ox1 = math.min(dw, math.min(clx1, math.ceil(dx1)));
+    var oy1 = math.min(dh, math.min(cly1, math.ceil(dy1)));
+    if(ox1 <= ox0 || oy1 <= oy0) return 0;
+
+    var lox = math.max(0, math.floor(sx0));
+    var loy = math.max(0, math.floor(sy0));
+    var hix = math.min(sw, math.ceil(sx1));
+    var hiy = math.min(sh, math.ceil(sy1));
+    if(hix <= lox || hiy <= loy) return 0;
+
+    var bVal = filter == 1 ? 0.0 : (1.0 / 3.0);
+    var cVal = filter == 1 ? 0.5 : (1.0 / 3.0);
+
+    var rr = 0;
+    var rcx0 = 0; var rcx1 = 0; var rcy0 = 0; var rcy1 = 0;
+    if(rad > 0) {
+        rr = math.min(rad, math.min((dx1 - dx0) * 0.5, (dy1 - dy0) * 0.5));
+        rcx0 = dx0 + rr;
+        rcx1 = dx1 - rr;
+        rcy0 = dy0 + rr;
+        rcy1 = dy1 - rr;
+    }
+
+    var ax = buildAxis(ox0, ox1, dx0, dx1, sx0, sx1, lox, hix, bVal, cVal);
+    var ay = buildAxis(oy0, oy1, dy0, dy1, sy0, sy1, loy, hiy, bVal, cVal);
+    var nx = ox1 - ox0;
+    var ny = oy1 - oy0;
+
+    var sArr = readU8(srcBuf, sw * sh * 4);
+    var dArr = readU8(dstBuf, dw * dh * 4);
+    var rowCache = {};
+
+    var getHRow = function(r) {
+        var cached = rowCache[r];
+        if(cached) return cached;
+        var out = {};
+        var sRowBase = r * sw * 4;
+        for(x = 1; nx; 1) {
+            var a = ax[x];
+            var b = 0; var g = 0; var rc = 0; var al = 0;
+            var ws = a.w;
+            var f = a.first;
+            for(k = 1; a.count; 1) {
+                var p = sRowBase + (f + k - 1) * 4 + 1;
+                var wk = ws[k];
+                b = b + sArr[p] * wk;
+                g = g + sArr[p + 1] * wk;
+                rc = rc + sArr[p + 2] * wk;
+                al = al + sArr[p + 3] * wk;
+            }
+            var o = (x - 1) * 4;
+            out[o + 1] = b;
+            out[o + 2] = g;
+            out[o + 3] = rc;
+            out[o + 4] = al;
+        }
+        rowCache[r] = out;
+        return out;
+    };
+
+    for(y = 1; ny; 1) {
+        var aY = ay[y];
+        var cnt = aY.count;
+        var first = aY.first;
+        var wy = aY.w;
+        var covy = aY.cov;
+        var py = oy0 + y - 1 + 0.5;
+        var dRowBase = (oy0 + y - 1) * dw * 4;
+
+        var rows = {};
+        for(k = 1; cnt; 1) rows[k] = getHRow(first + k - 1);
+
+        for(x = 1; nx; 1) {
+            var o = (x - 1) * 4;
+            var b = 0; var g = 0; var rc = 0; var al = 0;
+            for(k = 1; cnt; 1) {
+                var rk = rows[k];
+                var wk = wy[k];
+                b = b + rk[o + 1] * wk;
+                g = g + rk[o + 2] * wk;
+                rc = rc + rk[o + 3] * wk;
+                al = al + rk[o + 4] * wk;
+            }
+
+            var c3 = clampByte(al + 0.5);
+            var c0 = math.min(c3, clampByte(b + 0.5));
+            var c1 = math.min(c3, clampByte(g + 0.5));
+            var c2 = math.min(c3, clampByte(rc + 0.5));
+
+            var m = ax[x].cov * covy * op;
+            if(rr > 0) {
+                var px = ox0 + x - 1 + 0.5;
+                var qx = 0;
+                var qy = 0;
+                if(px < rcx0) qx = rcx0 - px;
+                elseif(px > rcx1) qx = px - rcx1;
+                if(py < rcy0) qy = rcy0 - py;
+                elseif(py > rcy1) qy = py - rcy1;
+                if(qx > 0 && qy > 0) {
+                    var cv = rr + 0.5 - math.sqrt(qx * qx + qy * qy);
+                    if(cv <= 0) m = 0;
+                    elseif(cv < 1) m = m * cv;
+                }
+            }
+            if(m < 1) {
+                c0 = clampByte(c0 * m + 0.5);
+                c1 = clampByte(c1 * m + 0.5);
+                c2 = clampByte(c2 * m + 0.5);
+                c3 = clampByte(c3 * m + 0.5);
+            }
+
+            var dp = dRowBase + (ox0 + x - 1) * 4 + 1;
+            if(modeCopy || c3 >= 255) {
+                dArr[dp] = c0;
+                dArr[dp + 1] = c1;
+                dArr[dp + 2] = c2;
+                dArr[dp + 3] = c3;
+            } elseif(c3 > 0) {
+                var ia = 255 - c3;
+                dArr[dp] = c0 + math.floor((dArr[dp] * ia + 127) / 255);
+                dArr[dp + 1] = c1 + math.floor((dArr[dp + 1] * ia + 127) / 255);
+                dArr[dp + 2] = c2 + math.floor((dArr[dp + 2] * ia + 127) / 255);
+                dArr[dp + 3] = c3 + math.floor((dArr[dp + 3] * ia + 127) / 255);
+            }
+        }
+    }
+
+    writeU8(dstBuf, dArr, dw * dh * 4);
+    return nx * ny;
+};
+
+// ---- Glitch Effects ----
+
+var glitchImpl = function(dst, a, b, w, h, amount, mixVal, seed, layoutSeed, split) {
+    if(!dst || !a || w <= 0 || h <= 0) return;
+    var sd = (u32Mul(seed : 0, 0x9E3779B9) + 0x1234567) & 0xFFFFFFFF;
+    var ls = (u32Mul(layoutSeed : 0, 0x85EBCA6B) + 0x2545F491) & 0xFFFFFFFF;
+    var pShift = 0.35 + 0.4 * amount;
+    var sp = math.floor(amount * w * split + 0.5);
+
+    var sel = {};
+    var th0 = (hash32(ls) & 0xFFFF) / 65536.0;
+    var ys = 0;
+    var strip = 0;
+    while(ys < h) {
+        var hs = hash32((ls + u32Mul(strip, 2654435761)) & 0xFFFFFFFF);
+        var sh = math.floor((0.005 + 0.02 * ((hs & 0xFFFF) / 65535.0)) * h);
+        var th = th0 + strip * 0.6180339887498949;
+        th = th - math.floor(th);
+        if(sh < 3) sh = 3;
+        var ye = math.min(h, ys + sh);
+        var useB = (b && th < mixVal) ? true : false;
+        for(k = ys; ye - 1; 1) sel[k + 1] = useB;
+        ys = ye;
+        strip = strip + 1;
+    }
+
+    var total = w * h * 4;
+    var aArr = readU8(a, total);
+    var bArr = b ? readU8(b, total) : null;
+    var dArr = readU8(dst, total);
+
+    var y = 0;
+    var band = 0;
+    while(y < h) {
+        var hb = hash32((sd + u32Mul(band, 7919)) & 0xFFFFFFFF);
+        var hc = hash32((hb ^ 0x5bd1e995) & 0xFFFFFFFF);
+        var bh = math.floor((0.012 + 0.05 * ((hb & 0xFFFF) / 65535.0)) * h);
+        if(bh < 4) bh = 4;
+        var y1 = math.min(h, y + bh);
+        var shift = 0;
+        if(((hc & 0xFFFF) / 65535.0) < pShift) {
+            var mag = 0.02 + 0.07 * (((hc >>> 16) & 0xFFFF) / 65535.0);
+            shift = math.floor(mag * w * amount + 0.5);
+            if((hb & 0x10000) != 0) shift = -shift;
+        }
+        for(yy = y; y1 - 1; 1) {
+            var rowBase = yy * w * 4;
+            var sArr = sel[yy + 1] ? bArr : aArr;
+            if(shift == 0) {
+                for(i = 1; w * 4; 1) dArr[rowBase + i] = sArr[rowBase + i];
+            } else {
+                for(x = 0; w - 1; 1) {
+                    var xs = x - shift;
+                    var xr = xs + sp;
+                    var xb = xs - sp;
+                    if(xs < 0) xs = 0; elseif(xs >= w) xs = w - 1;
+                    if(xr < 0) xr = 0; elseif(xr >= w) xr = w - 1;
+                    if(xb < 0) xb = 0; elseif(xb >= w) xb = w - 1;
+                    var dp = rowBase + x * 4 + 1;
+                    dArr[dp] = sArr[rowBase + xb * 4 + 1];
+                    dArr[dp + 1] = sArr[rowBase + xs * 4 + 2];
+                    dArr[dp + 2] = sArr[rowBase + xr * 4 + 3];
+                    dArr[dp + 3] = 255;
+                }
+            }
+        }
+        y = y1;
+        band = band + 1;
+    }
+    writeU8(dst, dArr, total);
+};
+
+glitch = function(dst, src, w, h, amount, seed, split) {
+    if(split === null) split = 0.004;
+    glitchImpl(dst, src, null, w, h, amount, 0, seed, 0, split);
+};
+
+glitchMix = function(dst, a, b, w, h, amount, mixVal, seed, layoutSeed, split) {
+    if(split === null) split = 0;
+    glitchImpl(dst, a, b, w, h, amount, mixVal, seed, layoutSeed : 0, split);
+};
+
+// ---- Flicker Detection & Motion Compensation ----
+
+lumaStats = function(src, w, h, stride, cols, rows, meanBuf, sdBuf, step) {
+    if(!src || w <= 0 || h <= 0 || cols <= 0 || rows <= 0) return;
+    stride = stride : (w * 4);
+    step = (step && step >= 1) ? math.floor(step) : 1;
+    var absStride = math.abs(stride);
+    var srcBytes = readU8(src, absStride * h);
+
+    var xs = {};
+    for(cx = 0; cols; 1) xs[cx + 1] = math.floor(cx * w / cols);
+
+    var meanOut = meanBuf ? {} : null;
+    var sdOut = sdBuf ? {} : null;
+
+    for(cy = 0; rows - 1; 1) {
+        var y0 = math.floor(cy * h / rows);
+        var y1 = math.floor((cy + 1) * h / rows);
+        var s1 = {};
+        var s2 = {};
+        for(cx = 1; cols; 1) { s1[cx] = 0; s2[cx] = 0; }
+        var ny = 0;
+        var y = y0;
+        while(y < y1) {
+            var rowOff = (stride >= 0 ? y : (h - 1 - y)) * absStride;
+            ny = ny + 1;
+            for(cx = 0; cols - 1; 1) {
+                var a = 0;
+                var b = 0;
+                var x = xs[cx + 1];
+                var xe = xs[cx + 2];
+                while(x < xe) {
+                    var p = rowOff + x * 4 + 1;
+                    var luma = (54 * srcBytes[p + 2] + 183 * srcBytes[p + 1] + 19 * srcBytes[p]) >> 8;
+                    a = a + luma;
+                    b = b + luma * luma;
+                    x = x + step;
+                }
+                s1[cx + 1] = s1[cx + 1] + a;
+                s2[cx + 1] = s2[cx + 1] + b;
+            }
+            y = y + step;
+        }
+        for(cx = 0; cols - 1; 1) {
+            var nx = math.floor((xs[cx + 2] - xs[cx + 1] + step - 1) / step);
+            var n = nx * ny;
+            var m = n > 0 ? (s1[cx + 1] / n) : 0;
+            var v = n > 0 ? (s2[cx + 1] / n - m * m) : 0;
+            var idx = cy * cols + cx + 1;
+            if(meanOut) meanOut[idx] = m;
+            if(sdOut) sdOut[idx] = v > 0 ? math.sqrt(v) : 0;
+        }
+    }
+
+    if(meanOut) writeF32(meanBuf, meanOut, cols * rows);
+    if(sdOut) writeF32(sdBuf, sdOut, cols * rows);
+};
+
+boxMean = function(gBuf, cols, rows, win, outBuf) {
+    if(!gBuf || !outBuf || cols < win || rows < win) return;
+    var g = readF32(gBuf, cols * rows);
+    var bw = cols - win + 1;
+    var bh = rows - win + 1;
+    var w1 = cols + 1;
+    var inv = 1.0 / (win * win);
+
+    var integ = {};
+    for(x = 0; cols; 1) integ[x + 1] = 0;
+    for(y = 1; rows; 1) {
+        var rowSum = 0;
+        integ[y * w1 + 1] = 0;
+        for(x = 1; cols; 1) {
+            rowSum = rowSum + g[(y - 1) * cols + x];
+            integ[y * w1 + x + 1] = integ[(y - 1) * w1 + x + 1] + rowSum;
+        }
+    }
+
+    var out = {};
+    for(y = 0; bh - 1; 1) {
+        for(x = 0; bw - 1; 1) {
+            var s = integ[(y + win) * w1 + x + win + 1]
+                  - integ[y * w1 + x + win + 1]
+                  - integ[(y + win) * w1 + x + 1]
+                  + integ[y * w1 + x + 1];
+            out[y * bw + x + 1] = s * inv;
+        }
+    }
+    writeF32(outBuf, out, bw * bh);
+};
+
+flickerScore = function(aBuf, bBuf, cBuf, dBuf, eBuf, cols, rows, win, thr, maskBuf) {
+    var bw = cols - win + 1;
+    var bh = rows - win + 1;
+    if(bw < 1 || bh < 1) return 0, -1, 0;
+    if(!thr || thr <= 0) thr = 1;
+
+    var n = bw * bh;
+    var a = readF32(aBuf, n);
+    var b = readF32(bBuf, n);
+    var c = readF32(cBuf, n);
+    var d = readF32(dBuf, n);
+    var e = readF32(eBuf, n);
+    var mask = maskBuf ? readU8(maskBuf, cols * rows) : null;
+
+    var mx = 0;
+    var arg = -1;
+    var sgn = 0;
+
+    for(y = 0; bh - 1; 1) {
+        for(x = 0; bw - 1; 1) {
+            if(mask) {
+                var bad = false;
+                for(j = 0; win - 1; 1) {
+                    for(i = 0; win - 1; 1) {
+                        if(mask[(y + j) * cols + x + i + 1] != 0) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if(bad) break;
+                }
+                if(bad) continue;
+            }
+            var k = y * bw + x + 1;
+            var eL = c[k] - (2.0 * b[k] - a[k]);
+            var eR = c[k] - (2.0 * d[k] - e[k]);
+            var d1 = c[k] - b[k];
+            var d2 = d[k] - c[k];
+            var s = eL > 0 ? 1 : -1;
+            if(!(eL * eR > 0 && d1 * s > 0 && d2 * s < 0)) continue;
+            var v = math.min(math.min(math.abs(eL), math.abs(eR)), math.min(math.abs(d1), math.abs(d2)));
+            if(v > mx) {
+                mx = v;
+                arg = k - 1;
+                sgn = s;
+            }
+        }
+    }
+    return mx / thr, arg, sgn;
+};
+
+var tget = function(g, cols, rows, x, y) {
+    if(x < 0) x = 0; elseif(x >= cols) x = cols - 1;
+    if(y < 0) y = 0; elseif(y >= rows) y = rows - 1;
+    return g[y * cols + x + 1];
+};
+
+var tbil = function(g, cols, rows, x, y) {
+    var ix = math.floor(x);
+    var iy = math.floor(y);
+    var fx = x - ix;
+    var fy = y - iy;
+    var a = tget(g, cols, rows, ix, iy);
+    var b = tget(g, cols, rows, ix + 1, iy);
+    var c = tget(g, cols, rows, ix, iy + 1);
+    var d = tget(g, cols, rows, ix + 1, iy + 1);
+    return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+};
+
+var tsad = function(cArr, fArr, cols, rows, x0, y0, x1, y1, sx, sy) {
+    var ix = math.floor(sx);
+    var iy = math.floor(sy);
+    var s = 0;
+    if(sx == ix && sy == iy) {
+        for(y = y0; y1; 1) {
+            for(x = x0; x1; 1) {
+                s = s + math.abs(cArr[y * cols + x + 1] - tget(fArr, cols, rows, x + ix, y + iy));
+            }
+        }
+    } else {
+        for(y = y0; y1; 1) {
+            for(x = x0; x1; 1) {
+                s = s + math.abs(cArr[y * cols + x + 1] - tbil(fArr, cols, rows, x + sx, y + sy));
+            }
+        }
+    }
+    return s;
+};
+
+var tshift = function(cArr, fArr, cols, rows, x0, y0, x1, y1, sRad, gs) {
+    if(gs < 1) gs = 1;
+    var m = math.floor(sRad / gs);
+    var w = 2 * m + 1;
+    var cost = {};
+    var best = -1;
+    for(dy = -m; m; 1) {
+        for(dx = -m; m; 1) {
+            var s = tsad(cArr, fArr, cols, rows, x0, y0, x1, y1, dx * gs, dy * gs);
+            cost[(dy + m) * w + dx + m + 1] = s;
+            if(best < 0 || s < best) best = s;
+        }
+    }
+    var lim = best * 1.03 + 1e-6;
+    var r2 = -1;
+    var cx = 0;
+    var cy = 0;
+    for(dy = -m; m; 1) {
+        for(dx = -m; m; 1) {
+            var s = cost[(dy + m) * w + dx + m + 1];
+            var d2 = dx * dx + dy * dy;
+            if(s <= lim && (r2 < 0 || d2 < r2 || (d2 == r2 && s < best))) {
+                r2 = d2;
+                cx = dx * gs;
+                cy = dy * gs;
+                best = s;
+            }
+        }
+    }
+    best = tsad(cArr, fArr, cols, rows, x0, y0, x1, y1, cx, cy);
+    if(gs > 1) {
+        var ox = cx;
+        var oy = cy;
+        for(dy = 1 - gs; gs - 1; 1) {
+            for(dx = 1 - gs; gs - 1; 1) {
+                if(dx == 0 && dy == 0) continue;
+                var s = tsad(cArr, fArr, cols, rows, x0, y0, x1, y1, ox + dx, oy + dy);
+                if(s < best - 1e-9) {
+                    best = s;
+                    cx = ox + dx;
+                    cy = oy + dy;
+                }
+            }
+        }
+    }
+    var subSteps = { 0.5; 0.25 };
+    for(si = 1; 2; 1) {
+        var step = subSteps[si];
+        var ox = cx;
+        var oy = cy;
+        for(k = 0; 8; 1) {
+            if(k == 4) continue;
+            var tx = ox + ((k % 3) - 1) * step;
+            var ty = oy + (math.floor(k / 3) - 1) * step;
+            var s = tsad(cArr, fArr, cols, rows, x0, y0, x1, y1, tx, ty);
+            if(s < best - 1e-9) {
+                best = s;
+                cx = tx;
+                cy = ty;
+            }
+        }
+    }
+    return cx, cy;
+};
+
+motionCheck = function(pBuf, cBuf, nBuf, cols, rows, x0, y0, x1, y1, sRad, gs) {
+    if(x0 < 0) x0 = 0;
+    if(y0 < 0) y0 = 0;
+    if(x1 >= cols) x1 = cols - 1;
+    if(y1 >= rows) y1 = rows - 1;
+    if(x1 < x0 || y1 < y0) {
+        return { e0 = 0; emc = 0; d1x = 0; d1y = 0; d2x = 0; d2y = 0; peakMc = 0; peak0 = 0; n = 0 };
+    }
+    var total = cols * rows;
+    var pArr = readF32(pBuf, total);
+    var cArr = readF32(cBuf, total);
+    var nArr = readF32(nBuf, total);
+
+    var ax, ay = tshift(cArr, pArr, cols, rows, x0, y0, x1, y1, sRad, gs : 1);
+    var bx, by = tshift(cArr, nArr, cols, rows, x0, y0, x1, y1, sRad, gs : 1);
+
+    var e0 = 0;
+    var emc = 0;
+    var p0 = 0;
+    var pmc = 0;
+    for(y = y0; y1; 1) {
+        for(x = x0; x1; 1) {
+            var idx = y * cols + x + 1;
+            var c = cArr[idx];
+            var d0 = math.abs(c - (pArr[idx] + nArr[idx]) * 0.5);
+            var dm = math.abs(c - (tbil(pArr, cols, rows, x + ax, y + ay) + tbil(nArr, cols, rows, x + bx, y + by)) * 0.5);
+            e0 = e0 + d0;
+            emc = emc + dm;
+            if(d0 > p0) p0 = d0;
+            if(dm > pmc) pmc = dm;
+        }
+    }
+    return {
+        e0 = e0;
+        emc = emc;
+        d1x = -ax;
+        d1y = -ay;
+        d2x = bx;
+        d2y = by;
+        peakMc = pmc;
+        peak0 = p0;
+        n = (x1 - x0 + 1) * (y1 - y0 + 1);
+    };
+};
+
+// ---- GIF Quantization & LZW Encoding ----
+
+var gqSse = function(w, sr, sg, sb, sq) {
+    if(w < 0.5) return 0;
+    return sq - (3 * sr * sr + 4 * sg * sg + 2 * sb * sb) / w;
+};
+
+var gqNearest = function(palR, palG, palB, n, r, g, b) {
+    var best = 1;
+    var bd = 0x7FFFFFFF;
+    for(i = 1; n; 1) {
+        var dr = r - palR[i];
+        var dg = g - palG[i];
+        var db = b - palB[i];
+        var d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+        if(d < bd) {
+            bd = d;
+            best = i;
+            if(d == 0) break;
+        }
+    }
+    return best - 1;
+};
+
+gifQuant = function(src, w, h, refBuf, first, matte, maxColors, tol, dither, palBuf, idxBuf) {
+    if(!src || w <= 0 || h <= 0) return 0, 0, 0, 0, 0, 0, -1;
+    if(maxColors > 256) maxColors = 256;
+    if(maxColors < 2) maxColors = 2;
+    if(tol < 0) tol = 0;
+
+    var npx = w * h;
+    var mr = (matte >> 16) & 0xFF;
+    var mg = (matte >> 8) & 0xFF;
+    var mb = matte & 0xFF;
+
+    var sArr = readU8(src, npx * 4);
+    var ref = first ? {} : readU32(refBuf, npx);
+    var cur = {};
+    var chg = {};
+
+    var x0 = w;
+    var y0 = h;
+    var x1 = -1;
+    var y1 = -1;
+    var n = 0;
+
+    for(y = 0; h - 1; 1) {
+        for(x = 0; w - 1; 1) {
+            var k = y * w + x + 1;
+            var p = (k - 1) * 4 + 1;
+            var b = sArr[p];
+            var g = sArr[p + 1];
+            var r = sArr[p + 2];
+            var a = sArr[p + 3];
+            if(a < 255) {
+                var ia = 255 - a;
+                r = math.min(255, r + math.floor((mr * ia + 127) / 255));
+                g = math.min(255, g + math.floor((mg * ia + 127) / 255));
+                b = math.min(255, b + math.floor((mb * ia + 127) / 255));
+            }
+            var rgb = (r << 16) | (g << 8) | b;
+            cur[k] = rgb;
+
+            var changed = true;
+            if(!first) {
+                var o = ref[k] : 0;
+                var dr = math.abs(((o >> 16) & 0xFF) - r);
+                var dg = math.abs(((o >> 8) & 0xFF) - g);
+                var db = math.abs((o & 0xFF) - b);
+                changed = (dr > tol || dg > tol || db > tol);
+            }
+            chg[k] = changed;
+            if(changed) {
+                n = n + 1;
+                if(x < x0) x0 = x;
+                if(x > x1) x1 = x;
+                if(y < y0) y0 = y;
+                if(y > y1) y1 = y;
+            }
+        }
+    }
+
+    if(n == 0) return 0, 0, 0, 0, 0, 0, -1;
+
+    var rw = x1 - x0 + 1;
+    var rh = y1 - y0 + 1;
+    var hasTrans = (n < rw * rh);
+    var budget = maxColors - (hasTrans ? 1 : 0);
+
+    var palR = {};
+    var palG = {};
+    var palB = {};
+    var ncol = 0;
+    var colorMap = {};
+    var over = false;
+
+    for(y = y0; y1; 1) {
+        for(x = x0; x1; 1) {
+            var k = y * w + x + 1;
+            if(!chg[k]) continue;
+            var c = cur[k];
+            if(colorMap[c] === null) {
+                if(ncol >= budget) {
+                    over = true;
+                    break;
+                }
+                ncol = ncol + 1;
+                colorMap[c] = ncol - 1;
+                palR[ncol] = (c >> 16) & 0xFF;
+                palG[ncol] = (c >> 8) & 0xFF;
+                palB[ncol] = c & 0xFF;
+            }
+        }
+        if(over) break;
+    }
+
+    var trans = -1;
+    var idxOut = {};
+
+    if(!over) {
+        trans = hasTrans ? ncol : -1;
+        for(y = y0; y1; 1) {
+            for(x = x0; x1; 1) {
+                var k = y * w + x + 1;
+                var oi = (y - y0) * rw + (x - x0) + 1;
+                if(!chg[k]) idxOut[oi] = trans;
+                else idxOut[oi] = colorMap[cur[k]];
+            }
+        }
+    } else {
+        // 5-bit per channel histogram + variance split + k-means refinement
+        var bins = {};
+        var binIds = {};
+        for(y = y0; y1; 1) {
+            for(x = x0; x1; 1) {
+                var k = y * w + x + 1;
+                if(!chg[k]) continue;
+                var c = cur[k];
+                var r = (c >> 16) & 0xFF;
+                var g = (c >> 8) & 0xFF;
+                var b = c & 0xFF;
+                var id = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                var bn = bins[id];
+                if(!bn) {
+                    bn = { id = id; w = 0; sr = 0; sg = 0; sb = 0; sq = 0 };
+                    bins[id] = bn;
+                    ..table.push(binIds, id);
+                }
+                bn.w = bn.w + 1;
+                bn.sr = bn.sr + r;
+                bn.sg = bn.sg + g;
+                bn.sb = bn.sb + b;
+                bn.sq = bn.sq + 3 * r * r + 4 * g * g + 2 * b * b;
+            }
+        }
+
+        var sumBox = function(box) {
+            var wSum = 0; var sr = 0; var sg = 0; var sb = 0; var sq = 0;
+            for(i = box.start; box.start + box.len - 1; 1) {
+                var bn = bins[binIds[i]];
+                wSum = wSum + bn.w;
+                sr = sr + bn.sr;
+                sg = sg + bn.sg;
+                sb = sb + bn.sb;
+                sq = sq + bn.sq;
+            }
+            box.w = wSum; box.sr = sr; box.sg = sg; box.sb = sb; box.sq = sq;
+            box.sse = box.len > 1 ? gqSse(wSum, sr, sg, sb, sq) : 0;
+        };
+
+        var posOf = function(id, axis) {
+            if(axis == 0) return (id >> 10) & 31;
+            if(axis == 1) return (id >> 5) & 31;
+            return id & 31;
+        };
+
+        var splitBox = function(b) {
+            var best = 1e300;
+            var bestAxis = -1;
+            var bestK = 0;
+            for(axis = 0; 2; 1) {
+                var bw = {}; var br = {}; var bg = {}; var bb = {}; var bq = {};
+                for(k = 1; 32; 1) { bw[k] = 0; br[k] = 0; bg[k] = 0; bb[k] = 0; bq[k] = 0; }
+                for(i = b.start; b.start + b.len - 1; 1) {
+                    var id = binIds[i];
+                    var bn = bins[id];
+                    var p = posOf(id, axis) + 1;
+                    bw[p] = bw[p] + bn.w;
+                    br[p] = br[p] + bn.sr;
+                    bg[p] = bg[p] + bn.sg;
+                    bb[p] = bb[p] + bn.sb;
+                    bq[p] = bq[p] + bn.sq;
+                }
+                var lw = 0; var lr = 0; var lg = 0; var lb = 0; var lq = 0;
+                for(k = 1; 31; 1) {
+                    lw = lw + bw[k]; lr = lr + br[k]; lg = lg + bg[k]; lb = lb + bb[k]; lq = lq + bq[k];
+                    if(lw < 0.5 || b.w - lw < 0.5) continue;
+                    var s = gqSse(lw, lr, lg, lb, lq) + gqSse(b.w - lw, b.sr - lr, b.sg - lg, b.sb - lb, b.sq - lq);
+                    if(s < best) {
+                        best = s;
+                        bestAxis = axis;
+                        bestK = k - 1;
+                    }
+                }
+            }
+            if(bestAxis < 0) return null;
+            var i = b.start;
+            var j = b.start + b.len - 1;
+            while(i <= j) {
+                if(posOf(binIds[i], bestAxis) <= bestK) {
+                    i = i + 1;
+                } else {
+                    var tmp = binIds[i];
+                    binIds[i] = binIds[j];
+                    binIds[j] = tmp;
+                    j = j - 1;
+                }
+            }
+            var other = { start = i; len = b.start + b.len - i };
+            b.len = i - b.start;
+            sumBox(b);
+            sumBox(other);
+            return other;
+        };
+
+        var boxes = { { start = 1; len = #binIds } };
+        sumBox(boxes[1]);
+        while(#boxes < budget) {
+            var bi = -1;
+            var bs = 0;
+            for(i = 1; #boxes; 1) {
+                if(boxes[i].len > 1 && boxes[i].sse > bs) {
+                    bs = boxes[i].sse;
+                    bi = i;
+                }
+            }
+            if(bi < 0) break;
+            var nb = splitBox(boxes[bi]);
+            if(!nb) {
+                boxes[bi].sse = 0;
+            } else {
+                ..table.push(boxes, nb);
+            }
+        }
+
+        ncol = #boxes;
+        for(i = 1; ncol; 1) {
+            var bx = boxes[i];
+            palR[i] = clampByte(bx.sr / bx.w + 0.5);
+            palG[i] = clampByte(bx.sg / bx.w + 0.5);
+            palB[i] = clampByte(bx.sb / bx.w + 0.5);
+        }
+
+        // 3 iterations of k-means refinement over histogram bins
+        for(it = 1; 3; 1) {
+            var kr = {}; var kg = {}; var kb = {}; var kw = {};
+            for(i = 1; ncol; 1) { kr[i] = 0; kg[i] = 0; kb[i] = 0; kw[i] = 0; }
+            for(i = 1; #binIds; 1) {
+                var bn = bins[binIds[i]];
+                var j = gqNearest(palR, palG, palB, ncol, math.floor(bn.sr / bn.w + 0.5), math.floor(bn.sg / bn.w + 0.5), math.floor(bn.sb / bn.w + 0.5)) + 1;
+                kr[j] = kr[j] + bn.sr;
+                kg[j] = kg[j] + bn.sg;
+                kb[j] = kb[j] + bn.sb;
+                kw[j] = kw[j] + bn.w;
+            }
+            for(i = 1; ncol; 1) {
+                if(kw[i] > 0) {
+                    palR[i] = clampByte(kr[i] / kw[i] + 0.5);
+                    palG[i] = clampByte(kg[i] / kw[i] + 0.5);
+                    palB[i] = clampByte(kb[i] / kw[i] + 0.5);
+                }
+            }
+        }
+
+        trans = hasTrans ? ncol : -1;
+        var mapCache = {};
+        var mapColor = function(r, g, b) {
+            var key = (r << 16) | (g << 8) | b;
+            var v = mapCache[key];
+            if(v !== null) return v;
+            v = gqNearest(palR, palG, palB, ncol, r, g, b);
+            mapCache[key] = v;
+            return v;
+        };
+
+        if(!dither) {
+            for(y = y0; y1; 1) {
+                for(x = x0; x1; 1) {
+                    var k = y * w + x + 1;
+                    var oi = (y - y0) * rw + (x - x0) + 1;
+                    if(!chg[k]) {
+                        idxOut[oi] = trans;
+                    } else {
+                        var c = cur[k];
+                        idxOut[oi] = mapColor((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+                    }
+                }
+            }
+        } else {
+            var e0r = {}; var e0g = {}; var e0b = {};
+            var e1r = {}; var e1g = {}; var e1b = {};
+            for(i = 1; rw + 2; 1) { e0r[i] = 0; e0g[i] = 0; e0b[i] = 0; e1r[i] = 0; e1g[i] = 0; e1b[i] = 0; }
+            for(y = 0; rh - 1; 1) {
+                var dir = ((y & 1) != 0) ? -1 : 1;
+                for(i = 1; rw + 2; 1) { e1r[i] = 0; e1g[i] = 0; e1b[i] = 0; }
+                for(i2 = 0; rw - 1; 1) {
+                    var xx = dir > 0 ? i2 : (rw - 1 - i2);
+                    var k = (y0 + y) * w + x0 + xx + 1;
+                    var oi = y * rw + xx + 1;
+                    if(!chg[k]) {
+                        idxOut[oi] = trans;
+                        continue;
+                    }
+                    var c = cur[k];
+                    var ei = xx + 2;
+                    var r = clampByte(((c >> 16) & 0xFF) + math.floor(e0r[ei] / 16));
+                    var g = clampByte(((c >> 8) & 0xFF) + math.floor(e0g[ei] / 16));
+                    var b = clampByte((c & 0xFF) + math.floor(e0b[ei] / 16));
+                    var j = mapColor(r, g, b);
+                    idxOut[oi] = j;
+                    var er = r - palR[j + 1];
+                    var eg = g - palG[j + 1];
+                    var eb = b - palB[j + 1];
+
+                    var nx = ei + dir;
+                    var bl = ei - dir;
+                    var bd = ei;
+                    var bf = ei + dir;
+                    e0r[nx] = e0r[nx] + er * 7; e0g[nx] = e0g[nx] + eg * 7; e0b[nx] = e0b[nx] + eb * 7;
+                    e1r[bl] = e1r[bl] + er * 3; e1g[bl] = e1g[bl] + eg * 3; e1b[bl] = e1b[bl] + eb * 3;
+                    e1r[bd] = e1r[bd] + er * 5; e1g[bd] = e1g[bd] + eg * 5; e1b[bd] = e1b[bd] + eb * 5;
+                    e1r[bf] = e1r[bf] + er;     e1g[bf] = e1g[bf] + eg;     e1b[bf] = e1b[bf] + eb;
+                }
+                var tr = e0r; e0r = e1r; e1r = tr;
+                var tg = e0g; e0g = e1g; e1g = tg;
+                var tb = e0b; e0b = e1b; e1b = tb;
+            }
+        }
+    }
+
+    var totalCol = ncol;
+    if(trans >= 0) {
+        totalCol = ncol + 1;
+        palR[totalCol] = mr;
+        palG[totalCol] = mg;
+        palB[totalCol] = mb;
+    }
+
+    var palOut = {};
+    for(i = 1; totalCol; 1) {
+        var o = (i - 1) * 3;
+        palOut[o + 1] = palR[i];
+        palOut[o + 2] = palG[i];
+        palOut[o + 3] = palB[i];
+    }
+    writeU8(palBuf, palOut, totalCol * 3);
+    writeU8(idxBuf, idxOut, rw * rh);
+
+    for(k = 1; npx; 1) {
+        if(chg[k]) ref[k] = cur[k];
+        elseif(first) ref[k] = cur[k];
+    }
+    writeU32(refBuf, ref, npx);
+
+    return rw * rh, x0, y0, rw, rh, totalCol, trans;
+};
+
+gifLzw = function(idxBuf, n, minCode, outBuf, cap) {
+    if(minCode < 2) minCode = 2;
+    if(minCode > 8) minCode = 8;
+    if(!outBuf || cap < 4) return -1;
+
+    var idx = n > 0 ? readU8(idxBuf, n) : {};
+    var clearCode = 1 << minCode;
+    var eoiCode = clearCode + 1;
+    var maxCode = clearCode + 1;
+    var codeSize = minCode + 1;
+
+    var out = {};
+    var pos = 1;
+    out[pos] = minCode;
+    pos = pos + 1;
+
+    var blk = {};
+    var blen = 0;
+    var acc = 0;
+    var nbits = 0;
+    var errFlag = false;
+
+    var flushBlock = function() {
+        if(blen == 0) return;
+        if((pos - 1) + blen + 1 > cap) {
+            errFlag = true;
+            blen = 0;
+            return;
+        }
+        out[pos] = blen;
+        pos = pos + 1;
+        for(bi = 1; blen; 1) {
+            out[pos] = blk[bi];
+            pos = pos + 1;
+        }
+        blen = 0;
+    };
+
+    var emitCode = function(code, sz) {
+        acc = acc | (code << nbits);
+        nbits = nbits + sz;
+        while(nbits >= 8) {
+            blen = blen + 1;
+            blk[blen] = acc & 0xFF;
+            acc = acc >>> 8;
+            nbits = nbits - 8;
+            if(blen == 255) flushBlock();
+        }
+    };
+
+    var dict = {};
+    emitCode(clearCode, codeSize);
+    if(n > 0) {
+        var cur = idx[1];
+        for(i = 2; n; 1) {
+            var c = idx[i];
+            var key = (cur << 8) | c;
+            var hit = dict[key];
+            if(hit !== null) {
+                cur = hit;
+                continue;
+            }
+            emitCode(cur, codeSize);
+            maxCode = maxCode + 1;
+            dict[key] = maxCode;
+            if(maxCode >= (1 << codeSize)) codeSize = codeSize + 1;
+            if(maxCode == 4095) {
+                emitCode(clearCode, codeSize);
+                dict = {};
+                codeSize = minCode + 1;
+                maxCode = clearCode + 1;
+            }
+            cur = c;
+        }
+        emitCode(cur, codeSize);
+    }
+    emitCode(eoiCode, codeSize);
+
+    if(nbits > 0) {
+        blen = blen + 1;
+        blk[blen] = acc & 0xFF;
+        nbits = 0;
+        if(blen == 255) flushBlock();
+    }
+    flushBlock();
+
+    if(errFlag || pos > cap) return -1;
+    out[pos] = 0;
+    writeU8(outBuf, out, pos);
+    return pos;
+};

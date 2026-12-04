@@ -1,0 +1,156 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：ssh（纯 aardio SSH-2 / SFTP 高层客户端，复用 hpsocket + dns + 内置 C 密码原语）
+import dns;
+import ssh.wire;
+import ssh.key;
+import ssh.knownHosts;
+import ssh.transport;
+import ssh.auth;
+import ssh.channel;
+import ssh.sftp;
+
+namespace ssh;
+
+var _key  = ..ssh.key;
+var _auth = ..ssh.auth;
+
+class client {
+    ctor(opt) {
+        this.opts = opt : {};
+        this.tr = null;
+        this.nextChanId = 0;
+        this.authenticated = false;
+    };
+
+    allocChanId = function() {
+        var id = this.nextChanId;
+        this.nextChanId += 1;
+        return id;
+    };
+
+    connect = function(cfg) {
+        var o = cfg : this.opts;
+        var host = o.host : "127.0.0.1";
+        var port = o.port : 22;
+        var connectIp = host;
+
+        // Optional custom DNS resolution (supports Do53 / DoT / DoH via lib/aardio/dns)
+        if(o.dns) {
+            var dc = (..type(o.dns) == "table" && o.dns.resolveA) ? o.dns : ..dns.client({ server = o.dns });
+            var ip, derr = dc.resolveA(host);
+            if(!ip) return false, "DNS resolve failed for " ++ host ++ ": " ++ ..tostring(derr);
+            connectIp = ip;
+        }
+
+        this.tr = ..ssh.transport({
+            timeout = o.timeout : 10000;
+            hostKeyPolicy = o.hostKeyPolicy : "tofu";
+            knownHostsFile = o.knownHostsFile;
+            onHostKey = o.onHostKey;
+            proxy = o.proxy;
+        });
+
+        var ok, err = this.tr.connectAndHandshake(connectIp, port, host);
+        if(!ok) return false, err;
+
+        ok, err = _auth.requestService(this.tr);
+        if(!ok) { this.close(); return false, err; }
+
+        var user = o.user : "root";
+        var authOk = false;
+        var authErr = "no authentication method provided";
+
+        // 1. Try publickey auth if key or keyFile provided
+        if(o.key || o.keyFile || o.privateKey) {
+            var kobj = o.key;
+            if(!kobj && o.privateKey) {
+                kobj, authErr = _key.parseOpenSshPrivateKey(o.privateKey, o.passphrase);
+            } elseif(!kobj && o.keyFile) {
+                kobj, authErr = _key.loadPrivateKeyFile(o.keyFile, o.passphrase);
+            }
+            if(!kobj) { this.close(); return false, authErr; }
+            authOk, authErr = _auth.publickey(this.tr, user, kobj, o.onBanner);
+        }
+
+        // 2. Fall back to password / keyboard-interactive
+        if(!authOk && o.password !== null) {
+            authOk, authErr = _auth.password(this.tr, user, o.password, o.onBanner);
+            if(!authOk) {
+                authOk, authErr = _auth.keyboardInteractive(this.tr, user, o.password, o.onBanner);
+            }
+        } elseif(!authOk && ..type(o.onKeyboardInteractive) == "function") {
+            authOk, authErr = _auth.keyboardInteractive(this.tr, user, o.onKeyboardInteractive, o.onBanner);
+        }
+
+        if(!authOk) {
+            this.close();
+            return false, authErr;
+        }
+        this.authenticated = true;
+        return true;
+    };
+
+    hostFingerprint = function() {
+        return this.tr ? this.tr.hostKeyFingerprint : null;
+    };
+
+    exec = function(cmd) {
+        if(!this.tr || !this.authenticated) return null, "not connected/authenticated";
+        var ch = ..ssh.channel(this.tr, this.allocChanId());
+        var ok, err = ch.open("session");
+        if(!ok) return null, err;
+        var res, eerr = ch.execCommand(cmd);
+        ch.close();
+        return res, eerr;
+    };
+
+    openShell = function(opt) {
+        if(!this.tr || !this.authenticated) return null, "not connected/authenticated";
+        var o = opt : {};
+        var ch = ..ssh.channel(this.tr, this.allocChanId());
+        var ok, err = ch.open("session");
+        if(!ok) return null, err;
+        if(o.pty !== false) {
+            ok, err = ch.requestPty(o.term : "xterm-256color", o.cols : 80, o.rows : 24);
+            if(!ok) { ch.close(); return null, err; }
+        }
+        ok, err = ch.startShell();
+        if(!ok) { ch.close(); return null, err; }
+        return ch;
+    };
+
+    openDirectTcpip = function(dstHost, dstPort, srcHost, srcPort) {
+        if(!this.tr || !this.authenticated) return null, "not connected/authenticated";
+        var extra = ..ssh.wire.Writer()
+            .str(dstHost)
+            .u32(dstPort)
+            .str(srcHost : "127.0.0.1")
+            .u32(srcPort : 0)
+            .build();
+        var ch = ..ssh.channel(this.tr, this.allocChanId());
+        var ok, err = ch.open("direct-tcpip", extra);
+        if(!ok) return null, err;
+        return ch;
+    };
+
+    sftp = function() {
+        if(!this.tr || !this.authenticated) return null, "not connected/authenticated";
+        var ch = ..ssh.channel(this.tr, this.allocChanId());
+        var ok, err = ch.open("session");
+        if(!ok) return null, err;
+        ok, err = ch.startSubsystem("sftp");
+        if(!ok) { ch.close(); return null, err; }
+        var sf = ..ssh.sftp(ch);
+        ok, err = sf.init();
+        if(!ok) { ch.close(); return null, err; }
+        return sf;
+    };
+
+    close = function() {
+        this.authenticated = false;
+        if(this.tr) {
+            this.tr.close();
+            this.tr = null;
+        }
+        return true;
+    };
+}

@@ -1,0 +1,694 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：sys.midiOut（x86/x64 统一实现）
+
+namespace sys;
+
+var defaultDevice; // false: 失败不再重试, "pending": 首次调用后台线程打开, null: 未初始化
+
+class midiOut {
+    ctor(deviceId, callback, flags) {
+        if(deviceId === null) {
+            if(defaultDevice !== null) {
+                if(callback === null && flags === null) {
+                    if(defaultDevice === "pending") {
+                        ..thread.lock("(sys.midiOut.defaultDevice.lock)", function() {
+                            var defaultDeviceId = ..thread.get("(sys.midiOut.defaultDevice.handle)");
+                            if(defaultDeviceId) {
+                                var ownerThreadIdReal = ..thread.get("(sys.midiOut.defaultDevice.ownerThreadId)");
+                                if(ownerThreadIdReal !== ..thread.getId()) {
+                                    if(ownerThreadIdReal != ..thread.getMainId()) {
+                                        defaultDevice = false;
+                                        return;
+                                    }
+                                }
+                                defaultDevice = ..sys.midiOut(defaultDeviceId);
+                            } else {
+                                defaultDevice = false;
+                            }
+                        });
+                    }
+
+                    if(!defaultDevice) return null;
+
+                    var device = ..sys.midiOut(defaultDevice);
+                    device.close = function() {};
+                    return device;
+                }
+            }
+
+            deviceId = -1; // _MIDI_MAPPER
+        }
+
+        if(type(deviceId) == "number") {
+            if(!apiMidiOutOpen) return null, "Winmm.dll unavailable";
+
+            this.callback = callback;
+            var cbArg = null;
+            if(flags === null) {
+                var tc = type(callback);
+                if(tc === "function") {
+                    this.callback = ..raw.tostdcall(callback, "void(pointer hmo, INT msg, ADDR instance, ADDR param1, ADDR param2)", this);
+                    cbArg = this.callback;
+                    flags = 0x30000; // _CALLBACK_FUNCTION
+                } elseif(tc === "number") {
+                    cbArg = topointer(callback);
+                    flags = 0x10000; // _CALLBACK_WINDOW
+                } elseif(tc === "table" || tc === "pointer") {
+                    cbArg = callback;
+                    flags = 0x50000; // _CALLBACK_EVENT
+                } else {
+                    flags = 0;
+                }
+            } else {
+                var tc = type(callback);
+                if(tc === "number") {
+                    cbArg = topointer(callback);
+                } else {
+                    cbArg = callback;
+                }
+            }
+
+            var err, hmo = apiMidiOutOpen(null, deviceId, cbArg, 0, flags);
+            this.handle = hmo;
+
+            if(!this.handle) {
+                if(err && apiMidiOutGetErrorTextW) {
+                    var buf = ..raw.buffer(1024);
+                    if(0 == apiMidiOutGetErrorTextW(err, buf, 512)) {
+                        return null, ..string.fromUtf16(buf, 65001, -1);
+                    }
+                }
+                return null;
+            }
+        } elseif(type(deviceId) == "table" && deviceId@ == _meta) {
+            this.handle = deviceId.handle;
+        } else {
+            this.handle = deviceId;
+        }
+
+        this.velocity = 127;
+        this.autoNoteOff = true;
+    };
+
+    note = function(pitch, velocity, channel) {
+        if(pitch < 0) return this.noteOff(-1 - pitch, channel);
+        return this.noteOn(pitch, velocity, channel);
+    };
+
+    noteOn = function(pitch, velocity, channel) {
+        channel = (channel : this.channel : 0);
+        if(this.onNote) this.onNote(pitch, velocity, channel);
+        var vel = velocity === null ? this.velocity : velocity;
+        return apiMidiOutShortMsg(this.handle, ((vel & 0x7F) << 16) | ((pitch & 0x7F) << 8) | 0x90 | (channel & 0x0F));
+    };
+
+    noteOff = function(pitch, channel) {
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, ((pitch & 0x7F) << 8) | 0x80 | (ch & 0x0F));
+    };
+
+    changeInstrument = function(i, channel) {
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, ((i & 0x7F) << 8) | 0xC0 | (ch & 0x0F));
+    };
+
+    afterTouch = function(pitch, pressure, channel) {
+        if(type(pitch) == "string") {
+            var parsed = parseNotes(pitch);
+            pitch = parsed[1];
+        }
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, ((pressure & 0x7F) << 16) | ((pitch & 0x7F) << 8) | 0xA0 | (ch & 0x0F));
+    };
+
+    channelPressure = function(pressure, channel) {
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, ((pressure & 0x7F) << 8) | 0xD0 | (ch & 0x0F));
+    };
+
+    cc = function(number, value, channel) {
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, ((value & 0x7F) << 16) | ((number & 0x7F) << 8) | 0xB0 | (ch & 0x0F));
+    };
+
+    pitchBend = function(value, channel) {
+        var v = ..math.floor(value * 16383);
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, (((v >> 7) & 0x7F) << 16) | ((v & 0x7F) << 8) | 0xE0 | (ch & 0x0F));
+    };
+
+    pitchBend2 = function(value, channel) {
+        var v = ..math.floor(value);
+        var ch = (channel : this.channel : 0);
+        return apiMidiOutShortMsg(this.handle, (((v >> 7) & 0x7F) << 16) | ((v & 0x7F) << 8) | 0xE0 | (ch & 0x0F));
+    };
+
+    shortMsg = function(status, data1, data2) {
+        if(data1 !== null) {
+            status = (((data2 : 0) & 0xFF) << 16) | ((data1 & 0xFF) << 8) | (status & 0xFF);
+        }
+        return apiMidiOutShortMsg(this.handle, status);
+    };
+
+    msg = function(msg, dw1, dw2) {
+        return apiMidiOutMessage(this.handle, msg, dw1 : 0, dw2 : 0);
+    };
+
+    delay = function(ms) {
+        return ..thread.delay(ms);
+    };
+
+    log = function() {};
+
+    xcall = function(v) {
+        var t = type(v);
+        if(t === "table") {
+            if(v[1] === "delay") return this.delay(..table.unpack(v, 2));
+            this[v[1]](..table.unpack(v, 2));
+            return true;
+        } elseif(t == "string") {
+            this.log(v);
+            return true;
+        } elseif(t == "number") {
+            if(v > 127) return ..thread.delay(v);
+            return (this.note(v, this.velocity) == 0);
+        } else {
+            return true;
+        }
+    };
+
+    playSync = function(notesArg, baseNote, tempoMs) {
+        if(type.isString(notesArg)) {
+            notesArg = parseNotes(notesArg, baseNote, tempoMs);
+        }
+
+        var autoNotes = {};
+        var updateAutoNote = function(pitch, channel, delta) {
+            if(type(pitch) !== "number" || pitch < 0 || pitch > 127) return;
+            if(channel === null) channel = this.channel;
+            if(channel === null) channel = 0;
+
+            for(i = 1; #autoNotes; 1) {
+                var item = autoNotes[i];
+                if(item.pitch == pitch && item.channel == channel) {
+                    item.count += delta;
+                    if(item.count < 0) item.count = 0;
+                    return;
+                }
+            }
+            if(delta > 0) ..table.push(autoNotes, { pitch = pitch; channel = channel; count = delta });
+        };
+
+        var releaseAutoNotes = function() {
+            for(i = 1; #autoNotes; 1) {
+                var item = autoNotes[i];
+                for(j = 1; item.count; 1) {
+                    this.noteOff(item.pitch, item.channel);
+                }
+            }
+            autoNotes = {};
+        };
+
+        var autoNoteOff = this.autoNoteOff !== false;
+        for(k = 1; #notesArg; 1) {
+            var event = notesArg[k];
+            var eventType = type(event);
+            var delayEvent = (eventType === "number" && event > 127)
+                || (eventType === "table" && event[1] === "delay");
+
+            if(autoNoteOff && !delayEvent) {
+                if(eventType === "number") {
+                    if(event >= 0 && event <= 127) updateAutoNote(event, null, 1);
+                    elseif(event >= -128 && event < 0) updateAutoNote(-1 - event, null, -1);
+                } elseif(eventType === "table") {
+                    var method = event[1];
+                    if(method === "noteOn") {
+                        updateAutoNote(event[2], event[4], event[3] === 0 ? -1 : 1);
+                    } elseif(method === "noteOff") {
+                        updateAutoNote(event[2], event[3], -1);
+                    } elseif(method === "note") {
+                        if(event[2] >= 0) updateAutoNote(event[2], event[4], event[3] === 0 ? -1 : 1);
+                        else updateAutoNote(-1 - event[2], event[4], -1);
+                    } elseif(method === "reset") {
+                        autoNotes = {};
+                    }
+                }
+            }
+
+            if(..win && ..win[["closed"]]) break;
+            this.xcall(event);
+            if(autoNoteOff && delayEvent && #autoNotes > 0) releaseAutoNotes();
+        }
+
+        if(autoNoteOff && #autoNotes > 0) releaseAutoNotes();
+    };
+
+    playAsync = function(notesArg, baseNote, tempoMs) {
+        ..thread.invoke(function(dev, n, b, t) {
+            dev.playSync(n, b, t);
+        }, this, notesArg, baseNote, tempoMs);
+    };
+
+    play = function(notesArg, baseNote, tempoMs, startDelay) {
+        if(!..win || !..win[["ui"]]) return this.playSync(notesArg, baseNote, tempoMs);
+        if(startDelay === null) startDelay = 10;
+
+        ..win.setTimeout(function(n, b, t) {
+            this.playSync(n, b, t);
+        }, startDelay, notesArg, baseNote, tempoMs);
+    };
+
+    setVelocity = function(v) {
+        this.velocity = v;
+    };
+
+    setVolume = function(v) {
+        return apiMidiOutSetVolume(this.handle, v);
+    };
+
+    getVolume = function() {
+        var err, vol = apiMidiOutGetVolume(this.handle, 0);
+        if(err == 0) return vol;
+        return null;
+    };
+
+    reset = function() {
+        return apiMidiOutReset(this.handle);
+    };
+
+    close = function() {
+        if(this.handle) {
+            if(defaultDevice === this) {
+                if(..thread.get("(sys.midiOut.defaultDevice.ownerThreadId)") !== ..thread.getId()) {
+                    return;
+                }
+                defaultDevice = null;
+                ..thread.set("(sys.midiOut.defaultDevice.handle)", null);
+                ..thread.set("(sys.midiOut.defaultDevice.ownerThreadId)", null);
+                if(!..win || !..win[["ui"]]) ..sleep(1000);
+            }
+
+            this.reset();
+            apiMidiOutClose(this.handle);
+            this.handle = null;
+        }
+    };
+
+    @_meta;
+}
+
+namespace midiOut {
+    _meta = {
+        _serialize = function(kernelCall) {
+            if(kernelCall) return ..string.format("global.import('sys.midiOut') : sys.midiOut(topointer(0x%p))", owner.handle);
+        };
+    };
+
+    ::Winmm := ..raw.loadDll("Winmm.dll");
+
+    apiMidiOutGetNumDevs    = null;
+    apiMidiOutGetDevCapsW   = null;
+    apiMidiOutOpen          = null;
+    apiMidiOutClose         = null;
+    apiMidiOutShortMsg      = null;
+    apiMidiOutReset         = null;
+    apiMidiOutMessage       = null;
+    apiMidiOutSetVolume     = null;
+    apiMidiOutGetVolume     = null;
+    apiMidiOutGetErrorTextW = null;
+
+    if(::Winmm) {
+        apiMidiOutGetNumDevs    = ::Winmm.api("midiOutGetNumDevs", "INT()");
+        apiMidiOutGetDevCapsW   = ::Winmm.api("midiOutGetDevCapsW", "INT(ADDR uDeviceID, struct& pmoc, INT cbmoc)");
+        apiMidiOutOpen          = ::Winmm.api("midiOutOpen", "INT(pointer& phmo, INT uDeviceID, pointer dwCallback, ADDR dwInstance, INT fdwOpen)");
+        apiMidiOutClose         = ::Winmm.api("midiOutClose", "INT(pointer hmo)");
+        apiMidiOutShortMsg      = ::Winmm.api("midiOutShortMsg", "INT(pointer hmo, INT dwMsg)");
+        apiMidiOutReset         = ::Winmm.api("midiOutReset", "INT(pointer hmo)");
+        apiMidiOutMessage       = ::Winmm.api("midiOutMessage", "INT(pointer hmo, INT uMsg, ADDR dw1, ADDR dw2)");
+        apiMidiOutSetVolume     = ::Winmm.api("midiOutSetVolume", "INT(pointer hmo, INT dwVolume)");
+        apiMidiOutGetVolume     = ::Winmm.api("midiOutGetVolume", "INT(pointer hmo, INT& pdwVolume)");
+        apiMidiOutGetErrorTextW = ::Winmm.api("midiOutGetErrorTextW", "INT(INT mmrError, pointer pszText, INT cchText)");
+    }
+
+    numDevice = function() {
+        if(!apiMidiOutGetNumDevs) return 0;
+        return apiMidiOutGetNumDevs();
+    };
+
+    eachDevice = function() {
+        var max = numDevice();
+        var idx = -1;
+        return function() {
+            idx += 1;
+            if(idx < max && apiMidiOutGetDevCapsW) {
+                var caps = {
+                    WORD manufacturerId;
+                    WORD producId;
+                    INT driverVersion;
+                    WORD productName[32];
+                    WORD technology;
+                    WORD voices;
+                    WORD notes;
+                    WORD channelMask;
+                    INT support;
+                };
+                var err = apiMidiOutGetDevCapsW(idx, caps, ..raw.sizeof(caps));
+                if(err === 0) {
+                    return idx, caps;
+                }
+            }
+        };
+    };
+
+    notes = {
+        _ = 250;
+        REST = { "reset" };
+
+        // noteOn
+        C=0;Cs=1;D=2;Ds=3;E=4;F=5;Fs=6;G=7;Gs=8;A=9;As=10;B=11;
+        C0=12;C0s=13;D0=14;D0s=15;E0=16;F0=17;F0s=18;G0=19;G0s=20;A0=21;A0s=22;B0=23;
+        C1=24;C1s=25;D1=26;D1s=27;E1=28;F1=29;F1s=30;G1=31;G1s=32;A1=33;A1s=34;B1=35;
+        C2=36;C2s=37;D2=38;D2s=39;E2=40;F2=41;F2s=42;G2=43;G2s=44;A2=45;A2s=46;B2=47;
+        C3=48;C3s=49;D3=50;D3s=51;E3=52;F3=53;F3s=54;G3=55;G3s=56;A3=57;A3s=58;B3=59;
+        C4=60;C4s=61;D4=62;D4s=63;E4=64;F4=65;F4s=66;G4=67;G4s=68;A4=69;A4s=70;B4=71;
+        C5=72;C5s=73;D5=74;D5s=75;E5=76;F5=77;F5s=78;G5=79;G5s=80;A5=81;A5s=82;B5=83;
+        C6=84;C6s=85;D6=86;D6s=87;E6=88;F6=89;F6s=90;G6=91;G6s=92;A6=93;A6s=94;B6=95;
+        C7=96;C7s=97;D7=98;D7s=99;E7=100;F7=101;F7s=102;G7=103;G7s=104;A7=105;A7s=106;B7=107;
+        C8=108;C8s=109;D8=110;D8s=111;E8=112;F8=113;F8s=114;G8=115;G8s=116;A8=117;A8s=118;B8=119;
+        C9=120;C9s=121;D9=122;D9s=123;E9=124;F9=125;F9s=126;G9=127;
+
+        // noteOff
+        c=-1;cs=-2;d=-3;ds=-4;e=-5;f=-6;fs=-7;g=-8;gs=-9;a=-10;as=-11;b=-12;
+        c0=-13;c0s=-14;d0=-15;d0s=-16;e0=-17;f0=-18;f0s=-19;g0=-20;g0s=-21;a0=-22;a0s=-23;b0=-24;
+        c1=-25;c1s=-26;d1=-27;d1s=-28;e1=-29;f1=-30;f1s=-31;g1=-32;g1s=-33;a1=-34;a1s=-35;b1=-36;
+        c2=-37;c2s=-38;d2=-39;d2s=-40;e2=-41;f2=-42;f2s=-43;g2=-44;g2s=-45;a2=-46;a2s=-47;b2=-48;
+        c3=-49;c3s=-50;d3=-51;d3s=-52;e3=-53;f3=-54;f3s=-55;g3=-56;g3s=-57;a3=-58;a3s=-59;b3=-60;
+        c4=-61;c4s=-62;d4=-63;d4s=-64;e4=-65;f4=-66;f4s=-67;g4=-68;g4s=-69;a4=-70;a4s=-71;b4=-72;
+        c5=-73;c5s=-74;d5=-75;d5s=-76;e5=-77;f5=-78;f5s=-79;g5=-80;g5s=-81;a5=-82;a5s=-83;b5=-84;
+        c6=-85;c6s=-86;d6=-87;d6s=-88;e6=-89;f6=-90;f6s=-91;g6=-92;g6s=-93;a6=-94;a6s=-95;b6=-96;
+        c7=-97;c7s=-98;d7=-99;d7s=-100;e7=-101;f7=-102;f7s=-103;g7=-104;g7s=-105;a7=-106;a7s=-107;b7=-108;
+        c8=-109;c8s=-110;d8=-111;d8s=-112;e8=-113;f8=-114;f8s=-115;g8=-116;g8s=-117;a8=-118;a8s=-119;b8=-120;
+        c9=-121;c9s=-122;d9=-123;d9s=-124;e9=-125;f9=-126;f9s=-127;g9=-128;
+    };
+
+    var isSepByte = function(b) {
+        return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x2C || b == 0x3B || b == 0x7C;
+    };
+
+    var tokenizeNotes = function(exp) {
+        var items = {};
+        var n = #exp;
+        var i = 1;
+        while(i <= n) {
+            while(i <= n && isSepByte(exp[i])) i += 1;
+            if(i > n) break;
+
+            var start = i;
+            if(exp[i] == 0x22) { // '"'
+                i += 1;
+                while(i <= n && exp[i] != 0x22) i += 1;
+                if(i <= n) i += 1;
+                ..table.push(items, ..string.slice(exp, start, i - 1));
+            } else {
+                var depth = 0;
+                while(i <= n) {
+                    var b = exp[i];
+                    if(b == 0x28) { // '('
+                        depth += 1;
+                    } elseif(b == 0x29 && depth > 0) { // ')'
+                        depth -= 1;
+                    } elseif(depth == 0 && isSepByte(b)) {
+                        break;
+                    }
+                    i += 1;
+                }
+                ..table.push(items, ..string.slice(exp, start, i - 1));
+            }
+        }
+        return items;
+    };
+
+    parseNotes = function(exp, baseNote, tempoMs) {
+        exp = ..string.replace(exp, "’", "'");
+        exp = ..string.replace(exp, "＇", "'");
+        exp = ..string.replace(exp, "，", ",");
+        exp = ..string.replace(exp, "♯", "#");
+        exp = ..string.replace(exp, "(\w)#", "\1s");
+        exp = ..string.replace(exp, "('+)#(\d)", "#\1\2");
+        exp = ..string.crlf(exp, '\n');
+
+        var items = tokenizeNotes(exp);
+
+        if(tempoMs === null) tempoMs = 250;
+        if(type(baseNote) == "string") baseNote = ..sys.midiOut.notes[baseNote];
+        if(type(baseNote) !== "number") baseNote = ..sys.midiOut.notes.C4;
+
+        var numNotes = {
+            ["1"]  = baseNote;
+            ["#1"] = baseNote + 1;
+            ["2"]  = baseNote + 2;
+            ["#2"] = baseNote + 3;
+            ["3"]  = baseNote + 4;
+            ["#3"] = baseNote + 5;
+            ["4"]  = baseNote + 5;
+            ["#4"] = baseNote + 6;
+            ["5"]  = baseNote + 7;
+            ["#5"] = baseNote + 8;
+            ["6"]  = baseNote + 9;
+            ["#6"] = baseNote + 10;
+            ["7"]  = baseNote + 11;
+            ["#7"] = baseNote + 12;
+        };
+
+        var rep = ..string.repeat;
+        var octaves = {};
+
+        for(i = 1; 5; 1) {
+            for(k, v in numNotes) {
+                if(#k == 1) {
+                    octaves[rep(i, "'") ++ k] = v - (12 * i);
+                } elseif(#k == 2) {
+                    octaves["#" ++ rep(i, "'") ++ ..string.slice(k, 2, 2)] = v - (12 * i);
+                }
+            }
+        }
+
+        for(i = 1; 5; 1) {
+            for(k, v in numNotes) {
+                if(#k == 1) {
+                    octaves[k ++ rep(i, "'")] = v + (12 * i);
+                } elseif(#k == 2) {
+                    octaves["#" ++ ..string.slice(k, 2, 2) ++ rep(i, "'")] = v + (12 * i);
+                }
+            }
+        }
+
+        ..table.assign(numNotes, notes, octaves);
+        numNotes["0"] = { "reset" };
+
+        var ret = {};
+        for(idx = 1; #items; 1) {
+            var v = items[idx];
+            if(!v || #v == 0) continue;
+
+            if(numNotes[v] !== null && v != "_") {
+                ..table.push(ret, numNotes[v]);
+            } elseif(v[1] == '-'#) {
+                v = ..string.right(v, -2);
+                if(numNotes[v] !== null) {
+                    ..table.push(ret, -(numNotes[v] + 1));
+                } else {
+                    var pitch, tempoCount = ..string.match(v, "^(#?[\d']+)(_+)$");
+                    if(pitch && tempoCount) {
+                        if(numNotes[pitch] === null) {
+                            ..table.push(ret, v);
+                        } else {
+                            var d = tempoMs * #tempoCount;
+                            var noteVal = (pitch != "0") ? -(numNotes[pitch] + 1) : numNotes[pitch];
+                            ..table.push(ret, noteVal, d <= 127 ? { "delay", d } : d);
+                        }
+                    } else {
+                        var pitchHalf = ..string.match(v, "^(#?[\d']+)‗$");
+                        if(pitchHalf && numNotes[pitchHalf] !== null) {
+                            var noteVal = (pitchHalf != "0") ? -(numNotes[pitchHalf] + 1) : numNotes[pitchHalf];
+                            ..table.push(ret, noteVal, { "delay", tempoMs / 2 });
+                        } else {
+                            ..table.push(ret, "_" ++ v);
+                        }
+                    }
+                }
+            } else {
+                if(..string.find(v, "^_+$")) {
+                    var d = tempoMs * #v;
+                    ..table.push(ret, d <= 127 ? { "delay", d } : d);
+                } else {
+                    var pitch, tempoCount = ..string.match(v, "^(#?[\d']+)(_+)$");
+                    if(pitch && tempoCount) {
+                        if(numNotes[pitch] === null) {
+                            ..table.push(ret, v);
+                        } else {
+                            var d = tempoMs * #tempoCount;
+                            ..table.push(ret, numNotes[pitch], d <= 127 ? { "delay", d } : d);
+                        }
+                    } else {
+                        var pitchHalf = ..string.match(v, "^(#?[\d']+)‗$");
+                        if(pitchHalf && numNotes[pitchHalf] !== null) {
+                            ..table.push(ret, numNotes[pitchHalf], { "delay", tempoMs / 2 });
+                        } else {
+                            var d = tonumber(v);
+                            if(d !== null) {
+                                ..table.push(ret, d);
+                            } else {
+                                var method, args = ..string.match(v, "^(\w+)(%())$");
+                                if(method && args) {
+                                    try {
+                                        var inner = ..string.slice(args, 2, #args - 1);
+                                        if(#..string.trim(inner) > 0) {
+                                            ..table.push(ret, { method, ..eval(inner) });
+                                        } else {
+                                            ..table.push(ret, { method });
+                                        }
+                                    } catch(e) {
+                                        ..table.push(ret, e);
+                                    }
+                                } elseif(v == "‗") {
+                                    ..table.push(ret, { "delay", tempoMs / 2 });
+                                } else {
+                                    ..table.push(ret, ..string.trim(v, '"'));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return ret;
+    };
+
+    parseNotesToFrequency = function(exp, baseNote, tempoMs) {
+        var parsed = parseNotes(exp, baseNote, tempoMs);
+        var r = {};
+        var d = 0;
+        var f = 0;
+        for(k = 1; #parsed; 1) {
+            var v = parsed[k];
+            if(type(v) == "number") {
+                if(v > 127) {
+                    d += v;
+                } else {
+                    if(d > 0) ..table.push(r, { freq = f; duration = d });
+                    f = (v > 0) ? ..math.round(440 * (2 ** ((v - 69) / 12))) : 0;
+                    d = 0;
+                }
+            } elseif(type(v) == "table" && v[1] == "delay" && type(v[2]) == "number") {
+                d += v[2];
+            }
+        }
+        if(d > 0) ..table.push(r, { freq = f; duration = d });
+        return r;
+    };
+
+    $openDefaultDevice = function(ownerThreadId) {
+        if(defaultDevice !== null) {
+            if(defaultDevice === "pending") {
+                // fall through to lock
+            } elseif(defaultDevice) {
+                return defaultDevice;
+            } else {
+                return false;
+            }
+        }
+
+        var err;
+        defaultDevice, err = ..thread.lock("(sys.midiOut.defaultDevice.lock)", function(tid) {
+            var defaultDeviceId = ..thread.get("(sys.midiOut.defaultDevice.handle)");
+            if(defaultDeviceId) {
+                var ownerThreadIdReal = ..thread.get("(sys.midiOut.defaultDevice.ownerThreadId)");
+                if(ownerThreadIdReal !== tid) {
+                    if(ownerThreadIdReal != ..thread.getMainId()) {
+                        return null, "其他非主线程已通过 sys.midiOut.play 自动打开并独占持有默认 MIDI 设备。";
+                    }
+                }
+
+                defaultDevice = ..sys.midiOut(defaultDeviceId);
+                if(ownerThreadIdReal !== ..thread.getId()) {
+                    defaultDevice.close = function() {};
+                }
+                return defaultDevice;
+            }
+
+            var dev, openErr = ..sys.midiOut(-1);
+            if(!dev) return false, openErr;
+
+            defaultDevice = dev;
+            ..thread.set("(sys.midiOut.defaultDevice.handle)", defaultDevice.handle);
+            ..thread.set("(sys.midiOut.defaultDevice.ownerThreadId)", tid);
+            return defaultDevice;
+        }, null, ownerThreadId || ..thread.getId());
+
+        if(defaultDevice) return defaultDevice;
+        return false, err;
+    };
+
+    play = function(...) {
+        if(defaultDevice) {
+            if(defaultDevice === "pending") {
+                defaultDevice = $openDefaultDevice();
+                if(!defaultDevice) return;
+            }
+            if(!..win || !..win[["ui"]]) return defaultDevice.playSync(...);
+            return defaultDevice.playAsync(...);
+        }
+
+        if(defaultDevice === false) return;
+
+        var defaultDeviceId = ..thread.get("(sys.midiOut.defaultDevice.handle)");
+        if(defaultDeviceId) {
+            defaultDevice = $openDefaultDevice();
+            if(!defaultDevice) return;
+        } elseif(!..win || !..win[["ui"]]) {
+            defaultDevice = $openDefaultDevice();
+            if(!defaultDevice) return;
+        } else {
+            defaultDevice = "pending";
+            ..thread.invoke(function(ownerThreadId, ...) {
+                import sys.midiOut;
+                var dev = sys.midiOut.$openDefaultDevice(ownerThreadId);
+                if(dev) dev.playSync(...);
+            }, ..thread.getId(), ...);
+            return;
+        }
+
+        if(!..win || !..win[["ui"]]) return defaultDevice.playSync(...);
+        return defaultDevice.playAsync(...);
+    };
+
+    $closeDefaultDevice = function() {
+        if(defaultDevice) {
+            if(defaultDevice === "pending") {
+                ..thread.lock("(sys.midiOut.defaultDevice.lock)", function() {
+                    var defaultDeviceId = ..thread.get("(sys.midiOut.defaultDevice.handle)");
+                    if(defaultDeviceId) {
+                        var ownerThreadIdReal = ..thread.get("(sys.midiOut.defaultDevice.ownerThreadId)");
+                        if(ownerThreadIdReal !== ..thread.getId()) {
+                            if(ownerThreadIdReal != ..thread.getMainId()) {
+                                defaultDevice = false;
+                                return;
+                            }
+                        }
+                        defaultDevice = ..sys.midiOut(defaultDeviceId);
+                    } else {
+                        defaultDevice = false;
+                    }
+                });
+                if(!defaultDevice) return;
+            }
+
+            defaultDevice.close();
+        }
+    };
+
+    ..table.gc(self, "$closeDefaultDevice");
+
+    close = function() {};
+}

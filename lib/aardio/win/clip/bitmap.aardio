@@ -1,0 +1,308 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.clip.bitmap（x86/x64 统一实现）
+
+import gdi;
+import gdip.bitmap;
+import win.clip;
+import string.html;
+import inet.urlData;
+import inet.url;
+
+namespace win.clip.bitmap;
+
+var _u32 = ::User32;
+if(!_u32) error("win.clip.bitmap library requires Windows User32", 2);
+
+var apiOpenClipboard            = _u32.api("OpenClipboard", "bool(addr hWndNewOwner)");
+var apiCloseClipboard           = _u32.api("CloseClipboard", "bool()");
+var apiEmptyClipboard           = _u32.api("EmptyClipboard", "bool()");
+var apiGetClipboardData         = _u32.api("GetClipboardData", "pointer(INT uFormat)");
+var apiSetClipboardData         = _u32.api("SetClipboardData", "pointer(INT uFormat, pointer hMem)");
+var apiRegisterClipboardFormatW = _u32.api("RegisterClipboardFormatW", "INT(ustring lpszFormat)");
+
+formatPng  = apiRegisterClipboardFormatW("PNG");
+formatHtml = apiRegisterClipboardFormatW("HTML Format");
+
+var openClipboard = function() {
+    if(apiOpenClipboard(0)) return true;
+    for(i = 1; 20; 1) {
+        ..sleep(5);
+        if(apiOpenClipboard(0)) return true;
+    }
+    return false;
+};
+
+var readGlobalBytes = function(fmt) {
+    if(!fmt || !openClipboard()) return null;
+    var buf = null;
+    var hClip = apiGetClipboardData(fmt);
+    if(hClip) {
+        var p = ::GlobalLock(hClip);
+        if(p) {
+            var sz = ::GlobalSize(hClip);
+            if(sz && sz > 0) {
+                buf = ..raw.buffer(sz, p);
+            }
+            ::GlobalUnlock(hClip);
+        }
+    }
+    apiCloseClipboard();
+    return buf;
+};
+
+var readGlobalString = function(fmt) {
+    if(!fmt || !openClipboard()) return null;
+    var str = null;
+    var hClip = apiGetClipboardData(fmt);
+    if(hClip) {
+        var p = ::GlobalLock(hClip);
+        if(p) {
+            str = ..raw.str(p);
+            ::GlobalUnlock(hClip);
+        }
+    }
+    apiCloseClipboard();
+    return str;
+};
+
+var writeGlobalData = function(fmt, data, isCString, rep) {
+    if(!fmt || !data) return null;
+    var len = #data;
+    var allocSize = isCString ? (len + 1) : len;
+    if(allocSize <= 0) return null;
+    if(!openClipboard()) return null;
+
+    if(rep === null || rep) apiEmptyClipboard();
+
+    var hMem = ::GlobalAlloc(0x2042/*_GMEM_DDESHARE | _GMEM_MOVEABLE | _GMEM_ZEROINIT*/, allocSize);
+    if(!hMem) {
+        apiCloseClipboard();
+        return null;
+    }
+
+    var p = ::GlobalLock(hMem);
+    if(!p) {
+        ::GlobalFree(hMem);
+        apiCloseClipboard();
+        return null;
+    }
+
+    if(len > 0) {
+        ::CopyMemory(p, data, len);
+    }
+    ::GlobalUnlock(hMem);
+
+    var hdl = apiSetClipboardData(fmt, hMem);
+    if(!hdl) {
+        ::GlobalFree(hMem);
+    }
+    apiCloseClipboard();
+    return hdl;
+};
+
+var parseHtmlFragment = function(cbData) {
+    if(!cbData || #cbData == 0) return null;
+
+    var startFrag = ..string.match(cbData, "StartFragment\:(\d+)");
+    var endFrag   = ..string.match(cbData, "EndFragment\:(\d+)");
+    if(startFrag && endFrag) {
+        var sf = tonumber(startFrag, 10);
+        var ef = tonumber(endFrag, 10);
+        if(sf !== null && ef !== null && ef >= sf) {
+            return ..string.slice(cbData, sf + 1, ef);
+        }
+    }
+
+    var tagStart = ..string.indexOf(cbData, "<!--StartFragment-->");
+    var tagEnd   = ..string.indexOf(cbData, "<!--EndFragment-->");
+    if(tagStart && tagEnd && tagEnd > tagStart) {
+        return ..string.slice(cbData, tagStart + #"<!--StartFragment-->", tagEnd - 1);
+    }
+
+    var startHtml = ..string.match(cbData, "StartHTML\:(\d+)");
+    var endHtml   = ..string.match(cbData, "EndHTML\:(\d+)");
+    if(startHtml && endHtml) {
+        var sh = tonumber(startHtml, 10);
+        var eh = tonumber(endHtml, 10);
+        if(sh !== null && eh !== null && eh >= sh) {
+            return ..string.slice(cbData, sh + 1, eh);
+        }
+    }
+
+    return null;
+};
+
+var buildCfHtml = function(htmlFragment) {
+    if(!htmlFragment || #htmlFragment == 0) return null;
+
+    var cbData = htmlFragment;
+    if(!..string.indexOf(cbData, "<!--StartFragment-->")) {
+        cbData = "<html><body><!--StartFragment-->" ++ htmlFragment ++ "<!--EndFragment--></body></html>";
+    }
+
+    var headerTpl = 'Version:1.0\r\nStartHTML:000000000\r\nEndHTML:000000000\r\nStartFragment:000000000\r\nEndFragment:000000000\r\n';
+    var headerLen = #headerTpl;
+
+    var sfPos = ..string.indexOf(cbData, "<!--StartFragment-->");
+    var efPos = ..string.indexOf(cbData, "<!--EndFragment-->");
+    if(!sfPos || !efPos) return null;
+
+    var startHtmlOffset = headerLen;
+    var endHtmlOffset   = headerLen + #cbData;
+    var startFragOffset = headerLen + sfPos + #"<!--StartFragment-->" - 1;
+    var endFragOffset   = headerLen + efPos - 1;
+
+    var header = ..string.format(
+        'Version:1.0\r\nStartHTML:%09d\r\nEndHTML:%09d\r\nStartFragment:%09d\r\nEndFragment:%09d\r\n',
+        startHtmlOffset, endHtmlOffset, startFragOffset, endFragOffset
+    );
+    return header ++ cbData;
+};
+
+var extractHtmlImgSrc = function(fragment) {
+    if(!fragment || #fragment == 0) return null;
+    var htmlDoc = ..string.html(fragment);
+    if(!htmlDoc) return null;
+    var ele = htmlDoc.queryEle({ tagName = "img" });
+    if(ele && ele[["src"]]) {
+        return ele[["src"]];
+    }
+    return null;
+};
+
+var ensureBitmap = function(bmp, ...) {
+    if(..gdip.bitmap.is(bmp)) {
+        return bmp, false;
+    }
+    var created = ..gdip.bitmap(bmp, ...);
+    return created, true;
+};
+
+test = function() {
+    if(..win.clip.test(2/*_CF_BITMAP*/, formatPng)) return true;
+
+    if(formatHtml && ..win.clip.test(formatHtml)) {
+        var cbHtml = readGlobalString(formatHtml);
+        var frag = parseHtmlFragment(cbHtml);
+        var src = extractHtmlImgSrc(frag);
+        if(src) {
+            return !!(..inet.urlData.parse(src) || ..inet.url.getFilePath(src));
+        }
+    }
+    return false;
+};
+
+read = function() {
+    if(formatPng && ..win.clip.test(formatPng)) {
+        var png = readGlobalBytes(formatPng);
+        if(png && #png > 0) {
+            var bmp = ..gdip.bitmap(png);
+            if(bmp) return bmp;
+        }
+    }
+
+    if(formatHtml && ..win.clip.test(formatHtml)) {
+        var cbHtml = readGlobalString(formatHtml);
+        var frag = parseHtmlFragment(cbHtml);
+        var src = extractHtmlImgSrc(frag);
+        if(src) {
+            var data = ..inet.urlData.parse(src);
+            if(data) {
+                var bmp = ..gdip.bitmap(data);
+                if(bmp) return bmp;
+            }
+
+            var path = ..inet.url.getFilePath(src);
+            if(path) {
+                var fileData = ..string.loadBuffer(path);
+                if(fileData) {
+                    var bmp = ..gdip.bitmap(fileData);
+                    if(bmp) return bmp;
+                }
+            }
+        }
+    }
+
+    var hbmp = ..win.clip.readBitmap();
+    if(hbmp) {
+        var bmp = ..gdip.bitmap(hbmp);
+        ::DeleteObject(hbmp);
+        return bmp;
+    }
+    return null;
+};
+
+write = function(bmp, ...) {
+    var target, owned = ensureBitmap(bmp, ...);
+    if(!target) return null;
+
+    var hdl = null;
+    var hbmp = target.copyHandle();
+    if(hbmp) {
+        hdl = ..win.clip.writeBitmap(hbmp, false);
+        ::DeleteObject(hbmp);
+    }
+
+    if(owned) target.dispose();
+    return hdl;
+};
+
+writeHtml = function(bmp, ...) {
+    var target, owned = ensureBitmap(bmp, ...);
+    if(!target) return null;
+
+    var hdl = null;
+    var hbmp = target.copyHandle();
+    if(hbmp) {
+        hdl = ..win.clip.writeBitmap(hbmp, false);
+        ::DeleteObject(hbmp);
+    }
+
+    var ext = (target.totalFrames && target.totalFrames > 1) ? "*.gif" : "*.png";
+    var buf = target.saveToBuffer(ext);
+    if(buf) {
+        var url = ..inet.urlData(buf, ext);
+        if(url) {
+            var cfHtml = buildCfHtml('<img src="' ++ url ++ '" />');
+            if(cfHtml) {
+                writeGlobalData(formatHtml, cfHtml, true, false);
+            }
+        }
+    }
+
+    if(owned) target.dispose();
+    return hdl;
+};
+
+writePng = function(bmp, ...) {
+    var target, owned = ensureBitmap(bmp, ...);
+    if(!target) return null;
+
+    var buf = target.saveToBuffer("*.png");
+    var hdl = null;
+    if(buf) {
+        hdl = writeGlobalData(formatPng, buf, false, true);
+    }
+
+    if(owned) target.dispose();
+    return hdl;
+};
+
+readDataUrl = function() {
+    var bmp = read();
+    if(bmp) {
+        var buf = bmp.saveToBuffer("*.png");
+        bmp.dispose();
+        if(buf) {
+            return ..inet.urlData(buf, "*.png");
+        }
+    }
+    return null;
+};
+
+readMarkdown = function() {
+    var url = readDataUrl();
+    if(url) {
+        return "![image](" ++ url ++ ")";
+    }
+    return null;
+};

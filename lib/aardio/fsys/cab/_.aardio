@@ -1,0 +1,131 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.cab（x86/x64 统一实现）
+import fsys;
+import process.popen;
+
+namespace ..fsys.cab;
+
+::Setupapi := ..raw.loadDll("Setupapi.dll");
+
+var apiSetupIterateCabinetW = null;
+if(::Setupapi) {
+    apiSetupIterateCabinetW = ::Setupapi.api("SetupIterateCabinetW", "bool(ustring cabinetFile, INT reserved, pointer msgHandler, pointer context)");
+}
+self.SetupIterateCabinet = apiSetupIterateCabinetW;
+
+class FILE_IN_CABINET_INFO {
+    pointer NameInCabinet;
+    INT FileSize;
+    INT Win32Error;
+    WORD DosDate;
+    WORD DosTime;
+    WORD DosAttribs;
+    WORD FullTargetName[260];
+}
+
+class FILEPATHS {
+    ustring Target;
+    ustring Source;
+    INT Win32Error;
+    INT Flags;
+}
+
+class CABINET_INFO {
+    ustring CabinetPath;
+    ustring CabinetFile;
+    ustring DiskName;
+    WORD SetId;
+    WORD CabinetNumber;
+}
+
+self.onFileInCabinet = null;
+self.onFileExtracted = null;
+self.onNeedNewCabinet = null;
+
+var activeTargetDir = "";
+
+var cabinetCallback = null;
+if(::Setupapi) {
+    cabinetCallback = ..raw.tostdcall(
+        function(context, notification, param1, param2) {
+            var retVal = 0x0;
+            select(notification) {
+                case 0x11 { // SPFILENOTIFY_FILEINCABINET
+                    var info = ..raw.convert(param1, FILE_IN_CABINET_INFO());
+                    var filename = "";
+                    if(info.NameInCabinet) {
+                        filename = ..string.fromUtf16(info.NameInCabinet, , -1) : "";
+                    }
+                    var targetDir = activeTargetDir;
+                    var fullTarget = ..io.joinpath(targetDir, filename);
+                    info.FullTargetName = fullTarget;
+                    ..raw.mixin(param1, info);
+
+                    if(self.onFileInCabinet) {
+                        var ret = self.onFileInCabinet(filename, targetDir, fullTarget);
+                        if(ret !== null && ret != 1) return ret;
+                    }
+
+                    ..fsys.createParentDir(fullTarget);
+                    retVal = 1; // FILEOP_DOIT
+                }
+                case 0x13 { // SPFILENOTIFY_FILEEXTRACTED
+                    var paths = ..raw.convert(param1, FILEPATHS());
+                    if(self.onFileExtracted) {
+                        var r = self.onFileExtracted(paths.Target, paths.Source, paths.Win32Error, paths.Flags);
+                        if(r !== null) return r;
+                    }
+                }
+                case 0x12 { // SPFILENOTIFY_NEEDNEWCABINET
+                    if(self.onNeedNewCabinet) {
+                        var cabInfo = ..raw.convert(param1, CABINET_INFO());
+                        var r = self.onNeedNewCabinet(cabInfo.CabinetPath, cabInfo.CabinetFile, cabInfo.DiskName, cabInfo.SetId, cabInfo.CabinetNumber);
+                        if(r !== null) return r;
+                    }
+                }
+            }
+            return retVal;
+        },
+        "INT(pointer context, INT notification, pointer param1, pointer param2)"
+    );
+}
+
+self.extract = function(path, targetDir) {
+    if(!apiSetupIterateCabinetW || !cabinetCallback) {
+        return null, "Setupapi.dll 不可用";
+    }
+    if(!path || !..io.exists(path, 4)) {
+        ..error("cab文件路径错误", 2);
+    }
+
+    if(!targetDir) {
+        targetDir = ..string.match(path, "(.+)\.[^.]+$");
+    }
+    if(!targetDir) {
+        ..error("解压目录错误", 2);
+    }
+
+    ..fsys.createDir(targetDir);
+    var fullCab = ..io.fullpath(path);
+    var fullTargetDir = ..io.fullpath(targetDir);
+
+    var prevTarget = activeTargetDir;
+    activeTargetDir = fullTargetDir;
+    var ok = apiSetupIterateCabinetW(fullCab, 0, cabinetCallback, null);
+    activeTargetDir = prevTarget;
+
+    if(ok) {
+        var ret = true;
+        ..fsys.enum(fullTargetDir, "*.cab", function(dir, file, fullpath) {
+            if(file) {
+                if(self.extract(fullpath)) {
+                    ..io.remove(fullpath);
+                } else {
+                    ret = false;
+                    return false;
+                }
+            }
+        });
+        return ret;
+    }
+    return false;
+};

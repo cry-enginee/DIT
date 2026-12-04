@@ -1,0 +1,211 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：wsock.bt.metadataClient（x86/x64 统一实现）
+
+import bencode;
+import wsock.tcp.client;
+import string.builder;
+import crypt;
+
+namespace wsock.bt;
+
+class metadataClient {
+    ctor(infoHash, peerId) {
+        this.infoHash = infoHash;
+        this.peerId = peerId || ..string.random(20);
+        this.localUtMetadataId = 1;
+    };
+
+    getMetadata = function(ip, port, timeout) {
+        this.pieces = {};
+        this.totalPieces = 0;
+        this.metadataSize = 0;
+        this.remoteUtMetadataId = null;
+        this.extensionHandshake = null;
+        this.nextPieceToRequest = 0;
+
+        var client = ..wsock.tcp.client();
+        if(!client.connectTimeout(ip, port, timeout || 10)) {
+            client.close();
+            return null, "连接超时";
+        }
+
+        var handshake = {
+            BYTE pstrlen = 19;
+            BYTE pstr[19] = "BitTorrent protocol";
+            BYTE reserved[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x01 };
+            BYTE info_hash[20] = this.infoHash;
+            BYTE peer_id[20] = this.peerId;
+        };
+
+        if(!client.write(handshake)) {
+            client.close();
+            return null, "发送握手失败";
+        }
+
+        var handshakeResponse = client.read({
+            BYTE pstrlen;
+            BYTE pstr[19];
+            BYTE reserved[8];
+            BYTE info_hash[20];
+            BYTE peer_id[20];
+        });
+
+        if(!handshakeResponse || handshakeResponse[["info_hash"]] !== this.infoHash) {
+            client.close();
+            return null, "握手响应无效";
+        }
+
+        var bencodedData = ..bencode.encode({
+            m = {
+                ut_metadata = this.localUtMetadataId;
+            };
+        });
+
+        var extensionHandshake = {
+            INT length = ..raw.swap(#bencodedData + 2, "INT");
+            BYTE msgType = 20;
+            BYTE extendedMsgId = 0;
+            BYTE payload[] = bencodedData;
+            _struct_aligned = 1;
+        };
+
+        if(!client.write(extensionHandshake)) {
+            client.close();
+            return null, "发送扩展握手失败";
+        }
+
+        var metadata, err = this._handleMessages(client);
+        client.close();
+        return metadata, err;
+    };
+
+    _handleMessages = function(client) {
+        while(true) {
+            var lengthPrefix = client.read({ INT value; });
+            if(!lengthPrefix) {
+                if(this.totalPieces && (#this.pieces >= this.totalPieces)) {
+                    return this._assembleMetadata();
+                }
+                return null, "读取消息长度前缀失败 (连接可能已关闭)";
+            }
+
+            var length = ..raw.swap(lengthPrefix.value, "INT");
+            if(length === 0) {
+                continue;
+            }
+
+            var message = client.read(length);
+            if(!message || #message < length) {
+                return null, "读取消息体失败";
+            }
+
+            var msgType = message[1];
+            select(msgType) {
+                case 20 {
+                    var extendedMsgId = message[2];
+                    var payload = ..string.slice(message, 3);
+
+                    if(extendedMsgId === this.localUtMetadataId) {
+                        var metadataPiece, merr = this._handleMetadataMessage(payload, client);
+                        if(metadataPiece || merr) return metadataPiece, merr;
+                    } elseif(extendedMsgId === 0) {
+                        this._handleExtensionHandshake(payload, client);
+                    }
+                }
+                case 1 {
+                    if(this.remoteUtMetadataId
+                        && this.totalPieces
+                        && this.nextPieceToRequest == 0
+                        && !this.pieces[1]) {
+                        if(!this._requestMetadataPiece(this.nextPieceToRequest, client)) {
+                            return null, "请求第一个分块失败";
+                        }
+                    }
+                }
+            }
+        }
+        return null, "消息循环异常退出";
+    };
+
+    _handleExtensionHandshake = function(payload, client) {
+        var handshake = ..bencode.decode(payload);
+        if(!handshake) return;
+
+        this.extensionHandshake = handshake;
+
+        if(handshake.m && handshake.m.ut_metadata) {
+            this.remoteUtMetadataId = handshake.m.ut_metadata;
+        } else {
+            return;
+        }
+
+        if(handshake.metadata_size) {
+            this.metadataSize = handshake.metadata_size;
+            this.totalPieces = ..math.ceil(this.metadataSize / 16384);
+        } else {
+            return;
+        }
+
+        if(this.remoteUtMetadataId && this.totalPieces) {
+            this.nextPieceToRequest = 0;
+            var interestedMsg = {
+                INT length = ..raw.swap(1, "INT");
+                BYTE msgType = 2;
+                _struct_aligned = 1;
+            };
+            if(!client.write(interestedMsg)) {
+                client.close();
+                return null, "发送 interested 消息失败";
+            }
+            this._requestMetadataPiece(0, client);
+        }
+    };
+
+    _requestMetadataPiece = function(pieceIndex, client) {
+        var payload = ..bencode.encode({
+            msg_type = 0;
+            piece = pieceIndex;
+        });
+
+        var msgBuffer = ..raw.buffer({
+            INT length = ..raw.swap(#payload + 2, "INT");
+            BYTE msgType = 20;
+            BYTE extendedMsgId = this.remoteUtMetadataId;
+            BYTE payload[] = payload;
+            _struct_aligned = 1;
+        });
+
+        return client.write(msgBuffer);
+    };
+
+    _handleMetadataMessage = function(payload, client) {
+        var message, pieceData = ..bencode.decode(payload);
+        if(!message) return null;
+
+        if(message.msg_type === 1) {
+            var pieceIndex = message.piece;
+            this.pieces[pieceIndex + 1] = pieceData;
+
+            this.nextPieceToRequest = this.nextPieceToRequest + 1;
+            if(this.nextPieceToRequest < this.totalPieces) {
+                this._requestMetadataPiece(this.nextPieceToRequest, client);
+            }
+
+            if(#this.pieces >= this.totalPieces) {
+                return this._assembleMetadata();
+            }
+        }
+        return null;
+    };
+
+    _assembleMetadata = function() {
+        var metadata = ..raw.join(this.pieces);
+        if(#metadata != this.metadataSize) {
+            return null, "Metadata 大小不匹配";
+        }
+        var hash = ..crypt.sha1(metadata, "raw");
+        if(hash != this.infoHash) {
+            return null, "Metadata hash 校验失败!";
+        }
+        return metadata;
+    };
+}

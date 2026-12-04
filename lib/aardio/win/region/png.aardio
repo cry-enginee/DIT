@@ -1,0 +1,211 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：win.region.png（x86/x64 统一实现）
+
+import win;
+import gdip.bitmap;
+import win.region;
+
+namespace win.region;
+
+var g32 = ::Gdi32;
+if(!g32) ..error("win.region.png library requires Windows Gdi32", 2);
+
+var apiExtCreateRegion = g32.api("ExtCreateRegion", "pointer(pointer lpXform, INT nCount, pointer lpRgnData)");
+var apiCombineRgn      = g32.api("CombineRgn", "int(pointer hrgnDst, pointer hrgnSrc1, pointer hrgnSrc2, int mode)");
+var apiCreateRectRgn   = g32.api("CreateRectRgn", "pointer(int left, int top, int right, int bottom)");
+var apiDeleteObject    = g32.api("DeleteObject", "bool(pointer hObj)");
+
+var writeInt32 = function(buf, off, v) {
+    buf[off + 1] = v & 0xFF;
+    buf[off + 2] = (v >> 8) & 0xFF;
+    buf[off + 3] = (v >> 16) & 0xFF;
+    buf[off + 4] = (v >> 24) & 0xFF;
+};
+
+var flushRegionBatch = function(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom) {
+    if(count <= 0) return hRgn;
+    var nBytes = 32 + count * 16;
+    writeInt32(rgnBuf, 0, 32);
+    writeInt32(rgnBuf, 4, 1/*_RDH_RECTANGLES*/);
+    writeInt32(rgnBuf, 8, count);
+    writeInt32(rgnBuf, 12, count * 16);
+    writeInt32(rgnBuf, 16, bLeft);
+    writeInt32(rgnBuf, 20, bTop);
+    writeInt32(rgnBuf, 24, bRight);
+    writeInt32(rgnBuf, 28, bBottom);
+
+    var h = apiExtCreateRegion(null, nBytes, rgnBuf);
+    if(h) {
+        if(hRgn) {
+            apiCombineRgn(hRgn, hRgn, h, 2/*_RGN_OR*/);
+            apiDeleteObject(h);
+        } else {
+            hRgn = h;
+        }
+    }
+    return hRgn;
+};
+
+class png {
+    ctor(bmpOrForm, bmpPath) {
+        this.updateWindow = function(hwnd, bRedraw = true, copy) {
+            if(!this.hRegion) return;
+
+            hwnd = hwnd || this.hwnd;
+            if(!hwnd) ..error("请指定句柄参数", 2);
+
+            if(::SetWindowRgn(hwnd, this.hRegion, bRedraw)) {
+                this.hRegion = copy ? ..win.region.getWindowRgn(hwnd) : null;
+            }
+        };
+
+        if(..gdip.bitmap.is(bmpOrForm)) {
+            this.hRegion = createFromBitmap(bmpOrForm);
+            if(..type(this.hRegion) != "pointer") {
+                ..error("参数@1指定了无效位图", 2);
+            }
+        } elseif(..type(bmpOrForm) == "table" && bmpOrForm[["hwnd"]] && bmpOrForm.background) {
+            var form = bmpOrForm;
+            var ownedBmp = false;
+            var bmp;
+            if(bmpPath) {
+                bmp = ..gdip.bitmap(bmpPath);
+                ownedBmp = true;
+            } else {
+                bmp = form.background.getLayeredBitmap ? form.background.getLayeredBitmap() : null;
+            }
+            if(!bmp) ..error("请先设置窗体背景图为png图像", 2);
+
+            if(..win.getStyle(form.hwnd, 0x800000/*_WS_BORDER*/)) {
+                if(ownedBmp) bmp.dispose();
+                ..error("请设置窗体属性为无边框样式", 2);
+            }
+
+            this.hRegion = createFromBitmap(bmp);
+            this.hwnd = form.hwnd;
+
+            form.bkLeft = null;
+            form.bkTop = null;
+            form.bkRight = null;
+            form.bkBottom = null;
+
+            if(this.hRegion) {
+                if(form.setBitmap) form.setBitmap(bmp.copyHandle());
+                this.updateWindow();
+            }
+            if(ownedBmp) bmp.dispose();
+        } else {
+            var bmp = ..gdip.bitmap(bmpOrForm);
+            if(!bmp) ..error("参数@1指定了无效位图", 2);
+            this.hRegion = createFromBitmap(bmp);
+            bmp.dispose();
+            if(..type(this.hRegion) != "pointer") {
+                ..error("参数@1指定了无效位图", 2);
+            }
+        }
+
+        ..table.gc(this, "delete");
+    };
+
+    restore = function() {
+        if(!this.hwnd) return;
+        var hwnd = this.hwnd;
+        if(!this.hRegion) {
+            this.hRegion = ..win.region.getWindowRgn(hwnd);
+            ::SetWindowRgn(hwnd, null, true);
+            ::RedrawWindow(hwnd, {}, null, 0x105/*_RDW_INVALIDATE | _RDW_UPDATENOW | _RDW_ERASE*/);
+        } else {
+            this.updateWindow();
+        }
+    };
+
+    delete = function() {
+        if(this.hRegion) {
+            apiDeleteObject(this.hRegion);
+            this.hRegion = null;
+        }
+    };
+}
+
+namespace png {
+    PngDataScan0ToRegion = function(pDataScan0, imgWidth, imgHeight, stride) {
+        if(!pDataScan0 || !imgWidth || !imgHeight || imgWidth <= 0 || imgHeight <= 0) {
+            return apiCreateRectRgn(0, 0, 0, 0);
+        }
+
+        var rowStride = stride : (imgWidth * 4);
+        var absStride = (rowStride < 0) ? -rowStride : rowStride;
+        var pixels;
+        if(rowStride > 0) {
+            pixels = ..raw.buffer(absStride * imgHeight, pDataScan0);
+        }
+
+        var maxBatch = 2000;
+        var rgnBuf = ..raw.buffer(32 + maxBatch * 16);
+        var count = 0;
+        var bLeft = 0x7FFFFFFF;
+        var bTop = 0x7FFFFFFF;
+        var bRight = 0;
+        var bBottom = 0;
+        var hRgn = null;
+        var baseAddr = (rowStride < 0) ? tonumber(pDataScan0) : 0;
+
+        for(y = 0; imgHeight - 1; 1) {
+            var rowBuf;
+            var rowOff;
+            if(pixels) {
+                rowBuf = pixels;
+                rowOff = y * absStride;
+            } else {
+                rowBuf = ..raw.buffer(absStride, topointer(baseAddr + y * rowStride));
+                rowOff = 0;
+            }
+
+            var x = 0;
+            while(x < imgWidth) {
+                while(x < imgWidth && rowBuf[rowOff + x * 4 + 4] == 0) {
+                    x++;
+                }
+                if(x >= imgWidth) break;
+
+                var left = x;
+                while(x < imgWidth && rowBuf[rowOff + x * 4 + 4] != 0) {
+                    x++;
+                }
+                var right = x;
+
+                var off = 32 + count * 16;
+                writeInt32(rgnBuf, off, left);
+                writeInt32(rgnBuf, off + 4, y);
+                writeInt32(rgnBuf, off + 8, right);
+                writeInt32(rgnBuf, off + 12, y + 1);
+                if(left < bLeft) bLeft = left;
+                if(y < bTop) bTop = y;
+                if(right > bRight) bRight = right;
+                if(y + 1 > bBottom) bBottom = y + 1;
+                count++;
+
+                if(count >= maxBatch) {
+                    hRgn = flushRegionBatch(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom);
+                    count = 0;
+                    bLeft = 0x7FFFFFFF;
+                    bTop = 0x7FFFFFFF;
+                    bRight = 0;
+                    bBottom = 0;
+                }
+            }
+        }
+
+        hRgn = flushRegionBatch(hRgn, rgnBuf, count, bLeft, bTop, bRight, bBottom);
+        if(!hRgn) hRgn = apiCreateRectRgn(0, 0, 0, 0);
+        return hRgn;
+    };
+
+    createFromBitmap = function(bmp) {
+        if(!bmp) return;
+        var data = bmp.lockMemory(, 0x26200A/*_PixelFormat32bppARGB*/, 1/*_GdipImageLockModeRead*/);
+        if(!data) return;
+        var hRgn = PngDataScan0ToRegion(data.Scan0, data.Width, data.Height, data.Stride);
+        bmp.unlockMemory(data);
+        return hRgn;
+    };
+}

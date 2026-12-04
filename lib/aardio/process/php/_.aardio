@@ -1,0 +1,613 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：process.php（x86/x64 统一实现）
+
+import process;
+import process.popen;
+import wsock.tcp.simpleHttpServer;
+import win.reg;
+import fsys;
+import inet.url;
+import inet.http;
+import JSON;
+import JSON.rpcStream;
+
+var searchPathExe = function(filename) {
+    if(!filename || #filename == 0) return null;
+    var pathEnv = ..string.getenv("PATH");
+    if(!pathEnv || #pathEnv == 0) return null;
+    var parts = ..string.split(pathEnv, ";");
+    for(i = 1; #parts; 1) {
+        var dir = ..string.trim(parts[i], ' \t\r\n"');
+        if(#dir > 0) {
+            var cand = ..io.joinpath(dir, filename);
+            if(..io.exists(cand)) return ..io.fullpath(cand);
+        }
+    }
+    return null;
+};
+
+var JSON_RPC_CLIENT_PHP = `<?php
+class JsonRpcClient {
+    public $url;
+    function __construct($url = null) {
+        if (is_null($url)) {
+            $host = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : '127.0.0.1';
+            $this->url = 'http://' . $host . '/jsonrpc';
+        } else {
+            $this->url = $url;
+        }
+    }
+    public function xcall($method) {
+        $params = func_get_args();
+        array_shift($params);
+        $request = array('jsonrpc' => '2.0', 'method' => $method, 'params' => $params, 'id' => 1);
+        $request_json = json_encode($request);
+        $context = stream_context_create(array(
+            'http' => array(
+                'method' => 'POST',
+                'header' => "Content-Type: application/json\r\n",
+                'content' => $request_json
+            )
+        ));
+        $result = file_get_contents($this->url, false, $context);
+        return json_decode($result);
+    }
+    public function __call($name, $arguments) {
+        array_unshift($arguments, $name);
+        return call_user_func_array(array($this, 'xcall'), $arguments);
+    }
+}
+?>`;
+
+var PROCESS_RPC_PHP = `<?php
+function handleJsonRpc($requestJson) {
+    $request = json_decode($requestJson);
+    if ($request === null) {
+        return json_encode(array('jsonrpc' => '2.0', 'error' => array('code' => -32700, 'message' => 'Parse error'), 'id' => null)) . "\n";
+    }
+    if (!isset($request->method)) {
+        return json_encode(array('jsonrpc' => '2.0', 'error' => array('code' => -32601, 'message' => 'Method not specified'), 'id' => $request->id)) . "\n";
+    }
+    $methodParts = explode('.', $request->method);
+    $params = isset($request->params) ? $request->params : array();
+    try {
+        if (count($methodParts) == 2) {
+            $objectName = $methodParts[0];
+            $methodName = $methodParts[1];
+            if (isset($GLOBALS[$objectName]) && method_exists($GLOBALS[$objectName], $methodName)) {
+                $result = call_user_func_array(array($GLOBALS[$objectName], $methodName), $params);
+                return json_encode(array('jsonrpc' => '2.0', 'result' => $result, 'id' => $request->id)) . "\n";
+            }
+            return json_encode(array('jsonrpc' => '2.0', 'error' => array('code' => -32601, 'message' => 'Method not found'), 'id' => $request->id)) . "\n";
+        } elseif (count($methodParts) == 1) {
+            $functionName = $methodParts[0];
+            if (function_exists($functionName)) {
+                $result = call_user_func_array($functionName, $params);
+                return json_encode(array('jsonrpc' => '2.0', 'result' => $result, 'id' => $request->id)) . "\n";
+            }
+            throw new Exception("Function not found");
+        }
+        throw new Exception("Invalid method format");
+    } catch (Exception $e) {
+        return json_encode(array('jsonrpc' => '2.0', 'error' => array('code' => -32603, 'message' => $e->getMessage()), 'id' => $request->id)) . "\n";
+    } catch (Error $e) {
+        return json_encode(array('jsonrpc' => '2.0', 'error' => array('code' => -32603, 'message' => 'Internal error: ' . $e->getMessage()), 'id' => $request->id)) . "\n";
+    }
+}
+$stdin = fopen('php://stdin', 'r');
+while ($line = fgets($stdin)) {
+    $response = handleJsonRpc($line);
+    echo $response;
+    if (ob_get_level() > 0) { ob_flush(); }
+    flush();
+}
+fclose($stdin);
+?>`;
+
+var createPhpRpcClient = function(exePath, args, startInfo) {
+    var prcs, err = ..process.popen(exePath, args, startInfo);
+    if(!prcs) return null, err;
+    prcs.codepage = 65001;
+    prcs.killOnExit();
+
+    var stream = ..JSON.rpcStream();
+    var rpcObj = {
+        process = prcs;
+        charset = "UTF-8";
+        version = "2.0";
+        varargs = true;
+        requestSequence = 0;
+        timeoutMs = 30000;
+        lastResponseData = null;
+
+        setStrictMode = function(ms) {
+            if(ms === null) ms = 30000;
+            if(ms <= 0) return null, "timeoutMs 必须大于 0";
+            owner.strict = true;
+            owner.timeoutMs = ms;
+            return true;
+        };
+
+        postData = function(reqData) {
+            owner.lastResponseData = null;
+            if(!owner.process) return null, "RPC 客户端已关闭";
+            var jsonData = ..JSON.stringify(reqData);
+            if(!owner.process.writeUtf8(jsonData, '\n')) {
+                return null, "目标 PHP 进程已关闭标准输入";
+            }
+            if(reqData.id === null) return true;
+
+            var proc = owner.process;
+            var repData, recvErr = stream.receive(reqData, function() {
+                var out, errOut = proc.peek(0);
+                return out, errOut;
+            }, owner.timeoutMs);
+            owner.lastResponseData = stream.lastResponseData;
+            if(!repData) return null, recvErr : stream.lastStderr : "PHP RPC 无响应";
+            if(repData[["error"]]) {
+                return repData, ..JSON.stringify(repData[["error"]], true);
+            }
+            return repData;
+        };
+
+        notify = function(method, ...) {
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                params = owner.varargs ? { ... } : ...;
+            };
+            var _, perr = owner.postData(reqData);
+            if(!perr) return true;
+            return null, perr;
+        };
+
+        xcall = function(method, ...) {
+            owner.requestSequence += 1;
+            var reqData = {
+                jsonrpc = owner.version;
+                method = method;
+                id = owner.requestSequence;
+                params = owner.varargs ? { ... } : ...;
+            };
+            return owner.postData(reqData);
+        };
+
+        stillActive = function() { return owner.process ? owner.process.stillActive() : false; };
+        getExitCode = function() { return owner.process ? owner.process.getExitCode() : null; };
+        wait = function(t) { return owner.process ? owner.process.wait(t) : null; };
+        waitOne = function(t) { return owner.process ? owner.process.waitOne(t) : null; };
+        terminate = function() { if(owner.process) owner.process.terminate(); };
+        close = function() {
+            if(owner.process) {
+                owner.process.close();
+                owner.process = null;
+            }
+        };
+    };
+
+    var clientMeta;
+    clientMeta = {
+        _get = function(k) {
+            if(type(k) == "string") {
+                var fullMethod = owner[["method"]] ? (owner[["method"]] ++ "." ++ k) : k;
+                owner[[k]] = {
+                    rpc = owner[["rpc"]];
+                    method = fullMethod;
+                    @clientMeta;
+                };
+                return owner[[k]];
+            }
+        };
+        _call = function(...) {
+            return owner.rpc.xcall(owner.method, ...);
+        };
+    };
+
+    return { rpc = rpcObj; codepage = 65001; @clientMeta };
+};
+
+var writePhpHelper = function(cgiPath, relName, content) {
+    var cgiDir = ..io.splitpath(cgiPath).dir;
+    var primary = ..io.fullpath(..io.joinpath(cgiDir, "aardio", relName));
+    ..fsys.createParentDir(primary);
+    if(..string.save(primary, content)) return primary;
+
+    var fallback = ..io.fullpath(..io.appData("aardio/std/php/helpers/" ++ relName));
+    ..fsys.createParentDir(fallback);
+    ..string.save(fallback, content);
+    return fallback;
+};
+
+namespace process;
+
+class php {
+    ctor(path, documentRoot, cgiPath, iniPath) {
+        if(!cgiPath) cgiPath = self.cgiPath;
+        if(!cgiPath || !..io.exists(cgiPath)) {
+            cgiPath = checkCgiPath();
+            if(!cgiPath) error("请先指定 process.php.cgiPath", 2);
+        }
+
+        if(!iniPath) iniPath = self.iniPath;
+
+        ..wsock.tcp.simpleHttpServer.customErrors = self.customErrors;
+        ..wsock.tcp.simpleHttpServer.threadNum = self.threadNum;
+        ..wsock.tcp.simpleHttpServer.startPort = self.startPort;
+        ..wsock.tcp.simpleHttpServer.startIp = self.startIp;
+        ..wsock.tcp.simpleHttpServer.defaultDocument = "index.php";
+
+        if(self.httpHandle && type(self.httpHandle[["/jsonrpc"]]) === "table") {
+            enableJsonRpcClient(true);
+        }
+
+        ..wsock.tcp.simpleHttpServer.threadGlobal = ..table.assign(self.threadGlobal : {}, {
+            phpCgiPath = cgiPath;
+            phpIniPath = iniPath;
+            httpHandle = self.httpHandle;
+            enableJsonRpcClientPath = ENABLE_JSON_RPC_CLIENT;
+        });
+
+        return ..wsock.tcp.simpleHttpServer.startUrl(path, documentRoot, self.app);
+    };
+}
+
+namespace php {
+    cgiPath = null;
+    iniPath = null;
+    threadNum = null;
+    startPort = null;
+    startIp = null;
+    customErrors = null;
+    httpHandle = null;
+    threadGlobal = null;
+    ENABLE_JSON_RPC_CLIENT = null;
+
+    class cgi {
+        ctor(response, request, cgiExe, phpIni, ...) {
+            if(!phpIni) {
+                phpIni = ..io.joinpath(..io.splitpath(cgiExe).dir, "php.ini");
+            }
+
+            var env = ..table.assign({}, request.environ);
+            env.REDIRECT_STATUS = 200;
+            env.PHP_SELF = env.PATH_INFO;
+            if(env.PATH_INFO && ..string.endsWith(env.PATH_INFO, ".php", true)) {
+                env.SCRIPT_NAME = env.PATH_INFO;
+                env.SCRIPT_FILENAME = env.PATH_TRANSLATED;
+            }
+            env.PATH_INFO = null;
+
+            var args = {};
+            if(phpIni && ..io.exists(phpIni)) {
+                ..table.push(args, "-c", ..io.fullpath(phpIni));
+            }
+            var extra = { ... };
+            for(i = 1; #extra; 1) {
+                if(extra[i] !== null) ..table.push(args, tostring(extra[i]));
+            }
+
+            var prcs, err = ..process.popen(cgiExe, args, { environment = env });
+            if(!prcs) {
+                response.error(err : "启动 php-cgi 失败");
+                return;
+            }
+
+            prcs.killOnExit();
+            prcs.codepage = 65001;
+            if(request.contentLength && request.contentLength > 0 && request.postData) {
+                prcs.write(request.postData());
+            }
+            prcs.writeClose();
+
+            var strHeaders = "";
+            var httpHeaders = null;
+            while(true) {
+                var ch = prcs.stdOut.read(1);
+                if(!ch) break;
+                strHeaders = strHeaders ++ ch;
+                if(..string.endsWith(strHeaders, '\r\n\r\n')) {
+                    strHeaders = ..string.left(strHeaders, -5);
+                    httpHeaders = ..string.splitEx(strHeaders, "\r\n");
+                    break;
+                }
+            }
+
+            if(httpHeaders) {
+                response.charset = "";
+                for(i = 1; #httpHeaders; 1) {
+                    var line = httpHeaders[i];
+                    var colon = ..string.indexOf(line, ":");
+                    if(colon && colon > 1) {
+                        var kRaw = ..string.trim(..string.slice(line, 1, colon - 1));
+                        var v = ..string.trim(..string.slice(line, colon + 1));
+                        var k = ..string.lower(kRaw);
+                        if(k == "content-type") {
+                            response.contentType = v;
+                        } elseif(k == "status") {
+                            response.status = v;
+                        } else {
+                            response.headers[kRaw] = v;
+                        }
+                    }
+                }
+
+                for(all, out, errOut in prcs.each()) {
+                    if(out && #out > 0) {
+                        response.write(out);
+                    } elseif(errOut && #errOut > 0) {
+                        if(!..string.isUtf8(errOut)) {
+                            errOut = ..string.fromto(errOut, 0, 65001);
+                        }
+                        ..io.stderr.write(errOut);
+                        response.error(errOut);
+                    }
+                }
+            } else {
+                var errOut = prcs.readErr(-1);
+                if(errOut && #errOut > 0) {
+                    if(!..string.isUtf8(errOut)) {
+                        errOut = ..string.fromto(errOut, 0, 65001);
+                    }
+                    ..io.stderr.write(errOut);
+                    response.error(errOut);
+                }
+            }
+
+            prcs.close();
+        };
+    }
+
+    checkCgiPath = function() {
+        if(self.cgiPath && ..io.exists(self.cgiPath)) {
+            return ..io.fullpath(self.cgiPath);
+        }
+
+        var localCgi = ..io.exists("/php/php-cgi.exe");
+        if(localCgi) {
+            self.cgiPath = localCgi;
+            return localCgi;
+        }
+
+        var envCgi = ..string.getenv("PHP_CGI_EXE_PATH");
+        if(envCgi && ..io.exists(envCgi)) {
+            self.cgiPath = ..io.fullpath(envCgi);
+            return self.cgiPath;
+        }
+
+        var appCandidates = {};
+        if(_WIN10_LATER) {
+            if(_WIN_64) ..table.push(appCandidates, "aardio\std\php\php-8.3.27-nts-Win32-vs16-x64\php-cgi.exe");
+            ..table.push(appCandidates, "aardio\std\php\php-8.3.27-nts-Win32-vs16-x86\php-cgi.exe");
+            ..table.push(appCandidates, "aardio\std\php\php-8.3-Win32-x86\php-cgi.exe");
+        }
+        if(_WIN7_LATER) {
+            if(_WIN_64) ..table.push(appCandidates, "aardio\std\php\php-7.4.33-nts-Win32-vc15-x64\php-cgi.exe");
+            ..table.push(appCandidates, "aardio\std\php\php-7.4.33-nts-Win32-vc15-x86\php-cgi.exe");
+            ..table.push(appCandidates, "aardio\std\php\php-7.4-Win32-x86\php-cgi.exe");
+        }
+        for(i = 1; #appCandidates; 1) {
+            var cand = ..io.appData(appCandidates[i]);
+            if(cand && ..io.exists(cand)) {
+                self.cgiPath = ..io.fullpath(cand);
+                return self.cgiPath;
+            }
+        }
+
+        var inPath = searchPathExe("php-cgi.exe");
+        if(inPath) {
+            self.cgiPath = inPath;
+            return inPath;
+        }
+
+        var phpExe = searchPathExe("php.exe");
+        if(phpExe) {
+            var sibling = ..io.joinpath(..fsys.getParentDir(phpExe), "php-cgi.exe");
+            if(..io.exists(sibling)) {
+                self.cgiPath = ..io.fullpath(sibling);
+                return self.cgiPath;
+            }
+        }
+
+        var reg = ..win.regReader("HKEY_LOCAL_MACHINE\SOFTWARE\PHP");
+        if(reg) {
+            var dir = reg.queryValue("InstallDir");
+            reg.close();
+            if(dir) {
+                var cand = ..io.joinpath(dir, "php-cgi.exe");
+                if(..io.exists(cand)) {
+                    self.cgiPath = ..io.fullpath(cand);
+                    return self.cgiPath;
+                }
+            }
+        }
+
+        var pfDirs = { "C:\Program Files\PHP"; "C:\php"; "D:\php" };
+        for(i = 1; #pfDirs; 1) {
+            var root = pfDirs[i];
+            if(..io.exists(root)) {
+                var direct = ..io.joinpath(root, "php-cgi.exe");
+                if(..io.exists(direct)) {
+                    self.cgiPath = ..io.fullpath(direct);
+                    return self.cgiPath;
+                }
+                var found = null;
+                ..fsys.enum(root, "*.*", function(dir, filename, fullpath) {
+                    if(!filename) {
+                        var sub = ..io.joinpath(fullpath, "php-cgi.exe");
+                        if(..io.exists(sub)) {
+                            found = sub;
+                            return false;
+                        }
+                    }
+                }, false);
+                if(found) {
+                    self.cgiPath = ..io.fullpath(found);
+                    return self.cgiPath;
+                }
+            }
+        }
+
+        var embedded = ..io.exists("~\lib\php\.dll\php-cgi.exe");
+        if(embedded) {
+            self.cgiPath = embedded;
+            return embedded;
+        }
+        return null;
+    };
+
+    notify = function(url, debug) {
+        var targetUrl = ..process.php(url);
+        ..thread.invoke(function(reqUrl, dbg) {
+            import inet.http;
+            var http = inet.http();
+            http.beginRequest(reqUrl, "GET");
+            http.send();
+            if(dbg === false) {
+                http.close();
+                return;
+            }
+            if(_STUDIO_INVOKED) {
+                var headers = http.readHeader();
+                if(headers) ..io.stderr.write(headers);
+                for(str, size in http.eachRead()) {
+                    if(str) ..io.stderr.write(str);
+                }
+            }
+            http.close();
+        }, targetUrl, debug);
+    };
+
+    app = function(response, request, session) {
+        if(httpHandle && httpHandle[request.path]) {
+            var handler = httpHandle[request.path];
+            if(type.isString(handler)) {
+                if(!..string.endsWith(request.path, ".aardio", true)) {
+                    response.contentType = "text/html";
+                    return response.write(handler);
+                } else {
+                    response.contentType = "text/html";
+                    var page, err = loadcode(handler);
+                    if(!page) {
+                        response.error(err);
+                        return;
+                    }
+                    ..invoke(page);
+                    return;
+                }
+            } elseif(type(handler) === "table") {
+                var body = request.postData ? request.postData() : "";
+                var req = ..JSON.tryParse(body);
+                response.contentType = "application/json; charset=utf-8";
+                if(!req || !req.method) {
+                    response.write(..JSON.stringify({ jsonrpc = "2.0"; error = { code = -32600; message = "Invalid Request" }; id = req ? req.id : null }));
+                    return;
+                }
+                var fn = handler[req.method];
+                if(type(fn) != "function") {
+                    response.write(..JSON.stringify({ jsonrpc = "2.0"; error = { code = -32601; message = "Method not found" }; id = req.id }));
+                    return;
+                }
+                var params = type(req.params) == "table" ? req.params : {};
+                var res, errCode = fn(..table.unpack(params));
+                if(errCode !== null && res === null) {
+                    var errObj = type(errCode) == "table" ? errCode : { code = type(errCode) == "number" ? errCode : -32603; message = tostring(errCode) };
+                    response.write(..JSON.stringify({ jsonrpc = "2.0"; error = errObj; id = req.id }));
+                } else {
+                    response.write(..JSON.stringify({ jsonrpc = "2.0"; result = res; id = req.id }));
+                }
+                return;
+            }
+            return handler(response, request, session);
+        }
+
+        if(..string.endsWith(request.path, ".php", true)) {
+            if(enableJsonRpcClientPath) {
+                ..process.php.cgi(response, request, phpCgiPath, phpIniPath, "-d", "auto_prepend_file=" ++ enableJsonRpcClientPath);
+            } else {
+                ..process.php.cgi(response, request, phpCgiPath, phpIniPath);
+            }
+        } else {
+            response.loadcode(request.path);
+        }
+    };
+
+    enableJsonRpcClient = function(e) {
+        var foundCgi = checkCgiPath();
+        if(!foundCgi) error("请指定有效的 process.php.cgiPath", 2);
+
+        ENABLE_JSON_RPC_CLIENT = null;
+        if(e) {
+            ENABLE_JSON_RPC_CLIENT = writePhpHelper(foundCgi, "json-rpc-client.php", JSON_RPC_CLIENT_PHP);
+        }
+        return ENABLE_JSON_RPC_CLIENT;
+    };
+
+    startRpc = function(path, param) {
+        var foundCgi = checkCgiPath();
+        if(!foundCgi) error("请指定有效的 process.php.cgiPath", 2);
+
+        var ini = self.iniPath;
+        if(!ini) {
+            ini = ..io.joinpath(..io.splitpath(foundCgi).dir, "php.ini");
+        }
+
+        var rpcPath = writePhpHelper(foundCgi, "process.rpc.php", PROCESS_RPC_PHP);
+
+        if(!..io.exists(path)) {
+            var codeStr = tostring(path);
+            if(!..string.indexOf(codeStr, "<?")) {
+                codeStr = '<?php\r\n' ++ codeStr ++ '\r\n?>';
+            }
+            path = ..io.tmpname("php", ".php");
+            ..string.save(path, codeStr);
+            ..string.save(path, '<?php\r\nfunction __ditDeleteCurrentScript() { @unlink(__FILE__); }\r\nregister_shutdown_function(\'__ditDeleteCurrentScript\');\r\n?>', true);
+        }
+
+        var startUrlHost = null;
+        if(self.httpHandle) {
+            var tUrl = ..inet.url.split(..process.php("/"));
+            if(tUrl) startUrlHost = tUrl.host ++ ":" ++ tostring(tUrl.port);
+        }
+
+        var fullPath = ..io.fullpath(path);
+        var args = { "-a"; "-q"; "-d"; "default_charset=UTF-8" };
+        if(ENABLE_JSON_RPC_CLIENT) {
+            ..table.push(args, "-d", "auto_prepend_file=" ++ ENABLE_JSON_RPC_CLIENT);
+        }
+        ..table.push(args, "-d", "auto_append_file=" ++ rpcPath);
+        if(ini && ..io.exists(ini)) {
+            ..table.push(args, "-c", ..io.fullpath(ini));
+        }
+        ..table.push(args, "-f", fullPath);
+
+        var sp = ..io.splitpath(fullPath);
+        return createPhpRpcClient(foundCgi, args, {
+            environment = {
+                REDIRECT_STATUS = 200;
+                PHP_SELF = sp.path;
+                SCRIPT_NAME = sp.path;
+                SCRIPT_FILENAME = fullPath;
+                REQUEST_METHOD = "GET";
+                CONTENT_LENGTH = 0;
+                GATEWAY_INTERFACE = "CGI/1.1";
+                HTTP_HOST = startUrlHost;
+                QUERY_STRING = param ? ..inet.url.stringifyParameters(param) : "";
+                HTTP_COOKIE = "";
+            };
+        });
+    };
+
+    code = {
+        @{
+            _get = function(k, ownerCall) {
+                if(ownerCall === null) {
+                    return ..string.load(k);
+                }
+            };
+            _set = function(k, v, ownerAttr) {
+                if(!ownerAttr) {
+                    ..string.save(k, v);
+                }
+            };
+        };
+    };
+}
