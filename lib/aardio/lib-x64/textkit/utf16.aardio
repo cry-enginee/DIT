@@ -1,0 +1,267 @@
+//utf16 文件编辑
+
+import textkit;
+import textkit.patch;
+import textkit.editor;
+import fsys.file;
+namespace textkit.utf16;
+
+var fields = {
+    read = ["path","startLine","lineCount","maxBytes","lineNumbers"];
+    patch = ["path","patches","backup","dryRun","previewMaxBytes"];
+    edit = ["path","operation","oldText","newText","anchor","beginAnchor","endAnchor","includeAnchors","startLine","endLine","expectedOldText","expectedCount","replaceAll","preserveEol","backup","dryRun","previewMaxBytes"];
+    save = ["path","content","backup","dryRun"];
+};
+var fail = function(path,code,message,info){
+    var r = info || {};
+    r.ok=false;r.written=false;r.path=path;r.code=code;r.error=message;
+    return r;
+}
+var integer = lambda(n,min) type(n)=="number" && n>=min && n==..math.floor(n) && n<1/0;
+var validate = function(args,method){
+    if(type(args)!="table") return null,fail(null,"invalid_argument","必须传入包含 path 的参数表。");
+    if(type(args.path)!="string" || !#args.path || ..string.indexOf(args.path,'\0'))
+        return null,fail(null,"invalid_argument","path 必须是非空文件路径。",{field="path"});
+    var path = ..io.fullpath(args.path);
+    for key,value in args {
+        if(!..table.find(fields[method],key))
+            return null,fail(path,"invalid_argument","此接口不接受该参数；编码固定为 UTF-16LE（codepage=1200），不提供 codepage、bom 或 compile 参数。",{field=key});
+    }
+    for i,key in ["backup","dryRun","lineNumbers"] {
+        if(args[key]!==null && type(args[key])!="boolean")
+            return null,fail(path,"invalid_argument","开关必须是布尔值。",{field=key});
+    }
+    if(..io.isDir(path)) return null,fail(path,"not_a_file","path 指向目录而不是文件。");
+    return path;
+}
+// 只读取真实文件的原始字节，不读取 EXE 资源；失败不会退化为新建。
+// fsys.file.read 不标记 UTF-16；不能改用会按 BOM 设置内存编码标记的 string.load。
+var loadFile = function(path,allowMissing){
+    var f = ..fsys.file(path,0x80000000,3,3,0x80);
+    if(!f){
+        var code = ::Kernel32.GetLastError();
+        if(allowMissing && code==2) return null;
+        return null,fail(path,"read_failed","无法读取目标文件。",{systemError=code});
+    }
+    var size = f.size();
+    var bytes = "";
+    if(size) bytes = f.read(-1);
+    f.close();
+    if(size===null || bytes===null || #bytes!=size)
+        return null,fail(path,"read_failed","无法完整读取目标文件。");
+    return bytes;
+}
+var validText = lambda(text) type(text)=="string" && !..string.isUtf16(text) && !..string.indexOf(text,'\0') && (!#text || !!..string.len(text));
+// fromto(65001,1200) 的结果带 UTF-16 内存标记，转为无标记字节串再拼接 BOM/比较。
+var encode = function(text){
+    if(!#text) return "";
+    return ..raw.tostring(..raw.buffer(..string.fromto(text,65001,1200)));
+}
+var hasBom = lambda(bytes) bytes[[1]]==='\xFF' && bytes[[2]]==='\xFE';
+var decode = function(path,bytes){
+    if(#bytes%2) return null,fail(path,"invalid_text","UTF-16LE 文件字节数必须为偶数；日志可能尚未写完，请待写入完成后重试。");
+    if(bytes[[1]]==='\xFE' && bytes[[2]]==='\xFF')
+        return null,fail(path,"unsupported_encoding","文件带 UTF-16BE BOM；本库仅支持 UTF-16LE（codepage=1200），不会自动切换编码。");
+    var bom=hasBom(bytes);
+    var payload=bytes;
+    if(bom) payload=..string.slice(bytes,3,-1,false);
+    var text=..string.fromto(payload,1200,65001);
+    // UTF-16 的 00 字节很正常；这里只拒绝解码后的 U+0000 和不配对代理。
+    // 转换器会用 U+FFFD 替代畸形代理，字节往返检查避免悄悄损坏原文。
+    if(!validText(text) || encode(text)!==payload)
+        return null,fail(path,"invalid_text","文件不是完整有效的 UTF-16LE 文本，或含 U+0000；不处理二进制文件或用替换字符修复编码。");
+    return text,null,bom;
+}
+var encodeFile = function(path,text,bom){
+    var bytes=encode(text);
+    if(bom) return '\xFF\xFE' ++ bytes;
+    // 无 BOM 时首个 U+FEFF 会被当成 BOM，U+FFFE 会看似 BE BOM；拒绝静默丢字。
+    if(hasBom(bytes) || (bytes[[1]]==='\xFE' && bytes[[2]]==='\xFF'))
+        return null,fail(path,"invalid_text","无 BOM 文件的首字符不能是 U+FEFF/U+FFFE，否则会与文件 BOM 混淆；目标未改动。");
+    return bytes;
+}
+var uniquePath = function(path,suffix){
+    var result;
+    do {result=path ++ suffix ++ ..tostring(..time.stamp()) ++ "." ++ ..string.random(10);}
+    while(..io.exists(result));
+    return result;
+}
+// 私有文件提交层，沿用 ANSI 库的文件保护；不依赖或修改 Autos handlers。
+var commit = function(path,original,bytes,args,info){
+    info = info || {};
+    info.ok=true;info.path=path;info.written=false;info.dryRun=!!args.dryRun;
+    info.originalBytes=#original;info.resultBytes=#bytes;info.changed=original!==bytes;
+    info.bom=hasBom(bytes);
+    if(args.dryRun || !info.changed) return info;
+
+    var tempPath = uniquePath(..io.joinpath(..io.splitpath(path).dir,".utf16-edit"),".tmp.");
+    var f = ..fsys.file(tempPath,0x40000000,0,1,0x80); // CREATE_NEW, exclusive
+    if(!f) return fail(path,"stage_failed","无法创建同目录暂存文件。",{systemError=::Kernel32.GetLastError()});
+    var saved = f.write(bytes);
+    var flushed = f.flush();
+    f.close();
+    if(!saved || !flushed || (loadFile(tempPath))!==bytes){
+        ..io.remove(tempPath);
+        return fail(path,"stage_failed","暂存文件未完整写入；目标未改动。");
+    }
+    // 乐观复查，不是跨进程锁；提交前仍有很短的竞争窗口。
+    var current,readError = loadFile(path,original===null);
+    if(readError || current!==original){
+        ..io.remove(tempPath);
+        return fail(path,"file_changed","文件在处理期间已被修改或无法复查；提交已取消。",{hint="重新读取文件并生成修改，不要盲目重试旧补丁；日志宜在写入停止后编辑。"});
+    }
+    var backupPath,committed;
+    if(original===null){
+        // 不使用 REPLACE_EXISTING；若其他进程先创建了目标，提交失败而非覆盖它。
+        committed = ::Kernel32.MoveFileExW(tempPath,path,0);
+    }
+    else {
+        // backup=false 也先保存原件；仅在成功提交后删除它。
+        backupPath = uniquePath(path,".utf16.bak.");
+        committed = ::Kernel32.ReplaceFileW(path,tempPath,backupPath,0,null,null);
+    }
+    if(!committed){
+        var code = ::Kernel32.GetLastError();
+        if(backupPath && !..io.exists(path) && ..io.exists(backupPath))
+            ::Kernel32.MoveFileExW(backupPath,path,0);
+        var intact = original===null;
+        if(original!==null) intact=(loadFile(path))===original;
+        var r = fail(path,"commit_failed","文件提交失败。",{systemError=code;originalIntact=intact});
+        if(backupPath && ..io.exists(backupPath)) r.backupPath=backupPath;
+        if(intact){
+            if(!..io.remove(tempPath)) r.stagedPath=tempPath;
+            r.hint="检查只读属性、占用、目录权限，或是否有其他进程刚创建了目标。";
+        }
+        else {
+            r.recoveryRequired=true;
+            if(..io.exists(tempPath)) r.stagedPath=tempPath;
+            r.hint="不要继续编辑；先检查目标和 backupPath，使用原始字节备份恢复。";
+        }
+        return r;
+    }
+    info.written=true;
+    if(backupPath){
+        if(args.backup!==false || !..io.remove(backupPath)) info.backupPath=backupPath;
+    }
+    return info;
+}
+var editFile = function(args,isPatch){
+    var method="edit";
+    if(isPatch) method="patch";
+    var path,err = validate(args,method);
+    if(!path) return err;
+    var original,err = loadFile(path);
+    if(err) return err;
+    var text,err,bom = decode(path,original);
+    if(err) return err;
+    var result,err,info;
+    if(isPatch) result,err,info=..textkit.patch.apply(text,args.patches,args);
+    else result,err,info=..textkit.editor.process(text,args);
+    if(result===null) return fail(path,info[["code"]] || "edit_failed",err,info);
+    if(!validText(result)) return fail(path,"invalid_text","新内容必须是 UTF-8 字符串且不能包含 U+0000。");
+    // 无文本变化时直接保留原始字节；改动时保留原有 BOM 状态。
+    var bytes=original;
+    if(result!==text){
+        bytes,err=encodeFile(path,result,bom);
+        if(err) return err;
+    }
+    return commit(path,original,bytes,args,info);
+}
+
+read = function(args){
+    var path,err = validate(args,"read");
+    if(!path) return err;
+    var startLine,lineCount,maxBytes=args.startLine,args.lineCount,args.maxBytes;
+    if(startLine===null) startLine=1;
+    if(lineCount===null) lineCount=120;
+    if(maxBytes===null) maxBytes=20000;
+    if(!integer(startLine,1) || !integer(lineCount,1) || !integer(maxBytes,0))
+        return fail(path,"invalid_argument","startLine/lineCount 必须为正整数，maxBytes 必须为非负整数。");
+    var original,err=loadFile(path);
+    if(err) return err;
+    var text,err,bom=decode(path,original);
+    if(err) return err;
+    var parts,pos,line,used,shown= [],1,1,0,0;
+    var clipped,full=false,false;
+    // 与 editor.replaceLines 一致：空文件有第1行，末尾换行之后还有一个空逻辑行。
+    while(true){
+        var a,b=..string.find(text,"<\r\n>|[\r\n]",pos);
+        var last=#text;
+        if(a) last=a-1;
+        if(line>=startLine && line-startLine<lineCount){
+            if(!full){
+                var value="";
+                if(last>=pos) value=..string.slice(text,pos,last,false);
+                var prefix="";
+                if(args.lineNumbers!==false) prefix=..tostring(line) ++ ": ";
+                var separator="";
+                if(shown) separator='\n';
+                var available=maxBytes-used-#separator-#prefix;
+                if(available<0){full=true;clipped=true;}
+                else {
+                    var piece=..textkit.truncate(value,available);
+                    ..table.push(parts,separator,prefix,piece);
+                    used+=#separator+#prefix+#piece;shown++;
+                    if(#piece<#value){full=true;clipped=true;}
+                }
+            }
+        }
+        if(!a) break;
+        pos=b+1;line++;
+    }
+    if(startLine>line) return fail(path,"line_out_of_range","起始行超出文件范围。",{totalLines=line});
+    return {
+        ok=true;path=path;data=..string.join(parts);originalBytes=#original;textBytes=used;bom=bom;
+        startLine=startLine;endLine=startLine+shown-1;totalLines=line;
+        lineNumbers=args.lineNumbers!==false;truncated=clipped || startLine+shown<=line;
+        clipped=clipped;
+    };
+}
+patch = function(args){return editFile(args,true);}
+edit = function(args){return editFile(args,false);}
+save = function(args){
+    var path,err=validate(args,"save");
+    if(!path) return err;
+    if(!validText(args.content)) return fail(path,"invalid_text","content 必须显式指定为 UTF-8 字符串且不能包含 U+0000；空字符串表示空文本。",{field="content"});
+    var original,err=loadFile(path,true);
+    if(err) return err;
+    var bom=true;
+    if(original!==null){
+        var text,err;
+        text,err,bom=decode(path,original);
+        if(err) return err;
+    }
+    var bytes,err=encodeFile(path,args.content,bom);
+    if(err) return err;
+    return commit(path,original,bytes,args);
+}
+
+//@guide [» UTF-16LE 文件编辑](doc://library/textkit/utf16/index.md)
+
+/******details(只操作文件)
+## 定位
+
+四个入口均接收包含 path 的参数表，仅操作文件，不提供内存文本 API。
+磁盘固定 UTF-16LE（codepage=1200）；参数、返回数据、补丁和编辑引擎中的文本均为 UTF-8。
+内存文本直接使用 textkit / textkit.patch / textkit.editor。本库不依赖或修改 Autos 工具及 textkit.ansi。
+
+## 编码与文件边界
+
+- 接受带 FF FE BOM 或无 BOM 的 UTF-16LE；新文件默认带 BOM，已有文件保留有/无 BOM 状态。BOM 不进入正文或行号；bom 返回该状态但不是可设置参数。
+- 不猜测编码、不支持 UTF-16BE/UTF-32。不自动修复奇数字节、不配对代理、U+0000 等无效文本；支持非 BMP 字符与正常 UTF-16 零字节。
+- 无 BOM 文件拒绝以 U+FEFF/U+FFFE 开头的新正文，避免与文件 BOM 混淆；有 BOM 文件允许正文以这些字符开头。
+- 不统一换行、不编译执行。持续写入的日志可能不完整或发生竞争，建议停止写入/创建稳定副本后编辑。
+- patch/edit 默认 backup=true；save 覆盖也默认备份。备份为原始字节，见 backupPath；使用 io.copy 原样恢复，不要交给 UTF-8 文本工具。
+- dryRun 无备份/暂存；无字节变化不写入。父目录须已存在，不自动建目录。
+- 同目录独占暂存、校验、提交前复查、ReplaceFileW 替换。复查不是跨进程锁，不承诺跨文件事务或断电持久性。
+- originalBytes/resultBytes 是含 BOM 的磁盘 UTF-16 字节数；预览、诊断和 read 的 maxBytes 均按 UTF-8 计。
+- read 是分页展示视图（默认行号、LF 展示、可能截断），不是可用于 save 的无损全文；内部仍读取完整文件，不是流式日志尾随器。
+end details******/
+
+/*****intellisense()
+textkit.utf16 = UTF-16LE 文件接口，适用于 Windows 工具的 Unicode 日志等文本文件。\n仅操作文件，固定 codepage=1200；参数和返回文本均为 UTF-8，内存文本直接使用 textkit。接口与 textkit.ansi 一致，不修改 Autos 工具。\n新建带 FF FE BOM，已有文件保留有/无 BOM；不猜编码、不支持 UTF-16BE。拒绝不完整编码与 U+0000，不修复乱码。\n均返回结果表，先检查 ok；失败看 code/error/hint。默认原始字节备份；dryRun 不写入。
+textkit.utf16.read(.(args) = 读取 UTF-16LE 文件的有界 UTF-8 展示视图。\n{path;startLine=1;lineCount=120;maxBytes=20000;lineNumbers=true}。BOM不进入正文；data默认带行号，复制SEARCH时去行号。lineNumbers=false仍是LF展示视图，可能截断，不能当全文save。\n返回ok/path/data/bom/startLine/endLine/totalLines/truncated/clipped/textBytes/originalBytes；预算包含行号与展示换行，0可仅取元数据；空文本1行，末尾换行后有空逻辑行。内部读取完整文件，不是流式读取。
+textkit.utf16.patch(.(args) = 对 UTF-16LE 文件应用 Aider SEARCH/REPLACE 补丁。\n{path;patches;backup=true;dryRun=false;previewMaxBytes=1024}，预览0..4096按UTF-8计。全部块匹配同一修改前正文，SEARCH非空、唯一、区间不重叠；任一失败整单不写。\n标记独占行 <<<<<<< SEARCH / ======= / >>>>>>> REPLACE；只传块、不传路径行。大小写/空白严格，仅CRLF/LF/CR等价；旧片段原样复制，不trim/dedent，标记冲突改用edit。\n保留原BOM状态与未编辑处换行；返回ok/written/changed/path/bom/backupPath/count/changedCount/preview等，原始字节大小包含BOM。诊断不授权模糊修改。
+textkit.utf16.edit(.(args) = 对 UTF-16LE 文件执行结构化字面编辑，与 edit_text_file 字段对齐但没有 compile。\n公共path/operation/backup=true/dryRun=false/previewMaxBytes=1024。replace: oldText,newText；insertBefore/insertAfter: anchor,newText；replaceLines: startLine,endLine?,expectedOldText?,newText；replaceBetween: beginAnchor,endAnchor,newText；deleteBetween: beginAnchor,endAnchor。\n默认唯一；expectedCount=N要求恰好N处，不是替换上限；replaceAll=true替换全部非重叠命中，0命中失败。newText显式传入，空串删除，deleteBetween不传newText；插入不自动加换行。\n区间默认留锚点，includeAnchors=true含锚点；嵌套/缺尾拒绝。行区间两端含，空串删整行；保留原末行EOL。preserveEol默认true仅容忍换行差异，新文本适配局部EOL，false禁用等价。\n只传适用字段，保留BOM；返回结果表同patch，原始字节备份用于io.copy恢复，勿用UTF-8工具。
+textkit.utf16.save(.(args) = 新建或明确全文覆盖 UTF-16LE 文件，不追加、不自动建父目录。\n{path;content;backup=true;dryRun=false}；content为UTF-8字符串，内部转codepage=1200。新建带FF FE BOM，覆盖保留原BOM状态，不改变换行。空串表示空文本，新文件为2字节BOM。\n覆盖前验证原文件是有效UTF-16LE；不作为编码转换/修复工具。无变化不写入，已有文件默认原始字节备份；局部修改优先patch/edit。返回ok/written/changed/path/bom/originalBytes/resultBytes/backupPath。
+end intellisense*****/

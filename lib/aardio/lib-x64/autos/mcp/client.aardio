@@ -1,0 +1,323 @@
+import JSON;
+import autos.mcp.protocol;
+
+namespace autos.mcp;
+
+// JSON preserves explicit null keys in _defined; presence is not truthiness.
+var hasField=function(object,key){
+    return object[key]!==null || !!..table.find(object@[["_defined"]],key);
+}
+var isObject=lambda(value) type(value)=="table" && !..table.isArray(value);
+var validId=lambda(value) type(value)=="string" || (type(value)=="number" && value==..math.floor(value));
+var proto=..autos.mcp.protocol;
+var isLegacyVersion=function(version){
+    return version===proto.legacyVersion || version==="2025-06-18";
+}
+var nextLegacyVersion=function(data,used){
+    if(type(data)!="table" || ..table.isArray(data) || !..table.isArray(data.supported)) return null;
+    for index,preferred in [proto.legacyVersion;"2025-06-18"]{
+        for i,version in data.supported{
+            if(version===preferred && !used[version]) return version;
+        }
+    }
+}
+
+class client {
+    ctor(transport,config){
+        this.transport=transport;
+        this.config=..table.clone(config);
+        this.modern=config.protocolVersion==="2026-07-28" || config.protocolVersion==="auto";
+        if(this.modern) this.transport.protocolVersion=proto.modernVersion;
+        this.toolWarnings=[];
+        this.state="initializing";
+        this.nextId=0;
+        this.ignoredResponses=0;
+        ..table.gc(this,"close");
+    };
+    close = function(){
+        var ok,err,code=this.transport.close();
+        this.state="closed";
+        if(!ok) return null,err,code;
+        return true;
+    };
+    fail = function(message,kind,delivery,detail){
+        var cleaned,cleanupError,cleanupCode=this.transport.close(true);
+        this.state="failed";
+        detail=..table.assign({},detail,{kind=kind;delivery=delivery});
+        if(!cleaned) detail.cleanup={error=cleanupError;code=cleanupCode;retryClose=true};
+        return null,message,detail;
+    };
+    cancelRequest = function(method,id){
+        if(method=="initialize" || (this.modern && this.config.transport==="http")) return;
+        var cancel={jsonrpc="2.0";method="notifications/cancelled";params={requestId=id;reason="Client stopped waiting"}};
+        this.transport.send(..JSON.stringify(cancel)+'\n',..time.tick()+120);
+    };
+    request = function(method,params,options){
+        options=options : {};
+        if(type(options)!="table" || ..table.isArray(options)) return null,"options 必须为对象",{kind="argument";delivery="not_sent"};
+        if(options.shouldStop!==null && type(options.shouldStop)!="function") return null,"shouldStop 必须为函数",{kind="argument";delivery="not_sent"};
+        if(this.state=="busy") return null,"同一 MCP 连接不支持并发请求",{kind="busy";delivery="not_sent"};
+        if(this.state!="ready" && this.state!="initializing") return null,"MCP 连接不可用",{kind="closed";delivery="not_sent"};
+        if(type(method)!="string" || !#method) return null,"method 必须是非空字符串",{kind="argument";delivery="not_sent"};
+        if(params!==null && (type(params)!="table" || ..table.isArray(params))) return null,"params 必须是对象",{kind="argument";delivery="not_sent"};
+        var timeout=this.config.timeoutMs : 30000;
+        if(options.timeoutMs!==null) timeout=options.timeoutMs;
+        if(type(timeout)!="number" || !(timeout>0 && timeout<=2147483647)) return null,"timeoutMs 必须为正数且不超过 2147483647",{kind="argument";delivery="not_sent"};
+        var stop=options.shouldStop;
+        if(stop && stop()) return null,"调用前已取消",{kind="cancelled";delivery="not_sent"};
+        var deadline=..time.tick()+timeout;
+        if(this.modern){
+            if(method==="tools/list" && params[["cursor"]]===null){this.catalogReady=false;this.transport.toolBindings={};}
+            if(method==="initialize" || ..string.left(method,14)==="notifications/") return null,"2026 不能发送旧初始化或请求式通知",{kind="argument";delivery="not_sent"};
+            if(method==="tools/call"){
+                if(type(params[["name"]])!="string" || !#params.name || (params.arguments!==null && !isObject(params.arguments))) return null,"无效 tools/call 参数",{kind="argument";delivery="not_sent"};
+                if(this.config.transport==="http" && !this.catalogReady){
+                    var tools,err,detail=this.listTools({timeoutMs=timeout;shouldStop=stop});
+                    if(!tools) return null,err,detail;
+                }
+            }
+            var copy,err=proto.metadata(params);
+            if(!copy) return null,err,{kind="argument";delivery="not_sent"};
+            params=copy;
+        }
+        var previous=this.state;
+        this.state="busy";
+        this.nextId++;
+        var id=this.nextId;
+        var message={jsonrpc="2.0";id=id;method=method;params=params};
+        var text,encodeErr=..JSON.stringify(message);
+        if(!text){this.state=previous;return null,encodeErr,{kind="encoding";delivery="not_sent"};}
+        if(#text+1>this.transport.maxBytes){this.state=previous;return null,"MCP 请求超出大小限制",{kind="limit";delivery="not_sent"};}
+        var ok,err,kind,detail=this.transport.send(text+'\n',deadline,stop);
+        if(!ok){
+            if(kind==="argument" && detail[["delivery"]]==="not_sent"){this.state=previous;return null,err,..table.assign({},detail,{kind=kind});}
+            return this.fail(err,kind,detail[["delivery"]] : "unknown",detail);
+        }
+        while(true){
+            var wasStopped=stop && stop();
+            if(wasStopped || ..time.tick()>=deadline){
+                this.cancelRequest(method,id);
+                if(!wasStopped && this.probing && this.config.transport==="stdio" && this.config.protocolVersion==="auto"){
+                    this.state=previous;
+                    return null,"发现探针静默超时",{kind="probe_timeout";delivery="unknown"};
+                }
+                return this.fail(wasStopped ? "已停止等待；操作可能已执行" : "MCP 请求超时；操作可能已执行",wasStopped ? "cancelled" : "timeout","unknown");
+            }
+            var line=this.transport.takeLine();
+            if(line!==null){
+                var response,parseErr=..JSON.tryParse(line);
+                var status=this.transport.lastStatusCode;
+                if(type(response)!="table" || ..table.isArray(response) || response.jsonrpc!=="2.0"){
+                    return this.fail("MCP 传输收到无效 JSON-RPC 消息（stdio 日志应写到 stderr）","protocol","unknown");
+                }
+                var hasResult=hasField(response,"result"),hasError=hasField(response,"error");
+                if(hasField(response,"method")){
+                    if(status && status>=400) return this.fail("HTTP 错误正文不能是请求/通知","protocol","responded");
+                    if(type(response.method)!="string" || !#response.method || hasResult || hasError) return this.fail("MCP 请求/通知信封无效","protocol","unknown");
+                    if(hasField(response,"id") && !validId(response.id)) return this.fail("MCP 请求 ID 无效","protocol","unknown");
+                    if(hasField(response,"params") && !isObject(response.params)) return this.fail("MCP 请求 params 必须是对象","protocol","unknown");
+                    if(response.id!==null){
+                        if(this.modern) return this.fail("2026 服务不能发送独立反向请求","protocol","unknown");
+                        var reply={jsonrpc="2.0";id=response.id};
+                        if(response.method==="ping") reply.result={};
+                        else reply.error={code=-32601;message="Client capability not supported"};
+                        var ok2,err2,k2,d2=this.transport.send(..JSON.stringify(reply)+'\n',deadline,stop);
+                        if(!ok2) return this.fail(err2,k2,"unknown",d2);
+                    }
+                    // Notifications are deliberately not promoted into prompts or arbitrary callbacks.
+                }
+                elseif(response.id===id){
+                    if(hasResult==hasError) return this.fail("JSON-RPC 响应必须且只能包含 result 或 error","protocol","responded");
+                    if(hasError && (!isObject(response.error) || type(response.error.code)!="number" || response.error.code!=..math.floor(response.error.code) || type(response.error.message)!="string")) return this.fail("JSON-RPC error 对象无效","protocol","responded");
+                    if(status && status>=400 && !hasError) return this.fail("HTTP 错误状态不能携带成功 result","protocol","responded");
+                    this.lastResponse=response;
+                    if(this.transport.finishRequest) this.transport.finishRequest();
+                    this.state=previous;
+                    if(response.error!==null){
+                        return null,"MCP JSON-RPC 错误，代码：" ++ tostring(response.error.code),{kind="rpc";delivery="responded";httpStatus=status;code=response.error.code;data=response.error.data};
+                    }
+                    if(type(response.result)!="table" || ..table.isArray(response.result)) return this.fail("MCP 响应缺少对象 result","protocol","responded");
+                    if(this.modern){
+                        var resultKind,err=proto.resultKind(response.result,proto.modernVersion,method);
+                        if(!resultKind) return this.fail(err,"protocol","responded");
+                        if(resultKind==="input_required") return null,"MCP 操作尚未完成，需要未启用的输入交互",{kind="input_required";delivery="responded";completed=false;result=response.result};
+                    }
+                    if(method==="tools/list") return this.acceptToolPage(response.result,params);
+                    return response.result;
+                }
+                else {
+                    if(status && status>=400) return this.fail("HTTP JSON-RPC 错误 ID 不匹配","protocol","responded");
+                    this.ignoredResponses++;
+                }
+            }
+            else{
+                var ok2,err2,k2,d2=this.transport.poll();
+                if(!ok2){
+                    if(this.probing && this.config.protocolVersion==="auto" && k2==="http" && (d2[["httpStatus"]]==400 || d2[["httpStatus"]]==404 || d2[["httpStatus"]]==405)){
+                        this.transport.finishRequest();this.state=previous;
+                        return null,err2,d2;
+                    }
+                    if(k2=="timeout" || k2=="cancelled") this.cancelRequest(method,id);
+                    return this.fail(err2,k2,d2[["delivery"]] : "unknown",d2);
+                }
+                ..thread.delay(5);
+            }
+        }
+    };
+    initialize = function(options){
+        if(!this.modern) return this.initializeLegacy(options);
+        var timeout=options[["timeoutMs"]] : this.config.timeoutMs : 30000;
+        var endAt=..time.tick()+timeout;
+        var probeOptions={timeoutMs=timeout;shouldStop=options[["shouldStop"]]};
+        if(this.config.protocolVersion==="auto" && this.config.transport==="stdio") probeOptions.timeoutMs=..math.min(1000,timeout/3);
+        this.probing=true;
+        var result,err,detail=this.request("server/discover",{},probeOptions);
+        this.probing=false;
+        if(result){
+            if(!..table.isArray(result.supportedVersions) || !#result.supportedVersions || !isObject(result.capabilities)) return this.fail("server/discover 定义无效","protocol","responded");
+            for i,v in result.supportedVersions{if(type(v)!="string" || !#v) return this.fail("supportedVersions 无效","protocol","responded");}
+            if(!..table.find(result.supportedVersions,proto.modernVersion)){
+                // A modern discovery response can advertise another version;
+                // this client currently has no stateless implementation for it.
+                return this.fail("没有共同支持的现代 MCP 版本","version","responded");
+            }
+            if(result.capabilities.tools!==null && !isObject(result.capabilities.tools)) return this.fail("tools 能力必须为对象","protocol","responded");
+            if(hasField(result,"_meta") && !isObject(result._meta)) return this.fail("发现 _meta 无效","protocol","responded");
+            var info=result._meta[["io.modelcontextprotocol/serverInfo"]];
+            if(info!==null && (!isObject(info) || type(info.name)!="string" || type(info.version)!="string")) return this.fail("发现 serverInfo 无效","protocol","responded");
+            this.discovery=result;this.serverInfo=info;this.capabilities=result.capabilities;
+            this.protocolVersion=proto.modernVersion;this.state="ready";
+            return true;
+        }
+        if(this.config.protocolVersion!=="auto" || this.state==="failed") return null,err,detail;
+        // A legacy server normally answers the modern discover probe with
+        // JSON-RPC method-not-found. That is compatibility evidence, not a
+        // fatal modern-protocol error, even when HTTP status is 200.
+        var methodNotFound=detail[["kind"]]==="rpc" && detail[["code"]]==-32601;
+        if(proto.isModernError(detail) && !methodNotFound) return null,err,detail;
+        var fallback=false;
+        if(this.config.transport==="stdio") fallback=methodNotFound || detail[["kind"]]==="probe_timeout";
+        elseif(methodNotFound) fallback=true;
+        elseif(detail[["httpStatus"]]==400 || detail[["httpStatus"]]==404 || detail[["httpStatus"]]==405) fallback=detail[["kind"]]==="rpc" || detail[["kind"]]==="http";
+        if(!fallback) return null,err,detail;
+        if(options[["shouldStop"]] && options.shouldStop()) return this.fail("发现后已取消，不降级","cancelled","not_sent");
+        var remaining=endAt-..time.tick();
+        if(remaining<=0) return this.fail("连接截止时间已到，不降级","timeout","not_sent");
+        this.modern=false;this.transport.protocolVersion=null;this.transport.sessionId=null;
+        return this.initializeLegacy({timeoutMs=remaining;shouldStop=options[["shouldStop"]]});
+    };
+    acceptToolPage=function(result,params){
+        if(!this.modern) return result;
+        if(!..table.isArray(result.tools)) return this.fail("tools/list 缺少数组","protocol","responded");
+        if(params[["cursor"]]===null){
+            this.transport.toolBindings={};this.catalogReady=false;this.toolWarnings=[];this.catalogNames={};this.catalogCount=0;
+        }
+        var accepted=[],bindings=this.transport.toolBindings;
+        if(!bindings){bindings={};this.transport.toolBindings=bindings;}
+        if(!this.catalogNames) this.catalogNames={};
+        for i,tool in result.tools{
+            if(!isObject(tool) || type(tool.name)!="string" || !#tool.name || !isObject(tool.inputSchema)) return this.fail("无效的工具定义","protocol","responded");
+            if(this.catalogNames[tool.name]) return this.fail("tools/list 包含重复工具名","protocol","responded");
+            this.catalogNames[tool.name]=true;
+            this.catalogCount=(this.catalogCount : 0)+1;
+            if(this.catalogCount>10000) return this.fail("工具数量超出限制","limit","responded");
+            if(this.config.transport==="http"){
+                var map,err=proto.headerBindings(tool.inputSchema);
+                if(!map){
+                    if(#this.toolWarnings<64) ..table.push(this.toolWarnings,{name=..string.left(tool.name,256);reason=err});
+                    continue;
+                }
+                bindings[tool.name]=map;
+            }
+            ..table.push(accepted,tool);
+        }
+        result.tools=accepted;
+        this.lastToolPage=result;
+        return result;
+    };
+    initializeLegacy = function(options){
+        var requestedVersion=this.config.protocolVersion==="2025-06-18" ? "2025-06-18" : proto.legacyVersion;
+        var used={};
+        for(attempt=1,3){
+            used[requestedVersion]=true;
+            var result,err,detail=this.request("initialize",{
+                protocolVersion=requestedVersion;
+                capabilities={};
+                clientInfo={name="autos.mcp";version="0.3.3"};
+            },options);
+            if(!result){
+                // Some older servers report supported versions in the
+                // initialize error instead of returning a negotiated result.
+                // Retry only an advertised version this client implements.
+                var next=detail[["kind"]]==="rpc" ? nextLegacyVersion(detail.data,used) : null;
+                if(next!==null){
+                    requestedVersion=next;
+                }
+                else return null,err,detail;
+            }
+            else{
+                // The handshake is a negotiation: the server may select
+                // another version supported by this client.
+                if(!isLegacyVersion(result.protocolVersion)) return this.fail("尚未支持 MCP 协议版本：" ++ tostring(result.protocolVersion),"version","responded");
+                if(type(result.capabilities)!="table" || ..table.isArray(result.capabilities)) return this.fail("initialize 缺少 capabilities 对象","protocol","responded");
+                if(!isObject(result.serverInfo) || type(result.serverInfo.name)!="string" || type(result.serverInfo.version)!="string") return this.fail("initialize 缺少有效 serverInfo","protocol","responded");
+                if(result.capabilities.tools!==null && !isObject(result.capabilities.tools)) return this.fail("initialize tools 能力必须是对象","protocol","responded");
+                this.serverInfo=result.serverInfo;
+                this.capabilities=result.capabilities;
+                this.protocolVersion=result.protocolVersion;
+                this.transport.protocolVersion=result.protocolVersion;
+                var ok,err,kind,detail=this.transport.send(..JSON.stringify({jsonrpc="2.0";method="notifications/initialized"})+'\n',..time.tick()+..math.min(5000,options[["timeoutMs"]] : this.config.timeoutMs : 5000),options[["shouldStop"]]);
+                if(!ok) return this.fail(err,kind,detail[["delivery"]] : "unknown",detail);
+                this.state="ready";
+                return true;
+            }
+        }
+        return null,"MCP 初始化版本协商失败",{kind="version";delivery="responded"};
+    };
+    listTools = function(options){
+        if(this.capabilities[["tools"]]===null) return null,"服务没有声明 tools 能力",{kind="capability";delivery="not_sent"};
+        var tools=[],seen={},names={},cursor;
+        for(page=1;100){
+            var result,err,detail=this.request("tools/list",{cursor=cursor},options);
+            if(!result) return null,err,detail;
+            if(!..table.isArray(result.tools)) return null,"tools/list 缺少 tools 数组",{kind="protocol";delivery="responded"};
+            for i,tool in result.tools{
+                if(!isObject(tool) || type(tool.name)!="string" || !#tool.name || !isObject(tool.inputSchema) || (!this.modern && tool.inputSchema.type!=="object")) return this.fail("无效的工具定义","protocol","responded");
+                if(names[tool.name]) return null,"tools/list 包含重复工具名",{kind="protocol";delivery="responded"};
+                names[tool.name]=true;
+                ..table.push(tools,tool);
+                if(#tools>10000) return null,"工具数量超出限制",{kind="limit";delivery="responded"};
+            }
+            cursor=result.nextCursor;
+            if(cursor===null){this.catalogReady=true;return tools;}
+            if(type(cursor)!="string" || seen[cursor]) return null,"tools/list 分页 cursor 无效或重复",{kind="protocol";delivery="responded"};
+            seen[cursor]=true;
+        }
+        return null,"tools/list 分页超出 100 页",{kind="limit";delivery="responded"};
+    };
+    callTool = function(name,arguments,options){
+        if(this.capabilities[["tools"]]===null) return null,"服务没有声明 tools 能力",{kind="capability";delivery="not_sent"};
+        if(type(name)!="string" || !#name) return null,"工具名不能为空",{kind="argument";delivery="not_sent"};
+        if(arguments===null) arguments={};
+        if(type(arguments)!="table" || ..table.isArray(arguments)) return null,"arguments 必须是对象而不是数组",{kind="argument";delivery="not_sent"};
+        return this.request("tools/call",{name=name;arguments=arguments},options);
+    };
+}
+
+/*****intellisense()
+autos.mcp.client(.(transport,config) = 同步串行 MCP 客户端；请使用 autos.mcp.connect 创建并初始化。
+autos.mcp.client() = !autosMcpClient.
+end intellisense*****/
+/*****intellisense(!autosMcpClient)
+request(.(method,params,options) = 低层请求。成功返回 MCP result；input_required 返回 null,err,detail 且 completed=false；其他失败也返回 null,err,detail。options: timeoutMs、shouldStop()。2026 HTTP 的 tools/call 自动取得目录并构造镜像头，不绕过校验，无业务重放。
+listTools(.(options) = 获取工具数组，包括 cursor 分页、重复游标检测。
+callTool(.(name,arguments,options) = 返回原始 CallToolResult；isError=true 仍属于合法工具结果。
+close() = 关闭连接与本连接拥有的进程树；不能撤销已发生的应用操作。\n成功true；清理失败返回null,错误信息,错误码，并保留传输资源供重试close。
+serverInfo = initialize或discover返回的可选服务器身份，仅展示，不能作为权限依据。
+discovery = 2026发现原结果（含supportedVersions、capabilities和可选缓存元数据），不自动提升instructions。
+toolWarnings = 2026 HTTP排除无效x-mcp-header工具时的有界诊断，不包含调用参数。
+lastToolPage = 最近2026工具页，保留ttlMs/cacheScope；不做跨凭据缓存。
+protocolVersion = 实际协商版本。
+state = initializing / ready / busy / closed / failed。
+transport = 底层 stdio 或 Streamable HTTP 连接。
+end intellisense*****/

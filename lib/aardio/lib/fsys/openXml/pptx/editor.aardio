@@ -1,0 +1,655 @@
+//editor 有限编辑
+//有限 PresentationML 编辑，保留未修改包部件。
+
+import fsys.openXml.editor;
+import fsys.openXml.pptx.animation;
+import fsys.openXml.pptx.structure;
+namespace fsys.openXml.pptx.editor;
+var pkgEditor=..fsys.openXml.editor,x=..fsys.openXml.xml,animation=..fsys.openXml.pptx.animation;
+var structure=..fsys.openXml.pptx.structure;
+var textPlaceholderTypes={title=true;ctrTitle=true;subTitle=true;body=true;obj=true};
+var shapeId=lambda(n) type(n)=="number" && n==n && n>=0 && n<=4294967295 && !(n%1);
+var geometryKeys={x="x";y="y";width="cx";height="cy"};
+// 整数 EMU：ST_CoordinateUnqualified 的偏移范围；尺寸按 SDK 验证的 32 位上界。
+var minCoordinate,maxCoordinate,maxExtent=-27273042329600,27273042316900,2147483647;
+var pTrans="http://schemas.openxmlformats.org/presentationml/2006/main",aTrans="http://schemas.openxmlformats.org/drawingml/2006/main",rTrans="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var pStrict="http://purl.oclc.org/ooxml/presentationml/main",aStrict="http://purl.oclc.org/ooxml/drawingml/main",rStrict="http://purl.oclc.org/ooxml/officeDocument/relationships";
+var notesType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+var slideType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+var mc="http://schemas.openxmlformats.org/markup-compatibility/2006";
+var isRel=lambda(rel,role) rel.type===(rTrans ++ "/" ++ role) || rel.type===(rStrict ++ "/" ++ role);
+var namedShapeTarget=lambda(target) type(target)==="string" && #target;
+var hasShapeRef=function(container,query,id){
+    var refs=container.selectNodes(query);
+    for(i=0,refs.length-1) if((tonumber(refs.item(i).nodeValue))===id) return true;
+    return false;
+}
+var timelineRefs=".//p:timing//@spid | .//p:timing//@spId";
+var connectorRefs=".//a:stCxn/@id | .//a:endCxn/@id";
+var shapeLocked=function(locks,key){
+    var flag=x.attribute(locks,key);
+    if(flag===null) return false;
+    flag=..string.trim(flag,' \t\r\n');
+    return flag!=="0" && flag!=="false";
+}
+// 删除不重写引用，只准许几种不携带形状依赖的普通关系与应用元数据。
+var deletionRelations={slide=slideType;hyperlink=slideType;image="image/";notesSlide=notesType;
+    slideLayout="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+    chart="application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+    themeOverride="application/vnd.openxmlformats-officedocument.themeOverride+xml"};
+var deletionMetadata={
+    ["{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}"]={ns="http://schemas.microsoft.com/office/drawing/2014/main";name="creationId";key="id";container="cNvPr"};
+    ["{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"]={ns="http://schemas.microsoft.com/office/powerpoint/2010/main";name="creationId";key="val";container="cSld"};
+    ["{28A0092B-C50C-407E-A947-70E740481C1C}"]={ns="http://schemas.microsoft.com/office/drawing/2010/main";name="useLocalDpi";key="val";container="blip"};
+};
+var chartTrans="http://schemas.openxmlformats.org/drawingml/2006/chart",chartStrict="http://purl.oclc.org/ooxml/drawingml/chart";
+var shapeTypeMarkup=function(root,p,a,operation){
+    if(root.selectSingleNode(".//p:controls | .//p:control | .//p:custDataLst | .//p:custData | .//p:tags | .//p:oleObj | .//p:contentPart"))
+        return null,"本页含控件、自定义数据或未支持的对象，不能安全" ++ operation;
+    var nodes=root.selectNodes(".//p:extLst/* | .//a:extLst/*");
+    for(i=0,nodes.length-1){
+        var n=nodes.item(i),rule=deletionMetadata[[x.attribute(n,"uri")]],children=x.children(n);
+        if(!rule || #children!=1 || !x.isElement(children[1],rule.ns,rule.name))
+            return null,"本页含未支持的扩展内容，不能安全" ++ operation;
+        var marker=children[1];
+        if(n.selectNodes("@*").length!=1 || marker.selectNodes("@*").length!=1 || #x.children(marker) || #..string.trim(x.text(marker)) || !#x.attribute(marker,rule.key))
+            return null,"本页含未支持的扩展元数据，不能安全" ++ operation;
+        var ownerNs=rule.container==="cSld" ? p : a;
+        var parentNs=rule.container==="blip" ? a : p;
+        if(!x.isElement(n,ownerNs,"ext") || !x.isElement(n.parentNode,ownerNs,"extLst") || !x.isElement(n.parentNode.parentNode,parentNs,rule.container))
+            return null,"本页扩展元数据的位置不受支持";
+    }
+    nodes=root.selectNodes(`.//*[not(ancestor::p:extLst or ancestor::a:extLst) and namespace-uri()!='` ++ p ++ `' and namespace-uri()!='` ++ a ++ `']`);
+    for(i=0,nodes.length-1){
+        var n=nodes.item(i),name=n.baseName,ns=n.namespaceURI;
+        if(ns===mc && (name==="AlternateContent" || name==="Choice" || name==="Fallback")) continue;
+        if((ns===chartTrans || ns===chartStrict) && name==="chart" && x.isElement(n.parentNode,a,"graphicData")) continue;
+        return null,"本页含未支持的扩展元素：" ++ n.nodeName;
+    }
+    var attr=root.selectSingleNode(`descendant-or-self::*/@*[namespace-uri()!='' and not(namespace-uri()='` ++ rTrans ++ `' or namespace-uri()='` ++ rStrict ++ `' or namespace-uri()='` ++ mc ++ `' or namespace-uri()='http://www.w3.org/XML/1998/namespace')]`);
+    if(attr) return null,"本页含未支持的扩展属性：" ++ attr.nodeName;
+    return true;
+}
+var slideHidden=function(root){
+    var show=x.attribute(root,"show");
+    if(show===null) return false;
+    show=..string.trim(show,' \t\r\n');
+    if(show==="1" || show==="true") return false;
+    if(show==="0" || show==="false") return true;
+    return null,"幻灯片 show 属性不是有效的 XML 布尔值";
+}
+open = function(path,options){
+    var pkg,err=pkgEditor.open(path,options);if(!pkg) return null,err;
+    var fail=function(err){pkg.close();return null,err;}
+    var mainPart,err=pkg.getMainPart();if(!mainPart) return fail(err);
+    var contentType=pkg.getContentType(mainPart);
+    var supported={"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"=true;"application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"=true;"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"=true;"application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"=true;"application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml"=true;"application/vnd.ms-powerpoint.template.macroEnabled.main+xml"=true};
+    if(!supported[contentType]) return fail("主部件不是支持的 PresentationML 类型");
+    var root,err=pkg.readXml(mainPart);if(!root) return fail(err);
+    var p,a,r=pTrans,aTrans,rTrans;
+    if(x.isElement(root,pStrict,"presentation")) p,a,r=pStrict,aStrict,rStrict;
+    elseif(!x.isElement(root,pTrans,"presentation")) return fail("PresentationML 根元素无效");
+    var closed=false,object={path=pkg.path;mainPart=mainPart};
+    object.close=function(){closed=true;return pkg.close();}
+    ..table.gc(object,"close");
+    var selection=function(node){node.ownerDocument.setProperty("SelectionNamespaces",`xmlns:p="` ++ p ++ `" xmlns:a="` ++ a ++ `" xmlns:r="` ++ r ++ `"`);return node;}
+    var slides = function(){
+        if(closed) return null,"演示文稿编辑会话已关闭";
+        var root,err=pkg.readXml(mainPart);if(!root) return null,err;
+        var rels,err=pkg.getRelationships(mainPart);if(!rels) return null,err;
+        var byId={@{_readonly=false}};for i,rel in rels byId[rel.id]=rel;
+        var lists=x.children(root,p,"sldIdLst");if(#lists>1) return null,"重复 sldIdLst";
+        var list=[],seen={@{_readonly=false}},seenIds={@{_readonly=false}};
+        for i,n in (x.children(lists[1])){
+            if(!x.isElement(n,p,"sldId")) return null,"sldIdLst 含未知元素";
+            var rid=x.attribute(n,"id",r),id=x.attribute(n,"id"),rel=byId[rid];
+            if(!rel || rel.external || rel.type!=r+"/slide" || seen[rid] || !#id || seenIds[id]) return null,"幻灯片关系无效或重复";
+            seen[rid]=true;seenIds[id]=true;
+            if(pkg.getContentType(rel.partName)!="application/vnd.openxmlformats-officedocument.presentationml.slide+xml") return null,"幻灯片类型无效";
+            ..table.push(list,{partName=rel.partName;id=id;relationshipId=rid;node=n});
+        }
+        return list,root;
+    }
+    var page = function(index){
+        var list,err=slides();if(!list) return null,err;
+        if(type(index)!="number" || !(index>=1 && index<=#list) || index%1) return null,"幻灯片序号无效";
+        var info=list[index];
+        var node,err=pkg.readXml(info.partName);if(!node) return null,err;
+        if(!x.isElement(node,p,"sld")) return null,"幻灯片根元素无效";
+        return selection(node),info,list;
+    }
+    object.listSlides=function(){
+        var list,err=slides();if(!list) return null,err;
+        var result=[];for i,s in list ..table.push(result,{index=i;id=s.id;partName=s.partName;relationshipId=s.relationshipId});
+        return result;
+    }
+    var editablePage=function(index){
+        var root,info,list=page(index);if(!root) return null,info;
+        for i,s in list if(i!=index && s.partName===info.partName) return null,"同一幻灯片部件被多页引用，无法独立编辑指定页";
+        return root,info,list;
+    }
+    object.getSlideHidden=function(index){
+        var root,err=page(index);if(!root) return null,err;
+        return slideHidden(root);
+    }
+    object.setSlideHidden=function(index,hidden){
+        if(type(hidden)!="boolean") return null,"hidden 必须显式指定布尔值 true 或 false";
+        var root,info=editablePage(index);if(!root) return null,info;
+        var old,err=slideHidden(root);if(old===null) return null,err;
+        if(old===hidden) return true;
+        if(hidden) root.setAttribute("show","0");else root.removeAttribute("show");
+        return pkg.setXml(info.partName,root);
+    }
+    var oneInternalRel=function(source,role,label){
+        var rels,err=pkg.getRelationships(source);if(!rels) return null,err;
+        var found;
+        for i,rel in rels if(isRel(rel,role)){
+            if(found || rel.external) return null,label ++ "关系重复或指向外部：" ++ source;
+            found=rel;
+        }
+        return found;
+    }
+    object.setNotesText=function(index,value,textOptions){
+        var pageRoot,info,list=editablePage(index);if(!pageRoot) return null,info;
+        var note,err=oneInternalRel(info.partName,"notesSlide","备注");
+        if(!note) return null,err : "指定页没有备注部件；不自动创建备注页";
+        var part=note.partName;
+        if(pkg.getContentType(part)!==notesType) return null,"备注内容类型无效：" ++ part;
+        var back,err=oneInternalRel(part,"slide","备注回指幻灯片");
+        if(err) return null,err;
+        if(!back || back.partName!==info.partName) return null,"备注没有正确回指指定幻灯片：" ++ part;
+        // 回指不能证明唯一所有权：另一个页面的正向关系仍可能指向同一个部件。
+        var checked={@{_readonly=false}};
+        for i,s in list if(i!=index && !checked[s.partName]){
+            checked[s.partName]=true;
+            var rels,err=pkg.getRelationships(s.partName);if(!rels) return null,"无法检查其他页的备注共享：" ++ err;
+            for j,rel in rels if(!rel.external && rel.partName===part) return null,"备注部件被多页引用，无法独立编辑：" ++ part;
+        }
+        var root,err=pkg.readXml(part);if(!root) return null,err;
+        if(!x.isElement(root,p,"notes")) return null,"备注根元素或命名空间无效：" ++ part;
+        selection(root);
+        var cs=x.children(root,p,"cSld"),trees=x.children(cs[1],p,"spTree");
+        if(#cs!=1 || #trees!=1) return null,"备注缺少唯一的 cSld/spTree：" ++ part;
+        var tree=trees[1],count=tree.selectNodes(`.//p:ph[@type='body']`).length;
+        if(!count) return null,"备注没有正文占位符：" ++ part;
+        if(count!=1) return null,"备注正文占位符不唯一：" ++ part;
+        // 统计所有候选（包括 Choice/回退与分组），但只写入直接普通形状。
+        var node=tree.selectSingleNode(`p:sp[p:nvSpPr/p:nvPr/p:ph[@type='body']]`);
+        if(!node) return null,"备注正文须为直接普通形状，不支持分组或 AlternateContent：" ++ part;
+        var nv=x.children(node,p,"nvSpPr"),np=x.children(nv[1],p,"nvPr");
+        if(#nv!=1 || #np!=1 || #x.children(nv[1],p,"cNvPr")!=1 || #x.children(np[1],p,"ph")!=1) return null,"备注正文占位符结构无效：" ++ part;
+        import fsys.openXml.pptx.textBody;
+        var maxBytes=options[["maxPartBytes"]] : 16777216;
+        var count,err=..fsys.openXml.pptx.textBody.write(node,p,a,true,value,textOptions,maxBytes);
+        if(count===null) return null,"第 " ++ index ++ " 页备注正文：" ++ err;
+        var ok,err=pkg.setXml(part,root);if(!ok) return null,err;
+        return count;
+    }
+    object.addNotesText=function(index,value,textOptions){
+        var pageRoot,info,list=editablePage(index);if(!pageRoot) return null,info;
+        var mainList,mainRoot=slides();if(!mainList) return null,mainRoot;
+        import fsys.openXml.pptx.notesEdit;
+        return ..fsys.openXml.pptx.notesEdit.add(pkg,mainPart,mainRoot,info.partName,pageRoot,p,a,r,value,textOptions,options);
+    }
+    var shapeList=function(root,withText=false,withFallback=false){
+        var list,err=structure.scan(root,p,a,withFallback);
+        if(!list) return null,err;
+        for i,s in list {
+            var v=s.view,ownPs=s.node.selectNodes("p:txBody/a:p"),indices=[];
+            for(j=0,ownPs.length-1) if(#..string.trim(x.text(ownPs.item(j)))) ..table.push(indices,j+1);
+            v.paragraphCount=ownPs.length;
+            if(withText){
+                // 保留旧 listShapes 的文字语义：DOM 后代段落，不额外插入软换行。
+                var texts=[],ps=s.node.selectNodes(".//a:p");
+                for(j=0,ps.length-1) ..table.push(texts,x.text(ps.item(j)));
+                v.text=..string.join(texts,'\r\n');
+            }
+            s.id=v.id;s.name=v.name;s.kind=v.kind;
+            s.hasText=v.hasText;s.paragraphCount=v.paragraphCount;s.paragraphIndices=indices;
+        }
+        return list;
+    }
+    object.listShapes=function(index){
+        var root,err=page(index);if(!root) return null,err;
+        var list,err=shapeList(root,true);if(!list) return null,err;
+        var result=[];for i,s in list ..table.push(result,s.view);return result;
+    }
+    object.listPlaceholders=function(index){
+        var root,err=page(index);if(!root) return null,err;
+        var list,err=shapeList(root,true,true);if(!list) return null,err;
+        var result=[];for i,s in list if(s.view.placeholder) ..table.push(result,s.view);return result;
+    }
+    var textTarget=function(list,target){
+        var targetType=type(target),typ,idx;
+        if(targetType=="table"){
+            for k,v in target if(k!=="placeholder") return null,"目标表只接受 {placeholder=...}";
+            var ph=target.placeholder;
+            if(type(ph)=="string") typ=ph;
+            elseif(type(ph)=="table"){
+                for k,v in ph if(k!=="type" && k!=="index") return null,"占位符条件只接受 type/index";
+                typ,idx=ph.type,ph.index;
+                if(typ===null && idx===null) return null,"占位符至少指定 type 或 index";
+            }
+            else return null,"占位符须用类型字符串或 {type,index}";
+            if(typ!==null && (type(typ)!="string" || !#typ)) return null,"占位符 type 须为非空字符串";
+            if(idx!==null && !shapeId(idx)) return null,"占位符 index 须为非负整数";
+            if(typ==="subtitle") typ="subTitle";
+        }
+        elseif(!((targetType=="number" && shapeId(target)) || (targetType=="string" && #target))) return null,"目标须为形状 id、唯一名称或 {placeholder=...}";
+        var found;
+        for i,s in list {
+            var v=s.view,matched=false;
+            if(targetType=="table"){
+                var ph=v.placeholder;
+                matched=ph && (idx===null || ph.index===idx) && (typ===null || ph.type===typ || (typ==="title" && ph.type==="ctrTitle"));
+            }
+            elseif(targetType=="number") matched=v.id===target;
+            else matched=v.name===target;
+            if(matched){
+                if(found) return null,"形状或占位符目标不唯一；请指定唯一 id 或更精确的占位符条件";
+                found=s;
+            }
+        }
+        if(!found){
+            if(targetType=="table") return null,"本页没有匹配的占位符；不会写入版式或母版";
+            return null,"本页没有匹配的形状";
+        }
+        return found;
+    }
+    object.setShapeText=function(index,target,value,textOptions){
+        var root,info=editablePage(index);if(!root) return null,info;
+        var cs=x.children(root,p,"cSld");
+        if(#cs!=1 || #x.children(cs[1],p,"spTree")!=1) return null,"目标页缺少唯一的 cSld/spTree";
+        var list,err=structure.scan(root,p,a,true);if(!list) return null,err;
+        var selected,err=textTarget(list,target);if(!selected) return null,err;
+        var v=selected.view;
+        if(v.inGroup || v.alternate) return null,"不支持整形状替换分组内或 AlternateContent 回退形状的文字";
+        if(v.kind!=="sp") return null,"目标不是普通文本形状；如是表格请用 setTableCell/setTableCells";
+        var ph=v.placeholder;
+        if(ph && (ph.invalid || !textPlaceholderTypes[ph.type])) return null,"不支持整形状替换该占位符类型：" ++ ph.type;
+        if(v.id===null) return null,"目标形状缺少有效 id";
+        for i,s in list if(s!==selected && s.view.id===v.id) return null,"目标形状 id 重复";
+        var group=root.selectSingleNode("p:cSld/p:spTree/p:nvGrpSpPr/p:cNvPr");
+        if(v.id===(tonumber(x.attribute(group,"id")))) return null,"目标形状 id 与形状树根重复";
+        // 整体形状动画不变；段落/字符范围或逐段构建的索引不能随整形状替换保留。
+        var targets=root.selectNodes(".//p:timing//p:spTgt[p:txEl] | .//p:timing//p:bldP");
+        for(i=0,targets.length-1){
+            var n=targets.item(i);
+            if(v.id!=tonumber(x.attribute(n,"spid"))) continue;
+            var build=x.attribute(n,"build");
+            if(n.baseName==="spTgt" || (build!==null && build!=="allAtOnce") || x.child(n,p,"tmplLst")) return null,"目标含文字范围或逐段构建动画；请先处理动画";
+        }
+        import fsys.openXml.pptx.textBody;
+        var maxBytes=options[["maxPartBytes"]] : 16777216;
+        var count,err=..fsys.openXml.pptx.textBody.write(selected.node,p,a,ph!==null,value,textOptions,maxBytes);
+        if(count===null) return null,"第 " ++ index ++ " 页形状 " ++ (v.name : tostring(v.id)) ++ "：" ++ err;
+        var ok,err=pkg.setXml(info.partName,root);if(!ok) return null,err;
+        return count;
+    }
+    object.setPlaceholderText=function(index,placeholder,value,textOptions){
+        return object.setShapeText(index,{placeholder=placeholder},value,textOptions);
+    }
+    var directShape=function(index,target,placeholderError){
+        var root,info=editablePage(index);if(!root) return null,info;
+        var cs=x.children(root,p,"cSld"),trees=x.children(cs[1],p,"spTree");
+        if(#cs!=1 || #trees!=1) return null,"目标页缺少唯一的 cSld/spTree";
+        var list,err=structure.scan(root,p,a,true);if(!list) return null,err;
+        var selected,err=textTarget(list,target);if(!selected) return null,err;
+        var v=selected.view,node=selected.node;
+        if(!placeholderError && v.kind==="pic" && v.placeholder) return null,"图片占位符已填充；如需替换现有同类型媒体请用 replaceImage";
+        if(v.inGroup || v.alternate || v.kind!=="sp") return null,"只支持本页直接普通形状，不支持组、图片、图形框、连接线或兼容分支";
+        if(placeholderError && v.placeholder) return null,placeholderError;
+        if(v.id===null) return null,"目标形状缺少有效 id";
+        if(node.selectSingleNode(`.//*[local-name()='AlternateContent' and namespace-uri()='` ++ mc ++ `']`)) return null,"不支持目标形状内的 AlternateContent";
+        var nv=x.children(node,p,"nvSpPr"),nvShape=x.children(nv[1],p,"cNvSpPr");
+        if(#nv!=1 || #nvShape!=1 || #x.children(nv[1],p,"cNvPr")!=1 || #x.children(nv[1],p,"nvPr")!=1) return null,"目标形状的非视觉属性不完整或重复";
+        // scan 只读回退分支；此处连 Choice 与根组在内检查身份冲突，不选择或改写分支。
+        var byName=namedShapeTarget(target),identities=root.selectNodes(".//p:cNvPr"),idCount=0,nameCount=0;
+        for(i=0,identities.length-1){
+            var n=identities.item(i);
+            if((tonumber(x.attribute(n,"id")))===v.id) idCount++;
+            if(byName && x.attribute(n,"name")===target) nameCount++;
+        }
+        if(idCount!=1 || (byName && nameCount!=1)) return null,"目标形状的 id 或名称与根组/其他形状/兼容分支冲突";
+        return selected,root,info,trees[1],nvShape[1];
+    }
+    object.setShapeGeometry=function(index,target,changes){
+        if(!namedShapeTarget(target) && !shapeId(target)) return null,"目标须为形状 id 或唯一名称";
+        if(type(changes)!=="table") return null,"几何修改须为 {x,y,width,height} 的非空子集";
+        var requested={},count=0;
+        for key,value in changes {
+            var attr=geometryKeys[[key]];if(!attr) return null,"未知几何字段：" ++ tostring(key);
+            var size=attr==="cx" || attr==="cy";
+            var lower,upper=minCoordinate,maxCoordinate;
+            if(size) lower,upper=0,maxExtent;
+            if(type(value)!=="number" || !(value>=lower/12700 && value<=upper/12700)) return null,key ++ " 须为支持范围内的 point 数值";
+            var emu=..math.floor(value*12700+0.5);
+            if(size && emu<=0) return null,key ++ " 量化后须至少为 1 EMU";
+            requested[attr]=emu;count++;
+        }
+        if(!count) return null,"至少指定 x、y、width 或 height";
+
+        var selected,root,info,tree,nvShape=directShape(index,target,"不支持调整占位符或求解继承版式几何");
+        if(!selected) return null,root;
+        var v=selected.view,node=selected.node;
+        var props=x.children(node,p,"spPr"),transforms=x.children(props[1],a,"xfrm"),bounds=x.children(transforms[1]);
+        var geometry=v.geometry,old=geometry[["emu"]];
+        if(#props!=1 || #transforms!=1 || #bounds!=2 || !x.isElement(bounds[1],a,"off") || !x.isElement(bounds[2],a,"ext") || !geometry || geometry.invalid) return null,"目标须已有唯一、完整的整数 EMU 变换 a:xfrm/a:off/a:ext";
+        for key,attr in geometryKeys {
+            var lower,upper=minCoordinate,maxCoordinate;
+            if(attr==="cx" || attr==="cy") lower,upper=0,maxExtent;
+            var n=old[attr];if(n===null || n<lower || n>upper) return null,"原有变换的坐标或尺寸超出支持范围";
+        }
+        var move=(requested.x!==null && requested.x!==old.x) || (requested.y!==null && requested.y!==old.y);
+        var resize=(requested.cx!==null && requested.cx!==old.cx) || (requested.cy!==null && requested.cy!==old.cy);
+        if(!move && !resize) return true;
+        var locks=x.children(nvShape,a,"spLocks");
+        if(#locks>1) return null,"目标形状的锁定属性重复";
+        if(move && shapeLocked(locks[1],"noMove")) return null,"目标形状被锁定移动（noMove）";
+        if(resize && (shapeLocked(locks[1],"noResize") || shapeLocked(locks[1],"noChangeAspect"))) return null,"目标形状被锁定尺寸或纵横比（noResize/noChangeAspect）";
+        if(hasShapeRef(root,timelineRefs,v.id)) return null,"目标形状被本页时间轴引用，不能安全调整几何";
+        if(hasShapeRef(tree,connectorRefs,v.id)) return null,"目标形状被连接线端点引用，不能安全调整几何";
+        for attr,emu in requested if(emu!==old[attr]){
+            var bound=(attr==="x" || attr==="y") ? bounds[1] : bounds[2];
+            bound.setAttribute(attr,..string.format("%d",emu));
+        }
+        return pkg.setXml(info.partName,root);
+    }
+    object.deleteShape=function(index,target){
+        if(!namedShapeTarget(target) && !shapeId(target)) return null,"目标须为形状 id 或唯一名称";
+        var selected,root,info,tree,nvShape=directShape(index,target,"不支持删除占位符或版式继承形状");
+        if(!selected) return null,root;
+        var id=selected.view.id,node=selected.node;
+        if(#x.children(node,p,"spPr")!=1) return null,"目标形状缺少唯一的 p:spPr";
+        var locks=x.children(nvShape,a,"spLocks");
+        if(#locks>1) return null,"目标形状的锁定属性重复";
+        if(shapeLocked(locks[1],"noSelect") || shapeLocked(locks[1],"noDelete")) return null,"目标形状禁止选取或删除（noSelect/noDelete）";
+        if(hasShapeRef(root,timelineRefs,id)) return null,"目标形状被本页时间轴引用，不能安全删除";
+        if(hasShapeRef(tree,connectorRefs,id)) return null,"目标形状被连接线端点引用，不能安全删除";
+        if(hasShapeRef(root,`.//@*[translate(local-name(),'SHAPEID','shapeid')='spid' or translate(local-name(),'SHAPEID','shapeid')='shapeid']`,id))
+            return null,"本页还有对目标的形状 ID 引用，不能安全删除";
+        var ok,err=shapeTypeMarkup(root,p,a,"删除形状");if(!ok) return null,err;
+        var rels,err=pkg.getRelationships(info.partName);if(!rels) return null,"不能检查本页关系：" ++ err;
+        var byId={@{_readonly=false}};
+        for i,rel in rels {
+            var role,expected;
+            for k,mime in deletionRelations if(isRel(rel,k)){role=k;expected=mime;break;}
+            if(!role) return null,"本页含未支持的关系类型：" ++ rel.type;
+            if(rel.external){
+                if(role!=="image" && role!=="hyperlink") return null,"本页含未支持的外部关系：" ++ rel.id;
+            }
+            else {
+                var actual=pkg.getContentType(rel.partName);
+                if(!actual || (role==="image" && !..string.startsWith(actual,expected)) || (role!=="image" && actual!==expected))
+                    return null,"本页关系目标的内容类型无效：" ++ rel.id;
+            }
+            byId[rel.id]={role=role;external=rel.external};
+        }
+        var attrs=node.selectNodes(`descendant-or-self::*/@*[namespace-uri()='` ++ rTrans ++ `' or namespace-uri()='` ++ rStrict ++ `']`);
+        for(i=0,attrs.length-1){
+            var attr=attrs.item(i),element=attr.selectSingleNode(".."),parent=element.parentNode,rel=byId[attr.nodeValue];
+            if(attr.namespaceURI!==r) return null,"目标形状的关系命名空间不一致";
+            if(attr.baseName==="id" && (x.isElement(element,a,"hlinkClick") || x.isElement(element,a,"hlinkMouseOver")) &&
+                (x.isElement(parent,p,"cNvPr") || x.isElement(parent,a,"rPr") || x.isElement(parent,a,"defRPr") || x.isElement(parent,a,"endParaRPr"))){
+                if(#attr.nodeValue && (!rel || (rel.role!=="slide" && rel.role!=="hyperlink"))) return null,"目标形状的超链接关系无效：" ++ attr.nodeValue;
+            }
+            elseif(attr.baseName==="embed" && x.isElement(element,a,"blip") && x.isElement(parent,a,"blipFill") && x.isElement(parent.parentNode,p,"spPr")){
+                if(!rel || rel.role!=="image" || rel.external) return null,"目标形状的嵌入填充关系无效：" ++ attr.nodeValue;
+            }
+            else return null,"目标形状有未支持的关系引用（如外链填充或声音）：" ++ attr.nodeName;
+        }
+        // 仅移除形状。即使某个引用只出现在目标上，也不改变 .rels 或任何资源部件。
+        tree.removeChild(node);
+        return pkg.setXml(info.partName,root);
+    }
+    object.reorderSlides=function(order){
+        var list,root=slides();if(!list) return null,root;
+        if(!..table.isArrayLike(order) || #order!=#list) return null,"order 必须是全部幻灯片序号的排列，不支持删页";
+        var seen={};for(i=1,#order){var n=order[i];if(type(n)!="number" || n%1 || n<1 || n>#list || seen[n]) return null,"order 含无效、留空或重复页号";seen[n]=true;}
+        var container=x.child(root,p,"sldIdLst");if(!container) return true;
+        // 只改页序，不删部件/关系；避免孤儿清理影响未知引用。
+        for i,n in order container.appendChild(list[n].node);
+        return pkg.setXml(mainPart,root);
+    }
+    var replaceRoot=function(root,search,replacement){
+        selection(root);
+        var total=0,ps=root.selectNodes("//p:sp/p:txBody/a:p | //p:cxnSp/p:txBody/a:p | //a:tbl/a:tr/a:tc/a:txBody/a:p");
+        var apply=function(nodes){
+            if(!#nodes) return 0;
+            var parts=[],offsets=[],position=1;
+            for i,n in nodes {var txt=x.text(n);..table.push(parts,txt);..table.push(offsets,{start=position;finish=position+#txt-1});position+=#txt;}
+            var text=..string.join(parts,""),matches=[],pos=1;
+            while(true){var start=..string.indexOf(text,search,pos);if(!start) break;..table.push(matches,{start=start;finish=start+#search-1});pos=start+#search;}
+            for(i=#matches,1,-1){
+                var m=matches[i],first,last;
+                for j,o in offsets {if(o.start<=m.start && o.finish>=m.start) first=j;if(o.start<=m.finish && o.finish>=m.finish) last=j;}
+                if(!first || !last) error("文本位置映射失败");
+                var head=..string.sub(x.text(nodes[first]),1,m.start-offsets[first].start);
+                var tail=..string.sub(x.text(nodes[last]),m.finish-offsets[last].start+2);
+                if(first==last) nodes[first].text=head ++ replacement ++ tail;
+                else {
+                    nodes[first].text=head ++ replacement;
+                    for(j=first+1,last-1) nodes[j].text="";
+                    nodes[last].text=tail;
+                }
+            }
+            return #matches;
+        }
+        for(i=0,ps.length-1){
+            var nodes=[],paragraph=ps.item(i);
+            for j,n in (x.children(paragraph)){
+                if(x.isElement(n,a,"r")){
+                    var t=x.child(n,a,"t");if(t) ..table.push(nodes,t);
+                }
+                else {total+=apply(nodes);nodes=[];}
+            }
+            total+=apply(nodes);
+        }
+        return total;
+    }
+    object.replaceText=function(search,replacement,replaceOptions){
+        if(type(search)!="string" || !#search || type(replacement)!="string") return null,"搜索须非空字符串，替换须字符串";
+        if(..string.indexOf(search,'\r') || ..string.indexOf(search,'\n') || ..string.indexOf(replacement,'\r') || ..string.indexOf(replacement,'\n')) return null,"替换不跨段落，不接受 CR/LF；请保留段落结构";
+        var escaped,err=..fsys.openXml.writer.escape(search);if(escaped===null) return null,err;
+        var escaped,err=..fsys.openXml.writer.escape(replacement);if(escaped===null) return null,err;
+        if(replaceOptions===null) replaceOptions={};if(type(replaceOptions)!="table") return null,"替换选项必须是表";
+        var list,err=slides();if(!list) return null,err;
+        var selected=replaceOptions.slides;if(selected===null) selected=..table.range(1,#list);
+        if(!..table.isArrayLike(selected)) return null,"slides 必须是序号数组";
+        var targets=[],seen={@{_readonly=false}};
+        for(i=1,#selected){
+            var n=selected[i];
+            if(type(n)!="number" || n%1 || n<1 || n>#list) return null,"替换页号无效或数组留空";
+            var part=list[n].partName;
+            if(!seen[part]){..table.push(targets,part);seen[part]=true;}
+            if(replaceOptions.includeNotes){
+                var rels,err=pkg.getRelationships(part);if(!rels) return null,err;
+                for j,rel in rels if(!rel.external && rel.type==r+"/notesSlide" && !seen[rel.partName]){..table.push(targets,rel.partName);seen[rel.partName]=true;}
+            }
+        }
+        var staged=[],count=0;
+        var ok,result,err=call(function(){
+            for i,part in targets {
+                var root,err=pkg.readXml(part);if(!root) return null,err;
+                if(!x.isElement(root,p,"sld") && !x.isElement(root,p,"notes")) return null,"替换目标不是幻灯片或备注 XML：" ++ part;
+                var n=replaceRoot(root,search,replacement);
+                if(n){var text,err=x.serialize(root);if(!text) return null,err;..table.push(staged,{name=part;data=text});count+=n;}
+            }
+            var committed,err=pkg.setParts(staged);if(!committed) return null,err;
+            return count;
+        },null);
+        if(!ok) return null,tostring(result);
+        return result,err;
+    }
+    var insertBeforeEnd=function(root,node,isTiming){
+        var after={extLst=true};
+        if(!isTiming) after.timing=true;
+        for i,child in (x.children(root)) if(child.namespaceURI==p && after[child.baseName]) return root.insertBefore(node,child);
+        return root.appendChild(node);
+    }
+    object.setAnimations=function(index,effects,replaceExisting=false){
+        if(p!=pTrans) return null,"当前动画写入仅支持 Transitional；不静默混入 Strict 命名空间";
+        var root,info=page(index);if(!root) return null,info;
+        var existing=x.children(root,p,"timing");
+        if(#existing && !replaceExisting) return null,"已有时间轴；须显式 replaceExisting=true，不支持合并未知动画";
+        var shapes,err=shapeList(root);if(!shapes) return null,err;
+        var descriptors=[];for i,s in shapes ..table.push(descriptors,{id=s.id;name=s.name;hasText=s.hasText;paragraphCount=s.paragraphCount;paragraphIndices=s.paragraphIndices});
+        var xml,err=animation.timing(effects,descriptors);if(xml===null) return null,err;
+        var node;if(#xml){node,err=x.parse(xml,options);if(!node) return null,err;}
+        for i,n in existing root.removeChild(n);
+        if(node) insertBeforeEnd(root,node.cloneNode(true),true);
+        return pkg.setXml(info.partName,root);
+    }
+    object.setTransition=function(index,transition,replaceExisting=false){
+        if(p!=pTrans) return null,"当前切换写入仅支持 Transitional";
+        var root,info=page(index);if(!root) return null,info;
+        var existing=[];
+        for i,n in (x.children(root)){
+            if(x.isElement(n,p,"transition")) ..table.push(existing,n);
+            elseif(n.namespaceURI=="http://schemas.openxmlformats.org/markup-compatibility/2006" && n.baseName=="AlternateContent"){
+                if(n.selectNodes(".//p:transition").length) ..table.push(existing,n);
+            }
+        }
+        if(#existing && !replaceExisting) return null,"已有切换；须显式 replaceExisting=true";
+        var xml,err=animation.transition(transition);if(xml===null) return null,err;
+        var node;if(#xml){node,err=x.parse(xml,options);if(!node) return null,err;}
+        for i,n in existing root.removeChild(n);
+        if(node) insertBeforeEnd(root,node.cloneNode(true),false);
+        return pkg.setXml(info.partName,root);
+    }
+    object.setPlaceholderImage=function(index,target,image){
+        var selector=target;
+        if(type(target)==="table") selector={placeholder=target};
+        var selected,root,info,tree,nvShape=directShape(index,selector);
+        if(!selected) return null,root;
+        var v=selected.view,ph=v.placeholder;
+        if(!ph || ph.invalid || ph.type!=="pic") return null,"目标不是本页已有的空图片占位符（type=pic）";
+        if(hasShapeRef(root,timelineRefs,v.id)) return null,"图片占位符被本页时间轴引用，不能转换";
+        if(hasShapeRef(tree,connectorRefs,v.id)) return null,"图片占位符被连接线端点引用，不能转换";
+        if(hasShapeRef(root,`.//@*[translate(local-name(),'SHAPEID','shapeid')='spid' or translate(local-name(),'SHAPEID','shapeid')='shapeid']`,v.id))
+            return null,"本页还有对图片占位符的形状 ID 引用，不能转换";
+        var ok,err=shapeTypeMarkup(root,p,a,"填充图片占位符");if(!ok) return null,err;
+        import fsys.openXml.pptx.pictureEdit;
+        var result,err=..fsys.openXml.pptx.pictureEdit.fill(pkg,mainPart,info.partName,root,selected,nvShape,a,r,image,options);
+        if(!result) return null,"第 " ++ index ++ " 页图片占位符 " ++ (v.name : tostring(v.id)) ++ "：" ++ err;
+        return result;
+    }
+    object.replaceImage=function(index,target,dataOrPath){
+        var root,info=page(index);if(!root) return null,info;
+        var list,err=shapeList(root);if(!list) return null,err;
+        var match;
+        for i,s in list if((type(target)=="number" && s.id==target) || (type(target)=="string" && s.name===target)){if(match) return null,"图片名称不唯一";match=s;}
+        if(!match || match.kind!="pic") return null,"目标不是图片";
+        var blip=match.node.selectSingleNode("p:blipFill/a:blip");
+        var rid=x.attribute(blip,"embed",r);if(!#rid) return null,"不支持替换外链图片";
+        var rels,err=pkg.getRelationships(info.partName);if(!rels) return null,err;
+        var media;
+        for i,rel in rels if(rel.id===rid && !rel.external && rel.type==r+"/image") media=rel.partName;
+        if(!media) return null,"图片关系无效";
+        var data=dataOrPath;
+        if(type(dataOrPath)=="string" && ..fsys.isFile(dataOrPath)){
+            var max=options[["maxPartBytes"]];if(max===null) max=16777216;
+            if(..io.getSize(dataOrPath)>max) return null,"图片超过 maxPartBytes";
+            data,err=..string.load(dataOrPath);if(data===null) return null,err;
+        }
+        if(!..type.isString(data)) return null,"图片须本地路径或字节串";
+        var limit=options[["maxPartBytes"]];if(limit===null) limit=16777216;
+        if(#data>limit) return null,"图片超过 maxPartBytes";
+        var typ;
+        if(..string.left(data,8)==='\x89PNG\r\n\x1A\n') typ="image/png";
+        elseif(..string.left(data,2)==='\xFF\xD8') typ="image/jpeg";
+        if(!typ || typ!==pkg.getContentType(media)) return null,"只能替换为与原部件相同的 PNG/JPEG 类型";
+        import gdip.bitmap;
+        var bmp,err=..gdip.bitmap(data);if(!bmp) return null,err;bmp.delete();
+        var ok,err=pkg.setPart(media,data);if(!ok) return null,err;
+        return {partName=media;sharedPart=true};
+    }
+    var tableTarget=function(index,target){
+        var root,info=page(index);if(!root) return null,info;
+        var list,err=shapeList(root);if(!list) return null,err;
+        var match;
+        for i,s in list if((type(target)=="number" && s.id==target) || (type(target)=="string" && s.name===target)){
+            if(match) return null,"表格名称不唯一";match=s;
+        }
+        if(!match || match.kind!="graphicFrame") return null,"目标不是原生表格";
+        var node=match.node.selectSingleNode("a:graphic/a:graphicData/a:tbl");if(!node) return null,"目标不是原生表格";
+        return node,root,info,match;
+    }
+    object.getTable=function(index,target){
+        var node,root,info,shape=tableTarget(index,target);if(!node)return null,root;
+        import fsys.openXml.pptx.table;
+        var data,err=..fsys.openXml.pptx.table.read(node);if(!data)return null,err;
+        data.id=shape.id;data.name=shape.name;return data;
+    }
+    object.setTableCells=function(index,target,values,fillOptions){
+        var node,root,info=tableTarget(index,target);if(!node)return null,root;
+        import fsys.openXml.pptx.table;
+        var count,err=..fsys.openXml.pptx.table.fill(node,values,fillOptions);if(count===null)return null,err;
+        if(!count)return 0;
+        var ok,err=pkg.setXml(info.partName,root);if(!ok)return null,err;return count;
+    }
+    object.setTableCell=function(index,target,row,column,value){
+        if(type(row)!="number" || row!=row || row%1 || row<1 || type(column)!="number" || column!=column || column%1 || column<1)return null,"单元格坐标必须是从1开始的整数";
+        if(value===null){
+            // 保留与批量填值一致的 null=跳过，但仍校验表格和坐标。
+            var data,err=object.getTable(index,target);if(!data)return null,err;
+            if(type(row)!="number" || row%1 || row<1 || row>data.rowCount || type(column)!="number" || column%1 || column<1 || column>data.columnCount)return null,"单元格坐标无效";
+            return 0;
+        }
+        return object.setTableCells(index,target,[[value]],{row=row;column=column});
+    }
+    object.mergeTableCells=function(index,target,range,mergeOptions){
+        var node,root,info=tableTarget(index,target);if(!node)return null,root;
+        import fsys.openXml.pptx.table;
+        var ok,err=..fsys.openXml.pptx.table.merge(node,range,mergeOptions);if(!ok)return null,err;
+        return pkg.setXml(info.partName,root);
+    }
+    object.copySlide=function(index,insertAt){
+        var list,root=slides();if(!list)return null,root;
+        import fsys.openXml.pptx.slideEdit;
+        return ..fsys.openXml.pptx.slideEdit.copy(pkg,mainPart,list,root,index,insertAt);
+    }
+    object.deleteSlides=function(indices,deleteOptions){
+        var list,root=slides();if(!list)return null,root;
+        import fsys.openXml.pptx.slideEdit;
+        return ..fsys.openXml.pptx.slideEdit.remove(pkg,mainPart,list,root,indices,deleteOptions);
+    }
+    object.deleteSlide=function(index,deleteOptions){return object.deleteSlides([index],deleteOptions);}
+    object.changedParts=function(){return pkg.changedParts();}
+    object.save=function(outputPath,saveOptions){return pkg.save(outputPath,saveOptions);}
+    return object;
+}
+/*****intellisense()
+fsys.openXml.pptx.editor = 有限 PPTX 编辑；按真实页序与关系定位，不改源件、不重建全包。
+fsys.openXml.pptx.editor.open(path,options) = 返回编辑会话；Transitional/Strict 的文本/页序可处理；宏只保留不执行。\n输入含包数字签名时拒绝；读取限额同 open。失败 null,err。
+fsys.openXml.pptx.editor.open() = !openXmlPptxEditor.
+!openXmlPptxEditor.path = 源文件路径。
+!openXmlPptxEditor.mainPart = 主文档部件名。
+!openXmlPptxEditor.listSlides() = 按实际页序返回 index,id,partName,relationshipId 数组。
+!openXmlPptxEditor.getSlideHidden(slideIndex) = 读取会话当前页面状态：隐藏 true、可见 false、失败 null,err。页号从 1 开始，含隐藏页。
+!openXmlPptxEditor.setSlideHidden(slideIndex,hidden) = 显式布尔值：true 隐藏、false 恢复可见。\n只改页 show 属性；状态不变时不重新序列化。成功 true，失败 null,err。
+!openXmlPptxEditor.setNotesText(slideIndex,value,options) = 替换已有备注页唯一的直接正文占位符。\nvalue 为 UTF-8 字符串/连续字符串数组，CR/LF 分段、VT 软换行，空串或 [] 清空但保留备注页。成功返回新段落数，失败 null,err。\n保留首段/首运行格式，旧文字链接不继承；域默认拒绝，{fields="text"} 显式改静态文字。不创建备注部件、占位符或关系。
+!openXmlPptxEditor.addNotesText(slideIndex,value,options) = 为当前页创建备注页并写入正文。\n仅接受演示文稿已有唯一可用的备注母版；复用已有备注页的标准占位符样式，不创建备注母版或版式。value 为 UTF-8 字符串/连续字符串数组；成功返回 partName,relationshipPart,relationshipId,notesMasterPart,paragraphCount，失败 null,err。已有备注页、缺少母版、母版选择歧义或复杂模板拒绝。
+!openXmlPptxEditor.listShapes(slideIndex) = 返回 id,name,kind,text,hasText,paragraphCount 及 placeholder/geometry/zOrder/inGroup/groupPath/hidden/graphic。\n坐标 point，组内是局部坐标。不改 kind 和原有文字语义。分组递归、非视觉排序，不展开 AlternateContent。
+!openXmlPptxEditor.listPlaceholders(slideIndex) = 只列当前页实际存在的占位符形状（不含版式/母版）；placeholder={type,index}，异常时另标 invalid=true。Fallback 项标为 alternate=true，仅供读取。
+!openXmlPptxEditor.setShapeText(slideIndex,target,value,options) = 替换普通 p:sp 整个文字主体。target 为 id、唯一名称或 {placeholder=...}。\nvalue 为 UTF-8 字符串/连续字符串数组；CR/LF 分段，VT 软换行，空串或 [] 清空。成功返回新段落数，失败 null,err。\n保留首段/首运行样式；丢弃旧文字链接，保留形状链接。域默认拒绝，{fields="text"} 显式改静态文字；不支持组内、回退、特殊占位符或含文字目标动画的形状。
+!openXmlPptxEditor.setPlaceholderText(slideIndex,placeholder,value,options) = 按本页实际占位符选择，类型字符串或 {type,index}（可只指定 index）。title 匹配 title/ctrTitle，subtitle 匹配 subTitle。\n支持空文字或无 txBody 的普通文字/内容占位符；遇歧义报错，不创建形状或修改版式/母版。
+!openXmlPptxEditor.setShapeGeometry(slideIndex,target,changes) = 调整本页普通直接形状的位置或尺寸。target 为 id 或唯一名称；changes={x,y,width,height} 的非空子集，单位 point。\n仅改已有 a:xfrm 的坐标/尺寸；保留旋转、翻转、文字、样式与链接。拒绝占位符、组合、连接线引用、时间轴目标和相关形状锁定。成功 true，失败 null,err；等价值不重新序列化。
+!openXmlPptxEditor.deleteShape(slideIndex,idOrName) = 删除本页一个直接普通形状；按形状 id 或大小写敏感的唯一名称。成功 true，失败 null,err。\n拒绝占位符、组内形状、图片/图形框、锁定、有时间轴/连接线引用或未知依赖的目标；不强制删除。\n只改幻灯片 XML；保留关系及全部媒体等部件，不做孤儿清理或敏感数据擦除。
+!openXmlPptxEditor.replaceText(search,replacement,options) = 大小写敏感字面替换，跨同一段落相邻 a:r/a:t；替换文本继承首个命中运行格式。\n不跨段落/软换行/域，不改变图片/图表/母版文字。options.slides 为页号数组，includeNotes 默认 false。\n返回替换次数（0 合法），失败 null,err；不接受 CR/LF。
+!openXmlPptxEditor.reorderSlides(order) = 全部页号排列，仅修改 sldIdLst，不删页或清理未知部件。
+!openXmlPptxEditor.setAnimations(slideIndex,effects,replaceExisting=false) = 设置整页已支持动画，支持 byParagraph/paragraph（0.9.0+）；已有时间轴默认拒绝；显式 true 才完整替换。\n[] 可清空。仅 Transitional，不合并复杂/未知动画。
+!openXmlPptxEditor.setTransition(slideIndex,options,replaceExisting=false) = 设置已支持切换，含 Morph 与 fade 回退（0.9.0+）；已有切换默认拒绝，显式 true 完整替换；null 清空。仅 Transitional。
+!openXmlPptxEditor.setPlaceholderImage(slideIndex,target,image) = 填本页已有空图片占位符。target 是 id、唯一名称或 {type="pic";index=N}。image={path 或 data,fit,imageAlignX,imageAlignY}；本地 PNG/JPEG。\n默认 cover，仅 cover 可指定 0..1 对齐；stretch 不裁剪。保留形状身份与直接/继承矩形，单独嵌入媒体。\n返回 id,name,placeholder,partName,relationshipId,geometrySource；失败 null,err，不提交任何部件。不实例化版式占位符，不用于换已有图片。
+!openXmlPptxEditor.replaceImage(slideIndex,target,dataOrPath) = target 为图片 id/唯一名称；替换其现有媒体部件，只接受同类型 PNG/JPEG。\n共享该媒体部件的其他图片也会改变，不静默克隆；成功返回 partName,sharedPart。
+!openXmlPptxEditor.copySlide(slideIndex,insertAt) = 同文稿复制一页；insertAt 为复制后的1-based位置，默认紧接原页。返回新页 index,id,partName,relationshipId。\n独立复制备注/图片/常见图表及工作簿；共享原版式/母版；自链接指向副本，其他跳页仍指原目标。未知依赖拒绝，失败不部分修改。不支持跨文稿/用户母版导入。
+!openXmlPptxEditor.deleteSlides(indices,options) = 原子删除当前页号数组；默认拒绝其他页指向被删页的链接，options.links=remove 才移除相应点击/悬停链接。返回删除页数。\n删除页/备注/关系，安全处理自定义放映与节；不全包清理无引用媒体/图表。未知入站引用拒绝，不留下悬空关系。
+!openXmlPptxEditor.deleteSlide(slideIndex,options) = 删除单页，等同 deleteSlides([slideIndex],options)。
+!openXmlPptxEditor.getTable(slideIndex,target) = target 为表格形状 id 或唯一名称；返回 id,name,rows,merges,rowCount,columnCount,columnWidths,rowHeights。rows 为物理网格文字，合并覆盖格保留位置；尺寸 point。
+!openXmlPptxEditor.setTableCells(slideIndex,target,values,options) = 保持表格样式/尺寸填充矩形二维数据；options.row/column 默认1。null 跳过，空串清空，0/false保留。\n文字继承原格首段/首运行格式；替换域和运行链接，不保留旧数据链接；支持 CR/LF 与 VT 软换行。合并覆盖格仅允许空值。返回写入逻辑格数，失败 null,err。
+!openXmlPptxEditor.setTableCell(slideIndex,target,row,column,value) = 填写一个逻辑格；行列从1开始，null为跳过，空串清空；返回写入数（0合法）。
+!openXmlPptxEditor.mergeTableCells(slideIndex,target,range,options) = range={row,column,rowSpan,colSpan}；横向/纵向/矩形合并，不能重叠已有合并。\n默认拒绝覆盖非空格，options.content=append 时按行优先追加段落并保留格式；行高/列宽与表格尺寸不变。不自动缩字/拆分。
+!openXmlPptxEditor.changedParts() = 返回显式改动部件名称数组（包含已删除部件）。
+!openXmlPptxEditor.save(outputPath,options) = 默认不覆盖的另存，禁止覆盖源件；未修改部件解压字节保持不变。成功返回完整路径，失败 null,err。
+!openXmlPptxEditor.close() = 关闭包句柄，可以重复调用。
+end intellisense*****/

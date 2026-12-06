@@ -1,0 +1,320 @@
+import thread.event;
+import string.uuid;
+import autos.mcp;
+
+namespace autos.mcp.worker;
+version="0.1.0";
+
+var failure=function(message,kind="argument",delivery="not_sent",id){
+    return null,message,{kind=kind;delivery=delivery;workerId=id};
+}
+var validMs=lambda(ms) type(ms)=="number" && ms>0 && ms<=2147483647;
+var isObject=lambda(v) type(v)=="table" && !..table.isArray(v);
+
+// Reject callbacks/proxies/cycles before crossing the owner boundary.
+var function plain(v,seen,depth){
+    if(depth>64) return false;
+    var typ=type(v);
+    if(typ=="null" || typ=="string" || typ=="boolean") return true;
+    if(typ=="number") return v==v && ..math.abs(v)<1.7976931348623157e308;
+    if(typ!="table" || seen[v]) return false;
+    seen[v]=true;
+    for k,value in v@ {
+        if(k!=="_defined" && k!=="length" && k!=="_type" && k!=="_readonly") return false;
+        if(!plain(value,seen,depth+1)) return false;
+    }
+    var array=..table.isArray(v);
+    var length=..table.len(v);
+    for k,value in v {
+        if(array && (type(k)!="number" || k<1 || k>length || k!=..math.floor(k))){seen[v]=null;return false;}
+        if((type(k)!="string" && type(k)!="number") || !plain(value,seen,depth+1)){seen[v]=null;return false;}
+    }
+    seen[v]=null;
+    return true;
+}
+
+// ONLY short record transactions under the shared lock. Never perform I/O here.
+var transact=function(id,op,p){
+    var key="autos.mcp.worker." ++ id;
+    var s=global[key];
+    if(op==="create"){global[key]=p;return true;}
+    if(!s) return;
+    if(op==="status") return ..table.assign({},s.info,{
+        workerId=id;state=s.state;timeoutMs=s.timeoutMs;busy=s.requestId!==null;requestId=s.requestId;
+        cancelReason=s.cancelReason;stopped=s.stopped;closing=s.closing;
+        lastRequest=s.lastRequest;cleanup=s.cleanup;error=s.error;failure=s.failure;
+    });
+    if(op==="ready"){s.info=p;s.state="ready";return true;}
+    if(op==="claim"){
+        if(s.closing || s.state!=="ready") return s.state;
+        if(s.requestId!==null) return "busy";
+        s.requestId=p.id;s.request=p;s.deadline=p.deadline;s.result=null;s.cancelReason=null;s.abandoned=false;
+        return true;
+    }
+    if(op==="take"){var req=s.request;s.request=null;return req;}
+    if(op==="expire"){
+        // A caller that exits without consuming its reply cannot reserve this worker forever.
+        if(s.result && ..time.tick()>s.deadline){
+            s.result=null;s.requestId=null;s.cancelReason=null;s.lastRequest.dropped=true;
+        }
+        return true;
+    }
+    if(op==="stop") return s.closing || s.cancelReason;
+    if(op==="cancel"){
+        if(s.requestId!==p || s.result!==null) return false;
+        s.cancelReason="cancelled";return true;
+    }
+    if(op==="finish"){
+        if(s.requestId!==p.id) return false;
+        s.lastRequest={requestId=p.id;kind=p.kind;delivery=p.delivery;dropped=!!s.abandoned};
+        if(s.abandoned){s.requestId=null;s.cancelReason=null;s.abandoned=false;}
+        else s.result=p;
+        return true;
+    }
+    if(op==="consume"){
+        var r=s.result;
+        if(r && s.requestId===p){s.result=null;s.requestId=null;s.cancelReason=null;return r;}
+        return;
+    }
+    if(op==="abandon"){
+        if(s.requestId!==p.id) return false;
+        s.abandoned=true;s.cancelReason=p.reason;
+        if(s.result){s.result=null;s.requestId=null;s.abandoned=false;s.lastRequest.dropped=true;}
+        return true;
+    }
+    if(op==="failed"){
+        s.state="failed";s.error=..string.left(p.error : "MCP worker failed",4096);
+        var d=p.detail;
+        s.failure={kind=d[["kind"]];delivery=d[["delivery"]];code=d[["code"]];httpStatus=d[["httpStatus"]]};
+        return true;
+    }
+    if(op==="closing"){s.closing=true;s.cancelReason="closed";return true;}
+    if(op==="cleaned"){
+        s.cleanup=p;s.stopped=!!p.ok;
+        if(s.closing && p.ok) s.state="closed";
+        return true;
+    }
+    if(op==="remove"){if(s.stopped){global[key]=null;return true;}return false;}
+}
+var tx=function(id,op,p){return ..thread.call(transact,null,id,op,p);}
+var wake=function(id){
+    var ev=..thread.event.open("autos.mcp.worker." ++ id);
+    if(ev){ev.set();ev.close();}
+}
+
+// Pure thread entry; every nonserializable object stays in this thread.
+var ownerMain=function(id,config,deadline,transaction){
+    import autos.mcp;
+    import thread.event;
+    var ev=thread.event("autos.mcp.worker." ++ id);
+    import JSON;
+    config=JSON.parse(config);
+    var tx=function(op,p){return thread.call(transaction,null,id,op,p);}
+    var c,transport,activeRequest;
+    var clean=function(){
+        var ok,e,code=true;
+        if(c) ok,e,code=c.close();
+        elseif(transport) ok,e,code=transport.close();
+        var active;
+        if(transport[["job"]]){
+            if(ok) active=0; // dispose succeeds only after active=0.
+            else active=(transport.job.stats())[["active"]];
+        }
+        tx("cleaned",{ok=!!ok;error=e;code=code;activeProcesses=active});
+        return ok;
+    }
+    var ok,exception=call(function(){
+        var stop=lambda() !!tx("stop") || time.tick()>=deadline;
+        if(stop()){tx("failed",{error="打开前已停止";detail={kind="cancelled";delivery="not_sent"}});return;}
+        // Compose existing transport/client so failed initialization still has an owner.
+        var e,code;
+        if(config.transport==="http"){import autos.mcp.http;transport,e,code=autos.mcp.http(config);}
+        else {import autos.mcp.stdio;transport,e,code=autos.mcp.stdio(config);}
+        if(!transport){tx("failed",{error=e;detail={kind="start";delivery="not_sent";code=code}});return;}
+        c=autos.mcp.client(transport,config);
+        var initialized,e,d=c.initialize({timeoutMs=math.max(1,deadline-time.tick());shouldStop=stop});
+        if(!initialized){
+            if(time.tick()>=deadline && d[["kind"]]==="cancelled") d.kind="timeout";
+            tx("failed",{error=e;detail=d});return;
+        }
+        var info=c.serverInfo;
+        tx("ready",{threadId=thread.getId();pid=transport.pid;protocolVersion=c.protocolVersion;
+            serverInfo={name=string.left(info[["name"]],256);version=string.left(info[["version"]],256)}});
+        while(true){
+            tx("expire");
+            if(tx("status").closing) return;
+            var req=tx("take");
+            if(req){
+                activeRequest=req;
+                var r,e,d;
+                var reason=tx("stop");
+                if(reason || time.tick()>=req.deadline){
+                    var kind="cancelled";if(!reason || reason==="timeout") kind="timeout";
+                    r,e,d=null,"请求在发送前停止",{kind=kind;delivery="not_sent"};
+                }
+                else{
+                    var options={timeoutMs=math.max(1,req.deadline-time.tick());
+                        shouldStop=lambda() !!tx("stop") || time.tick()>=req.deadline};
+                    if(req.method==="callTool") r,e,d=c.callTool(req.name,JSON.parse(req.argumentsJson),options);
+                    else r,e,d=c.listTools(options);
+                    reason=tx("stop");
+                    if(d[["kind"]]==="cancelled" && (reason==="timeout" || (!reason && time.tick()>=req.deadline))) d.kind="timeout";
+                    if(r && (reason || time.tick()>req.deadline)){
+                        var kind="cancelled";if(!reason || reason==="timeout") kind="timeout";
+                        r,e,d=null,"结果在截止时间或取消之后到达，已丢弃",{kind=kind;delivery="unknown"};
+                        c.state="failed";
+                    }
+                }
+                // aardio's thread table serializer does not preserve nullable-array length metadata.
+                // JSON text preserves exact MCP null/array semantics across this boundary.
+                var packet=JSON.stringify({result=r;error=e;detail=d});
+                tx("finish",{id=req.id;packet=packet;kind=d[["kind"]];delivery=d[["delivery"]];completedAt=time.tick()});
+                activeRequest=null;
+                if(c.state==="failed"){tx("failed",{error=e;detail=d});return;}
+            }
+            else{
+                var polled,e,k,d=transport.poll();
+                if(!polled){tx("failed",{error=e;detail=table.assign({},d,{kind=k;delivery="not_sent"})});return;}
+                ev.wait(50);
+            }
+        }
+    },null);
+    if(!ok){
+        var d={kind="exception";delivery="unknown"};
+        if(activeRequest) tx("finish",{id=activeRequest.id;packet=JSON.stringify({error=tostring(exception);detail=d});
+            kind="exception";delivery="unknown";completedAt=time.tick()});
+        tx("failed",{error=tostring(exception);detail=d});
+    }
+    // A failed cleanup retains its owning thread/objects for a later explicit close.
+    while(true){
+        var ran,cleaned=call(clean,null);
+        if(ran && cleaned) break;
+        if(!ran) tx("cleaned",{ok=false;error=tostring(cleaned)});
+        ev.wait();
+    }
+    ev.close();
+    return 0;
+}
+
+var checkOptions=function(options,defaultMs){
+    if(options!==null && !isObject(options)) return null,"options 必须为对象";
+    var ms=options[["timeoutMs"]];
+    if(ms===null) ms=defaultMs;
+    if(!validMs(ms)) return null,"timeoutMs 必须为正数且不超过 2147483647";
+    if(options[["shouldStop"]]!==null && type(options.shouldStop)!="function") return null,"shouldStop 必须为函数";
+    return ms;
+}
+status=function(id){
+    if(type(id)!="string" || !#id) return failure("workerId 必须为非空字符串");
+    var s=tx(id,"status");
+    if(!s) return failure("workerId 不存在或已关闭","worker","not_sent",id);
+    return s;
+}
+close=function(id,options){
+    var ms,e=checkOptions(options,5000);
+    if(!ms) return failure(e);
+    var s,e,d=status(id);
+    if(!s) return null,e,d;
+    tx(id,"closing");wake(id);
+    var endAt=..time.tick()+ms;
+    while(true){
+        s=tx(id,"status");
+        if(!s) return true;
+        if(s.stopped){tx(id,"remove");return true,null,..table.assign({},s,{state="closed"});}
+        if(..time.tick()>=endAt) return failure("清理尚未完成；保留 workerId 可重试 close","cleanup","unknown",id);
+        ..thread.delay(5);
+    }
+}
+open=function(config,options){
+    if(!plain(config,{},0)) return failure("config 必须是无回调、代理或循环引用的纯数据");
+    var cfg,e,d=..autos.mcp.normalizeConfig(config);
+    if(!cfg) return null,e,d;
+    var ms,e=checkOptions(options,cfg.timeoutMs : 30000);
+    if(!ms) return failure(e);
+    if(options[["shouldStop"]] && options.shouldStop()) return failure("打开前已取消","cancelled");
+    var id=..string.uuid();
+    var endAt=..time.tick()+ms;
+    tx(id,"create",{state="opening";info={};timeoutMs=cfg.timeoutMs : 30000});
+    var h=..thread.create(ownerMain,id,..JSON.stringify(cfg),endAt,transact);
+    if(!h){tx(id,"cleaned",{ok=true});tx(id,"remove");return failure("无法创建 MCP 所有者线程","start");}
+    ..raw.closeHandle(h);
+    while(true){
+        var s=tx(id,"status");
+        if(s.state==="ready") return id;
+        if(s.state==="failed"){
+            var cleaned,ce=close(id);
+            var detail=..table.assign({},s.failure,{workerId=id});
+            if(!cleaned) detail.cleanup={error=ce;retryClose=true};
+            return null,s.error,detail;
+        }
+        var ok,stopped=true,false;
+        if(options[["shouldStop"]]) ok,stopped=call(options.shouldStop,null);
+        if(!ok || stopped || ..time.tick()>=endAt){
+            var cleaned,ce=close(id);
+            var kind="timeout";if(stopped) kind="cancelled";if(!ok) kind="callback";
+            return null,"打开 MCP worker 已停止",{kind=kind;delivery="unknown";workerId=id;cleanup={ok=!!cleaned;error=ce}};
+        }
+        ..thread.delay(5);
+    }
+}
+
+var invokeRequest=function(id,method,name,arguments,options){
+    var s,e,d=status(id);
+    if(!s) return null,e,d;
+    var ms,e=checkOptions(options,s.timeoutMs : 30000);
+    if(!ms) return failure(e);
+    if(!plain(arguments,{},0)) return failure("arguments 必须为 JSON 纯数据；稀疏数组须显式指定逻辑长度");
+    if(options[["shouldStop"]] && options.shouldStop()) return failure("调用前已取消","cancelled");
+    var req={id=..string.uuid();method=method;name=name;argumentsJson=..JSON.stringify(arguments);deadline=..time.tick()+ms};
+    var claimed=tx(id,"claim",req);
+    if(claimed!==true){
+        var kind="closed";if(claimed==="busy") kind="busy";
+        return failure("worker 正在使用或已失效；不自动重连或重放",kind,"not_sent",id);
+    }
+    wake(id);
+    while(true){
+        var reply=tx(id,"consume",req.id);
+        if(reply){
+            if(reply.completedAt<=req.deadline){
+                var packet=..JSON.parse(reply.packet);
+                return packet.result,packet.error,packet.detail;
+            }
+            return null,"结果晚于请求截止时间，已丢弃",{kind="timeout";delivery="unknown";workerId=id;requestId=req.id};
+        }
+        if(!tx(id,"status")) return null,"worker 已关闭",{kind="closed";delivery="unknown";requestId=req.id;workerId=id};
+        var ok,stopped=true,false;
+        if(options[["shouldStop"]]) ok,stopped=call(options.shouldStop,null);
+        if(!ok || stopped || ..time.tick()>=req.deadline){
+            var kind="timeout";if(stopped) kind="cancelled";if(!ok) kind="callback";
+            tx(id,"abandon",{id=req.id;reason=kind});wake(id);
+            return null,"已停止等待；操作可能已执行",{kind=kind;delivery="unknown";requestId=req.id;workerId=id};
+        }
+        ..thread.delay(5);
+    }
+}
+callTool=function(id,name,arguments,options){
+    if(type(name)!="string" || !#name) return failure("工具名不能为空");
+    if(arguments!==null && !isObject(arguments)) return failure("arguments 必须为对象");
+    return invokeRequest(id,"callTool",name,arguments,options);
+}
+listTools=function(id,options){return invokeRequest(id,"listTools",,,options);}
+cancel=function(id,requestId){
+    var s,e,d=status(id);
+    if(!s) return null,e,d;
+    if(type(requestId)!="string" || !#requestId) return failure("必须提供 status 返回的 requestId");
+    if(!tx(id,"cancel",requestId)) return failure("请求已完成或 requestId 不匹配","request","not_sent",id);
+    wake(id);return true;
+}
+
+/*****intellisense()
+autos.mcp.worker = 显式持久 MCP 所有者线程；跨同一进程中的隔离 execute_code 调用复用。导入不启动服务，不改变 session 契约。无进程池、自动重连或请求重放。
+end intellisense*****/
+/*****intellisense(autos.mcp.worker)
+version = 库版本。
+open(.(config,options) = 创建专有线程并初始化现有 MCP client，返回不透明 workerId；失败 null,err,detail。config 为纯数据，遵守 autos.mcp.normalizeConfig。options: timeoutMs、调用者本地 shouldStop()。完成后显式 close。
+callTool(.(workerId,name,arguments,options) = 单会话串行调用，返回原始 CallToolResult 或 null,err,detail；检查 isError。options: timeoutMs、shouldStop()。超时/取消不重放，活动连接可能失效；delivery=unknown 不能推断未执行。
+listTools(.(workerId,options) = 按需获取工具及 Schema 数组；不向全局提示词注入工具。
+status(.(workerId) = 纯状态摘要，不含配置、凭据、参数或工具结果。requestId 可用于定向 cancel；pid/threadId 仅诊断。失效后不得继续调用。
+cancel(.(workerId,requestId) = 仅停止该请求；过期 ID 不会取消后续请求。不能撤销服务端副作用；取消活动请求会关闭失效连接。
+close(.(workerId,options) = 请求停止，等待所有者经原有传输清理整树。默认等待5秒；成功 true,null,最终状态（stdio activeProcesses=0），workerId 随即失效。清理未完返回 null,err,detail，保留 ID 可重试。不强杀 aardio 线程。
+end intellisense*****/

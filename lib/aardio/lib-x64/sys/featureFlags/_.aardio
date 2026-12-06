@@ -1,0 +1,409 @@
+/*
+featureFlags Windows Feature Management API
+
+面向 Windows 10 2004（Build 18963）及以后版本的系统特性配置库。
+它直接调用 ntdll.dll 的 Rtl*FeatureConfiguration API，不依赖外部可执行文件。
+
+Runtime 存储由 RtlSetFeatureConfigurations 批量提交；Boot 存储仅用于读取
+Windows 在启动阶段使用的机器级配置。核心写入接口只修改 Runtime。
+修改 Runtime 配置需要管理员权限；查询通常不需要管理员权限。
+*/
+
+namespace sys.featureFlags;
+
+// 存储区。Runtime 可读写；Boot 在核心库中只读。
+configurationType = {
+	boot = 0;
+	runtime = 1
+};
+
+// RTL_FEATURE_CONFIGURATION_PRIORITY
+priority = {
+	imageDefault = 0;
+	ekb = 1;
+	safeguard = 2;
+	imageDefaultEditionOverride = 3;
+	service = 4;
+	dynamic = 6;
+	user = 8;
+	security = 9;
+	userPolicy = 10;
+	test = 12;
+	imageOverride = 15
+};
+
+// RTL_FEATURE_ENABLED_STATE
+state = {
+	default = 0;
+	disabled = 1;
+	enabled = 2
+};
+
+// RTL_FEATURE_CONFIGURATION_OPERATION，可以按位组合 FeatureState 与 VariantState。
+operation = {
+	none = 0;
+	featureState = 1;
+	variantState = 2;
+	resetState = 4
+};
+
+// RTL_FEATURE_VARIANT_PAYLOAD_KIND
+variantPayloadKind = {
+	none = 0;
+	resident = 1;
+	external = 2
+};
+
+// RTL_FEATURE_ENABLED_STATE_OPTIONS
+stateOptions = {
+	none = 0;
+	wexpConfig = 1
+};
+
+// RTL_FEATURE_CONFIGURATION_UPDATE 是 8 个连续的 32 位字段，大小为 32 字节。
+// 不要把 Variant、VariantPayloadKind 拆成 BYTE/WORD；那会改变原生结构布局。
+class FeatureConfiguration {
+	uint featureId;
+	uint compactState;
+	uint variantPayload;
+};
+
+class FeatureConfigurationUpdate {
+	uint featureId;
+	uint priority;
+	uint enabledState;
+	uint enabledStateOptions;
+	uint variant;
+	uint variantPayloadKind;
+	uint variantPayload;
+	uint operation;
+};
+
+// ntdll 导出。API 返回 NTSTATUS；使用 INT 让高位错误码保持无符号数值。
+var rtlQueryFeatureConfiguration = ::Ntdll.api(
+	"RtlQueryFeatureConfiguration",
+	"INT(uint featureId,uint configurationType,LONG &changeStamp,struct &featureConfiguration)"
+);
+
+var rtlQueryAllFeatureConfigurations = ::Ntdll.api(
+	"RtlQueryAllFeatureConfigurations",
+	"INT(uint configurationType,LONG &changeStamp,pointer featureConfigurations,INT &featureConfigurationCount)"
+);
+
+var rtlQueryFeatureConfigurationChangeStamp = ::Ntdll.api(
+	"RtlQueryFeatureConfigurationChangeStamp",
+	"LONG()"
+);
+
+var rtlSetFeatureConfigurations = ::Ntdll.api(
+	"RtlSetFeatureConfigurations",
+	"INT(LONG &previousChangeStamp,uint configurationType,pointer featureConfigurations,INT featureConfigurationCount)"
+);
+
+
+var toUnsigned32 = function(value){
+	if(value < 0) return value + 4294967296;
+	return value;
+};
+
+var ntStatusText = function(status){
+	var code = toUnsigned32(status);
+	var name;
+	if(code == 0xC0000022) name = "STATUS_ACCESS_DENIED";
+	elseif(code == 0xC0000023) name = "STATUS_BUFFER_TOO_SMALL";
+	elseif(code == 0x80000005) name = "STATUS_BUFFER_OVERFLOW";
+	elseif(code == 0xC000000D) name = "STATUS_INVALID_PARAMETER";
+	elseif(code == 0xC0000225) name = "STATUS_NOT_FOUND";
+
+	return "NTSTATUS=0x" ++ ..string.format("%08X",code) ++ (name ? " (" ++ name ++ ")" : "");
+};
+
+var normalizeConfigurationType = function(value){
+	if(value===null) value = configurationType.runtime;
+	if(value == configurationType.boot || value == configurationType.runtime)
+		return value;
+	return null,"configurationType 必须是 configurationType.boot(0) 或 runtime(1)";
+};
+
+var getPriorityName = function(value){
+	if(value == priority.imageDefault) return "ImageDefault";
+	if(value == priority.ekb) return "EKB";
+	if(value == priority.safeguard) return "Safeguard";
+	if(value == priority.imageDefaultEditionOverride) return "ImageDefaultEditionOverride";
+	if(value == priority.service) return "Service";
+	if(value == priority.dynamic) return "Dynamic";
+	if(value == priority.user) return "User";
+	if(value == priority.security) return "Security";
+	if(value == priority.userPolicy) return "UserPolicy";
+	if(value == priority.test) return "Test";
+	if(value == priority.imageOverride) return "ImageOverride";
+	return "Priority=" ++ tostring(value);
+};
+
+var getStateName = function(value){
+	if(value == state.disabled) return "Disabled";
+	if(value == state.enabled) return "Enabled";
+	return "Default";
+};
+
+var decodeConfiguration = function(config){
+	var compactState = config.compactState;
+	var priorityValue = compactState & 0x0F;
+	var stateValue = (compactState & 0x30) >>> 4;
+	return {
+		featureId = config.featureId;
+		compactState = compactState;
+		priority = priorityValue;
+		priorityName = getPriorityName(priorityValue);
+		enabledState = stateValue;
+		enabledStateName = getStateName(stateValue);
+		isWexpConfiguration = (compactState & 0x40) != 0;
+		hasSubscriptions = (compactState & 0x80) != 0;
+		variant = (compactState & 0x3F00) >>> 8;
+		variantPayloadKind = (compactState & 0xC000) >>> 14;
+		variantPayload = config.variantPayload
+	};
+};
+
+
+isImmutablePriority = function(value){
+	// 这些优先级由 Windows/CBS 管理，应用程序不应覆盖。
+	return value == priority.imageDefault
+		|| value == priority.ekb
+		|| value == priority.imageDefaultEditionOverride
+		|| value == priority.security
+		|| value == priority.imageOverride;
+};
+
+// 查询单个 Feature ID。返回 featureInfo,changeStamp；失败返回 null,error,ntStatus。
+query = function(featureId,configType){
+	var store,err = normalizeConfigurationType(configType,false);
+	if(store===null) return null,err;
+	if(type(featureId) != "number") return null,"featureId 必须是数值";
+	if(featureId < 0 || featureId > 4294967295 || !..math.isInteger(featureId))
+		return null,"featureId 必须是 0 到 0xFFFFFFFF 的整数";
+
+	var config = FeatureConfiguration();
+	var changeStamp = ..math.size64(0);
+	var status,stamp = rtlQueryFeatureConfiguration(featureId,store,changeStamp,config);
+	if(status != 0) return null,ntStatusText(status),status;
+	return decodeConfiguration(config),stamp;
+};
+
+// 查询指定数组中的多个 Feature ID。单个数值也可以直接传入。
+queryMany = function(featureIds,configType){
+	if(featureIds===null) return [];
+	if(type(featureIds) != "table") featureIds = [featureIds];
+	var result = [];
+	for(i=1,#featureIds){
+		var featureInfo,stampOrError,status = query(featureIds[i],configType);
+		if(featureInfo){
+			featureInfo.changeStamp = stampOrError;
+			result[i] = featureInfo;
+		}
+		else{
+			result[i] = {
+				featureId = featureIds[i];
+				error = stampOrError;
+				status = status
+			};
+		}
+	}
+	return result;
+};
+
+// 枚举指定存储区内所有已配置的 Feature ID。
+// 首次调用的 STATUS_BUFFER_OVERFLOW 是 Windows 用来返回所需数量的正常结果。
+queryAll = function(configType){
+	var store,err = normalizeConfigurationType(configType,false);
+	if(store===null) return null,err;
+
+	var changeStamp = ..math.size64(0);
+	var status,stamp,count = rtlQueryAllFeatureConfigurations(store,changeStamp,null,0);
+	if(count===null) count = 0;
+	if(count <= 0){
+		if(status != 0) return null,ntStatusText(status),status;
+		return [],stamp;
+	}
+	if(count > 100000) return null,"系统返回的 Feature 配置数量异常";
+
+	var item = FeatureConfiguration();
+	var itemSize = ..raw.sizeof(item);
+	var buffer = ..raw.buffer(count * itemSize);
+	var status2,stamp2,count2 = rtlQueryAllFeatureConfigurations(store,changeStamp,buffer,count);
+	if(status2 != 0) return null,ntStatusText(status2),status2;
+	if(count2===null || count2 <= 0) count2 = count;
+	if(count2 > count) count2 = count;
+
+	var result = [];
+	for(i=1,count2){
+		var config = ..raw.convert(buffer,FeatureConfiguration(),(i - 1) * itemSize);
+		result[i] = decodeConfiguration(config);
+	}
+	return result,stamp2;
+};
+
+queryChangeStamp = function(){
+	return rtlQueryFeatureConfigurationChangeStamp();
+};
+
+var isValidField = function(value,maxValue){
+	return type(value) == "number" && ..math.isInteger(value) && value >= 0 && value <= maxValue;
+};
+
+var normalizeUpdate = function(input,index){
+	if(input===null) return null,"第 " ++ tostring(index) ++ " 个更新为空";
+	var featureId = input[["featureId"]];
+	if(featureId===null) featureId = input[["FeatureId"]];
+	if(!isValidField(featureId,4294967295))
+		return null,"第 " ++ tostring(index) ++ " 个更新的 featureId 无效";
+
+	var update = FeatureConfigurationUpdate();
+	update.featureId = featureId;
+	update.priority = priority.user;
+	update.enabledState = state.default;
+	update.enabledStateOptions = stateOptions.none;
+	update.variant = 0;
+	update.variantPayloadKind = variantPayloadKind.none;
+	update.variantPayload = 0;
+	update.operation = operation.featureState;
+
+	var value = input[["priority"]];
+	if(value!==null) update.priority = value;
+	value = input[["enabledState"]];
+	if(value!==null) update.enabledState = value;
+	value = input[["enabledStateOptions"]];
+	if(value!==null) update.enabledStateOptions = value;
+	value = input[["variant"]];
+	if(value!==null) update.variant = value;
+	value = input[["variantPayloadKind"]];
+	if(value!==null) update.variantPayloadKind = value;
+	value = input[["variantPayload"]];
+	if(value!==null) update.variantPayload = value;
+	value = input[["operation"]];
+	if(value!==null) update.operation = value;
+
+	if(!isValidField(update.priority,15)) return null,"第 " ++ tostring(index) ++ " 个更新的 priority 无效";
+	if(isImmutablePriority(update.priority)) return null,"不能修改 Windows 管理的不可变 priority=" ++ tostring(update.priority);
+	if(!isValidField(update.enabledState,2)) return null,"第 " ++ tostring(index) ++ " 个更新的 enabledState 无效";
+	if(!isValidField(update.enabledStateOptions,1)) return null,"第 " ++ tostring(index) ++ " 个更新的 enabledStateOptions 无效";
+	if(!isValidField(update.variant,63)) return null,"第 " ++ tostring(index) ++ " 个更新的 variant 无效";
+	if(!isValidField(update.variantPayloadKind,3)) return null,"第 " ++ tostring(index) ++ " 个更新的 variantPayloadKind 无效";
+	if(!isValidField(update.variantPayload,4294967295)) return null,"第 " ++ tostring(index) ++ " 个更新的 variantPayload 无效";
+	if(!isValidField(update.operation,7)) return null,"第 " ++ tostring(index) ++ " 个更新的 operation 无效";
+	if((update.operation & operation.resetState) != 0 && update.operation != operation.resetState)
+		return null,"resetState 不能与其他 operation 组合";
+	if(update.priority == priority.userPolicy && update.operation != operation.resetState
+		&& (update.enabledStateOptions != 0 || update.variant != 0 || update.variantPayloadKind != 0 || update.variantPayload != 0))
+		return null,"UserPolicy priority 只能修改 enabledState";
+	return update;
+};
+
+var normalizeUpdates = function(updates){
+	if(updates===null) return null,"updates 参数不能为空";
+	if(type(updates) != "table"){
+		if(updates[["featureId"]]===null && updates[["FeatureId"]]===null)
+			return null,"updates 必须是更新表或更新表数组";
+		updates = [updates];
+	}
+	elseif(#updates == 0 && updates[["featureId"]]!==null){
+		updates = [updates];
+	}
+
+	var result = [];
+	for(i=1,#updates){
+		var update,err = normalizeUpdate(updates[i],i);
+		if(update===null) return null,err;
+		result[i] = update;
+	}
+	return result;
+};
+
+var writeRuntimeUpdates = function(updates,previousChangeStamp){
+	if(#updates == 0) return true;
+	var itemSize = ..raw.sizeof(FeatureConfigurationUpdate());
+	var buffer = ..raw.buffer(#updates * itemSize);
+	for(i=1,#updates){
+		..raw.convert(updates[i],buffer,(i - 1) * itemSize);
+	}
+
+	var stamp = previousChangeStamp;
+	if(stamp===null) stamp = ..math.size64(0);
+	var status,newStamp = rtlSetFeatureConfigurations(stamp,configurationType.runtime,buffer,#updates);
+	if(status != 0) return null,ntStatusText(status),status;
+	return true,newStamp;
+};
+
+set = function(updates,configType,previousChangeStamp,options){
+	var normalized,err = normalizeUpdates(updates);
+	if(normalized===null) return null,err;
+	var store,storeError = normalizeConfigurationType(configType);
+	if(store===null) return null,storeError;
+	if(store != configurationType.runtime) return null,"Boot 配置只能查询，核心库的写入接口仅支持 Runtime";
+	if(options!==null && type(options) != "table") return null,"options 参数必须是表";
+	if(#normalized == 0) return true;
+	return writeRuntimeUpdates(normalized,previousChangeStamp);
+};
+
+var readOption = function(options,name){
+	if(options===null) return null;
+	return options[[name]];
+};
+
+var makeUpdates = function(featureIds,targetState,updateOperation,options){
+	if(featureIds===null) return null,"featureIds 不能为空";
+	if(type(featureIds) != "table") featureIds = [featureIds];
+	if(options===null) options = {};
+	if(type(options) != "table") return null,"options 参数必须是表";
+	var updates = [];
+	for(i=1,#featureIds){
+		var update = {featureId=featureIds[i];enabledState=targetState;operation=updateOperation};
+		var value = readOption(options,"priority");
+		if(value!==null) update.priority = value;
+		value = readOption(options,"enabledStateOptions");
+		if(value!==null) update.enabledStateOptions = value;
+		value = readOption(options,"variant");
+		if(value!==null) update.variant = value;
+		value = readOption(options,"variantPayloadKind");
+		if(value!==null) update.variantPayloadKind = value;
+		value = readOption(options,"variantPayload");
+		if(value!==null) update.variantPayload = value;
+		updates[i] = update;
+	}
+	return updates;
+};
+
+var optionConfigurationType = function(options){
+	var value = readOption(options,"configType");
+	if(value===null) value = readOption(options,"configurationType");
+	return value;
+};
+
+// 便捷开关。options 可指定 configType、priority、previousChangeStamp 等字段。
+enable = function(featureIds,options){
+	var updates,err = makeUpdates(featureIds,state.enabled,operation.featureState,options);
+	if(updates===null) return null,err;
+	return set(updates,optionConfigurationType(options),readOption(options,"previousChangeStamp"),options);
+};
+
+disable = function(featureIds,options){
+	var updates,err = makeUpdates(featureIds,state.disabled,operation.featureState,options);
+	if(updates===null) return null,err;
+	return set(updates,optionConfigurationType(options),readOption(options,"previousChangeStamp"),options);
+};
+
+reset = function(featureIds,options){
+	var updates,err = makeUpdates(featureIds,state.default,operation.resetState,options);
+	if(updates===null) return null,err;
+	return set(updates,optionConfigurationType(options),readOption(options,"previousChangeStamp"),options);
+};
+
+//@guide [» 使用指南](doc://library/sys/featureFlags/index.md)
+
+/**intellisense()
+sys.featureFlags = Windows 10 2004（Build 18963）及以后版本的 Windows Feature Management API 封装。\n\n用于查询、启用、禁用或恢复 Windows A/B 灰度特性与隐藏功能；例如新版右键菜单、任务栏实验功能、文件资源管理器实验功能等。\n\n修改配置需要管理员权限。默认写入 Runtime 存储区；Boot 存储区在核心库中只读。\n\n注意：Feature ID 的含义、可用版本和副作用由 Windows 版本决定，不要把随机 ID 当作通用开关。\n\n本库直接调用 Windows ntdll.dll，不依赖外部可执行文件。\n
+end intellisense**/
+
+/**intellisense(sys.featureFlags)
+query(60813048) = 查询单个 Feature ID，返回特性信息、changeStamp；失败返回 null,error,status\nqueryMany([60813048,49453572]) = 批量查询指定 Feature ID\nqueryAll() = 枚举 Runtime 存储区内所有已配置特性\nqueryAll(configurationType.boot) = 枚举 Boot 存储区内所有已配置特性\nqueryChangeStamp() = 查询 Runtime Feature Configuration 的全局变更戳\nenable([60813048,49453572],{configType=configurationType.runtime}) = 以 User 优先级启用一组特性\ndisable([60813048,49453572]) = 以 User 优先级禁用一组特性\nreset([60813048,49453572]) = 删除 User 优先级覆盖，恢复 Windows 默认/服务下发状态\nset([{featureId=60813048;enabledState=state.enabled;operation=operation.featureState}]) = 按完整更新结构批量写入 Runtime 配置\nBoot 配置 = 可通过 query/queryMany/queryAll 读取；核心写入接口不修改 Boot 存储\n
+end intellisense**/

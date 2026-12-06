@@ -1,0 +1,374 @@
+//editor 受控编辑
+//只改正文普通文字与普通表格；未知结构留在原包，不重建整个文档。
+
+import fsys.openXml.editor;
+namespace fsys.openXml.docx.editor;
+var pe=..fsys.openXml.editor,x=..fsys.openXml.xml,writer=..fsys.openXml.writer;
+var wTrans="http://schemas.openxmlformats.org/wordprocessingml/2006/main",wStrict="http://purl.oclc.org/ooxml/wordprocessingml/main";
+var rTrans="http://schemas.openxmlformats.org/officeDocument/2006/relationships",rStrict="http://purl.oclc.org/ooxml/officeDocument/relationships";
+var xmlUri="http://www.w3.org/XML/1998/namespace";
+var types={
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"=".docx";
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"=".dotx";
+    "application/vnd.ms-word.document.macroEnabled.main+xml"=".docm";
+    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml"=".dotm";
+};
+var fail=function(message){error(message,0);}
+var guarded=function(fn,...){var ok,v,err,detail=call(fn,null,...);if(!ok)return null,tostring(v);return v,err,detail;}
+var integer=function(v,lo,hi,name){if(type(v)!="number" || v!=v || v%1 || v<lo || v>hi)fail(name ++ " 必须是范围内的整数");return v;}
+var optionsOnly=function(options,allowed){
+    if(options===null)return {};
+    if(type(options)!="table")fail("选项必须是表");
+    for k,v in options if(!allowed[k])fail("不支持的选项：" ++ tostring(k));
+    return options;
+}
+var arrayLength=function(values,name){
+    if(..table.type(values)!="array")fail(name ++ " 必须是数组");
+    var n=integer(..table.len(values),0,100000,name ++ " 长度");
+    for k,v in values {
+        if(k==="length")continue;
+        if(type(k)!="number" || k%1 || k<1 || k>n)fail(name ++ " 含无效索引；尾部 null 请显式声明 length");
+    }
+    return n;
+}
+var setText=function(node,text){
+    node.text=text;
+    var a=node.ownerDocument.createNode(2,"xml:space",xmlUri);a.nodeValue="preserve";node.attributes.setNamedItem(a);
+}
+var enabled=function(node,w,name="val"){
+    if(!node)return false;
+    var value=x.attribute(node,name,w);
+    if(value===null || value==="true" || value==="1" || value==="on")return true;
+    if(value==="false" || value==="0" || value==="off")return false;
+    fail("无效的 Word 布尔属性：" ++ name);
+}
+var selectNs=function(root,w){root.ownerDocument.setProperty("SelectionNamespaces",`xmlns:w="` ++ w ++ `"`);return root;}
+
+//仅直系 Word 运行构成可编辑片段。标记、TAB/换行与链接边界切断匹配。
+var paragraph=function(node,w){
+    var result={node=node;segments=[];reason=null;fillReason=null},segments=[],parts=[];
+    var flush=function(){if(#segments)..table.push(result.segments,segments);segments=[];}
+    var bad=function(message){if(!result.reason)result.reason=message;}
+    if(node.selectNodes(".//w:pPrChange | .//w:rPrChange | w:pPr/w:rPr/w:ins | w:pPr/w:rPr/w:del | w:pPr/w:rPr/w:moveFrom | w:pPr/w:rPr/w:moveTo").length)bad("段落含格式修订");
+    if(node.selectNodes("w:pPr/w:sectPr").length)result.fillReason="单元格段落含节属性";
+    var markers={bookmarkStart=true;bookmarkEnd=true;commentRangeStart=true;commentRangeEnd=true;permStart=true;permEnd=true};
+    var breaks={tab='\t';br='\v';cr='\v';noBreakHyphen='\u2011';softHyphen='\u00AD';lastRenderedPageBreak=""};
+    var references={commentReference=true;footnoteReference=true;endnoteReference=true};
+    var function inline(container,inLink){
+        for i,n in (x.children(container)){
+            var name=n.baseName;
+            if(n.namespaceURI!=w){flush();bad("段落含扩展内容");continue;}
+            if(name=="pPr" && !inLink)continue;
+            if(name=="proofErr")continue;
+            if(markers[name]){flush();result.fillReason="单元格含书签、批注或权限范围标记";continue;}
+            if(name=="hyperlink" && !inLink){flush();inline(n,true);flush();continue;}
+            if(name!="r"){flush();bad("段落含不支持的内容：" ++ name);continue;}
+            if(#x.children(n,w,"rPr")>1)bad("运行包含重复 rPr");
+            for j,c in (x.children(n)){
+                var tag=c.baseName;
+                if(c.namespaceURI!=w){flush();bad("运行含扩展内容");continue;}
+                if(tag=="rPr")continue;
+                if(tag=="t"){
+                    if(#x.children(c))bad("文字节点含未知子元素");
+                    var text=x.text(c);..table.push(parts,text);
+                    if(#text)..table.push(segments,{node=c;text=text});
+                }
+                elseif(breaks[tag]!==null){flush();..table.push(parts,breaks[tag]);}
+                elseif(references[tag]){flush();result.fillReason="单元格含批注或脚注引用";}
+                else {flush();bad("运行含不支持的内容：" ++ tag);}
+            }
+        }
+    }
+    if(#x.children(node,w,"pPr")>1)bad("段落包含重复 pPr");
+    inline(node,false);flush();
+    result.text=..string.join(parts,"");
+    if(result.reason)result.segments=[];
+    return result;
+}
+
+//按正文真实顺序跟踪复杂域，域可能跨段落甚至跨表格；不把缓存当普通文本修改。
+var scan=function(root,w){
+    selectNs(root,w);
+    var body=x.child(root,w,"body"),model={root=root;paragraphs=[];tables=[];warnings=[]};
+    var fieldDepth=0,fieldError,warned={};
+    var warn=function(code,message){if(!warned[code]){warned[code]=true;..table.push(model.warnings,{code=code;message=message});}}
+    var function fields(node){
+        if(node.namespaceURI==w && (node.baseName=="pPr" || node.baseName=="rPr" || node.baseName=="drawing" || node.baseName=="pict" || node.baseName=="object" || node.baseName=="txbxContent"))return false;
+        var found=false;
+        if(x.isElement(node,w,"fldChar")){
+            found=true;var typ=x.attribute(node,"fldCharType",w);
+            if(typ=="begin")fieldDepth++;
+            elseif(typ=="end"){if(!fieldDepth)fieldError="复杂域缺少 begin";else fieldDepth--;}
+            elseif(typ=="separate"){if(!fieldDepth)fieldError="复杂域 separate 位于域外";}
+            else fieldError="复杂域 fldCharType 无效";
+        }
+        for i,c in (x.children(node))if(fields(c))found=true;
+        return found;
+    }
+    var walk;
+    var opaque=function(n){
+        warn("unsupported-block","正文中存在未支持的容器；未进入内容控件、修订、AlternateContent、文本框等内容");
+        // 条件分支无法判定实际选择，不合并它们的域栈。
+        if(n.namespaceURI=="http://schemas.openxmlformats.org/markup-compatibility/2006" && n.selectNodes(".//w:fldChar").length)fieldError="条件内容含复杂域，无法安全判定范围";
+        else fields(n);
+    }
+    var tableNode=function(node,depth,inRevision){
+        var trs=x.children(node,w,"tr"),grid=x.children(x.child(node,w,"tblGrid"),w,"gridCol");
+        var t={node=node;index=#model.tables+1;depth=depth;rowCount=#trs;columnCount=#grid;cells=[];reason=null};
+        ..table.push(model.tables,t);
+        var unsafe=function(message){if(!t.reason)t.reason=message;}
+        if(!#grid || !#trs || #grid*#trs>100000)unsafe("网格为空或超过 100000 格");
+        var revision=inRevision || node.selectNodes("w:tblPr/w:tblPrChange | w:tblGrid/w:tblGridChange | w:tr/w:trPr/w:trPrChange | w:tr/w:trPr/w:ins | w:tr/w:trPr/w:del | w:tr/w:tc/w:tcPr/w:tcPrChange | w:tr/w:tc/w:tcPr/w:cellIns | w:tr/w:tc/w:tcPr/w:cellDel | w:tr/w:tc/w:tcPr/w:cellMerge").length>0;
+        if(revision)unsafe("表格含结构修订");
+        var row=0;
+        for i,n in (x.children(node)){
+            if(x.isElement(n,w,"tblPr") || x.isElement(n,w,"tblGrid"))continue;
+            if(!x.isElement(n,w,"tr")){unsafe("表格含非直接行容器");opaque(n);continue;}
+            row++;t.cells[row]=[];
+            var tcs=x.children(n,w,"tc");
+            if(#tcs!=#grid || n.selectNodes("w:trPr/w:gridBefore | w:trPr/w:gridAfter").length)unsafe("只支持未合并、无省略格的矩形表格填值");
+            var column=0;
+            for j,c in (x.children(n)){
+                if(x.isElement(c,w,"trPr"))continue;
+                if(!x.isElement(c,w,"tc")){unsafe("行含非直接单元格容器");opaque(c);continue;}
+                column++;
+                var cell={node=c;paragraphs=[];inRevision=revision};t.cells[row][column]=cell;
+                if(c.selectNodes("w:tcPr/w:hMerge | w:tcPr/w:vMerge | w:tcPr/w:tcPrChange | w:tcPr/w:cellIns | w:tcPr/w:cellDel | w:tcPr/w:cellMerge").length)unsafe("表格含合并格或单元格修订");
+                var span=x.child(x.child(c,w,"tcPr"),w,"gridSpan");
+                if(span && x.attribute(span,"val",w)!=="1")unsafe("表格含合并格");
+                walk(c,depth,t.index,row,column,cell);
+            }
+        }
+    }
+    walk=function(container,depth,tableIndex,row,column,cell){
+        for i,n in (x.children(container)){
+            if(x.isElement(n,w,"p")){
+                var p=paragraph(n,w),wasInField=fieldDepth>0,hasField=fields(n);
+                if(wasInField || hasField){p.reason="段落位于复杂域范围内";p.segments=[];}
+                if(cell && cell.inRevision){p.reason="段落位于结构修订的表格内";p.segments=[];}
+                p.index=#model.paragraphs+1;p.tableIndex=tableIndex;p.row=row;p.column=column;
+                if(p.reason)warn("protected-paragraph","部分段落含域、修订、对象或扩展内容，整段不参与替换；详见 listParagraphs 的 reason");
+                ..table.push(model.paragraphs,p);if(cell)..table.push(cell.paragraphs,p);
+            }
+            elseif(x.isElement(n,w,"tbl")){if(cell)cell.reason="单元格含嵌套表格";tableNode(n,depth+1,cell[["inRevision"]]);}
+            elseif(x.isElement(n,w,"sectPr") || x.isElement(n,w,"tcPr"))continue;
+            else {if(cell)cell.reason="单元格含不支持的块容器";opaque(n);}
+        }
+    }
+    walk(body,0);
+    if(fieldDepth)fieldError="复杂域未闭合";
+    model.fieldError=fieldError;
+    if(fieldError)warn("field-range",fieldError ++ "；无法安全编辑正文");
+    return model;
+}
+
+var tableData=function(t){
+    var d={index=t.index;depth=t.depth;rowCount=t.rowCount;columnCount=t.columnCount;rows=[];cells=[];editable=!t.reason;reason=t.reason};
+    for r,line in t.cells {
+        d.rows[r]=[];d.cells[r]=[];
+        for c,cell in line {
+            var parts=[],reason=cell.reason;
+            if(!#cell.paragraphs && !reason)reason="单元格缺少普通段落";
+            for i,p in cell.paragraphs {..table.push(parts,p.text);if(!reason)reason=p.reason : p.fillReason;}
+            var text=..string.join(parts,'\r\n');
+            d.rows[r][c]=text;d.cells[r][c]={text=text;editable=!t.reason && !reason;reason=t.reason : reason};
+        }
+    }
+    return d;
+}
+var replaceSegment=function(nodes,search,replacement,budget,limit){
+    var parts=[],pos=1;
+    for i,n in nodes {n.start=pos;n.finish=pos+#n.text-1;pos+=#n.text;..table.push(parts,n.text);}
+    var text=..string.join(parts,""),matches=[],start=1;
+    while(true){
+        var at=..string.indexOf(text,search,start);if(!at)break;
+        ..table.push(matches,{start=at;finish=at+#search-1});start=at+#search;
+        if(#matches+budget>100000)fail("单次替换超过 100000 处");
+    }
+    if(#text+#matches*(#replacement-#search)>limit)fail("替换文本超过 maxPartBytes");
+    if(!#matches || search===replacement)return #matches;
+    // 按原始全局区间重建每个 t；同一节点可含多次匹配，匹配也可跨相邻节点。
+    // 不修改 nodes[].text，避免后续匹配区间被前一次替换改变。
+    var matchIndex=1;
+    for nodeIndex,n in nodes {
+        while(matchIndex<=#matches && matches[matchIndex].finish<n.start)matchIndex++;
+        var j=matchIndex,localCursor=1,partsNode=[],touched=false;
+        while(j<=#matches && matches[j].start<=n.finish){
+            var m=matches[j];
+            var from=..math.max(m.start,n.start)-n.start+1;
+            var to=..math.min(m.finish,n.finish)-n.start+1;
+            if(from>localCursor)..table.push(partsNode,..string.sub(n.text,localCursor,from-1));
+            // 替换文字放在命中的首个 t 中，从而继承首个命中运行的格式。
+            if(m.start>=n.start)..table.push(partsNode,replacement);
+            touched=true;
+            localCursor=to+1;
+            if(m.finish<=n.finish)j++;
+            else break;
+        }
+        if(localCursor<=#n.text)..table.push(partsNode,..string.sub(n.text,localCursor));
+        if(touched)setText(n.node,..string.join(partsNode,""));
+        matchIndex=j;
+    }
+    return #matches;
+}
+var cellValue=function(value){
+    var typ=type(value),text;
+    if(typ=="string" || typ=="boolean")text=tostring(value);
+    elseif(typ=="number" && value==value && value-value==0)text=tostring(value);
+    else fail("单元格值须为字符串、有限数值、布尔值或 null");
+    var valid,err=writer.escape((..string.replaceLiteral(text,'\v',"")));if(valid===null)fail(err);
+    return ..string.crlf(text,'\n');
+}
+var writeCell=function(cell,text,w){
+    var node=cell.node,doc=cell.node.ownerDocument,first=cell.paragraphs[1].node;
+    var pPr=x.child(first,w,"pPr"),rPr;
+    var r=first.selectSingleNode("w:r[1] | w:hyperlink/w:r[1]");
+    if(r)rPr=x.child(r,w,"rPr");
+    if(!rPr)rPr=x.child(pPr,w,"rPr");
+    var create=function(name){return doc.createNode(1,"w:" ++ name,w);}
+    for i,p in cell.paragraphs node.removeChild(p.node);
+    for i,line in (..string.splitLiteral(text,'\n')){
+        var p=create("p"),run=create("r");
+        if(pPr)p.appendChild(pPr.cloneNode(true));
+        if(rPr)run.appendChild(rPr.cloneNode(true));
+        var start=1;
+        for(j=1,#line){
+            if(line[j]!=9 && line[j]!=11)continue;
+            if(j>start){var t=create("t");setText(t,..string.sub(line,start,j-1));run.appendChild(t);}
+            if(line[j]==9)run.appendChild(create("tab"));else run.appendChild(create("br"));
+            start=j+1;
+        }
+        if(start<=#line){var t=create("t");setText(t,..string.sub(line,start));run.appendChild(t);}
+        p.appendChild(run);node.appendChild(p);
+    }
+}
+
+open=function(path,options){
+    var pkg,err=pe.open(path,options);if(!pkg)return null,err;
+    var object,err=guarded(function(){
+        var main,err=pkg.getMainPart();if(!main)fail(err);
+        var ext=types[pkg.getContentType(main)];if(!ext)fail("主文档不是支持的 WordprocessingML 类型");
+        var root,err=pkg.readXml(main);if(!root)fail(err);
+        var w,r;
+        if(x.isElement(root,wTrans,"document"))w,r=wTrans,rTrans;
+        elseif(x.isElement(root,wStrict,"document"))w,r=wStrict,rStrict;
+        else fail("Word 主文档根元素或命名空间无效");
+        if(#x.children(root,w,"body")!=1)fail("Word 主文档必须有且仅有一个 body");
+        var rels,err=pkg.getRelationships(main);if(!rels)fail(err);
+        var settings;
+        for i,rel in rels if(rel.type==r ++ "/settings"){
+            if(settings || rel.external)fail("设置关系重复或指向外部");
+            settings=true;
+            var n,err=pkg.readXml(rel.partName);if(!n)fail(err);
+            if(!x.isElement(n,w,"settings") || pkg.getContentType(rel.partName)!="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml")fail("Word 设置部件无效");
+            if(enabled(x.child(n,w,"documentProtection"),w,"enforcement"))fail("文档启用了编辑保护，请使用 Word/WPS 授权编辑");
+            if(enabled(x.child(n,w,"trackRevisions"),w))fail("文档启用了修订跟踪；原生编辑不会生成修订，请使用 Word/WPS");
+        }
+        var closed=false,object={path=pkg.path;mainPart=main};
+        object.close=function(){closed=true;return pkg.close();}
+        ..table.gc(object,"close");
+        var snapshot=function(){
+            if(closed)fail("Word 编辑会话已关闭");
+            var n,err=pkg.readXml(main);if(!n)fail(err);
+            var model=scan(n,w);for i,warning in model.warnings warning.partName=main;
+            return model;
+        }
+        var target=function(model,index){integer(index,1,#model.tables,"tableIndex");return model.tables[index];}
+        var commit=function(model){
+            var ok,err=pkg.setXml(main,model.root);if(!ok)fail(err);
+        }
+        object.listParagraphs=function(){return guarded(function(){
+            var model=snapshot(),list=[];
+            for i,p in model.paragraphs ..table.push(list,{index=p.index;text=p.text;tableIndex=p.tableIndex;row=p.row;column=p.column;editable=!p.reason && !model.fieldError;reason=model.fieldError : p.reason});
+            return list,null,model.warnings;
+        });}
+        object.listTables=function(){return guarded(function(){
+            var model=snapshot(),list=[];
+            for i,t in model.tables ..table.push(list,{index=t.index;depth=t.depth;rowCount=t.rowCount;columnCount=t.columnCount;editable=!t.reason && !model.fieldError;reason=model.fieldError : t.reason});
+            return list,null,model.warnings;
+        });}
+        object.getTable=function(index){return guarded(function(){
+            var model=snapshot(),data=tableData(target(model,index));
+            if(model.fieldError){data.editable=false;data.reason=model.fieldError;}
+            return data,null,model.warnings;
+        });}
+        object.replaceText=function(search,replacement,replaceOptions){return guarded(function(){
+            if(type(search)!="string" || !#search || type(replacement)!="string")fail("搜索须为非空字符串，替换须为字符串");
+            for i,text in [search,replacement]{
+                if(..string.find(text,'[\r\n\t\v\f]'))fail("替换不接受 TAB、CR/LF、VT 或分页符；不跨段落/控制符");
+                var valid,err=writer.escape(text);if(valid===null)fail(err);
+            }
+            var opt=optionsOnly(replaceOptions,{paragraphs=true;expectedCount=true}),model=snapshot();
+            if(model.fieldError)fail(model.fieldError);
+            if(opt.expectedCount!==null)integer(opt.expectedCount,0,100000,"expectedCount");
+            var chosen;
+            if(opt.paragraphs!==null){
+                chosen={};var count=arrayLength(opt.paragraphs,"paragraphs");
+                for(i=1,count){var id=integer(opt.paragraphs[i],1,#model.paragraphs,"paragraphIndex");if(chosen[id])fail("paragraphs 含重复序号");chosen[id]=true;}
+            }
+            var count=0,limit=options[["maxPartBytes"]];if(limit===null)limit=16777216;
+            for i,p in model.paragraphs {
+                if(chosen && !chosen[i])continue;
+                if(chosen && p.reason)fail("所选段落 " ++ i ++ " 不可编辑：" ++ p.reason);
+                for j,segment in p.segments count+=replaceSegment(segment,search,replacement,count,limit);
+            }
+            if(opt.expectedCount!==null && opt.expectedCount!=count)fail("匹配次数不符：预期 " ++ opt.expectedCount ++ "，实际 " ++ count ++ "；未提交修改");
+            if(count && search!==replacement)commit(model);
+            return count,null,{warnings=model.warnings;scope="body";matched=count};
+        });}
+        object.setTableCells=function(index,values,fillOptions){return guarded(function(){
+            var opt=optionsOnly(fillOptions,{row=true;column=true}),model=snapshot(),t=target(model,index);
+            if(model.fieldError)fail(model.fieldError);if(t.reason)fail(t.reason);
+            var row=opt.row,column=opt.column;if(row===null)row=1;if(column===null)column=1;
+            integer(row,1,t.rowCount,"row");integer(column,1,t.columnCount,"column");
+            var nr=arrayLength(values,"values");if(!nr)return 0;
+            var nc=arrayLength(values[1],"values[1]");if(!nc || row+nr-1>t.rowCount || column+nc-1>t.columnCount)fail("填值范围为空或超出表格");
+            var data=tableData(t),staged=[];
+            for(i=1,nr){
+                if(arrayLength(values[i],"values 行")!=nc)fail("values 必须是矩形；尾部 null 请显式声明 length");
+                for(j=1,nc){
+                    var value=values[i][j];if(value===null)continue;
+                    var rr=row+i-1,cc=column+j-1,info=data.cells[row+i-1][column+j-1];
+                    if(!info.editable)fail("行 " ++ rr ++ " 列 " ++ cc ++ " 不可填值：" ++ info.reason);
+                    ..table.push(staged,{cell=t.cells[rr][cc];text=cellValue(value)});
+                }
+            }
+            for i,item in staged writeCell(item.cell,item.text,w);
+            if(#staged)commit(model);
+            return #staged;
+        });}
+        object.setTableCell=function(index,row,column,value){
+            if(type(row)!="number" || row%1 || row<1 || row>100000 || type(column)!="number" || column%1 || column<1 || column>100000)return null,"单元格坐标必须是从1开始的整数";
+            var line=[value];line@={length=1};
+            return object.setTableCells(index,[line],{row=row;column=column});
+        }
+        object.changedParts=function(){return pkg.changedParts();}
+        object.save=function(outputPath,saveOptions){
+            if(closed)return null,"Word 编辑会话已关闭";
+            if(type(outputPath)!="string" || !#outputPath || ..string.lower(..io.splitpath(outputPath).ext)!==ext)return null,"输出扩展名必须保持主文档类型：" ++ ext;
+            return pkg.save(outputPath,saveOptions);
+        }
+        return object;
+    });
+    if(!object)pkg.close();
+    return object,err;
+}
+
+/*****intellisense()
+fsys.openXml.docx.editor = 基于公共 editor 的受控 Word 原生编辑；只改正文普通文字与普通表格，保留未修改部件原字节。\n不启动 Office/WPS，不执行宏；不更新域、页码、统计属性，不是修订/排版引擎。
+fsys.openXml.docx.editor.open(path,options) = 打开只读源文件并创建编辑会话；支持 docx/docm/dotx/dotm 的 Transitional/Strict。\n含数字签名、启用编辑保护或修订跟踪时拒绝。options 为通用包/XML 限额。失败 null,err。
+fsys.openXml.docx.editor.open() = !openXmlDocxEditor.
+!openXmlDocxEditor.path = 源文件完整路径。
+!openXmlDocxEditor.mainPart = 按包关系定位的 Word 主部件。
+!openXmlDocxEditor.listParagraphs() = 当前正文及直接普通表格内段落数组；index,text,tableIndex,row,column,editable,reason。\n含域/对象/修订等整段不编辑，预览文字可能不完整；不进入内容控件等未知块。\n序号1起，不等同于 Word COM 或 reader 的全部段落编号；成功第三返回值为 warnings。
+!openXmlDocxEditor.listTables() = 普通正文表格数组，含嵌套表；index,depth,rowCount,columnCount,editable,reason。\n表级 editable 仅指结构；具体单元格能力看 getTable.cells。第三返回值 warnings。
+!openXmlDocxEditor.getTable(index) = 取得表格当前 rows 文本二维数组及 cells 的 text,editable,reason，物理坐标1起。\n不展开合并格，外层格预览不包括嵌套表。第三返回值 warnings。
+!openXmlDocxEditor.replaceText(search,replacement,options) = 区分大小写的字面替换，可跨同段普通运行；不跨段落/标记/TAB/换行/链接边界。\nreplacement 可为空串，继承首个命中运行格式；其余运行及非文字内容保留。\noptions.paragraphs 为 listParagraphs 的1基序号数组（省略全体普通段落）；expectedCount 可为0，次数不符不提交。\n默认跳过受保护段落并报告 warnings，显式选中则报错；复杂域范围无法确认时拒绝。单次上限100000处。\n成功返回替换数,null,{warnings,scope,matched}；0是成功，失败 null,err。新文字不再次参与本次匹配。
+!openXmlDocxEditor.setTableCells(index,values,options) = 在普通矩形、未合并表中填值，options.row/column 默认1；不增删行列。\nvalues 矩形二维数组；null跳过、空串清空、0/false保留；尾null/全null行请用 row@={length=N}。\nCRLF/CR/LF 分段，VT软换行，TAB制表；继承各目标格首段pPr/首运行rPr，保留表格/行/格格式与几何。\n清除目标格原文字链接；含域、书签、引用、修订、内容控件、嵌套表等的格拒绝，不丢弃对象。\n整次操作先验证后提交；返回写入格数，0合法，失败 null,err。
+!openXmlDocxEditor.setTableCell(index,row,column,value) = 填单格，坐标1起；null跳过但仍校验表格和坐标，返回0或1，失败null,err。
+!openXmlDocxEditor.changedParts() = 返回已显式修改的部件名数组；零匹配和同文替换不修改主部件。
+!openXmlDocxEditor.save(outputPath,options) = 另存，默认不覆盖；overwrite=true 也不能覆盖源件/硬链接别名。\n必须保留文种扩展名；仅改主部件，其他部件保持原字节。失败不提交半成品；成功完整路径，失败null,err。
+!openXmlDocxEditor.close() = 关闭会话，可重复；不保存，已保存文件不受影响。
+end intellisense*****/
+
+//@guide [» Word 受控编辑](doc://library/fsys/openXml/docx/editor/)

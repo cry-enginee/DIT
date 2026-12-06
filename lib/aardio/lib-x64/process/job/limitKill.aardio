@@ -1,0 +1,236 @@
+﻿if(type(process)!=type.class){
+	import process;
+}
+
+namespace process.job;
+
+var systemError = function(api,code){
+    if(code===null) code = ::Kernel32.GetLastError();
+    return null,api ++ "：" ++ ..lasterr(code),code;
+}
+var validTimeout = lambda(ms) type(ms)==type.number && ms>=0 && ms<=0x7FFFFFFF && ms==..math.floor(ms);
+var pointerBytes = ..raw.sizeof({pointer value});
+
+// Borrow the supplied handle; only numeric PIDs require an owned temporary handle.
+var processHandle = function(p,access){
+    if(type(p)==type.number){
+        var h = ::Kernel32.OpenProcessP(access,false,p);
+        if(!h) return systemError("OpenProcess");
+        return h,true;
+    }
+    if(type(p)==type.pointer) return p,false;
+    if(p[["process"]]) p = p.process;
+    if(p[["handle"]]) return p.handle,false;
+    return null,"需要有效的进程 ID、进程句柄、process 或 process.popen 对象",87;
+}
+var rollbackStart = function(target,message,code){
+    var p = target[["process"]] : target;
+    ::Kernel32.TerminateProcess(p.handle,1);
+    var status = ::Kernel32.WaitForSingleObject(p.handle,2000);
+    if(status==0){
+        if(target[["process"]]) target.close();
+        else target.free();
+        return null,message,code;
+    }
+    var cleanupCode = status;
+    if(status==-1) cleanupCode = ::Kernel32.GetLastError();
+    return null,message ++ "；新进程清理未完成，第 4 返回值须由调用方继续清理",cleanupCode,target;
+}
+var bindAndResume = function(job,target){
+    var p = target[["process"]] : target;
+    var ok,err,code = job.assignProcess(p);
+    if(!ok) return rollbackStart(target,err,code);
+    var previous = ::Kernel32.ResumeThread(p.thandle);
+    if(previous!=1){
+        var code = 87;
+        if(previous==-1) code = ::Kernel32.GetLastError();
+        return rollbackStart(target,"ResumeThread：未能解除唯一的创建挂起",code);
+    }
+    return target;
+}
+
+var limitKillJob;
+limitKillJob = class {
+	ctor(limitFlags){
+        if(limitFlags!==null && (type(limitFlags)!=type.number || limitFlags!=..math.floor(limitFlags) || limitFlags < -2147483648 || limitFlags>0xFFFFFFFF)){
+            return null,"limitFlags 必须为 32 位整数",87;
+        }
+		this.handle = ::Kernel32.CreateJobObjectP( null,null); 
+		if(!this.handle) return systemError("CreateJobObject");
+	
+		var limitInfo = {
+			struct BasicLimitInformation = {
+				LONG PerProcessUserTimeLimit;
+				LONG PerJobUserTimeLimit;
+				INT LimitFlags = 0x2000/*JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE*/|(limitFlags:0);
+				pointer MinimumWorkingSetSize;
+				pointer MaximumWorkingSetSize;
+				INT ActiveProcessLimit;
+				pointer Affinity;
+				INT PriorityClass;
+				INT SchedulingClass;
+			};
+			struct IoInfo = {
+				LONG ReadOperationCount;
+				LONG WriteOperationCount;
+				LONG OtherOperationCount;
+				LONG ReadTransferCount;
+				LONG WriteTransferCount;
+				LONG OtherTransferCount;
+			}; 
+			pointer ProcessMemoryLimit;
+			pointer JobMemoryLimit;
+			pointer PeakProcessMemoryUsed;
+			pointer PeakJobMemoryUsed;
+		}
+
+	
+		if( 0 == ::Kernel32.SetInformationJobObject( this.handle
+			, 9/*JobObjectExtendedLimitInformation*/, limitInfo, ..raw.sizeof(limitInfo)))
+		{
+            var code = ::Kernel32.GetLastError();
+            ::Kernel32.CloseHandle(this.handle);
+            this.handle = null;
+            return systemError("SetInformationJobObject",code);
+		}
+        ..table.gc(this,"close");
+	};
+    isIn = function(p){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        var h,owned,code = processHandle(p,0x400/*PROCESS_QUERY_INFORMATION*/);
+        if(!h) return null,owned,code;
+        var result = {bool value};
+        var ok = ::Kernel32.IsProcessInJob(h,this.handle,result);
+        var code = ::Kernel32.GetLastError();
+        if(owned) ::Kernel32.CloseHandle(h);
+        if(!ok) return systemError("IsProcessInJob",code);
+        return !!result.value;
+    };
+    assignProcess = function(p){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        var h,owned,code = processHandle(p,0x101/*PROCESS_SET_QUOTA | PROCESS_TERMINATE*/);
+        if(!h) return null,owned,code;
+        var ok = ::Kernel32.AssignProcessToJobObjectB(this.handle,h);
+        var code = ::Kernel32.GetLastError();
+        if(owned) ::Kernel32.CloseHandle(h);
+        if(!ok) return systemError("AssignProcessToJobObject",code);
+        return true;
+    };
+    stats = function(){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        var info = ..raw.buffer(48);
+        if(!::Kernel32.QueryInformationJobObject(this.handle,1,info,#info,null)){
+            return systemError("QueryInformationJobObject(accounting)");
+        }
+        var counts = ..raw.convert(info,{INT total;INT active;INT terminated},36);
+        return {total=counts.total;active=counts.active;terminated=counts.terminated};
+    };
+    list = function(){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        var capacity = 16;
+        for(attempt=1;13){
+            var info = ..raw.buffer(8 + capacity * pointerBytes);
+            var ok = ::Kernel32.QueryInformationJobObject(this.handle,3,info,#info,null);
+            var code = ::Kernel32.GetLastError();
+            var header = ..raw.convert(info,{INT assigned;INT count});
+            if(ok && header.count<=capacity && header.count==header.assigned){
+                var pids = [];
+                for(i=1;header.count){
+                    ..table.push(pids,..raw.convert(info,{INT pid},8+(i-1)*pointerBytes).pid);
+                }
+                return pids;
+            }
+            if(!ok && code!=234/*ERROR_MORE_DATA*/) return systemError("QueryInformationJobObject(PIDs)",code);
+            capacity = ..math.max(capacity*2,header.assigned);
+            if(capacity>65536) break;
+        }
+        return null,"Job PID 快照持续变化或超过 65536 项；不影响 terminate/dispose",234;
+    };
+    start = function(exe,args,startInfo){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        if(type(exe)!=type.string || !#exe) return null,"start 需要非空程序路径或命令行",87;
+        var info = ..table.assign({},startInfo);
+        info.suspended = true;
+        info.waitInputTimeout = 0;
+        var p,err,code = ..process(exe,args,info);
+        if(!p) return null,err,code;
+        return bindAndResume(this,p);
+    };
+    popen = function(exe,args,startInfo){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        if(type(exe)!=type.string || !#exe) return null,"popen 需要非空程序路径或命令行",87;
+        import process.popen;
+        var info = ..table.assign({},startInfo);
+        info.suspended = true;
+        info.waitInputTimeout = 0;
+        var p,err,code = ..process.popen(exe,args,info);
+        if(!p) return null,err,code;
+        return bindAndResume(this,p);
+    };
+    terminate = function(exitCode=1){
+        if(!this.handle) return systemError("Job 已关闭",6);
+        if(!::Kernel32.TerminateJobObject(this.handle,exitCode)) return systemError("TerminateJobObject");
+        return true;
+    };
+    wait = function(timeout=2000){
+        if(!validTimeout(timeout)) return null,"timeout 必须为 0..2147483647 的整数毫秒数",87;
+        var started = ..time.tick();
+        while(true){
+            var st,err,code = this.stats();
+            if(!st) return null,err,code;
+            if(st.active==0) return true;
+            var remaining = timeout - (..time.tick()-started);
+            if(remaining<=0) return null,"等待 Job 成员归零超时",258;
+            sleep(..math.min(20,remaining));
+        }
+    };
+    close = function(){
+        if(!this.handle) return true;
+        if(!::Kernel32.CloseHandle(this.handle)) return systemError("CloseHandle(job)");
+        this.handle = null;
+        return true;
+    };
+    dispose = function(timeout=2000,exitCode=1){
+        if(!this.handle) return true;
+        if(!validTimeout(timeout)) return null,"timeout 必须为 0..2147483647 的整数毫秒数",87;
+        var started = ..time.tick();
+        var ok,err,code = this.terminate(exitCode);
+        if(!ok) return null,err,code;
+        ok,err,code = this.wait(..math.max(0,timeout-(..time.tick()-started)));
+        if(!ok) return null,err,code;
+        return this.close();
+    };
+	@{
+		_topointer = lambda() this.handle;
+		_call = function(limitFlags){
+			return limitKillJob(limitFlags);
+		} 
+	}
+}
+
+limitKill = limitKillJob();
+
+//@guide [Job 生命周期管理](doc://library/process/job/limitKill/index.md)
+
+/*****intellisense()
+process.job.limitKill = 当前线程的共享 Job，可传给进程对象的 assignToJobObject 或调用 killOnExit。\n不要为清理单个任务关闭此共享对象；使用 limitKill() 创建独立实例。\n!processJobLimitKill.
+process.job.limitKill( = 创建独立、未命名、不可继承句柄的 Job；启用 KILL_ON_JOB_CLOSE。
+process.job.limitKill(.(limitFlags) = 创建独立 Job，可选附加原生 LimitFlags。\n0x800 允许下级 CREATE_BREAKAWAY_FROM_JOB；0x1000 使下级进程不继承 Job。默认均不启用。\n失败返回 null,错误信息,Win32错误码。生命周期内须持有 Job 对象。
+process.job.limitKill() = !processJobLimitKill.
+end intellisense*****/
+
+/*****intellisense(!processJobLimitKill)
+handle = Job 句柄，只读使用；由 close/dispose 管理。不要手工关闭或修改。\nprocess.job.limitKill 对象可在 API 中自动转换为句柄，\n一般不建议直接获取/存储/使用此 handle 属性。
+isIn(.(processOrPid) = 查询成员关系，支持 PID、句柄、process、process.popen。\n返回 true/false；失败返回 null,错误信息,Win32错误码，不伪装成非成员。
+assignProcess(.(processOrPid) = 将 PID、句柄、process 或 process.popen 加入 Job，成功返回 true。\n失败返回 null,错误信息,Win32错误码。绑定正在运行的进程不能补收此前已派生的后代。
+stats() = 返回 {total;active;terminated} 计数快照；失败返回 null,错误信息,错误码。\nactive=0 仅证明采样时无活动成员，不代表根进程退出代码为成功。
+list() = 返回当前成员 PID 快照数组，空 Job 返回 []；失败返回 null,错误信息,错误码。\n有界扩容，最多 65536 项；PID 可能退出/复用，不要按此快照清理进程。
+start(.(exe,args,startInfo) = 挂起创建→加入当前 Job→恢复，返回 process 对象，由调用方 free。\n参数同 process；复制 startInfo，强制 suspended=true/waitInputTimeout=0，成功时已恢复。\nstartInfo.desktop 可指定 process.desktop().path。支持多个根进程。\n失败返回 null,错误信息[,错误码]；新进程回收未确认时第4返回值为须继续清理的 process 对象。
+start() = !processObject.
+popen(.(exe,args,startInfo) = 挂起创建管道→加入当前 Job→恢复，返回原生 process.popen，由调用方 close。\n参数同 process.popen(exe,args,startInfo)，不接受额外位置参数；不修改传入表。\n强制 suspended=true/waitInputTimeout=0，成功时已恢复；须持有独立 Job 并用 dispose 清理整树。\n失败返回 null,错误信息[,错误码]；回收未确认时第4返回值为须继续清理的 process.popen。
+popen() = !process_popen.
+terminate(.(exitCode=1) = 请求终止整个 Job；成功 true，失败 null,错误信息,错误码。\n不等待成员退出，不关闭句柄；不要终止包含当前进程的 Job。
+wait(.(timeout=2000) = 有界等待 active=0，不终止进程、不关闭句柄。\ntimeout 为非负整数毫秒，0 仅检查一次；超时返回 null,错误信息,258。\n同步阻塞、不处理窗口消息，GUI 请在工作线程使用。
+close() = 关闭本对象持有的 Job 句柄，重复调用安全。GC 也调用 close。\n最后一个 Job 句柄关闭触发 KILL_ON_JOB_CLOSE，但不等待/证明全部退出。\n失败返回 null,错误信息,错误码。
+dispose(.(timeout=2000,exitCode=1) = 终止整个 Job→限时确认 active=0→close，成功 true。重复调用安全。\n失败返回 null,错误信息,错误码，保留句柄可重试。timeout 为总等待预算。\n不释放调用方的 process 对象，不负责桌面；Job 清理后再释放桌面。
+end intellisense*****/

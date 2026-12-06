@@ -1,0 +1,318 @@
+﻿//acme 客户端
+import crypt.rsa;
+import crypt.jwk;
+
+namespace web;
+
+class acme {
+    ctor(directoryUrl,...) {
+        this.http = ..web.acme.httpClient(...);
+        this.directoryUrl = directoryUrl ? _directoryUrls[directoryUrl] : "https://acme-v02.api.letsencrypt.org/directory";
+        this.directory = null;
+        
+        var resp, err,errCode = this.http.get(this.directoryUrl);
+        if(!resp)  return null, err || "无法获取 ACME 目录", errCode; 
+        this.directory = resp;
+        
+        var ok,err,errCode = this.http.fetchNonce(this.directory.newNonce);
+        if(!ok)  return null, err, errCode; 
+    }; 
+
+    setAccountKey = function(rsaKey) {
+        this.http.setAuthToken(rsaKey);
+    };
+    
+    initAccountKey = function(pemPath) {
+		if(..io.exists(pemPath)){
+    		this.loadAccountKey(pemPath);
+		} else {
+    		this.generateAccountKey(2048);
+    		this.saveAccountKey(pemPath);
+		}
+    };
+    
+	loadAccountKey = function(pemPath) {
+    	var pem = ..string.load(pemPath);
+    	if(!pem) return null, "无法读取密钥文件";
+	
+    	var rsa = ..crypt.rsa();
+    	if(!rsa.importPrivateKeyPkcs8FromPem(pem)) {
+        	return null, "导入密钥失败";
+    	}
+	
+    	this.http.setAuthToken(rsa);
+    	return true;
+	};
+
+    generateAccountKey = function(bits) {
+        var rsa = ..crypt.rsa(); 
+        rsa.genSignatureKey(bits || 2048);
+        this.http.setAuthToken(rsa);
+        return rsa;
+    };
+
+	saveAccountKey = function(pemPath) {
+    	if(!this.http.accountKey) return null, "无账户密钥";
+    	var pem = this.http.accountKey.exportPrivateKeyPkcs8ToPem();
+    	return ..string.save(pemPath, pem);
+	};
+
+    register = function(email, termsAgreed, eabKid, eabHmacKey) {
+        var payload = {
+            termsOfServiceAgreed = termsAgreed !== false;
+        };
+
+        if(email) {
+            if(type(email) == "string") email = {email};
+            payload.contact = {};
+            for(i, e in email) {
+                ..table.push(payload.contact, "mailto:" + e);
+            }
+        }
+        
+        if(eabKid && eabHmacKey){
+            var eabJws, err = this.calculateEab(eabKid, eabHmacKey);
+            if(!eabJws) return null, "EAB 生成失败: " + err;
+            payload.externalAccountBinding = eabJws;
+        }
+        
+        this.http.accountUrl = null;
+        var resp, err = this.http.post(this.directory.newAccount, payload);
+        if(!resp) return null, err;
+
+        this.http.accountUrl = this.http.responseLocation;
+        this.accountUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    // 计算 External Account Binding (JWS using HS256)
+    calculateEab = function(kid, hmacKey){
+        // JWK 需要字典序排序对象，与 aardio 的 JSON 编码规则一
+        var accountJwk = ..crypt.jwk.fromRsa(this.http.accountKey);
+        if(!accountJwk) return null, "无法获取账户公钥 JWK";
+        
+        var header = {
+            alg = "HS256";
+            kid = kid;
+            url = this.directory.newAccount;
+        };
+        
+        var headerJson = ..JSON.stringify(header);
+        var payloadJson = ..JSON.stringify(accountJwk);
+        
+        var headerB64 = ..crypt.encodeUrlBase64(headerJson);
+        var payloadB64 = ..crypt.encodeUrlBase64(payloadJson);
+        
+        var signingInput = headerB64 + "." + payloadB64;
+
+        var hmacKeyBytes = ..crypt.decodeUrlBase64(hmacKey);
+        if(!hmacKeyBytes) hmacKeyBytes = ..crypt.decodeBin(hmacKey); // 容错：尝试直接 Base64 或 Hex? 通常是 UrlBase64
+
+
+		var hmac = ..crypt.hmac.sha256(hmacKeyBytes, signingInput);
+        var signature = hmac.getValue(); 
+        var signatureB64 = ..crypt.encodeUrlBase64(signature, true); 
+        
+        return {
+            protected = headerB64;
+            payload = payloadB64;
+            signature = signatureB64;
+        };
+    };
+
+    // 仅查找已有账户
+    findAccount = function() {
+        this.http.accountUrl = null;//useJWK
+        
+        var resp, err = this.http.post(this.directory.newAccount, {
+            onlyReturnExisting = true;
+        },);
+        
+        if(!resp) return null, err;
+
+        this.http.accountUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    // 创建订单
+    newOrder = function(domains) {
+        if(type(domains) == "string") domains = {domains};
+
+        var identifiers = {};
+        for(i, domain in domains) {
+            var idType = "dns";
+              
+            if(..string.match(domain, "^\d+\.\d+\.\d+\.\d+$")){
+                idType = "ip";
+            }
+                
+            ..table.push(identifiers, {
+                type = idType;
+                value = domain;
+            });
+        }
+
+        var resp, err = this.http.post(this.directory.newOrder, {
+            identifiers = identifiers;
+        });
+
+        if(!resp) return null, err;
+
+        resp.orderUrl = this.http.responseLocation;
+        return resp;
+    };
+
+    // 获取授权详情
+    getAuthorization = function(authUrl) {
+        return this.http.post(authUrl);
+    };
+
+    // 获取订单状态
+    getOrder = function(orderUrl) {
+        return this.http.post(orderUrl);
+    };
+
+    // 计算 keyAuthorization（用于 HTTP-01 挑战）
+    getKeyAuthorization = function(token) {
+        var jwk = ..crypt.jwk.fromRsa(this.http.accountKey);
+        if(!jwk) return null, "无法导出 JWK";
+
+        var thumbprint = ..crypt.jwk.thumbprint(jwk);
+        if(!thumbprint) return null, "无法计算 thumbprint";
+
+        return token + "." + thumbprint;
+    };
+
+    // 计算 DNS-01 记录值
+    getDns01Value = function(token) {
+        var keyAuth, err = this.getKeyAuthorization(token);
+        if(!keyAuth) return null, err;
+
+        // SHA256(keyAuthorization) 的 Base64URL
+        var rsa = ..crypt.rsa();
+        var sha256 = rsa.createHashBySha256();
+        sha256.hashData(keyAuth);
+        var digest = sha256.getValue();
+        rsa.release();
+        
+        return ..crypt.encodeUrlBase64(digest, true);
+    };
+
+    // 响应挑战
+    respondChallenge = function(challengeUrl) {
+        return this.http.post(challengeUrl, {});
+    };
+
+    // 完成订单（提交 CSR）
+    finalizeOrder = function(finalizeUrl, csrDer) {
+        var csrB64 = ..crypt.encodeUrlBase64(csrDer);
+        return this.http.post(finalizeUrl, {
+            csr = csrB64;
+        });
+    };
+
+    // 下载证书
+    downloadCertificate = function(certUrl) {
+        return this.http.post(certUrl);
+    };
+
+    // 轮询等待状态变化
+    pollStatus = function(url, targetStatus, maxAttempts, interval) {
+        maxAttempts = maxAttempts || 30;
+        interval = interval || 2000;
+
+        if(type(targetStatus) == "string") targetStatus = {targetStatus};
+
+        for(i = 1; maxAttempts; 1) {
+            var resp, err = this.http.post(url,"");
+            if(!resp) return null, err;
+
+            for(_, status in targetStatus) {
+                if(resp.status == status) return resp;
+            }
+
+            if(resp.status == "invalid") {
+                var detail = resp.error ? resp.error.detail : "unknown";
+                return null, "验证失败: " + detail;
+            }
+
+            ..thread.delay(interval);
+        }
+
+        return null, "超时";
+    };
+
+    // 吊销证书
+    revokeCertificate = function(certPem, reason) {
+        var der = ..crypt.pem.decode(certPem);
+        if(!der) return null, "无效的证书";
+
+        var certB64 = ..crypt.encodeUrlBase64(der, true);
+
+        return this.http.post(this.directory.revokeCert, {
+            certificate = certB64;
+            reason = reason || 0;
+        });
+    };
+    
+    // 获取账户 URL
+    getAccountUrl = function() {
+        return this.http.accountUrl;
+    };
+    
+    // 设置账户 URL（用于恢复已有账户）
+    setAccountUrl = function(url) {
+        this.http.accountUrl = url;
+    };
+    
+    // 关闭
+    close = function() {
+        this.http.close();
+    };
+}
+
+namespace acme{
+	_directoryUrls = {
+		letsencrypt = "https://acme-v02.api.letsencrypt.org/directory";
+		letsencrypt_test  ="https://acme-staging-v02.api.letsencrypt.org/directory"; 
+		zerossl = "https://acme.zerossl.com/v2/DV90";
+		google = "https://dv.acme-v02.api.pki.goog/directory";
+		google_test = "https://dv.acme-staging-v02.api.pki.goog/directory";
+	}
+}
+
+import web.acme.httpClient;
+
+/**intellisense()
+web.acme = ACME 协议客户端（RFC 8555），\n支持 Let's Encrypt 等 CA 自动申请 SSL 证书
+web.acme(.(directoryUrl,userAgent,proxy,proxyByPass,httpFlags) = 创建 ACME 客户端，\n\n可选参数 @directoryUrl 指定目录 URL，默认 Let's Encrypt 生产环境\n@directoryUrl 也可以使用以下短名称代替目录 URL：\n"letsencrypt","letsencrypt_test","zerossl","google","google_test"\n"letsencrypt_test" 等 test 后缀的 URL 用于测试环境。\n注意开发测试时应当指定 "letsencrypt_test" 等测试 URL（宽松的测试与请求数限制）。\n\n其他参数用于创建 web.acme.httpClient 客户端（与 web.rest.client 构造参数用法相同）
+web.acme() = !webAcme.
+end intellisense**/
+
+/*****intellisense(!webAcme)
+http = ACME HTTP 客户端，web.acme.httpClient 对象（继承自 web.rest.client）。\n!web_restClient.
+directory = ACME 目录对象，包含各端点 URL
+directoryUrl = 当前使用的 ACME 目录 URL
+generateAccountKey(.(bits) = 生成新的 RSA 账户密钥，\n可选参数 @bits 指定位数，默认 2048，\n返回 crypt.rsa 对象
+initAccountKey(.(pemPath) = 如果 PEM 文件存在则自文件加载账户密钥，\n否则创建密钥并保存到 PEM 文件。\n成功返回 true
+loadAccountKey(.(pemPath) = 从 PEM 文件加载账户密钥，\n成功返回 true
+saveAccountKey(.(pemPath) = 保存账户密钥到 PEM 文件
+setAccountKey(.(rsaKey) = 设置账户密钥（crypt.rsa 对象）
+register( = 注册新账户或获取已有账
+register(.("email@example.com",true) = @email 可选，指定联系邮箱（字符串或数组），\n@termsAgreed 是否同意服务条款，默认 true，\n成功返回账户信息对象
+register(.("email@example.com",true,"kid","hmac") = @email: 联系邮箱\n@termsAgreed: 同意条款\n@kid: (可选) EAB Key Identifier\n@hmac: (可选) EAB HMAC Key (Base64Url格式)，\nGoogle/ZeroSSL 等商业或私有 CA 通常需要 EAB。
+findAccount() = 仅查找已有账户，不创建新账户，\n成功返回账户信息，账户不存在返回错误
+newOrder(.(domains) = 创建证书订单，\n@domains 指定域名或 公网 IP（字符串或数组），\n返回订单对象，包含 authorizations 和 finalize URL
+getAuthorization(.(authUrl) = 获取授权详情，\n包含挑战信息（http-01、dns-01 等）
+getOrder(.(orderUrl) = 获取订单当前状态
+getKeyAuthorization(.(token) = 计算 HTTP-01 挑战的 keyAuthorization 值，\n需放置在 /.well-known/acme-challenge/{token} 路径
+getDns01Value(.(token) = 计算 DNS-01 挑战的 TXT 记录值，\n需添加到 _acme-challenge.{domain} 记录
+respondChallenge(.(challengeUrl) = 通知服务器已准备好挑战验证，\n服务器将开始验证
+pollStatus(.(url,targetStatus,maxAttempts,interval) = 轮询等待状态变化，\n@targetStatus 指定目标状态（如 "valid"、"ready"），\n@maxAttempts 最大尝试次数，默认 30，\n@interval 间隔毫秒数，默认 2000
+finalizeOrder(.(finalizeUrl,csrDer) = 提交 CSR 完成订单，\n@csrDer 指定 DER 格式的 CSR 数据
+downloadCertificate(.(certUrl) = 下载证书，返回 PEM 格式证书链
+revokeCertificate(.(certPem,reason) = 吊销证书，\n@certPem 为 PEM 格式证书，\n@reason 为吊销原因代码，默认 0
+getAccountUrl() = 获取账户 URL
+setAccountUrl(.(url) = 设置账户 URL，用于恢复已有账户会话
+close() = 关闭客户端，释放资源
+end intellisense*****/

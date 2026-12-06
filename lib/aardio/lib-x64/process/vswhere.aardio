@@ -1,0 +1,344 @@
+﻿//vswhere 工具
+import process.popen;
+import string.cmdline;
+import JSON;
+
+namespace process;
+
+class vswhere{
+	ctor( cmdline,... ){{
+		var vswhere = ..io.getSpecial(0x26/*_CSIDL_PROGRAM_FILES*/,"\Microsoft Visual Studio\Installer\vswhere.exe");
+		if(!..io.exists(vswhere)){
+			return null,`Could not find "vswhere.exe"`;
+		}
+		
+		if(!cmdline) cmdline = version;
+		var args  = ..string.cmdline.arguments(cmdline,...);
+		..table.unshift(args,'-format', 'json', '-utf8');
+		
+		var prcs,err = ..process.popen( vswhere,args);
+		if(!prcs) return null,err;
+		
+		prcs.codepage = 65001;
+		var str = prcs.read(-1);
+		prcs.close();
+		
+		if(str){
+			return ..JSON.tryParse(str);
+		} 
+	}}; 
+}
+
+namespace vswhere{
+	
+	version = "-latest";
+	
+	var buildVersionArgs = function(ver, requires){
+		ver = ver : version : "-latest";
+		var args = { "-prerelease"; "-products"; "*" };
+		if(ver == "latest" || ver == "legacy"){
+			..table.push(args, "-" ++ ver);
+		}
+		elseif(..string.match(ver, "^[\[\(\d]")){
+			..table.push(args, "-version", ver);
+		}
+		else {
+			..table.append(args, ..string.cmdline.arguments(ver));
+		}
+		if(requires){
+			..table.push(args, "-requires", requires);
+		}
+		return args;
+	}
+	
+	var normalizeArch = function(arch){
+		if(!#arch) return "x86";
+		arch = ..string.lower(..string.trim(tostring(arch)));
+		if(arch == "win32" || arch == "x86") return "x86";
+		if(arch == "x64" || arch == "amd64") return "amd64";
+		return arch;
+	}
+	
+	var parseDiagnostics = function(text){
+		var errors, warnings = {}, {};
+		if(!#text) return errors, warnings;
+		for line in ..string.lines(text){
+			var trimmed = ..string.trim(line);
+			if(!#trimmed) continue;
+			if(..string.find(trimmed, "\:\s*<fatal\s+>?error\s+[A-Z]*\d*\s*\:") 
+				|| ..string.find(trimmed, "^<LINK>|<MSBUILD>|<NMAKE>|<cl>|<midl>|<rc>\s*\:\s*<fatal\s+>?error") ){
+				..table.push(errors, trimmed);
+			}
+			elseif(..string.find(trimmed, "\:\s*warning\s+[A-Z]+\d+\s*\:")){
+				..table.push(warnings, trimmed);
+			}
+		}
+		return errors, warnings;
+	}
+	
+	findInstallPath = function(ver, requires){
+		var cacheKey = "(process.vswhere.install):" ++ tostring(ver : version : "-latest") ++ ":" ++ tostring(requires : "");
+		var cached = ..thread.get(cacheKey);
+		if(#cached && ..io.exists(cached)) return cached;
+		
+		var args = buildVersionArgs(ver, requires);
+		..table.push(args, "-property", "installationPath");
+		var vsInfo, err = ..process.vswhere(args);
+		var path = vsInfo[[1]][["installationPath"]];
+		if(!#path){
+			return null, err : "找不到匹配的 Visual Studio 或 Build Tools 安装实例";
+		}
+		..thread.set(cacheKey, path);
+		return path;
+	}
+	
+	findDevCmd = function(ver){
+		var installPath, err = findInstallPath(ver);
+		if(!installPath) return null, err;
+		
+		var path = ..io.joinpath(installPath, "Common7\Tools\vsdevcmd.bat");
+		if(..io.exists(path)) return path, installPath;
+		
+		path = ..io.joinpath(installPath, "VC\Auxiliary\Build\vcvarsall.bat");
+		if(..io.exists(path)) return path, installPath;
+		
+		return null, "在 VS 目录下找不到 vsdevcmd.bat: " ++ installPath;
+	}
+	
+	findMsBuild = function(ver){
+		var installPath, err = findInstallPath(ver, "Microsoft.Component.MSBuild");
+		if(!installPath) return null, "找不到包含 MSBuild 的 Visual Studio 或 Build Tools 安装实例";
+		
+		var candidates = {
+			..io.joinpath(installPath, "MSBuild\Current\Bin\MSBuild.exe");
+			..io.joinpath(installPath, "MSBuild\Current\Bin\amd64\MSBuild.exe");
+			..io.joinpath(installPath, "MSBuild\15.0\Bin\MSBuild.exe");
+		};
+		for(i=1; #candidates){
+			if(..io.exists(candidates[i])) return candidates[i], installPath;
+		}
+		return null, `在找到的 VS 目录下找不到 MSBuild.exe: ${installPath}`;
+	}
+	
+	dev = function(workDir, ver, arch){
+		var path, err = findDevCmd(ver);
+		if(!path) return null, err;
+		
+		var cmdArgs = { "/k"; path };
+		if(#arch) ..table.push(cmdArgs, "-arch=" ++ normalizeArch(arch));
+		return ..process.execute("cmd.exe", cmdArgs, , , workDir);
+	}
+	
+	pdev = function(workDir, ver, arch){
+		var path, err = findDevCmd(ver);
+		if(!path) return null, err;
+		
+		var cmdArgs = { "/k"; path };
+		if(#arch) ..table.push(cmdArgs, "-arch=" ++ normalizeArch(arch));
+		return ..process.popen("cmd.exe", cmdArgs, {
+			workDir = workDir;
+		});
+	}
+	
+	getDevEnv = function(arch, ver, forceRefresh){
+		arch = normalizeArch(arch);
+		var devCmd, installPath = findDevCmd(ver);
+		if(!devCmd) return null, installPath;
+		
+		var cacheKey = "(process.vswhere.envCache):" ++ ..string.lower(devCmd) ++ ":" ++ arch;
+		if(!forceRefresh){
+			var cached = ..thread.get(cacheKey);
+			if(type(cached) == "table" && (!cached.VCToolsInstallDir || ..io.exists(cached.VCToolsInstallDir))){
+				return ..table.assign({}, cached);
+			}
+		}
+		
+		var marker = "__AARDIO_VSWHERE_ENV_BEGIN__";
+		var isVcVarsAll = ..string.endsWith(devCmd, "vcvarsall.bat", true);
+		var initArgs = isVcVarsAll ? arch : ("-no_logo -arch=" ++ arch);
+		var fullCmd = `cmd.exe /d /s /c ""` ++ devCmd ++ `" ` ++ initArgs ++ ` && echo ` ++ marker ++ ` && set"`;
+		
+		var prcs, err = ..process.popen(, fullCmd);
+		if(!prcs) return null, err;
+		
+		var out, errOut, exitCode = prcs.readAll();
+		if(exitCode !== 0 && !..string.indexOf(out : "", marker)){
+			return null, errOut : out : "初始化 VS 开发环境失败";
+		}
+		
+		var pos = ..string.indexOf(out : "", marker);
+		var envText = pos ? ..string.slice(out, pos + #marker) : (out : "");
+		var env = {};
+		for line in ..string.lines(envText){
+			var k, v = ..string.match(line, "^([^=\s][^=]*)=(.*)$");
+			if(k) env[k] = v;
+		}
+		
+		if(!env.PATH && !env.Path){
+			return null, "未能从 vsdevcmd.bat 解析到有效的环境变量";
+		}
+		
+		..thread.set(cacheKey, env);
+		return ..table.assign({}, env);
+	}
+	
+	popen = function(cmd, options){
+		if(type(options) == "string") options = { workDir = options };
+		options = options : {};
+		
+		var env, err = getDevEnv(options.arch, options.version, options.forceRefreshEnv);
+		if(!env) return null, err;
+		
+		if(type(options.env) == "table"){
+			..table.assign(env, options.env);
+		}
+		
+		if(type(cmd) == "table"){
+			cmd = ..process.cmdArgs(cmd);
+		}
+		
+		var workDir = options.workDir ? ..io.fullpath(options.workDir) : ..io.fullpath("/");
+		return ..process.popen(, `cmd.exe /d /s /c "` ++ tostring(cmd) ++ `"`, {
+			workDir = workDir;
+			environment = env;
+			inheritEnvironment = false;
+		});
+	}
+	
+	exec = function(cmd, options){
+		var prcs, err = popen(cmd, options);
+		if(!prcs) return null, err, -1;
+		
+		var out, errOut, exitCode = prcs.readAll();
+		var combined = ..string.concat(out, (#out && #errOut) ? '\r\n' : null, errOut) : "";
+		var errors, warnings = parseDiagnostics(combined);
+		var ok = (exitCode === 0);
+		var errMsg;
+		if(!ok){
+			errMsg = #errors ? ..string.join(errors, '\r\n') : (#errOut ? ..string.trim(errOut) : (#out ? ..string.trim(out) : ("进程退出码: " ++ tostring(exitCode))));
+		}
+		
+		return {
+			ok = ok;
+			exitCode = exitCode;
+			output = out;
+			stdErr = errOut;
+			errors = errors;
+			warnings = warnings;
+		}, errMsg, exitCode;
+	}
+	
+	var getBuildArgs = function(projectPath, configuration, target, ...){
+
+		configuration = configuration : "Release";
+		target = target : "Build"; // 常用目标: Build, Rebuild, Clean
+		
+		projectPath = ..io.fullpath(projectPath);
+		
+		if(!..io.exists(projectPath)){
+			return null, "指定的项目文件或解决方案不存在: " + projectPath;
+		}
+		
+		var msbuildPath, err = findMsBuild(version);
+		if(!msbuildPath){
+			return null, err;
+		}
+		
+		var args = {
+			projectPath;
+			"/t:" + target; 
+			"/p:Configuration=" + configuration; 
+			"/nologo"; 
+		}
+		
+		if(..table.next([...])){
+			..table.push(args, ...);
+		}
+		
+		return msbuildPath,args;
+		
+	}
+	
+	build = function(projectPath, configuration, target, ...){
+		var msbuildPath,args = getBuildArgs(projectPath, configuration, target, ...);
+		if(!msbuildPath) return null, args;
+	 
+		var prcs, err = ..process(msbuildPath, args, {
+			workDir = ..io.splitpath(..io.fullpath(projectPath)).dir; // 在项目文件所在目录执行
+		});
+		if(!prcs) return null, err;
+		
+		var ok, exitCode = prcs.waitOne();
+		prcs.free();
+		return ok && (exitCode === 0), exitCode;
+	}
+	
+	pbuild = function(projectPath, configuration, target, ...){
+		var msbuildPath,args = getBuildArgs(projectPath, configuration, target, ...);
+		if(!msbuildPath) return null, args;
+	 
+		return ..process.popen(msbuildPath, args, {
+			workDir = ..io.splitpath(..io.fullpath(projectPath)).dir; // 在项目文件所在目录执行
+		});
+	}
+	
+	buildReport = function(projectPath, configuration, target, ...){
+		var prcs, err = pbuild(projectPath, configuration, target, ...);
+		if(!prcs) return null, err, -1;
+		
+		var out, errOut, exitCode = prcs.readAll();
+		var combined = ..string.concat(out, (#out && #errOut) ? '\r\n' : null, errOut) : "";
+		var errors, warnings = parseDiagnostics(combined);
+		var ok = (exitCode === 0);
+		var errMsg;
+		if(!ok){
+			errMsg = #errors ? ..string.join(errors, '\r\n') : (#errOut ? ..string.trim(errOut) : (#out ? ..string.trim(out) : ("MSBuild 退出码: " ++ tostring(exitCode))));
+		}
+		
+		return {
+			ok = ok;
+			exitCode = exitCode;
+			output = out;
+			stdErr = errOut;
+			errors = errors;
+			warnings = warnings;
+		}, errMsg, exitCode;
+	}
+}
+
+/**intellisense()
+process.vswhere = Visual Studio 安装实例定位与 C++/MSBuild 编译工具。\n[官网示例]( https://github.com/microsoft/vswhere/wiki/examples ) \n仅需要探查与自动安装 VC++ 运行时请使用库 sys.vc14
+process.vswhere(__) = Visual Studio 安装实例定位工具。\n参数可以是一个或多个字符串类型的命令行参数,\n只有一个参数时可以包含空格,不会添加双引号或转义符,\n如果有多个参数,则包含空格的参数按命令行参数规则添加双引号
+process.vswhere.findInstallPath(.(version,requires) = 查找 Visual Studio 或 Build Tools 安装根目录。\n失败返回 null, 错误信息
+process.vswhere.findDevCmd(.(version) = 查找 vsdevcmd.bat（或 vcvarsall.bat）完整路径。\n第二个返回值为 VS 安装根目录；失败返回 null, 错误信息
+process.vswhere.findMsBuild(.(version) = 查找 MSBuild.exe 完整路径。\n第二个返回值为 VS 安装根目录；失败返回 null, 错误信息
+process.vswhere.getDevEnv(.(arch,version,forceRefresh) = 获取并跨线程缓存 vsdevcmd.bat 初始化后的环境变量表。\n@arch 默认为 "x86"（32 位 aardio 原生组件默认架构），也可指定 "amd64"/"x64"。\n首次调用后自动缓存在进程共享区，后续调用无需重复运行 vsdevcmd.bat
+process.vswhere.popen(.(cmd,options) = 在缓存的 VS 开发人员命令行环境中启动进程管道（process.popen 对象）。\n@cmd 可为命令行字符串或参数数组（如 `cl /nologo /LD test.cpp`）。\n@options 可为工作目录字符串，或包含 workDir, arch("x86"|"amd64"), version, env 的表
+process.vswhere.popen() = !process_popen.
+process.vswhere.exec(.(cmd,options) = 在缓存的 VS 开发人员命令行环境中同步执行命令（cl/link/nmake/midl/rc/msbuild 等）。\n@options 可为工作目录字符串，或包含 workDir, arch(默认"x86"), version, env 的表。\n返回结果表 {ok,exitCode,output,stdErr,errors,warnings}, 错误信息, 退出码
+process.vswhere.dev(.(workDir,version,arch) = 打开 VS 开发人员命令行窗口进程，成功返回进程 ID 。\n- 可选用参数 @workDir 指定工作目录。\n- 可选用参数 @version 指定版本，默认为 process.vswhere.version 。\n如果为 `-legacy` 则可查找 VS2017 之前的旧版本（例如 VS2010,VS2015）\n- 可选用参数 @arch 指定目标架构（如 "x86", "amd64"）
+process.vswhere.pdev(.(workDir,version,arch) = 打开交互式 VS 开发人员命令行管道进程（成功返回 process.popen 对象）。\n- 可选用参数 @workDir 指定工作目录。\n- 可选用参数 @version 指定版本，默认为 process.vswhere.version 。\n如果为 `-legacy` 则可查找 VS2017 之前的旧版本（例如 VS2010,VS2015）\n- 可选用参数 @arch 指定目标架构（如 "x86", "amd64"）
+process.vswhere.pdev() = !process_popen.
+process.vswhere.build( = 调用 MSBuild 编译项目并等待完成。\n编译成功返回 true, 0；失败返回 false/null, 退出码或错误信息。\n查找 Visual Studio 安装实例的版本参数由 process.vswhere.version 指定。
+process.vswhere.build(.(projectPath,configuration,target,->->->) = 参数 @projectPath 指定工程或解决方案路径。\n- 参数 @configuration 指定配置名，默认为 "Release"\n- 参数 @target 可选指定为 "Build","Rebuild","Clean","Publish","Restore"，默认值 "Build"\n可选指定更多参数（如 "/p:Platform=Win32"），自动处理命令行转义。
+process.vswhere.pbuild( = 调用 MSBuild 编译项目。\n启动成功返回进程管道（ process.popen 对象），否则返回 null,错误信息。\n查找 Visual Studio 安装实例的版本参数由 process.vswhere.version 指定。
+process.vswhere.pbuild(.(projectPath,configuration,target,->->->) = 参数 @projectPath 指定工程或解决方案路径。\n- 参数 @configuration 指定配置名，默认为 "Release"\n- 参数 @target 可选指定为 "Build","Rebuild","Clean","Publish","Restore"，默认值 "Build"\n可选指定更多参数（如 "/p:Platform=Win32"），自动处理命令行转义。
+process.vswhere.pbuild() = !process_popen.
+process.vswhere.buildReport(.(projectPath,configuration,target,->->->) = 调用 MSBuild 编译项目并解析输出，返回 {ok,exitCode,output,stdErr,errors,warnings}, 错误摘要, 退出码。
+process.vswhere.version = 查询或执行命令时默认使用的版本参数。\n默认值为 `-latest`，表示查找 VS2017 以及之后的最新版本。
+end intellisense**/
+
+/**details(示例)
+
+常用参数示例：
+
+- `process.vswhere("-prerelease -property installationPath")` 默认列出 VS2017 以及之后版本的所有 Visual Studio 安装实例的安装目录
+- `process.vswhere("-prerelease -legacy -property installationPath")` 默认列出所有版本（例如 VS2010,VS2015 等旧版本）的所有 Visual Studio 安装实例的安装目录。
+- `process.vswhere.pdev(.("/","-legacy")` 以参数 @1 为工作目录，\n运行 `VS 安装目录 + "Common7\Tools\vsdevcmd.bat"`。\n返回进程管道实例（process.popen 对象）。\n参数 @2 不指定时默认为 `-latest`（仅返回 VS2017 以及之后的最新版本）
+
+> 参数支持用 `-version <range` 按版本范围筛选。支持语法如 `-version [16.0,17.0)`（表示大于等于 16.0 且小于 17.0，即 VS2019）。
+
+导入 inet.installer 后可用以下 aardio 代码自动安装 Build 工具：
+
+`inet.installer("Visual Studio Build Tools","https://aka.ms/vs/stable/vs_BuildTools.exe","--nocache --add Microsoft.VisualStudio.Workload.ManagedDesktopBuildTools --add Microsoft.Net.Component.4.8.TargetingPack --add Microsoft.VisualStudio.Component.NuGet")`
+end details**/

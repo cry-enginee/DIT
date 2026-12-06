@@ -1,0 +1,425 @@
+// .NET 8+ SDK：发现、按需安装与独立版本绑定
+import process.popen;
+import process.mutex;
+import win.path;
+import JSON;
+
+var createSdk;
+namespace process;
+
+class dotnet {
+    ctor(version,options) {{
+        return createSdk(version,options);
+    }};
+}
+
+namespace dotnet {
+    var preferredPath;
+    var cache = {};
+
+    var parseVersion = function(value){
+        if(type(value)!="string") return;
+        var major,minor,patch = ..string.match(value,"^(\d+)\.(\d+)\.(\d+)$");
+        if(!major) return;
+        return {major=tonumber(major);minor=tonumber(minor);patch=tonumber(patch);version=value};
+    }
+
+    var newer = function(a,b){
+        if(!b) return true;
+        if(a.major!=b.major) return a.major>b.major;
+        if(a.minor!=b.minor) return a.minor>b.minor;
+        return a.patch>b.patch;
+    }
+
+    var requestVersion = function(value){
+        if(value===null) return {key="auto"};
+        if(type(value)=="number") value=tostring(value);
+        if(type(value)!="string") return null,"SDK 版本应为 8、8.0、完整版本号或 latest。";
+        value=..string.trim(value);
+        if(..string.lower(value)=="latest") return {key="latest"};
+        if(..string.match(value,"^\d+$")) value ++= ".0";
+        var major,minor = ..string.match(value,"^(\d+)\.(\d+)$");
+        if(major){
+            if(tonumber(major)<8) return null,"仅支持 .NET 8 及以上的稳定 SDK。";
+            return {key=value;major=tonumber(major);minor=tonumber(minor)};
+        }
+        var v=parseVersion(value);
+        if(!v || v.major<8) return null,"仅支持 .NET 8+ 稳定 SDK：请指定 8.0、10.0.401 等版本或 latest。";
+        v.key=value;
+        return v;
+    }
+
+    var matches = function(v,request){
+        if(!v || v.major<8) return false;
+        if(!request.major) return true;
+        if(v.major!=request.major || v.minor!=request.minor) return false;
+        return request.patch===null || v.patch==request.patch;
+    }
+
+    var selectSdk = function(items,request){
+        var best;
+        for i,item in items {
+            if(matches(item,request) && newer(item,best)) best=item;
+        }
+        return best;
+    }
+
+    var environment = function(custom){
+        // 原始环境块原样传递；表参数在子进程内合并，绝不修改父进程环境。
+        if(custom!==null && type(custom)!="table") return custom;
+        var env = {
+            DOTNET_CLI_TELEMETRY_OPTOUT="1";
+            DOTNET_NOLOGO="1";
+            DOTNET_GENERATE_ASPNET_CERTIFICATE="false";
+            DOTNET_CLI_FORCE_UTF8_ENCODING="1";
+        };
+        for name,value in custom {
+            env[..string.upper(name)]=value;
+        }
+        return env;
+    }
+
+    launch = function(path,sdkDll,defaultDir,parameters, startupInfo,...){
+      
+      	// 第 2 个用户参数是普通标量时按多参数合成；表或 null 是 startupInfo
+        if( type(startupInfo) == type.string || type(startupInfo) == type.number || type(startupInfo) == type.boolean ){
+   			parameters = [parameters;startupInfo;...];
+   			startupInfo = null;
+   		}
+   		
+        startupInfo=..table.assign({},startupInfo);
+        startupInfo.workDir=..io.fullpath(startupInfo.workDir : defaultDir : "/");
+        startupInfo.environment=environment(startupInfo.environment);
+        
+        var dir,err=..io.createDir(startupInfo.workDir);
+        if(!dir) return null,err : "无法创建命令工作目录。";
+
+        parameters=..process.cmdArgs(parameters);
+        if(sdkDll){
+            var prefix=..process.cmdArgs(["exec",sdkDll]);
+            if(#parameters) parameters=prefix ++ " " ++ parameters;
+            else parameters=prefix;
+        }
+        
+        var pipe,err=..process.popen(path,parameters,startupInfo);
+        if(!pipe) return null,err;
+        pipe.codepage=65001;
+        return pipe;
+    }
+
+    var parseSdks = function(output,path){
+        var list=[];
+        for version,dir in ..string.each(output,"^(\d+\.\d+\.\d+)\s+\[([^\]]+)\]\s*$") {
+            var v=parseVersion(version);
+            if(v && v.major>=8){
+                v.path=path;
+                v.sdkDir=..io.joinpath(dir,version);
+                v.sdkDll=..io.joinpath(v.sdkDir,"dotnet.dll");
+                ..table.push(list,v);
+            }
+        }
+        return list;
+    }
+
+    var probe = function(path){
+        if(!..io.exists(path)) return [];
+        var pipe,err=launch(path,null,..io.splitpath(path).dir,"--list-sdks");
+        if(!pipe) return null,err;
+        var output,stderr,exitCode=pipe.readAll();
+        if(exitCode!==0) return null,output : stderr;
+        var items=[];
+        for i,sdk in (parseSdks(output,path)) {
+            if(..io.exists(sdk.sdkDll)) ..table.push(items,sdk);
+        }
+        return items;
+    }
+
+    var candidates = function(options,installDir){
+        var paths,seen=[],{};
+        var add=function(path){
+            if(!#path) return;
+            path=..io.fullpath(path);
+            var key=..string.lower(path);
+            if(!seen[key]){
+                seen[key]=true;
+                ..table.push(paths,path);
+            }
+        }
+        var explicitPath=options.path : preferredPath;
+        if(explicitPath) add(explicitPath);
+        else {
+            add(..io.joinpath(installDir,"dotnet.exe"));
+            for i,root in [..string.getenv("DOTNET_ROOT_X64"),..string.getenv("DOTNET_ROOT"),..string.getenv("ProgramW6432"),..string.getenv("ProgramFiles")] {
+                if(#root){
+                    if(i<=2) add(..io.joinpath(root,"dotnet.exe"));
+                    else add(..io.joinpath(root,"dotnet","dotnet.exe"));
+                }
+            }
+            add(..io.appData("Microsoft\dotnet\dotnet.exe"));
+            var profile=..string.getenv("USERPROFILE");
+            if(#profile) ..table.push(paths,..io.joinpath(profile,".dotnet","dotnet.exe"));
+            add(..win.path.search("dotnet.exe"));
+        }
+        return paths;
+    }
+
+    var chooseLatest = function(data){
+        var best;
+        for i,release in data[["releases-index"]] {
+            var phase=release["support-phase"];
+            var v=parseVersion(release["latest-sdk"]);
+            if(v && v.major>=8 && (phase=="active" || phase=="maintenance") && newer(v,best)) best=v;
+        }
+        if(!best) return null,"微软发布索引未包含可用的 .NET 8+ 稳定 SDK。";
+        best.key=best.version;
+        return best;
+    }
+
+    var latestVersion = function(){
+        import web.rest.client;
+        var text,err=..web.rest.client().get("https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json");
+        if(!text) return null,err;
+        var data,err=..JSON.tryParse(text);
+        if(!data) return null,err;
+        return chooseLatest(data);
+    }
+
+    var installCore = function(request,options,dir){
+        var path=..io.joinpath(dir,"dotnet.exe");
+        // 获取安装锁后再次发现，复用其他线程/进程刚安装的 SDK。
+        var current=probe(path);
+        var sdk=selectSdk(current,request);
+        if(sdk) return sdk;
+        var ok,err=..io.createDir(dir);
+        if(!ok) return null,err : "无法创建 SDK 安装目录。",{phase="install";path=dir};
+
+        import web.rest.client;
+        var script=..io.tmpname("aardio-dotnet-",".ps1");
+        var file,err=..web.rest.client().download(script,"https://dot.net/v1/dotnet-install.ps1");
+        if(!file){
+            ..io.remove(script);
+            return null,err : "下载 dotnet-install.ps1 失败。",{phase="download"};
+        }
+        // 不指定 Architecture：官方脚本用默认值 <auto> 检测操作系统架构。
+        var args=["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",file,"-InstallDir",dir,"-NoPath"];
+        if(request.patch!==null) ..table.append(args,["-Version",request.version]);
+        else ..table.append(args,["-Channel",request.key,"-Quality","GA"]);
+        // 补装旧版时保留新版 host；升级 SDK 时仍更新 host。
+        var newest=selectSdk(current,{});
+        if(newest && newer(newest,{major=request.major;minor=request.minor;patch=request.patch : 0})){
+            ..table.push(args,"-SkipNonVersionedFiles");
+        }
+        var ps,err=..process.popen.ps(args,{workDir=dir});
+        if(!ps){
+            ..io.remove(script);
+            return null,err,{phase="install"};
+        }
+        var output=[];
+        for all,out,stderr in ps.each(100) {
+            ..table.push(output,all);
+            if(options.echo) ..print(out,stderr);
+        }
+        var exitCode=ps.getExitCode();
+        ps.close();
+        ..io.remove(script);
+        var log=..string.join(output);
+        if(exitCode!==0) return null,".NET SDK 安装失败：" + log,{phase="install";exitCode=exitCode;output=log;path=dir};
+        var items,err=probe(path);
+        sdk=selectSdk(items,request);
+        if(!sdk) return null,"安装后未找到所需 SDK：" + request.key,{phase="verify";output=log;error=err;path=dir};
+        sdk.installLog=log;
+        return sdk;
+    }
+
+    var installSdk = function(request,options,dir){
+        import crypt;
+        var lockDir=..string.trimRight(..io.fullpath(dir),"/\");
+        var name="aardio.dotnet.install3." + ..crypt.sha256(..string.lower(lockDir));
+        // 复用标准库互斥量；仅锁安装目录，不串行构建任务。
+        
+        var mutex=..process.mutex(name,false);
+        if(!mutex) return null,..lasterr(),{phase="install-lock"};
+        if(!mutex.waitOne(600000)){
+            mutex.close();
+            return null,"等待另一个 .NET SDK 安装任务超时。",{phase="install-lock"};
+        }
+  
+        var ok,sdk,err,info=call(installCore,null,request,options,dir);
+        mutex.release();
+        mutex.close();
+        if(!ok) return null,tostring(sdk),{phase="install"};
+        return sdk,err,info;
+    }
+
+    var resolve = function(request,options){
+      
+        var dir=..io.fullpath(options.installDir : ..io.appData("Microsoft\dotnet"));
+        var key=..string.join([request.key,options.path : preferredPath : "",dir],'\n');
+        var saved=cache[key];
+        if(saved && ..io.exists(saved.path) && ..io.exists(saved.sdkDll)) return ..table.assign({},saved);
+        if(request.key=="latest"){
+            var r,err=latestVersion();
+            if(!r) return null,err,{phase="metadata"};
+            request=r;
+        }
+        var found,errors=[],[];
+        var paths=candidates(options,dir);
+        for i,path in paths {
+            var items,err=probe(path);
+            if(items) ..table.append(found,items);
+            elseif(err) ..table.push(errors,{path=path;error=err});
+        }
+        var sdk=selectSdk(found,request);
+        if(!sdk){
+            if(options.install===false) return null,"未找到所需 .NET SDK：" + request.key,{phase="discovery";paths=paths;errors=errors};
+            if(request.key=="auto"){
+                var r,err=latestVersion();
+                if(!r) return null,err,{phase="metadata";errors=errors};
+                request=r;
+            }
+            var err,info;
+            sdk,err,info=installSdk(request,options,dir);
+            if(!sdk) return null,err,info;
+        }
+        cache[key]=..table.assign({},sdk);
+        cache[key].installLog=null;
+        return sdk;
+    }
+
+    setPath = function(path){
+        preferredPath=path ? ..io.fullpath(path);
+        cache={};
+    }
+
+    createSdk = function(version,options){
+        options=options : {};
+        if(type(options)!="table") return null,"SDK 选项必须是表。",{phase="options"};
+        var request,err=requestVersion(version);
+        if(!request) return null,err,{phase="version"};
+        var sdk,err,info=resolve(request,options);
+        if(!sdk) return null,err,info;
+        
+        sdk = ..table.assign({},sdk); // 隔离不同实例的 workDir
+        
+        var path,sdkDll=sdk.path,sdk.sdkDll;
+        sdk.workDir=options.workDir : workDir : "/";
+        
+        sdk.run=function(...){ 
+        	return launch(path,sdkDll,sdk.workDir,...); 
+        }
+        
+        sdk@ = { _call = sdk.run }
+        return sdk;
+    }
+
+    getPath = function(echo){
+        var sdk,err,info=createSdk(null,{echo=echo});
+        if(!sdk) return null,err,info;
+        return sdk.path;
+    }
+}
+
+/*****intellisense()
+process.dotnet = 创建 .NET 8+ SDK 调用对象。仅发现与自动安装稳定 SDK；运行时不等于 SDK。
+process.dotnet( = 发现/安装并返回独立的 SDK 调用对象。不修改全局版本、PATH 或 global.json。\n成功返回对象，失败返回 null、错误信息、诊断表。
+process.dotnet(.(版本,选项) = 版本省略：复用最高本地稳定 SDK（8+），没有则安装最新稳定版。\n8 或 "8.0"：同主次版本最高本地稳定 SDK，缺少则安装该系列最新稳定版。\n"10.0.401"：精确 SDK 版本。"latest"：查询微软当前最新稳定 SDK。\n发现结果在线程内缓存；setPath 可清除缓存。\n选项可指定 workDir、path（限定发现路径）、installDir（私有安装目录）、install=false（不安装）、echo=true（回显安装输出）。
+process.dotnet() = !processDotnetSdk.
+process.dotnet.workDir = 可选指定默认命令工作目录，不指定则默认为应用程序基准目录。\n单次 startupInfo.workDir 优先，不修改系统当前目录。
+process.dotnet.setPath(__) = 指定优先使用的 dotnet.exe，清除发现缓存；null 恢复自动发现。\n此路径没有合适 SDK 时仍可安装到用户私有目录，不改写指定路径。
+process.dotnet.getPath(__) = 获取具有现代稳定 SDK 的 dotnet.exe 路径，无可用 SDK 时自动安装最新稳定版。\n可选参数 @1 为 true 时回显安装输出。失败返回 null、错误信息、诊断表。
+!processDotnetSdk.path = dotnet.exe 的完整路径。
+!processDotnetSdk.version = 实际选择的完整 SDK 版本；不等于项目的 TargetFramework。
+!processDotnetSdk.sdkDir = 实际 SDK 目录。
+!processDotnetSdk.workDir = 自定义当前实例的命令工作目录，各实例独立。\n构造时依次采用 options.workDir、process.dotnet.workDir、应用程序基准目录。\n单次调用第 2 个参数中的 workDir 可临时覆盖，不修改实例。
+!processDotnetSdk.run( = 此方法名为对象的默认方法，可省略方法名 `.run`。\n通过 dotnet exec 调用所选 SDK 的 dotnet.dll，绑定 SDK 版本。\n不受其他目录 global.json 的 CLI 版本选择影响，不修改该文件。\n仅用于 SDK 命令；运行普通应用 DLL 可使用 process.popen 。\n\n返回 UTF-8 进程管道（process.popen），readAll 方法返回完整输出、stderr、退出码。\n环境表默认关闭欢迎信息、遥测与开发证书生成，并指定 UTF-8；单次环境表可覆盖，原始环境块原样传递。
+!processDotnetSdk.run(.(cmdArgs,startupInfo) = 所有参数用法与 process.popen 相同。\n@cmdArgs 优先传单个字符串，用空格分隔命令行参数。\n数组参数调用 process.cmdArgs 自动转义与拼接。\n仅第 2 个用户参数可指定 STARTUPINFO；多字符串形式不从末尾提取表。\nstartupInfo 同 process.popen；单次工作目录和环境变量优先。
+!processDotnetSdk.run(.(cmdArgs->->->) = 命令行参数 @cmdArgs 可以是一个数组、一个或多个字符串参数。\n\n数组或多个命令行参数调用 process.cmdArgs 合并。
+!processDotnetSdk.run() = !process_popen.
+end intellisense*****/
+
+/**details(用法)
+
+### 默认调用
+
+```aardio
+import process.dotnet;
+
+//不要与标准库 dotNet 混淆，aardio 标识符区分大小写
+var dotnet,err = process.dotnet();
+if(!dotnet) error(err);
+
+var pipe,err = dotnet("--info"); 
+if(!pipe) error(err);
+
+var output,stderr,exitCode = pipe.readAll();
+print(output,stderr,exitCode);
+```
+
+### 独立选择 SDK
+
+```aardio
+import process.dotnet;
+var dotnet,err = process.dotnet("8.0");
+if(!dotnet) error(err);
+
+print("实际 SDK：",dotnet.version);
+var pipe,err = dotnet("--version");
+
+if(!pipe) error(err);
+print(pipe.readAll());
+```
+
+`process.dotnet("8.0")` 选择 SDK 8，不会因同时安装 SDK 10 而偷偷使用 SDK 10。
+要用 SDK 10 编译 net8.0 项目，则选择 SDK 10，并在 csproj 中设置 `TargetFramework=net8.0`。
+`dotnet(...)`（等同于 `dotnet.run(...)`）直接运行所选 SDK 的 CLI 程序；普通应用 DLL 可用 `process.popen(dotnet.path,"应用.dll")` 执行。
+构造 SDK 对象不连接 AutoCAD，也不把现代程序集载入 aardio 的 .NET Framework CLR。
+
+工作目录通常只需设置一次 `dotnet.workDir`，各实例互不影响。构造时依次采用 `options.workDir`、`process.dotnet.workDir`、应用程序基准目录；单次调用第 2 个参数中的 `workDir` 可临时覆盖，但不修改实例的默认值。
+
+### 编译 C# 为 DLL
+
+```aardio 
+import process.dotnet;
+
+print("正在准备 .NET SDK"); //交互环境应提示，避免长时间安装阻塞，Agent 环境可省略
+var dotnet,err = process.dotnet("8.0");
+if(!dotnet) error(err);
+
+print("正在编译"); //无头自动化环境可省略
+dotnet.workDir = "/build-dotnet-demo";
+string.saveFiles(dotnet.workDir,{
+	"Hello.csproj" = /***
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+</Project>
+***/;
+	"Hello.cs" = /***
+public static class Hello { 
+	public static int Add(int a,int b) => a+b; 
+}
+***/;
+});
+ 
+/*
+命令行参数支持多种写法，与 process/process.popen 相同：
+STARTUPINFO 只放在第 2 个用户参数，不从多个参数的末尾提取表。
+dotnet("build Hello.csproj -c Release",{workDir="/build-dotnet-demo"}); //临时覆盖目录
+dotnet("build","Hello.csproj","-c","Release"); //多个字符串由 aardio 负责命令行转义与拼接
+dotnet(["build","Hello.csproj","-c","Release"]); //数组由 aardio 负责命令行转义与拼接
+dotnet(["build","Hello.csproj","-c","Release"],{workDir="/build-dotnet-demo"});
+*/
+var pipe,err = dotnet("build Hello.csproj -c Release");
+if(!pipe) error(err);
+
+var output,stderr,exitCode = pipe.readAll();
+if(exitCode!=0) error(output);
+
+var dll = io.joinpath(dotnet.workDir,"bin/Release/net8.0/Hello.dll");
+print(dll);
+```
+
+安装使用微软官方脚本，默认目录为 `%LOCALAPPDATA%\Microsoft\dotnet`，无需管理员权限，不改系统 SDK/PATH。
+首次安装、还原参考包需要联网；复用已安装 SDK 不联网。显式 `latest` 首次查询在线发布索引。
+构建的完整错误可能在 stdout；以 `readAll()` 的第 3 个返回值 `exitCode==0` 判断构建进程成功，不能仅检查 stderr 或旧 DLL 是否存在。
+
+end details**/

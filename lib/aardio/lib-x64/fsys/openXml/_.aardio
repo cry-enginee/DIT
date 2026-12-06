@@ -1,0 +1,297 @@
+import zlib.unzip;
+import fsys.openXml.xml;
+import fsys.openXml.uri;
+import fsys.openXml.file;
+namespace fsys.openXml;
+
+self._VERSION = "0.24.0";
+var ctUri = "http://schemas.openxmlformats.org/package/2006/content-types";
+var relUri = "http://schemas.openxmlformats.org/package/2006/relationships";
+var officeRel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+var strictOfficeRel = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+
+var normalizeName = ..fsys.openXml.uri.normalizeName;
+resolveTarget = ..fsys.openXml.uri.resolveTarget;
+var relationshipPart = ..fsys.openXml.uri.relationshipPart;
+
+var limitsFor = function(options){
+    if(options===null) options = {};
+    if(type(options)!="table") return null,"options 必须是表";
+    var limits = {maxEntries=10000;maxPartBytes=16777216;maxReadBytes=134217728;maxXmlDepth=128;maxXmlNodes=200000};
+    var ceilings = {maxEntries=100000;maxPartBytes=134217728;maxReadBytes=1073741824;maxXmlDepth=256;maxXmlNodes=2000000};
+    for k,v in limits {
+        if(options[k]!==null){
+            var n = options[k];
+            if(type(n)!="number" || n!=n || n<1 || n>ceilings[k] || n%1) return null,"无效的限额参数：" + k;
+            limits[k] = n;
+        }
+    }
+    return limits;
+}
+
+// 查询文件标识后立即关闭句柄，避免身份检查本身阻塞后面的重命名提交。
+var fileIdentity = ..fsys.openXml.file.identity;
+
+open = function(path,options){
+    var limits,err = limitsFor(options);
+    if(!limits) return null,err;
+    if(type(path)!="string" || !#path || !..fsys.isFile(path)) return null,"文件不存在或不是普通文件";
+    var fullpath = ..io.fullpath(path);
+    // 纯内存读取（参数 @2 为 false ）：不计算解压路径，条目名按原始字节返回（OPC 部件名只允许 ASCII，不做代码页转换）。
+    var zip = ..zlib.unzip(fullpath,false);
+    if(!zip) return null,"不是可读取的 ZIP/OpenXML 包（传统 Office 二进制或加密文档不受支持）";
+    zip.codepage = 65001;
+    var entries = [], zipEntries = [], index = {}, defaults = {}, overrides = {}, readBytes = 0, closed = false;
+    var pkg = {path=fullpath};
+    pkg.close = function(){
+        if(!closed){ closed = true; zip.close(); }
+        return true;
+    }
+    ..table.gc(pkg,"close");
+    var fail = function(message){ pkg.close(); return null,message; }
+    var entryCount = tonumber(zip.globalInfo.number_entry);
+    if(entryCount<1 || entryCount>limits.maxEntries) return fail("ZIP 条目数为空或超出 maxEntries");
+    var seen = 0;
+    for(i,dirName,fileName,extractPath,info in zip.eachFile()){
+        seen = i;
+        if(i>entryCount) return fail("ZIP 中央目录条目数不一致");
+        var name = fileName : dirName;
+        if(info.disk_num_start || (info.flag & 1)) return fail("不支持分卷或加密 ZIP 条目");
+        // OPC 的 ZIP 映射只按条目名尾部 / 判定目录项，不依赖外部文件属性。
+        var isDir = name[#name]==47;
+        var partName = name;
+        if(isDir) partName = ..string.sub(name,1,-2);
+        if(name[1]==47) return fail("ZIP 条目不能以 / 开头");
+        var normalized,err = normalizeName(partName);
+        if(!normalized) return fail("ZIP 条目 " + name + "：" + err);
+        ..table.push(zipEntries,{
+            name=isDir ? normalized+"/" : normalized;isDir=isDir;
+            size=tonumber(..math.size64(info.uncompressed_size,info.uncompressed_size_high));
+            compressedSize=tonumber(..math.size64(info.compressed_size,info.compressed_size_high));
+        });
+        if(!isDir){
+            var key = ..string.lower(normalized);
+            if(index[key]) return fail("ZIP 存在等价或重复部件名：" + normalized);
+            var pos,err = zip.getPos();
+            if(!pos) return fail("无法保存 ZIP 条目位置：" + err);
+            var entry = {
+                name=normalized;size=tonumber(..math.size64(info.uncompressed_size,info.uncompressed_size_high));
+                compressedSize=tonumber(..math.size64(info.compressed_size,info.compressed_size_high));
+                method=info.compression_method;pos=pos;
+            };
+            ..table.push(entries,entry); index[key] = entry;
+        }
+    }
+    if(zip.lastError) return fail("ZIP 中央目录提前结束或损坏：" + zip.lastError);
+    if(seen!=entryCount) return fail("ZIP 中央目录条目数不一致");
+
+    var lookup = function(name){
+        if(closed) return null,"包已经关闭";
+        var normalized,err = normalizeName(name);
+        if(!normalized) return null,err;
+        var e = index[..string.lower(normalized)];
+        if(!e) return null,"部件不存在：" + normalized;
+        return e;
+    }
+    pkg.hasPart = function(name){
+        var e,err = lookup(name);
+        if(e) return true;
+        return false,err;
+    }
+    pkg.readPart = function(name){
+        var e,err = lookup(name);
+        if(!e) return null,err;
+        if(e.size>limits.maxPartBytes) return null,"部件超过 maxPartBytes：" + e.name;
+        if(readBytes+e.size>limits.maxReadBytes) return null,"读取总量超过 maxReadBytes";
+        if(e.method!=0 && e.method!=8) return null,"不支持该 ZIP 压缩方法：" + e.name;
+        var ok,err = zip.setPos(e.pos);
+        if(!ok) return null,"打开 ZIP 条目失败：" + e.name + "；" + err;
+        // readCurrentFile 自行校验实际解压长度与中央目录声明一致，并校验 CRC。
+        var data,err = zip.readCurrentFile(null,limits.maxPartBytes);
+        if(data===null) return null,"ZIP 条目 " + e.name + "：" + err;
+        readBytes += #data;
+        return data;
+    }
+    // 导出原始部件，不修改 ZIP；先完成 CRC/限额校验，再提交同目录临时文件。
+    pkg.extractPart = function(name,filePath,overwrite=false){
+        if(closed) return null,"包已经关闭";
+        if(type(filePath)!="string" || !#filePath || ..string.indexOf(filePath,'\0')) return null,"输出文件路径无效";
+        var output = ..fsys.path.canonicalize(filePath);
+        var fileName = ..io.splitpath(output).file;
+        if(!#fileName || ..fsys.path.isDir(filePath) || ..fsys.path.validName(fileName)!==fileName || ..string.find(fileName,"[. ]$") || ..string.find(fileName,'[\x01-\x1F]')) return null,"输出文件名无效";
+        var stem = ..string.upper(..string.match(fileName,"^[^.]+") : "");
+        var prefix,suffix = ..string.sub(stem,1,3),..string.sub(stem,4);
+        var device = (prefix=="COM" || prefix=="LPT") && (..string.match(suffix,"^\d$") || suffix=="¹" || suffix=="²" || suffix=="³");
+        if(device || stem=="CON" || stem=="PRN" || stem=="AUX" || stem=="NUL" || stem=="CONIN$" || stem=="CONOUT$") return null,"输出文件名是 Windows 保留设备名";
+        if(..fsys.path.cmp(output,fullpath)==0) return null,"不能将部件导出到源文档自身";
+        if(..io.exists(output)){
+            var id = fileIdentity(output);
+            if(id!==null && id===fileIdentity(fullpath)) return null,"输出文件指向源文档自身";
+            if(!overwrite) return null,"输出文件已存在：" + output;
+        }
+        var data,err = pkg.readPart(name);
+        if(data===null) return null,err;
+        var dir = ..io.createDir(..io.splitpath(output).dir);
+        if(!dir) return null,"无法创建输出目录";
+        var tempPath = ..io.joinpath(dir,..io.splitpath(..io.tmpname("openxml-",".tmp")).file);
+        var saved,err = ..string.save(tempPath,data);
+        if(!saved){ ..io.remove(tempPath); return null,err : "写入部件临时文件失败"; }
+        var flags = 0;
+        if(overwrite) flags = 1/*_MOVEFILE_REPLACE_EXISTING*/;
+        if(!::Kernel32.MoveFileExW(tempPath,output,flags)){
+            var message = ..lasterr();
+            ..io.remove(tempPath);
+            return null,"提交导出文件失败：" + output + "；" + tostring(message);
+        }
+        return output;
+    }
+    pkg.readXml = function(name){
+        var data,err = pkg.readPart(name);
+        if(data===null) return null,err;
+        var root,err = xml.parse(data,limits);
+        if(!root) return null,"XML 部件 " + name + "：" + err;
+        return root;
+    }
+    pkg.getContentType = function(name){
+        var e,err = lookup(name);
+        if(!e) return null,err;
+        var ext = ..string.match(e.name,"\.([^./]+)$");
+        return overrides[..string.lower(e.name)] : (ext ? defaults[..string.lower(ext)]);
+    }
+    pkg.listParts = function(){
+        if(closed) return null,"包已经关闭";
+        var result = [];
+        for(i=1,#entries){
+            var e = entries[i];
+            ..table.push(result,{name=e.name;size=e.size;compressedSize=e.compressedSize;contentType=pkg.getContentType(e.name)});
+        }
+        return result;
+    }
+    pkg.listEntries = function(){
+        if(closed) return null,"包已经关闭";
+        var result = [];
+        for i,e in zipEntries {
+            var item = {name=e.name;isDir=e.isDir;size=e.size;compressedSize=e.compressedSize};
+            if(!e.isDir) item.contentType = pkg.getContentType(e.name);
+            ..table.push(result,item);
+        }
+        return result;
+    }
+    // 巡检可收集单条坏关系后继续；普通读取仍在首个错误处立即失败。
+    var getRelationships = function(sourcePart,reportIssue){
+        if(closed) return null,"包已经关闭";
+        if(sourcePart=="/") sourcePart = "";
+        if(type(sourcePart)!="string") return null,"源部件名无效";
+        if(#sourcePart){
+            var e,err = lookup(sourcePart);
+            if(!e) return null,err;
+            sourcePart = e.name;
+        }
+        var relName = relationshipPart(sourcePart), result = [], ids = {};
+        if(!index[..string.lower(relName)]) return result;
+        var root,err = pkg.readXml(relName);
+        if(!root) return null,err;
+        if(!xml.isElement(root,relUri,"Relationships")) return null,"关系部件根元素无效：" + relName;
+        for i,node in (xml.children(root)) {
+            var code,message,r,dest;
+            if(!xml.isElement(node,relUri,"Relationship")){
+                code="relationship-element"; message="关系部件含未知元素：" + relName;
+            }
+            else {
+                var id,typ,target = xml.attribute(node,"Id"),xml.attribute(node,"Type"),xml.attribute(node,"Target");
+                var mode = xml.attribute(node,"TargetMode");
+                r = {id=id;type=typ;target=target;external=mode==="External"};
+                if(!#id || !#typ || !#target || ids[id]){
+                    code="relationship-entry"; message="关系 Id/Type/Target 缺失或 Id 重复：" + relName;
+                }
+                elseif(mode!==null && mode!="Internal" && mode!="External"){
+                    code="relationship-target-mode"; message="关系 TargetMode 无效：" + relName;
+                }
+                else {
+                    if(!r.external){
+                        var err;
+                        dest,err = resolveTarget(sourcePart,target);
+                        if(!dest){code="relationship-target-uri"; message="关系 " + id + "：" + err;}
+                        else {
+                            var e = index[..string.lower(dest)];
+                            if(e) r.partName=e.name;
+                            else {code="relationship-target-missing"; message="关系目标不存在：" + dest;}
+                        }
+                    }
+                    ..table.push(result,r); ids[id] = true;
+                }
+            }
+            if(code){
+                if(!reportIssue) return null,message;
+                reportIssue(code,message,r,dest);
+            }
+        }
+        return result;
+    }
+    pkg.getRelationships = function(sourcePart=""){
+        return getRelationships(sourcePart);
+    }
+    pkg.$scanRelationships = function(sourcePart,reportIssue){
+        return getRelationships(sourcePart,reportIssue);
+    }
+    pkg.getMainPart = function(){
+        var rels,err = pkg.getRelationships();
+        if(!rels) return null,err;
+        var main;
+        for(i=1,#rels){
+            var r = rels[i];
+            if(r.type==officeRel || r.type==strictOfficeRel){
+                if(main || r.external) return null,"主文档关系重复或指向外部";
+                main = r.partName;
+            }
+        }
+        if(!main) return null,"缺少 officeDocument 主文档关系";
+        if(!pkg.getContentType(main)) return null,"主文档缺少内容类型声明";
+        return main;
+    }
+
+    var types,err = pkg.readXml("[Content_Types].xml");
+    if(!types) return fail(err);
+    if(!xml.isElement(types,ctUri,"Types")) return fail("[Content_Types].xml 根元素无效");
+    for i,node in (xml.children(types)) {
+        var contentType = xml.attribute(node,"ContentType");
+        if(!#contentType) return fail("内容类型声明缺少 ContentType");
+        if(xml.isElement(node,ctUri,"Default")){
+            var ext = xml.attribute(node,"Extension");
+            if(!#ext || ..string.find(ext,"[/\\\s\.]") || defaults[..string.lower(ext)]) return fail("内容类型的扩展名无效或重复");
+            defaults[..string.lower(ext)] = contentType;
+        }
+        elseif(xml.isElement(node,ctUri,"Override")){
+            var name = xml.attribute(node,"PartName");
+            if(!name || name[1]!=47) return fail("Override PartName 必须以 / 开头");
+            var normalized,err = normalizeName(name);
+            if(!normalized) return fail(err);
+            var key = ..string.lower(normalized);
+            if(overrides[key]) return fail("内容类型 Override 重复");
+            overrides[key] = contentType;
+        }
+        else return fail("内容类型声明含未知元素");
+    }
+    return pkg;
+}
+
+/*****intellisense()
+fsys.openXml = Office Open XML 文件处理基础库；\n包读取、部件导出与 PPTX/DOCX/XLSX 内容提取；0.6.0 新增 writer/editor 与 PPTX 生成/有限编辑，0.7.0 增加渐变/透明度、图片适配与精细排版，0.8.0 增加生成前版式预检 builder.check、分文种字体与线条箭头；0.9.0 增加逐段落动画、Morph 淡出回退与标题占位符/标准版式；0.10.0 增加页码字段、点击超链接、原生编号、外阴影与圆角半径；0.11.0 增加同文稿页复制/删除、表格填值与矩形合并；0.12.0 增加二维柱/条/折线/饼图和内嵌XLSX；0.13.0 增加 DOCX 结构化生成；0.14.0 增加 DOCX 受控文字替换与表格填值；0.16.0 增加普通 XLSX 固定坐标受控 editor。\n使用系统 MSXML，无 Office/WPS/.NET 运行依赖；open/read 不改源包，写入通过明确的 write/save 入口。\n纯生成可独立导入 fsys.openXml.pptx.builder，不加载读取器。
+fsys.openXml.open(path,options) = 只读打开 ZIP/OpenXML 包，验证中央目录与内容类型。\n失败返回 null,err；不支持传统 Office 二进制、分卷或加密文件。\n可选限额：maxEntries=10000,maxPartBytes=16777216,maxReadBytes=134217728,maxXmlDepth=128,maxXmlNodes=200000。
+fsys.openXml.open() = !openXmlPackage.
+fsys.openXml.resolveTarget(sourcePart,target) = 相对源部件解析包内关系目标，返回不以 / 开头的部件名。\n包根源用空字符串；禁止越界、反斜杠、外部方案、查询与片段；不访问资源。
+!openXmlPackage.path = 源文件完整路径，只读。
+!openXmlPackage.listParts() = 返回包内文件数组：name,size,compressedSize,contentType。\n包含 [Content_Types].xml；不含 ZIP 目录项。
+!openXmlPackage.listEntries() = 返回全部 ZIP 条目的元信息数组：name,isDir,size,compressedSize,contentType。\n保留实际存在的目录项（name 以 / 结尾），不合成隐式目录；不读取各条目的内容。
+!openXmlPackage.hasPart(name) = 部件存在返回 true，否则 false,err；名称可有一个前导 /。
+!openXmlPackage.extractPart(name,filePath,overwrite=false) = 将原始部件字节导出到明确指定的文件路径，返回完整输出路径；失败返回 null,err。\n默认不覆盖，禁止写回源文档；先校验长度/CRC/读取限额，再写同目录临时文件并提交。\n单次失败不留下半成品目标，也不预先清空已有目标；不是包编辑或文档生成。
+!openXmlPackage.readPart(name) = 读取单个部件为二进制字符串；空文件返回空字符串。\n检查实际长度、CRC 与累计读取限额；失败返回 null,err。
+!openXmlPackage.readXml(name) = 读取 XML 为 MSXML DOM 根元素；失败返回 null,err。\n使用 fsys.openXml.xml 查询辅助；DOM 节点限当前线程使用，关闭包后仍可读取。
+!openXmlPackage.readXml() = !msXmlNode.
+!openXmlPackage.getContentType(name) = 返回内容类型；未声明返回 null。
+!openXmlPackage.getRelationships(sourcePart="") = 返回源部件关系数组；包关系使用空字符串。\n字段 id,type,target,external,partName；外部关系没有 partName，也不会跟随。\n缺少 .rels 返回空数组；无效或缺失内部目标返回 null,err。
+!openXmlPackage.getMainPart() = 根据包关系定位主文档部件；不依赖固定目录或文件名。
+!openXmlPackage.close() = 关闭 ZIP 句柄，可以重复调用。关闭后读取返回 null,err。
+end intellisense*****/
+
+//@guide [» fsys.openXml 使用指南](doc://library/fsys/openXml/)

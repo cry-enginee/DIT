@@ -285,9 +285,9 @@ bmp.dispose();
 
 ---
 
-## 更多 DIT 跨平台与系统兼容 lib 库速览
+## 更多 DIT 自研跨平台与系统标准库速览
 
-以下均为 DIT 兼容 lib 库（`lib/aardio/`，零外部第三方 DLL），完整函数列表见 [../../FUNCTION-REFERENCE.md](../../FUNCTION-REFERENCE.md)：
+以下均为 DIT 自研 `lib/aardio/` 内置标准库（零外部第三方 DLL），完整函数列表见 [../../FUNCTION-REFERENCE.md](../../FUNCTION-REFERENCE.md)：
 
 | 库模块 | 典型导入与核心用法 | 说明 |
 |---|---|---|

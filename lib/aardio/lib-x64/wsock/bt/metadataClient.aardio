@@ -1,0 +1,241 @@
+﻿//metadataClient 元数据客户端
+import bencode;
+import wsock.tcp.client;
+import string.builder;
+import crypt;
+
+namespace wsock.bt;
+
+class metadataClient {
+    ctor(infoHash, peerId){
+        this.infoHash = infoHash;
+        this.peerId = peerId || ..string.random(20);
+        this.localUtMetadataId = 1;
+    };
+
+    getMetadata = function(ip,port,timeout){
+        
+        this.pieces = [];
+        this.totalPieces = 0;
+        this.metadataSize = 0;
+        this.remoteUtMetadataId = null;
+        this.extensionHandshake = null;
+        this.nextPieceToRequest = 0;
+        
+        var client = ..wsock.tcp.client();
+
+        if(!client.connectTimeout(ip, port, timeout||10)){
+            return null, "连接超时";
+        }
+
+        var handshake = {
+            BYTE pstrlen = 19;
+            BYTE pstr[19] = "BitTorrent protocol";
+            BYTE reserved[8] = [0x00,0x00,0x00,0x00,0x00,0x10,0x00,0x01];
+            BYTE info_hash[20] = this.infoHash;
+            BYTE peer_id[20] = this.peerId;
+        };
+        
+        if(!client.write(handshake)){
+            client.close();
+            return null, "发送握手失败";
+        }
+
+        var handshakeResponse = client.read( {
+            BYTE pstrlen;
+            BYTE pstr[19];
+            BYTE reserved[8];
+            BYTE info_hash[20];
+            BYTE peer_id[20];
+        });
+  
+        if(handshakeResponse[["info_hash"]] !== this.infoHash){
+            client.close();
+            return null, "握手响应无效";
+        }
+
+        var bencodedData = ..bencode.encode({
+            m = {
+                ut_metadata = this.localUtMetadataId;
+            };
+        });
+        
+        var extensionHandshake = {
+            INT length = ..raw.swap(#bencodedData + 2,"INT"); 
+            BYTE msgType = 20;
+            BYTE extendedMsgId = 0;
+        	BYTE payload[] = bencodedData; 
+        	_struct_aligned=1;
+        };
+
+        if(!client.write(extensionHandshake)){
+            client.close();
+            return null, "发送扩展握手失败";
+        }
+        
+        var metadata, err = this._handleMessages(client);
+        client.close();
+
+        return metadata, err;
+    };
+
+ 	_handleMessages = function(client){
+ 	
+    	while(true){
+        	var lengthPrefix = client.read({INT value});
+        	if(!lengthPrefix) {
+            	if(this.totalPieces && (#this.pieces >= this.totalPieces)){
+                	return this._assembleMetadata();
+            	}
+            	
+            	return null, "读取消息长度前缀失败 (连接可能已关闭)";
+        	}
+	
+        	var length = ..raw.swap(lengthPrefix.value, "INT");
+        	if(length === 0) {
+            	continue; // Keep-alive
+        	}
+	
+        	var message = client.read(length);
+        	if( #message < length ) {
+            	return null, "读取消息体失败";
+        	}
+        
+        	var msgType = message[1];
+        		
+        	select(msgType) {
+            	case 20 {
+                	var extendedMsgId = message[2];
+                	var payload = ..string.slice(message, 3);
+	
+                	if(extendedMsgId === this.localUtMetadataId){ 
+                    	var metadataPiece = this._handleMetadataMessage(payload, client);
+                    	if(metadataPiece) return metadataPiece;
+                	}
+                	elseif(extendedMsgId === 0){
+                    	this._handleExtensionHandshake(payload,client);
+                	}
+                	else{
+                		..io.stderr.write("未处理的扩展消息 ID:", extendedMsgId,'\n');
+                	}
+            	}
+            	case 1 { // unchoke
+                	if(this.remoteUtMetadataId 
+                	    && this.totalPieces 
+                	    && this.nextPieceToRequest == 0 
+                	    && !this.pieces[0]){
+                	    if(!this._requestMetadataPiece(this.nextPieceToRequest, client)){
+            				return null, "请求第一个分块失败";
+        				}
+                	}
+            	} 
+        	}
+    	}
+    	return null, "消息循环异常退出";
+	};
+
+ 	_handleExtensionHandshake = function(payload,client){
+    	var handshake = ..bencode.decode(payload);
+    	if(!handshake) return;
+    	
+    	this.extensionHandshake = handshake;
+	
+    	if(handshake.m && handshake.m.ut_metadata){
+        	this.remoteUtMetadataId = handshake.m.ut_metadata;
+    	} else {
+        	return;
+    	}
+	
+    	if(handshake.metadata_size){
+        	this.metadataSize = handshake.metadata_size;
+        	this.totalPieces = ..math.ceil(this.metadataSize / 16384);
+    	} else {
+        	return;
+    	}
+	
+    	if(this.remoteUtMetadataId && this.totalPieces){
+        	this.nextPieceToRequest = 0;
+        	
+        	var interestedMsg = {
+            	INT length = ..raw.swap(1, "INT");
+            	BYTE msgType = 2; //interested
+            	_struct_aligned = 1;
+        	};
+        	
+        	 if(!client.write(interestedMsg)){
+            	client.close();
+            	return null, "发送 interested 消息失败";
+        	}
+    	}
+	};
+
+    _requestMetadataPiece = function(pieceIndex,client){
+        
+        //必须先创建 payload，下面要用 #payload 取长度
+        var payload = ..bencode.encode({
+            msg_type = 0; // 0表示请求
+            piece = pieceIndex;
+        });
+
+        var msgBuffer = ..raw.buffer({
+            INT length = ..raw.swap(#payload + 2, "INT"); 
+            BYTE msgType = 20;
+            BYTE extendedMsgId = this.remoteUtMetadataId;
+            BYTE payload[] = payload;
+            _struct_aligned=1;
+        });
+
+        return client.write(msgBuffer);
+    };
+    
+    _handleMetadataMessage = function(payload, client){
+        var message, pieceData = ..bencode.decode(payload);
+        if(!message){
+             ..io.stderr.write('bencode 解码 metadata 消息失败\n');
+             return null;
+        }
+
+        if(message.msg_type === 1){ // 1 == data message
+            var pieceIndex = message.piece;
+            this.pieces[pieceIndex+1] = pieceData;
+            
+            this.nextPieceToRequest++;
+            if(this.nextPieceToRequest < this.totalPieces){
+                this._requestMetadataPiece(this.nextPieceToRequest, client);
+            }
+
+            if(#this.pieces >= this.totalPieces){
+                return this._assembleMetadata();
+            }
+        } else if(message.msg_type === 2){ // 2 ==  reject metadata
+           ..io.stderr.write("Peer 拒绝提供 metadata 分块:", message.piece,'\n');
+        }
+
+        return null;
+    };
+
+    _assembleMetadata = function(){
+       
+        var metadata =  ..raw.join(this.pieces)
+        
+        // 校验大小
+        if(#metadata != this.metadataSize){
+            return null, "Metadata 大小不匹配";
+        }
+        
+    	var hash = ..crypt.sha1(metadata,"raw");
+    	if(hash != this.infoHash){ 
+        	return null,"Metadata hash 校验失败!";
+    	}
+        
+        return metadata;
+    }
+}
+
+/*****intellisense()
+wsock.bt.metadataClient = BitTorrent 协议 torrent 文件元数据下载客户端。\n\n此客户端可用于访问 process.aria2 对象的 BT 服务端口（listeningPort 属性）。
+wsock.bt.metadataClient(.infoHash,peerId) = 创建元数据下载客户端。\n\n参数 @infoHash 指定 torrent 文件 info 字段的哈希值。\n这里指的是原始哈希值，而不是 16 进制编码后的哈希文本。\n\n参数 @peerId 指定当前客户端 peer ID，不指定则随机生成（建议不要用随机值）。
+wsock.bt.metadataClient() = !wsockBtMetadataClient.
+!wsockBtMetadataClient.getMetadata( = 获取 torrent 文件元数据
+!wsockBtMetadataClient.getMetadata(.(ip,port,timeout) = 参数 @ip,@port 指定目标 peer 的 IP 与端口。\n\n参数 @timeout 指定超时，可选参数，默认值为 5 秒。\n\n成功返回元数据（buffer对象）。\n可调用 bencode.decode 函数进行解码。
+end intellisense*****/

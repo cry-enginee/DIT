@@ -1,0 +1,300 @@
+import process;
+import process.popen;
+import process.cache;
+import wsock.tcp.jsonClient;
+import JSON;
+
+namespace process.blender;
+version = "0.2.1";
+
+findPath = function(){
+    var found = path ? ..io.exists(path);
+    
+    if(!found){
+        import fsys.latest;
+     	found = ..fsys.latest("%LocalAppData%\Programs\Blender Foundation\","Blender*.*",`blender.exe`)
+    }
+    
+    if(!found) found = ..process.cache.find("blender.exe",,false);
+    if(!found){
+		found = ..process.cache.find("blender-launcher.exe");
+    }
+    
+    if(found && ..string.cmp(..io.splitpath(found).file,"blender-launcher.exe") == 0){
+        found = ..io.exists(..io.joinpath(..io.splitpath(found).dir,"blender.exe"));
+    }
+    
+    if(found) path = found;
+    return found;
+}
+
+checkPath = function(){
+    var found = findPath();
+    if(found) return found;
+    
+    import web.rest.htmlClient;
+    import inet.installer;
+    
+    var doc,err = ..web.rest.htmlClient.get("https://www.blender.org/download/");
+    if(!doc) return null,err : "无法读取 Blender 官方下载页";
+    
+    var link = doc.queryEle(tagName="a";href="blender[^\n]+windows[^\n]+\.msi/?");
+    if(!link) return null,"官网下载页未找到 Windows MSI，请手动安装或设置 process.blender.path";
+    
+    // The button is a landing page, not the MSI.
+    var doc,err=..web.rest.htmlClient.get(link.href);
+    if(!doc) return null,"解析 Blender 下载地址失败";
+    
+    var link =   doc.queryEle(tagName="a";href=`blender[^\n]+windows[^\n]+\.msi$`);
+    if(!link) return null,"获取最终 Blender 下载地址失败";
+
+    if(!..inet.installer.asInvoker("Blender",link.href)) return null,"Blender 安装未完成";
+    
+    found = findPath();
+    
+    if(!found) return null,"安装后未发现 blender.exe，请设置 process.blender.path";
+    return found;
+}
+
+// The bundled interpreter is for pure Python, not an alternative bpy host.
+findPythonPath = function(){
+    var exe = findPath();
+    if(!exe) return null,"未找到 Blender；findPythonPath 不会自动安装";
+    import fsys;
+    var candidates = [];
+    for i,name,dir in ..fsys.each(..io.splitpath(exe).dir,"^\d+\.\d+$",,"dir") {
+        var found = ..io.exists(..io.joinpath(dir,"python/bin/python.exe"));
+        if(found) ..table.push(candidates,found);
+    }
+    if(#candidates == 1) return candidates[1];
+    if(#candidates > 1) return null,"Blender 目录有多个 Python；请用 process.python.start 显式指定解释器";
+    return null,"此 Blender 安装目录中未找到内置 python.exe";
+}
+
+python = function(arguments,startInfo){
+    var exe,err = findPythonPath();
+    if(!exe) return null,err;
+    import process.python;
+    // UTF-8 mode, no .pyc writes; preserve normal Python script/module arguments.
+    var args = ..process.cmdArgs(arguments);
+    if(#args) args = "-B -X utf8 -u " ++ args;
+    else args = "-B -X utf8 -u";
+    return ..process.python.start(exe,args,startInfo);
+}
+
+var baseArgs = function(options,background){
+    var args = [];
+    
+    if(background) ..table.push(args,"--background");
+    if(options.factoryStartup !== false) ..table.push(args,"--factory-startup");
+    ..table.push(args,"--disable-autoexec");
+    
+    if(options.blendFile){
+        var file = ..io.exists(options.blendFile);
+        if(!file) return null,"blendFile 不存在";
+        ..table.push(args,file);
+    }
+    return args;
+}
+
+var backgroundProcess = function(arguments,options){
+    var exe,err = checkPath();
+    if(!exe) return null,err;
+    
+    var args,err = baseArgs(options,true);
+    if(!args) return null,err;
+    
+    ..table.append(args,["--python-exit-code","1"],arguments);
+    var p,err = ..process.popen(exe,args);
+    if(!p) return null,err;
+    p.codepage = 65001;
+    p.killOnExit();
+    return p;
+}
+
+// stdin: first line = JSON of options.args (single line; null when omitted), then the script.
+// Blender's Python runs in UTF-8 mode, so the JSON text needs no ASCII escaping.
+exec = function(code,options){
+    options := {};
+    
+    var p,err = backgroundProcess(["--python-expr","import sys, json; args = json.loads(sys.stdin.readline()); exec(compile(sys.stdin.read(), '<aardio>', 'exec'))"],options);
+    if(!p) return null,err;
+    
+    var ok,err = p.writeClose(..JSON.stringify(options.args) ++ '\n' ++ code);
+    if(!ok){ p.close(); return null,err; }
+    
+    return p;
+}
+
+execfile = function(file,options){
+    options := {};
+    
+    var fullpath = ..io.exists(file);
+    if(!fullpath) return null,"Python 脚本文件不存在";
+    if(options.args === null) return backgroundProcess(["--python",fullpath],options);
+    
+    // runpy keeps __file__ and __name__ == '__main__'; args arrive as a global.
+    var p,err = backgroundProcess(["--python-expr","import sys, json, runpy; _aa = json.loads(sys.stdin.read()); runpy.run_path(_aa['file'], init_globals={'args': _aa['args']}, run_name='__main__')"],options);
+    if(!p) return null,err;
+    
+    var ok,err = p.writeClose(..JSON.stringify({file=fullpath;args=options.args}));
+    if(!ok){ p.close(); return null,err; }
+    
+    return p;
+}
+
+sessionPath = function(session="default"){
+    if(!..string.match(session,"^[\w-]{1,64}$")) return null,"会话名称只能包含 1 到 64 个英文字母、数字、下划线、连字符";
+    return ..io.joinpath(..io.appData("aardio/process.blender/sessions"),session + ".json");
+}
+
+connect = function(sessionOrInfo="default",timeoutMs=30000){
+    if(timeoutMs <= 0) return null,"timeoutMs 必须大于 0";
+    
+    var info = sessionOrInfo;
+    if(type(info)=="string"){
+        var file,err = sessionPath(info);
+        if(!file) return null,err;
+        info,err = ..JSON.load(file);
+        if(!info) return null,err : "会话不存在，请先调用 jsonRpc";
+    }
+    
+    if(info[["host"]] !== "127.0.0.1" || type(info[["port"]]) != "number" || !#info[["token"]]) return null,"无效的本机会话描述";
+    var tcp,err = ..wsock.tcp.jsonClient("127.0.0.1",info.port,..math.min(timeoutMs,3000));
+    if(!tcp) return null,err,{delivery="not_sent";sessionFile=info.sessionFile};
+    
+    tcp.rpc.setStrictMode(timeoutMs);
+    tcp.rpc.beforeRequest = function(request){ request.token = info.token; return request; }
+    
+    var client = {
+        rpc = tcp.rpc;
+        connection = info;
+        call = function(method,...){
+            if(owner.busy) return null,"同一连接不支持重入调用",{delivery="not_sent"};
+            if(owner.closed) return null,"连接已关闭，请显式 connect；不会重放上次请求",{delivery="not_sent"};
+            owner.busy = true;
+            var reply,err = owner.rpc.xcall(method,...);
+            owner.busy = false;
+            if(!reply){
+                var detail = {delivery=owner.rpc.lastDelivery;sessionFile=owner.connection.sessionFile};
+                owner.close();
+                return null,err,detail;
+            }
+            if(reply.error){
+                return null,reply.error.data[["message"]] : reply.error.message,
+                    {delivery="responded";code=reply.error.code;data=reply.error.data};
+            }
+            return reply.result;
+        };
+        exec = function(code,args,options){
+            if(options !== null){
+                if(!owner.bridgeInfo[["capabilities"]][["execOptions"]]){
+                    return null,"此旧会话不支持 exec options；请另建会话以加载新版桥接",{delivery="not_sent"};
+                }
+                return owner.call("exec",code,args,options);
+            }
+            return owner.call("exec",code,args);
+        };
+        eval = function(expression){ return owner.call("eval",expression); };
+        ping = function(){ return owner.call("ping"); };
+        close = function(){
+            if(owner.busy) return null,"请求进行中，不能关闭连接";
+            if(!owner.closed){ owner.rpc.close(); owner.closed=true; }
+            return true;
+        };
+        quit = function(){
+            var ok,err,detail = owner.call("quit");
+            if(ok) owner.close();
+            return ok,err,detail;
+        };
+    };
+    
+    var ping,err,detail = client.ping();
+    if(!ping){ client.close(); return null,err,detail; }
+    if(ping.bridgeVersion != 1 || ping.pid != info.pid){ client.close(); return null,"会话身份或桥接版本不匹配"; }
+    client.bridgeInfo = ping;
+    
+    return client;
+}
+
+jsonRpc = function(options){
+    options := {};
+    
+    var file,err = sessionPath(options.session : "default");
+    if(!file) return null,err;
+    
+    var timeoutMs = options.timeoutMs : 30000;
+    if(..io.exists(file)){
+        // 已有会话只重连。故障不自动启动新进程，以免悄悄丢失原场景。
+        return connect(options.session : "default",timeoutMs);
+    }
+    
+    var exe,err = checkPath();
+    if(!exe) return null,err;
+    
+    var runtime = ..io.createDir(..io.appData("aardio/process.blender/runtime"));
+    var bridge = ..io.joinpath(runtime,"bridge2.py");
+    var helper = ..io.joinpath(runtime,"jsonrpyc2.py");
+    
+    if(!..io.exists(bridge)){
+        var ok,err = ..string.save(bridge,$"~/lib/process/blender/.py/bridge2.py");
+        if(!ok) return null,err;
+    }
+    
+    if(!..io.exists(helper)){
+        var ok,err = ..string.save(helper,$"~/lib/process/python/.py/jsonrpyc2.py");
+        if(!ok) return null,err;
+    }
+    ..io.createDir(..io.splitpath(file).dir);
+    ..io.remove(file + ".error");
+    
+    var args,err = baseArgs(options,false);
+    if(!args) return null,err;
+    
+    ..table.append(args,["--python",bridge,"--",file]);
+    
+    // GUI 不使用 stdin 管道，不绑定 kill-on-exit 作业；释放客户端不会关闭 Blender。
+    var p,err = ..process(exe,args,{createNoWindow=true});
+    if(!p) return null,err;
+    
+    var pid = p.id;
+    var started = ..time.tick();
+    var startupTimeout = options.startupTimeoutMs : 30000;
+    
+    while(!..io.exists(file) && !..io.exists(file + ".error") && p.stillActive() && ..time.tick()-started < startupTimeout){
+        ..thread.delay(25);
+    }
+    p.free();
+    
+    if(..io.exists(file)) return connect(options.session : "default",timeoutMs);
+    var errorText = ..string.load(file + ".error");
+    return null,errorText : "Blender 桥接启动未就绪；未重复启动，请检查窗口或稍后 connect",
+        {delivery="not_sent";pid=pid;sessionFile=file};
+}
+
+/*****intellisense()
+process.blender = 用 Blender 内置 Python 执行 bpy 脚本；不依赖 Autos、MCP、外部 Python 或插件。
+process.blender.version = 库版本。
+process.blender.path = 可指定 blender.exe 路径；默认从运行进程、历史记录、App Paths、快捷方式发现。
+process.blender.findPath() = 只查找 blender.exe，不下载安装。成功返回完整路径。
+process.blender.findPythonPath() = 只读查找当前 Blender 安装目录下的 python.exe，不硬编码版本、不安装 Python。\n找不到或有多个候选返回 null,错误信息。内置 python.exe 不是 bpy 宿主。
+process.blender.python(arguments,startInfo) = 运行 Blender 自带的普通 Python 解释器，不启动 Blender GUI、不提供 bpy。\n适合纯 Python 测试、AST/JSON/文件处理。内部复用 process.python.start，自动使用 UTF-8、无缓冲输出、禁止 .pyc 写入。\narguments 是命令行字符串或数组；startInfo 同 process.python.start。\n返回原生 process.popen，用 readAll 排空输出并等待；不重复设置 codepage，不修改 process.python.path。\n!process_popen.
+process.blender.checkPath() = 找不到 Blender 时读取官网下载页并调用 inet.installer.asInvoker 安装；失败返回 null,错误信息。
+process.blender.exec(code,options) = 新建后台 Blender 执行 Python 代码，返回 process.popen 对象。\noptions：blendFile、factoryStartup=false、args；默认不载入用户启动配置、禁止 .blend 内嵌自动脚本。\nargs 经 JSON 传入，Python 中用全局变量 args 读取（省略为 None）；路径等数据放 args，不拼进代码。\n脚本通过 stdin 完整传入，脚本错误退出码为 1。用 readAll 读取输出并等待结束。\n!process_popen.
+process.blender.execfile(file,options) = 新建后台 Blender 执行 Python 文件。options 与 exec 相同。\n指定 args 时经 runpy 运行（保留 __file__、__name__=='__main__'），脚本用全局变量 args 读取。\n!process_popen.
+process.blender.sessionPath(session="default") = 获取本机会话描述路径，不启动 Blender。描述含连接口令，不应共享到网络或发布包。
+process.blender.jsonRpc(options) = 启动或重连可见 Blender 会话。\noptions：session（默认 default）、timeoutMs（默认30000）、startupTimeoutMs（默认30000）、blendFile、factoryStartup。\n已有描述时只尝试重连，失败不自动新建进程；需要新场景可显式使用另一个 session。\n只接管本库启动的实例。长时间 Python/渲染会占用 Blender 主线程。\n!processBlenderClient.
+process.blender.connect(sessionOrInfo,timeoutMs=30000) = 仅连接已存在会话。参数为会话名称（默认 default）或客户端的 connection 纯表。\n在新线程/执行上下文中重新创建客户端；不传递客户端实例。\n!processBlenderClient.
+end intellisense*****/
+
+/*****intellisense(!processBlenderClient)
+exec(code,args,options) = 在 Blender 主线程执行整段 Python，保留本进程 Python 全局变量。\nPython 中用 args 读取 JSON 参数，以 result 指定结果。\nbridge2 成功返回 {result,stdout,stderr,logs}；日志默认每流保留前1 MiB，options.logLimitBytes 可设0到1048576。\nlogs 含 limitBytes 及 stdout/stderr 的 totalBytes、keptBytes、truncated；完整日志请显式写文件。业务结果不截断，超16 MiB帧明确报错。\n失败返回 null,错误信息,detail；Python 控制异常也返回错误，不代表回滚。\n旧会话基本调用仍支持，第三参数会在发送前拒绝。超时不代表取消，不自动重发；应显式 connect 后回读状态。
+eval(expression) = 在相同上下文求值。成功直接返回 JSON 值（可为 false、0、null）；失败返回 null,错误信息,detail。
+ping() = 返回进程ID、版本、是否主线程、当前场景和对象数。\nbridge2 另含 bridgeRevision=2、capabilities、日志上限；bridgeVersion 仍为协议1。
+bridgeInfo = connect 握手时的 ping 结果，可检查 capabilities；场景摘要是连接时快照，实时状态请再调用 ping。
+connection = 可序列化的会话描述，含本机连接口令；跨线程传此表，不传客户端。
+rpc = 底层 rpc 对象，可调整 timeoutMs；勿并发使用。\n!wsock_rpcJsonClient.rpc.
+close() = 仅断开客户端，不关闭 Blender，不保存场景；可重复调用。
+quit() = 明确退出此会话 Blender，不自动保存；请先用 bpy.ops.wm.save_as_mainfile 保存。
+call(method,args) = 调用公开方法 ping、exec、eval、quit；通常使用对应便捷方法。
+end intellisense*****/

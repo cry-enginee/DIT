@@ -1,0 +1,185 @@
+import process;
+import win;
+import string.uuid;
+
+namespace process;
+
+var createDesktop = ::User32.api("CreateDesktopW","pointer(ustring,pointer,pointer,INT,INT,pointer)");
+var closeDesktop = ::User32.api("CloseDesktop","bool(pointer)");
+var enumDesktopWindows = ::User32.api("EnumDesktopWindows","bool(pointer,pointer,int)");
+
+var systemError = function(code){
+    if(code===null) code = ::Kernel32.GetLastError();
+    return null,..lasterr(code),code;
+}
+
+// 只读取顶层窗口的系统缓存标题，不向外部进程发送 WM_GETTEXT。
+var caption = function(hwnd){
+    var length = ::User32.GetWindowTextLengthW(hwnd);
+    var buf = ..raw.buffer((length+1)*2);
+    var chars = ::User32.GetWindowTextW(hwnd,buf,length+1);
+    return ..string.fromUtf16(buf,,chars);
+}
+
+class desktop {
+    ctor(){
+        // CreateDesktop 在当前进程的窗口站创建；不硬编码 WinSta0。
+        var station = ::User32.GetProcessWindowStationP();
+        var buf = ..raw.buffer(512), needed = {INT value};
+        if(!::User32.GetUserObjectInformationW(station,2/*UOI_NAME*/,buf,#buf,needed)){
+            return systemError();
+        }
+        var stationName = ..string.fromUtf16(buf,,needed.value/2-1);
+        this.name = "aardio_" ++ ..string.uuid();
+        this.path = stationName ++ "\" ++ this.name;
+        // READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS；不申请 SWITCHDESKTOP。
+        this.handle = createDesktop(this.name,null,null,0,0xC3,null);
+        if(!this.handle) return systemError();
+        this.$processes = [];
+        ..table.gc(this,"close");
+    };
+
+    start = function(exe,args,startInfo){
+        if(!this.handle) return null,"桌面已关闭";
+        var info = ..table.assign({},startInfo);
+        info.desktop = this.path;
+        if(info.waitInputTimeout===null) info.waitInputTimeout = 0;
+        if(info.showWindow===null) info.showWindow = 1;
+        var p,err = ..process(exe,args,info);
+        if(!p) return null,err;
+
+        // 保留独立句柄，不依赖调用方是否释放 p，也不在清理时按 PID 重新打开进程。
+        var current = ::Kernel32.GetCurrentProcessP(), duplicate = {pointer handle};
+        if(!::Kernel32.DuplicateHandle(current,p.handle,current,duplicate,0,false,2/*DUPLICATE_SAME_ACCESS*/)){
+            var code = ::Kernel32.GetLastError();
+            p.terminate(1);
+            return systemError(code);
+        }
+        ..table.push(this.$processes,duplicate.handle);
+        return p;
+    };
+
+    list = function(){
+        if(!this.handle) return null,"桌面已关闭";
+        var hwnds = [];
+        // 原生回调只收集 HWND；匹配与业务逻辑放在枚举结束后执行。
+        var callback = ..raw.tostdcall(function(hwnd,param){
+            ..table.push(hwnds,hwnd);
+            return 1;
+        },"int(int,int)");
+        ::Kernel32.SetLastError(0);
+        var ok = enumDesktopWindows(this.handle,callback,0);
+        var code = ::Kernel32.GetLastError();
+        // 空桌面可返回 FALSE 且 LastError=0，不是失败。
+        if(!ok && code) return systemError(code);
+        return hwnds;
+    };
+
+    each = function(cls,title,prcs){
+        var pid = prcs;
+        if(type(prcs)==type.table){
+            pid = prcs.id;
+            if(!pid) return null,"进程对象已释放或无效";
+        }
+        var hwnds,err,code = this.list();
+        if(!hwnds) return null,err,code;
+        var index = 0;
+        return function(){
+            while(index < #hwnds){
+                index++;
+                var hwnd = hwnds[index];
+                var tid,processId = ..win.getThreadProcessId(hwnd);
+                if(!tid || (pid && pid!=processId)) continue;
+                if(#cls && !..string.find(..win.getClass(hwnd),cls)) continue;
+                var text = caption(hwnd);
+                if(title!==null){
+                    if(title===""){
+                        if(text!=="") continue;
+                    }
+                    elseif(!..string.find(text,title)) continue;
+                }
+                if(!::User32.IsWindow(hwnd)) continue;
+                return hwnd,text,tid,processId;
+            }
+        };
+    };
+
+    find = function(cls,title,prcs){
+        var iterator,err,code = this.each(cls,title,prcs);
+        if(!iterator) return null,err,code;
+        var hwnd,text,tid,pid = iterator();
+        if(hwnd) return hwnd,tid,pid;
+    };
+
+    wait = function(cls,title,prcs,timeout=8000){
+        var started = ..time.tick();
+        timeout = ..math.max(0,timeout);
+        while(true){
+            if(type(prcs)==type.table){
+                if(!prcs.handle || ::Kernel32.WaitForSingleObject(prcs.handle,0)!=258/*WAIT_TIMEOUT*/){
+                    return null,"目标进程已退出或已释放";
+                }
+            }
+            var hwnd,tid,pid = this.find(cls,title,prcs);
+            if(hwnd || tid) return hwnd,tid,pid;
+            var remaining = timeout - (..time.tick()-started);
+            if(remaining<=0) return null,"等待窗口超时",258;
+            sleep(..math.min(50,remaining));
+        }
+    };
+
+    close = function(){
+        if(this.handle){
+            if(!closeDesktop(this.handle)) return systemError();
+            this.handle = null;
+        }
+        for i,handle in this.$processes { ..raw.closeHandle(handle); }
+        this.$processes = [];
+        return true;
+    };
+
+    dispose = function(timeout=2000){
+        var started = ..time.tick();
+        timeout = ..math.max(0,timeout);
+        var firstError;
+        // 先对所有自有进程发出终止请求，然后共享一个总等待时限。
+        for i,handle in this.$processes {
+            if(::Kernel32.WaitForSingleObject(handle,0)==258/*WAIT_TIMEOUT*/){
+                if(!::Kernel32.TerminateProcess(handle,1) && !firstError){
+                    firstError = ::Kernel32.GetLastError();
+                }
+            }
+        }
+        for i,handle in this.$processes {
+            var remaining = ..math.max(0,timeout-(..time.tick()-started));
+            var status = ::Kernel32.WaitForSingleObject(handle,remaining);
+            if(status!=0){
+                if(status==258) return null,"进程清理超时，可重试 dispose",258;
+                return systemError(firstError : ::Kernel32.GetLastError());
+            }
+        }
+        // 只有全部已退出才释放桌面；失败时保留句柄以便重试。
+        return this.close();
+    };
+}
+
+//@guide [私有桌面运行进程](doc://library/process/desktop/)
+
+/*****intellisense()
+process.desktop = 私有 Win32 桌面：后台启动进程、枚举和等待窗口。\n不切换前台桌面，不是任务视图虚拟桌面或安全沙箱。
+process.desktop() = 创建自动命名的私有桌面。\n失败返回 null,错误信息,Win32错误码。\n!processDesktop.
+end intellisense*****/
+
+/*****intellisense(!processDesktop)
+name = 自动生成的桌面名称，只读使用。
+path = 窗口站名\桌面名，可用于 STARTUPINFO.desktop，只读使用。
+handle = HDESK 指针，只读使用；由 close 或 dispose 释放。\n不要用 raw.closeHandle 关闭桌面句柄。
+start(.(exe,args,startInfo) = 在本桌面启动程序，返回 process 对象；失败返回 null,错误信息。\n参数同 process，自动覆盖 startInfo.desktop。\nwaitInputTimeout 默认为 0，showWindow 默认为 1，调用方的参数表不被修改。\n返回的 process 对象仍由调用方管理；库另持独立句柄供 dispose 使用。
+start() = !processObject.
+list() = 返回本桌面的顶层 HWND 快照数组（包含隐藏窗口和有所有者的窗口，不含子控件）。\n正常空结果为 []，失败返回 null,错误信息[,Win32错误码]。
+each(.(cls,title,processOrPid) = 创建顶层窗口快照迭代器，返回 hwnd,title,threadId,processId。\n参数可省略；cls、title 支持 aardio 模式匹配；title 为空字符串时仅匹配空标题。\nprocessOrPid 可以是 process 对象或数值 PID。\n失败返回 null,错误信息[,Win32错误码]；需要检查错误时先取得迭代器。
+find(.(cls,title,processOrPid) = 查找首个匹配的顶层窗口，返回 hwnd,threadId,processId。\n参数与 each 相同；未找到返回 null，出错返回 null,错误信息[,Win32错误码]。
+wait(.(cls,title,processOrPid,timeout=8000) = 有限时等待匹配窗口，返回 hwnd,threadId,processId。\n参数与 find 相同；传入 process 对象时进程退出可提前结束等待。\ntimeout 单位毫秒；0 或负数只检查一次。\n失败返回 null,错误信息[,Win32错误码]，超时错误码为 258。\n同步阻塞调用线程，GUI 程序建议在工作线程创建和使用本对象。
+close() = 关闭桌面句柄并释放内部跟踪句柄，不终止任何进程；可重复调用。\n成功返回 true，失败返回 null,错误信息,Win32错误码。\n调用后不能再 dispose 清理此前的进程。GC 只调用 close，不会强杀进程。
+dispose(.(timeout=2000) = 强制终止本对象 start 直接启动的进程，限时等待后调用 close；可重复调用。\n不终止孙进程、不终止经 path 从外部启动的进程。\ntimeout 是总等待毫秒数；成功返回 true，失败返回 null,错误信息,错误码。\n失败保留内部句柄，可重试。返回给调用方的 process 对象不被 free。
+end intellisense*****/

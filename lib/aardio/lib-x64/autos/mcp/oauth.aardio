@@ -1,0 +1,326 @@
+import autos.mcp;
+import autos.mcp.settings;
+import autos.mcp.oauth.protocol;
+import autos.mcp.oauth.net;
+import wsock.tcp.asyncHttpServer;
+import JSON;
+import crypt;
+
+namespace autos.mcp;
+var p=oauth.protocol;
+var net=oauth.net;
+
+class oauth {
+    ctor(config,storeName){
+        if(!p.isObject(config)) return p.fail("OAuth 配置必须为对象","config");
+        config=..table.clone(config);
+        var endpoint,e,d=p.url(config.url,config.allowLoopbackHttp===true);
+        if(!endpoint) return null,e,d;
+        if(config.authToken!==null || config.headers!==null || config.clientSecret!==null) return p.fail("OAuth 公共客户端不接受 authToken、headers 或 clientSecret","config");
+        var resource,e,d=p.url(config.resource : endpoint.value,config.allowLoopbackHttp===true);
+        if(!resource) return null,e,d;
+        if(resource.origin!==endpoint.origin) return p.fail("resource 必须与 MCP endpoint 同源","resource");
+        var timeout=config.timeoutMs : 15000;
+        var wait=config.authorizationTimeoutMs : 180000;
+        if(type(timeout)!="number" || !(timeout>=100 && timeout<=120000) || type(wait)!="number" || !(wait>=100 && wait<=900000)) return p.fail("OAuth 超时参数不在允许范围","config");
+        var port=config.redirectPort : 0;
+        if(type(port)!="number" || port!=..math.floor(port) || port<0 || port>65535) return p.fail("redirectPort 必须为 0 到 65535 整数","config");
+        var path=config.redirectPath : "/oauth/callback";
+        if(type(path)!="string" || !..string.match(path,"^/[a-zA-Z0-9/_-]+$") || #path>256) return p.fail("redirectPath 必须为简单绝对路径","config");
+        if(storeName!==null && (type(storeName)!="string" || !..string.match(storeName,"^[a-zA-Z][a-zA-Z0-9]{0,99}$"))) return p.fail("OAuth 存储名称必须为英文字母/数字","config");
+        if(config.clientId!==null && !p.text(config.clientId,4096,true)) return p.fail("无效 clientId","config");
+        if(config.clientMetadataUrl!==null){
+            var cimd=p.url(config.clientMetadataUrl);
+            if(!cimd || !#cimd.path || cimd.path=="/" || #cimd.query) return p.fail("CIMD 必须是包含文档路径的 HTTPS URL","config");
+        }
+        if(config.issuer!==null){
+            var issuer=p.url(config.issuer,config.allowLoopbackHttp===true);
+            if(!issuer || #issuer.query) return p.fail("无效 issuer","config");
+        }
+        if(config.scope!==null){var s,e,d=p.scope(config.scope);if(s===null) return null,e,d;}
+        if(config.trustedOrigins!==null && !..table.isArray(config.trustedOrigins)) return p.fail("trustedOrigins 必须为数组","config");
+        this.$trusted={[endpoint.origin]=true};
+        for i,origin in config.trustedOrigins{
+            var u=p.url(origin,config.allowLoopbackHttp===true);
+            if(!u || #u.path || #u.query) return p.fail("trustedOrigins 必须是完整 origin，不含路径","config");
+            this.$trusted[u.origin]=true;
+        }
+        config.url=endpoint.value;config.resource=resource.value;
+        config.timeoutMs=timeout;config.authorizationTimeoutMs=wait;config.redirectPort=port;config.redirectPath=path;
+        this.$config=config;
+        this.$key=..crypt.sha256(..JSON.stringify(config));
+        if(storeName) this.$storeName="oauth"++storeName;
+        this.state="idle";
+        ..table.gc(this,"close");
+    };
+    $stopped=function(){
+        if(this.$cancelled || ..time.tick()>=this.$deadline) return true;
+        if(this.$options[["shouldStop"]]){
+            var ok,stop=call(this.$options.shouldStop,null);
+            if(!ok || stop){this.$cancelled=true;return true;}
+        }
+        return false;
+    };
+    $status=function(value){
+        this.state=value;
+        if(this.$options[["onStatus"]]) this.$options.onStatus(value);
+    };
+    $operation=function(label,fn,options){
+        if(this.$busy) return p.fail("OAuth 操作正在进行","busy");
+        if(options!==null && !p.isObject(options)) return p.fail("options 必须是对象","config");
+        for i,key in ["shouldStop","onStatus","openBrowser","confirmOrigin"]{
+            if(options[[key]]!==null && type(options[key])!="function") return p.fail("OAuth 回调参数必须为函数","config");
+        }
+        this.$busy=true;this.$cancelled=false;this.$options=options : {};
+        this.$deadline=..time.tick()+(label=="authorizing" ? this.$config.authorizationTimeoutMs : this.$config.timeoutMs);
+        var ok,result,e,d=call(function(){this.$status(label);if(this.$stopped()) return p.fail("OAuth 已取消","cancelled");return fn();},null);
+        this.$disposeListener();this.$authorizationUrl=null;
+        this.$options=null;this.$busy=false;
+        if(!ok){this.state="failed";return p.fail("OAuth 操作或本机回调发生异常（敏感详情已隐藏）","callback");}
+        if(!result){this.state=d[["kind"]]=="cancelled" ? "cancelled" : "failed";return null,e,d;}
+        this.state=this.$record ? "ready" : "discovered";
+        return result,e,d;
+    };
+    $trust=function(value,purpose){
+        var u,e,d=p.url(value,this.$config.allowLoopbackHttp===true);if(!u) return null,e,d;
+        if(!this.$trusted[u.origin]){
+            var approve=this.$options[["confirmOrigin"]];
+            if(!approve || approve(u.origin,purpose)!==true) return null,"OAuth 需要用户确认新的服务来源",{kind="trust_required";origin=u.origin;purpose=purpose;delivery="not_sent"};
+            this.$trusted[u.origin]=true;
+        }
+        return u.value;
+    };
+    $request=function(url,method,body,json=false){
+        if(this.$stopped()) return p.fail(this.$cancelled ? "OAuth 已取消" : "OAuth 已超时",this.$cancelled ? "cancelled" : "timeout");
+        var url,e,d=this.$trust(url,method=="GET" ? "metadata" : "credentials");if(!url) return null,e,d;
+        var text,contentType;
+        if(body!==null){
+            if(json){text=..JSON.stringify(body);contentType="application/json";}
+            else{text=..inet.url.stringifyParameters(body);contentType="application/x-www-form-urlencoded";}
+        }
+        return net.request({url=url;method=method;body=text;contentType=contentType;timeoutMs=..math.min(this.$config.timeoutMs,..math.max(1,this.$deadline-..time.tick()));proxy=this.$config.proxy;proxyBypass=this.$config.proxyBypass},lambda() this.$stopped());
+    };
+    $firstMetadata=function(urls){
+        var e,d;
+        for i,url in urls{
+            var m;m,e,d=this.$request(url,"GET");
+            if(m) return m;
+            if(d[["httpStatus"]]!=404 && d[["httpStatus"]]!=405) return null,e,d;
+        }
+        return p.fail("没有找到标准 OAuth 元数据；请勿将 Bearer-token 签发接口当作 OAuth","discovery");
+    };
+    $discover=function(challenge){
+        var cfg=this.$config;
+        var ch,e,d=p.parseChallenge(challenge);if(!ch) return null,e,d;
+        this.$status("discovering");
+        var urls;
+        if(ch.resource_metadata!==null) urls=[ch.resource_metadata];
+        else urls=p.discoveryUrls(cfg.url,true,cfg.allowLoopbackHttp===true);
+        var rm,e,d=this.$firstMetadata(urls);if(!rm) return null,e,d;
+        var ru=p.url(rm.resource,cfg.allowLoopbackHttp===true);
+        if(!ru || ru.value!==cfg.resource) return p.fail("资源元数据 resource 与本机配置不匹配","resource");
+        if(!..table.isArray(rm.authorization_servers) || !#rm.authorization_servers || #rm.authorization_servers>16) return p.fail("缺少有效 authorization_servers","metadata");
+        var issuer=cfg.issuer : rm.authorization_servers[1];
+        if(!..table.find(rm.authorization_servers,issuer)) return p.fail("配置的 issuer 不在资源元数据中","issuer");
+        var iu,e,d=p.url(issuer,cfg.allowLoopbackHttp===true);if(!iu || #iu.query) return p.fail("issuer URL 无效","issuer");
+        // Bind exact issuer, even when a different origin was approved for an endpoint.
+        var am,e,d=this.$firstMetadata(p.discoveryUrls(issuer,false,cfg.allowLoopbackHttp===true));if(!am) return null,e,d;
+        if(am.issuer!==issuer) return p.fail("授权服务器元数据 issuer 不匹配","issuer");
+        if(!..table.isArray(am.code_challenge_methods_supported) || !..table.find(am.code_challenge_methods_supported,"S256")) return p.fail("授权服务器没有声明 PKCE S256 支持","pkce");
+        if(!..table.isArray(am.response_types_supported) || !..table.find(am.response_types_supported,"code")) return p.fail("授权服务器不支持 code 响应","metadata");
+        if(am.token_endpoint_auth_methods_supported!==null && (!..table.isArray(am.token_endpoint_auth_methods_supported) || !..table.find(am.token_endpoint_auth_methods_supported,"none"))) return p.fail("当前仅支持桌面公共客户端 token_endpoint_auth_method=none","client_registration");
+        for i,k in ["authorization_endpoint","token_endpoint"]{
+            var u,e,d=this.$trust(am[k],k);if(!u) return null,e,d;
+            am[k]=u;
+        }
+        var au=p.url(am.authorization_endpoint,cfg.allowLoopbackHttp===true);
+        if(#au.query){
+            var q,e,d=p.parseQuery(..string.slice(au.query,2));if(!q) return null,e,d;
+            for i,k in ["response_type","client_id","redirect_uri","state","code_challenge","code_challenge_method","resource","scope"]{
+                if(q[k]!==null) return p.fail("授权端点查询参数覆盖了 OAuth 保留字段","metadata");
+            }
+        }
+        var scope=cfg.scope;
+        if(scope===null) scope=ch.scope;
+        if(scope===null && rm.scopes_supported!==null){
+            if(!..table.isArray(rm.scopes_supported)) return p.fail("scopes_supported 无效","metadata");
+            for i,s in rm.scopes_supported{if(!p.text(s,1024) || ..string.indexOf(s," ")) return p.fail("scopes_supported 无效","scope");}
+            scope=..string.join(rm.scopes_supported," ");
+        }
+        if(scope!==null){var s,e,d=p.scope(scope);if(s===null) return null,e,d;}
+        this.$metadata={resource=cfg.resource;issuer=issuer;authorization=am;scope=scope};
+        return {issuer=issuer;resource=cfg.resource;scope=scope;supportsCimd=am.client_id_metadata_document_supported===true;supportsDcr=p.text(am.registration_endpoint)};
+    };
+    discover=function(challenge,options){return this.$operation("discovering",function(){return this.$discover(challenge);},options);};
+    $disposeListener=function(){
+        var listener=this.$listener;this.$listener=null;
+        if(listener) listener.stop();
+    };
+    $listen=function(state,meta){
+        var server=..wsock.tcp.asyncHttpServer();
+        this.$listener=server;
+        server.maxConnection=8;server.clientBufferSize=16384;server.keepAliveTimeout=2;
+        if(!server.start("127.0.0.1",this.$config.redirectPort)) return p.fail("无法绑定本机 OAuth 回调端口","callback_listen");
+        var base=server.getUrl(),path=this.$config.redirectPath;
+        var host=..string.slice(base,8);
+        var result={};
+        server.run(function(response,request){
+            response.headers["Cache-Control"]="no-store";
+            response.headers["Referrer-Policy"]="no-referrer";
+            response.headers["Content-Security-Policy"]="default-src 'none'; frame-ancestors 'none'";
+            response.headers["X-Content-Type-Options"]="nosniff";
+            response.contentType="text/plain; charset=utf-8";
+            if(this.$stopped() || result.done){response.status="410 Gone";response.write("Authorization session closed.");return;}
+            if(request.environ.REQUEST_METHOD!=="GET" || request.headers.host!==host || request.pathInfo!==path){response.status="404 Not Found";response.write("Not found.");return;}
+            var code,e,d=p.callback(request.environ.QUERY_STRING : "",state,meta.issuer,meta.authorization.authorization_response_iss_parameter_supported===true);
+            if(!code && d[["kind"]]!="access_denied"){
+                response.status="400 Bad Request";response.write("Invalid authorization response.");return;
+            }
+            result.done=true;result.code=code;result.error=e;result.detail=d;
+            response.write("Authorization response received. You may close this tab and return to aardio.");
+        });
+        return base++path,result;
+    };
+    $register=function(meta,redirect){
+        var cfg=this.$config,am=meta.authorization;
+        if(cfg.clientId) return cfg.clientId;
+        if(cfg.clientMetadataUrl && am.client_id_metadata_document_supported===true) return cfg.clientMetadataUrl;
+        if(cfg.allowDynamicRegistration!==true || !p.text(am.registration_endpoint)) return p.fail("需要预注册 clientId、可用的 CIMD，或显式启用 DCR","client_registration");
+        this.$status("registering");
+        var doc={client_name="aardio MCP client";redirect_uris=[redirect];grant_types=["authorization_code","refresh_token"];response_types=["code"];token_endpoint_auth_method="none"};
+        var r,e,d=this.$request(am.registration_endpoint,"POST",doc,true);if(!r) return null,e,d;
+        if(!p.text(r.client_id,4096,true) || r.client_secret!==null || (r.token_endpoint_auth_method!==null && r.token_endpoint_auth_method!=="none")) return p.fail("DCR 没有返回公共客户端信息","client_registration");
+        if(r.redirect_uris!==null && (!..table.isArray(r.redirect_uris) || !..table.find(r.redirect_uris,redirect))) return p.fail("DCR 回调地址不匹配","client_registration");
+        return r.client_id;
+    };
+    $acceptToken=function(data,old,meta,clientId){
+        if(!p.isObject(data) || !p.text(data.access_token) || !p.text(data.token_type,32) || ..string.lower(data.token_type)!=="bearer") return p.fail("令牌响应缺少有效 Bearer token","token");
+        if(data.refresh_token!==null && !p.text(data.refresh_token)) return p.fail("refresh_token 无效","token");
+        if(data.expires_in!==null && (type(data.expires_in)!="number" || !(data.expires_in>0 && data.expires_in<=315360000))) return p.fail("expires_in 无效","token");
+        var scope=data.scope;
+        if(scope===null) scope=meta.scope;
+        if(scope!==null){var s,e,d=p.scope(scope);if(s===null) return null,e,d;}
+        // Refresh responses may omit refresh_token: retain the previous one; replace when rotated.
+        var record={schema=1;binding=this.$key;url=this.$config.url;resource=meta.resource;issuer=meta.issuer;tokenEndpoint=meta.authorization.token_endpoint;clientId=clientId;accessToken=data.access_token;refreshToken=data.refresh_token : old[["refreshToken"]];scope=scope;trustedOrigins=..table.clone(this.$trusted)};
+        if(data.expires_in!==null) record.expiresAt=..time.stamp()/1000+data.expires_in;
+        this.$record=record;
+        if(this.$storeName){
+            var saved,e=..autos.mcp.settings.save(this.$storeName,record);
+            if(!saved) return p.fail("授权成功但凭据保存失败；请检查本机存储","storage");
+        }
+        return true;
+    };
+    authorize=function(options){
+        return this.$operation("authorizing",function(){
+            var cfg=this.$config;
+            var info,e,d=this.$discover(this.$options.challenge);if(!info) return null,e,d;
+            var meta=this.$metadata;
+            var state=p.randomState();
+            var verifier,challenge=p.pkce();
+            var redirect,received,d=this.$listen(state,meta);if(!redirect) return null,received,d;
+            var clientId,e,d=this.$register(meta,redirect);if(!clientId) return null,e,d;
+            var args={response_type="code";client_id=clientId;redirect_uri=redirect;state=state;code_challenge=challenge;code_challenge_method="S256";resource=meta.resource;scope=meta.scope};
+            var authUrl=..inet.url.appendExtraInfo(meta.authorization.authorization_endpoint,args);
+            this.$authorizationUrl=authUrl;
+            this.$status("waiting_browser");
+            // openBrowser must launch and return, not wait for the browser/callback to finish.
+            var browser=this.$options.openBrowser : ..raw.execute;
+            if(browser(authUrl)===false) return p.fail("无法打开浏览器","browser");
+            while(!received.done){
+                if(this.$stopped()) return p.fail(this.$cancelled ? "授权已取消" : "等待授权回调超时",this.$cancelled ? "cancelled" : "timeout");
+                ..thread.delay(10);
+            }
+            this.$disposeListener();this.$authorizationUrl=null;
+            if(!received.code) return null,received.error,received.detail;
+            this.$status("exchanging");
+            var data,e,d=this.$request(meta.authorization.token_endpoint,"POST",{grant_type="authorization_code";client_id=clientId;code=received.code;redirect_uri=redirect;code_verifier=verifier;resource=meta.resource});
+            received.code=null;verifier=null;
+            if(!data) return null,e,d;
+            return this.$acceptToken(data,null,meta,clientId);
+        },options);
+    };
+    reopenBrowser=function(){
+        if(this.state!=="waiting_browser" || !this.$authorizationUrl) return false;
+        var browser=this.$options[["openBrowser"]] : ..raw.execute;
+        return browser(this.$authorizationUrl);
+    };
+    $load=function(){
+        if(this.$record) return this.$record;
+        if(!this.$storeName) return p.fail("尚未授权，请显式运行 authorize 或登录窗口","authorization_required");
+        var r,e=..autos.mcp.settings.load(this.$storeName,true);
+        if(!r) return p.fail("无法读取 OAuth 凭据","storage");
+        if(r.schema===null) return p.fail("尚未授权，请显式运行 authorize 或登录窗口","authorization_required");
+        if(r.schema!==1 || r.binding!==this.$key || r.url!==this.$config.url || r.resource!==this.$config.resource || !p.text(r.accessToken) || !p.text(r.clientId,4096,true)) return p.fail("已保存凭据与 OAuth 配置不匹配","credential_binding");
+        if(!p.isObject(r.trustedOrigins)) return p.fail("已保存来源信息无效","credential_binding");
+        var issuer=p.url(r.issuer,this.$config.allowLoopbackHttp===true);
+        var tokenUrl=p.url(r.tokenEndpoint,this.$config.allowLoopbackHttp===true);
+        if(!issuer || !tokenUrl || !r.trustedOrigins[tokenUrl.origin] || (this.$config.issuer!==null && r.issuer!==this.$config.issuer) || (this.$config.clientId!==null && r.clientId!==this.$config.clientId)) return p.fail("已保存 issuer/client/endpoint 不匹配","credential_binding");
+        if(r.expiresAt!==null && (type(r.expiresAt)!="number" || !(r.expiresAt>0))) return p.fail("已保存过期时间无效","credential_binding");
+        this.$trusted=..table.assign(this.$trusted,r.trustedOrigins);
+        this.$record=r;
+        return r;
+    };
+    $refresh=function(){
+        var old,e,d=this.$load();if(!old) return null,e,d;
+        if(!p.text(old.refreshToken)) return p.fail("没有 refresh_token，需要重新授权","authorization_required");
+        this.$status("refreshing");
+        // Never reuse a possibly consumed rotating refresh token after ambiguous delivery.
+        this.$record=null;
+        if(this.$storeName){
+            if(!..autos.mcp.settings.remove(this.$storeName)) return p.fail("无法安全更新本机刷新凭据","storage");
+        }
+        var data,e,d=this.$request(old.tokenEndpoint,"POST",{grant_type="refresh_token";client_id=old.clientId;refresh_token=old.refreshToken;resource=old.resource});
+        if(!data) return null,e,d;
+        var meta={resource=old.resource;issuer=old.issuer;scope=old.scope;authorization={token_endpoint=old.tokenEndpoint}};
+        return this.$acceptToken(data,old,meta,old.clientId);
+    };
+    refresh=function(options){return this.$operation("refreshing",function(){return this.$refresh();},options);};
+    getConfig=function(options){
+        return this.$operation("loading",function(){
+            var r,e,d=this.$load();if(!r) return null,e,d;
+            if(r.expiresAt!==null && r.expiresAt<=..time.stamp()/1000+30){
+                var ok,e,d=this.$refresh();if(!ok) return null,e,d;
+                r=this.$record;
+            }
+            var c=this.$config;
+            return {transport="http";url=c.url;authToken=r.accessToken;timeoutMs=c.timeoutMs;proxy=c.proxy;proxyBypass=c.proxyBypass};
+        },options);
+    };
+    connect=function(options){
+        var cfg,e,d=this.getConfig(options);if(!cfg) return null,e,d;
+        return ..autos.mcp.connect(cfg,options); // exactly one initialize, never replay business calls
+    };
+    cancel=function(){this.$cancelled=true;return true;};
+    close=function(){this.cancel();this.$disposeListener();this.$authorizationUrl=null;this.$record=null;return true;};
+    forget=function(){
+        if(this.$busy) return p.fail("OAuth 忙，先取消当前操作","busy");
+        this.$record=null;this.state="idle";
+        if(this.$storeName && ..io.exists(..autos.mcp.settings.path(this.$storeName))) return ..autos.mcp.settings.remove(this.$storeName);
+        return true;
+    };
+}
+
+namespace oauth {
+    // The class replaces the namespace table: retain already imported child modules.
+    self.protocol=p;
+    self.net=net;
+    version="0.1.0";
+}
+
+/*****intellisense()
+autos.mcp.oauth(.(config,storeName) = 独立 Remote HTTP OAuth 公共客户端，不改变 MCP 协议代际。config 至少指定 url；可选 resource、issuer、clientId、clientMetadataUrl、scope、trustedOrigins、allowDynamicRegistration、redirectPort、timeoutMs、authorizationTimeoutMs。\nstoreName 可选：用当前用户 DPAPI 保存绑定当前配置的凭据。不接受 clientSecret。构造不联网。
+autos.mcp.oauth() = !autosMcpOAuth.
+autos.mcp.oauth.version = OAuth 模块版本（独立于 MCP 传输版本）。
+end intellisense*****/
+/*****intellisense(!autosMcpOAuth)
+discover(.(challenge,options) = 资源/授权服务器发现与校验。challenge 为原 WWW-Authenticate；options.confirmOrigin(origin,purpose) 用于显式信任跨源端点。返回安全概要，不包含凭据。
+authorize(.(options) = 显式浏览器授权；PKCE S256/state/resource/issuer 校验。options 可指定 challenge、shouldStop、confirmOrigin、onStatus、openBrowser。成功 true，失败 null,err,detail。回调/URL/令牌不得输出到聊天或日志。
+getConfig(.(options) = 返回带 Bearer 的 MCP 配置，必要时刷新，不会自动打开浏览器。可用作 autos.mcp.session 的 backend 解析器；不要打印返回配置。
+connect(.(options) = 使用有效令牌连接 MCP；不自动重试/重放。失败时由调用者检查错误后显式重新授权/重连。
+refresh(.(options) = 显式刷新；支持轮换。发送前丢弃旧刷新凭据，失败后需要重新授权，避免重放可能已消耗的令牌。
+reopenBrowser() = 授权等待期间重新打开同一浏览器授权页；不重新发起 MCP 调用。
+cancel() = 取消当前授权/网络等待，不删除已保存凭据。
+close() = 取消操作、关闭回调监听并清理内存；不删除 DPAPI 凭据。
+forget() = 删除本机保存凭据，不代表服务端撤销授权。
+state = idle/discovering/registering/waiting_browser/exchanging/refreshing/ready/cancelled/failed。
+end intellisense*****/

@@ -1,0 +1,232 @@
+//audit PPTX 结构校验
+import fsys.openXml.pptx.structure;
+namespace fsys.openXml.pptx.audit;
+var x=..fsys.openXml.xml,structure=..fsys.openXml.pptx.structure;
+var rTrans="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var rStrict="http://purl.oclc.org/ooxml/officeDocument/relationships";
+var relTrans=rTrans ++ "/",relStrict=rStrict ++ "/";
+var mc="http://schemas.openxmlformats.org/markup-compatibility/2006";
+var chartTrans="http://schemas.openxmlformats.org/drawingml/2006/chart";
+var chartStrict="http://purl.oclc.org/ooxml/drawingml/chart";
+var signatureRel="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/";
+var relType="application/vnd.openxmlformats-package.relationships+xml";
+var types={},shapeRoots={};
+for role,tag in {slide="sld";slideLayout="sldLayout";slideMaster="sldMaster";notesSlide="notes";notesMaster="notesMaster";handoutMaster="handoutMaster"}{
+    var ct="application/vnd.openxmlformats-officedocument.presentationml." ++ ..string.lower(role) ++ "+xml";
+    types[role]=ct; shapeRoots[ct]=tag;
+}
+types.theme="application/vnd.openxmlformats-officedocument.theme+xml";
+types.chart="application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+var slideType=types.slide;
+var roleOf=function(uri){
+    if(..string.startsWith(uri,relTrans)) return ..string.sub(uri,#relTrans+1);
+    if(..string.startsWith(uri,relStrict)) return ..string.sub(uri,#relStrict+1);
+}
+var sourceOf=function(key){
+    if(key==="_rels/.rels") return "";
+    var segments=..string.splitLiteral(key,"/"),n=#segments;
+    if(n<2 || segments[n-1]!=="_rels" || #segments[n]<=5 || !..string.endsWith(segments[n],".rels")) return null;
+    segments[n-1]=..string.sub(segments[n],1,#segments[n]-5);
+    ..table.pop(segments);
+    return ..string.join(segments,"/");
+}
+var quoteSample=function(value){
+    if(type(value)==="string" && #value>512) return ..string.left(value,128,true) ++ "…";
+    return value;
+}
+var attrs={id=true;embed=true;link=true;dm=true;lo=true;qs=true;cs=true;pict=true};
+var refQuery=`descendant-or-self::*[@*[string-length(.) > 0 and (namespace-uri()='` ++ rTrans ++ `' or namespace-uri()='` ++ rStrict ++ `')] and not(ancestor::*[namespace-uri()='` ++ mc ++ `' and local-name()='Choice'])]`;
+var compatQuery=`descendant::*[local-name()='AlternateContent' and namespace-uri()='` ++ mc ++ `']`;
+var namedRoles={sldLayoutId="slideLayout";sldMasterId="slideMaster";notesMasterId="notesMaster";handoutMasterId="handoutMaster"};
+var referenceRole=function(element,attr,info){
+    var name,ns=element.baseName,element.namespaceURI;
+    if(attr==="id" && ns===info.pUri) return namedRoles[name];
+    if(ns===info.aUri && name==="blip" && (attr==="embed" || attr==="link")) return "image";
+    if((ns===chartTrans || ns===chartStrict) && name==="chart" && attr==="id") return "chart";
+}
+
+verifyPackage=function(pkg,options,readPresentation){
+    var max=options.maxIssues;
+    if(max===null) max=100;
+    if(type(max)!="number" || max!=max || max<1 || max>1000 || max%1) return null,"maxIssues 必须是 1..1000 的整数";
+    var parts=pkg.listParts(),partByKey={},relBySource={},pageByKey={};
+    var counts={parts=#parts;relationshipParts=0;relationships=0;externalRelationships=0;shapePartsChecked=0;errors=0;warnings=0};
+    var flags={hasMacros=false;hasPackageSignatures=false};
+    var result={path=pkg.path;complete=true;slideCount=0;counts=counts;flags=flags;issues=[]};
+    var issue=function(code,source,message,details,warning=false){
+        if(warning) counts.warnings++;
+        else counts.errors++;
+        if(#result.issues>=max) return;
+        var entry={code=code;severity=warning ? "warning" : "error";partName=source;message=quoteSample(message);slide=pageByKey[..string.lower(source)] : null};
+        for k,v in details entry[k]=quoteSample(v);
+        ..table.push(result.issues,entry);
+    };
+    // 只读 ZIP 中央目录/内容类型，绝不把包内 URI 转成文件系统路径。
+    for i,item in parts partByKey[..string.lower(item.name)]=item;
+    for i,item in parts {
+        var key=..string.lower(item.name),ct=..string.lower(item.contentType : "");
+        if(..string.indexOf(ct,".macroenabled.") || ct==="application/vnd.ms-office.vbaproject" || ..string.endsWith("/" ++ key,"/vbaproject.bin")) flags.hasMacros=true;
+        if(..string.startsWith(ct,"application/vnd.openxmlformats-package.digital-signature-") || ..string.startsWith(key,"_xmlsignatures/")) flags.hasPackageSignatures=true;
+        if(ct===relType || ..string.endsWith(key,".rels")){
+            counts.relationshipParts++;
+            if(ct!==relType) issue("relationship-content-type",item.name,"关系部件缺少声明或内容类型不符",{contentType=item.contentType});
+            var source=sourceOf(key);
+            if(source===null){
+                issue("relationship-part-name",item.name,"关系部件不在对应的 _rels 位置"); result.complete=false;
+            }
+            elseif(#source && !partByKey[source]){
+                issue("relationship-source-missing",item.name,"关系部件的源部件不存在",{sourcePart=source}); result.complete=false;
+            }
+            else relBySource[source]=item.name;
+        }
+        elseif(key!=="[content_types].xml" && !#item.contentType) issue("part-content-type",item.name,"包内部件缺少内容类型声明");
+    }
+
+    var relationships=function(source){
+        var relPart=relBySource[..string.lower(source)],byId={};
+        if(!relPart) return byId,[];
+        var label=#source ? source : relPart;
+        var detail=lambda(r,dest) {relationshipPart=relPart;relationshipId=r[["id"]];relationshipType=r[["type"]];target=r[["target"]];targetPart=dest};
+        var list,err=pkg.$scanRelationships(source,function(code,message,r,dest){
+            issue(code,label,message,detail(r,dest));
+        });
+        if(!list){
+            issue("relationships-unreadable",label,err,{relationshipPart=relPart}); result.complete=false;
+            return null;
+        }
+        counts.relationships+=#list;
+        for i,rel in list {
+            byId[rel.id]=rel;
+            var role=roleOf(rel.type),expected=types[[role]];
+            if(..string.startsWith(rel.type,signatureRel)) flags.hasPackageSignatures=true;
+            if(rel.type==="http://schemas.microsoft.com/office/2006/relationships/vbaProject") flags.hasMacros=true;
+            if(rel.external){
+                counts.externalRelationships++;
+                if(expected) issue("relationship-external",label,"已知结构关系必须指向包内",detail(rel));
+            }
+            elseif(rel.partName){
+                var key=..string.lower(rel.partName),part=partByKey[key],ct=..string.lower(part.contentType : "");
+                if(key==="[content_types].xml" || ct===relType || ..string.endsWith(key,".rels")){
+                    issue("relationship-target-reserved",label,"内部关系不能以包元数据为目标",detail(rel,rel.partName));
+                }
+                elseif(#ct && ((expected && ct!==expected) || (role==="image" && !..string.startsWith(ct,"image/") && ct!=="application/octet-stream" && ct!=="application/postscript" && ct!=="application/x-msmetafile"))){
+                    var context=detail(rel,rel.partName);
+                    context.contentType=part.contentType; context.expectedContentType=expected : "image/*";
+                    issue("target-content-type",label,"关系目标的声明类型与用途不符",context);
+                }
+            }
+        }
+        return byId,list;
+    };
+
+    var ignored,rootRels=relationships("");
+    var mainPart;
+    if(rootRels){
+        var candidates=[];
+        for i,rel in rootRels if(roleOf(rel.type)==="officeDocument") ..table.push(candidates,rel);
+        if(#candidates===1 && !candidates[1].external) mainPart=candidates[1].partName;
+        if(!mainPart) issue("main-relationship","_rels/.rels","需要唯一且可解析的内部 officeDocument 关系");
+    }
+    result.mainPart=mainPart;
+    var info;
+    if(mainPart){
+        var err; info,err=readPresentation(pkg,mainPart);
+        if(!info) issue("main-unreadable",mainPart,err);
+    }
+    if(!info) result.complete=false;
+    var references=function(root,source,rels,isMain){
+        if(root.selectSingleNode(compatQuery)) issue("markup-compatibility",source,"仅检查兼容回退和直接内容，未解释 Choice",null,true);
+        if(!rels) return;
+        var nodes=root.selectNodes(refQuery);
+        for(i=0,nodes.length-1){
+            var node=nodes.item(i);
+            if(isMain && x.isElement(node,info.pUri,"sldId")) continue;
+            var attributes=node.attributes;
+            for(j=0,attributes.length-1){
+                var attr=attributes.item(j),name=attr.baseName,rid=attr.nodeValue,ns=attr.namespaceURI;
+                if((ns!==rTrans && ns!==rStrict) || !attrs[name] || !#rid) continue;
+                var rel=rels[rid],expected=referenceRole(node,name,info);
+                if(!rel || (expected && roleOf(rel.type)!==expected) || (name==="embed" && rel.external)){
+                    var context={relationshipId=rid;element=node.baseName;attribute=name;expectedRelationshipType=expected;relationshipType=rel[["type"]]};
+                    if(!rel) issue("reference-missing",source,"XML 引用的关系 Id 不存在",context);
+                    elseif(expected && roleOf(rel.type)!==expected) issue("reference-type",source,"XML 引用的关系类型与元素不符",context);
+                    else issue("reference-external",source,"embed 引用不能指向外部",context);
+                }
+            }
+        }
+    };
+    if(info){
+        var rels=relationships(mainPart),lists=x.children(info.root,info.pUri,"sldIdLst");
+        if(#lists>1){issue("slide-list",mainPart,"主文档包含多个幻灯片列表");result.complete=false;}
+        var seenIds={},seenRefs={};
+        for i,node in (x.children(lists[1])){
+            if(!x.isElement(node,info.pUri,"sldId")){
+                issue("slide-list-entry",mainPart,"幻灯片列表包含非 sldId 元素");result.complete=false;
+                continue;
+            }
+            result.slideCount++;
+            var slide=result.slideCount,rid=x.attribute(node,"id",info.rUri),raw=..string.trim(x.attribute(node,"id") : "");
+            var id=..string.match(raw,"^\+?\d+$") ? (tonumber(raw));
+            var context={slide=slide;relationshipId=rid;slideId=raw};
+            if(!id || id<256 || id>2147483647) issue("slide-id",mainPart,"幻灯片 Id 无效",context);
+            elseif(seenIds[id]) issue("slide-id-duplicate",mainPart,"幻灯片 Id 重复",context);
+            else seenIds[id]=true;
+            if(#rid && seenRefs[rid]) issue("slide-reference-duplicate",mainPart,"列表中重复使用同一幻灯片关系",context);
+            if(#rid) seenRefs[rid]=true;
+            var rel=rels[[rid]];
+            if(!rel){
+                if(rels) issue("slide-reference",mainPart,"幻灯片关系缺失",context);
+                result.complete=false;
+            }
+            elseif(roleOf(rel.type)!=="slide"){
+                context.relationshipType=rel.type;
+                issue("slide-reference",mainPart,"幻灯片关系类型错误",context);result.complete=false;
+            }
+            elseif(!rel.partName || ..string.lower(pkg.getContentType(rel.partName) : "")!==slideType) result.complete=false;
+            else {
+                var key=..string.lower(rel.partName);
+                if(pageByKey[key]===null) pageByKey[key]=slide;
+                else {
+                    issue("slide-part-duplicate",mainPart,"多个页面引用同一幻灯片部件",{slide=slide;relationshipId=rid;targetPart=rel.partName});
+                    pageByKey[key]=false;
+                }
+            }
+        }
+        var size,err=structure.slideSize(info.root,info.pUri);
+        if(err) issue("slide-size",mainPart,err);
+        references(info.root,mainPart,rels,true);
+    }
+
+    for i,item in parts {
+        var part=item.name,key=..string.lower(part);
+        if(part===mainPart && info) continue;
+        var tag=info ? shapeRoots[[..string.lower(item.contentType : "")]];
+        var rels;
+        if(relBySource[key] || tag) rels=relationships(part);
+        if(tag){
+            var root,err=pkg.readXml(part);
+            if(!root || !x.isElement(root,info.pUri,tag)){
+                issue("shape-part-unreadable",part,err : "形状部件的根元素或命名空间不符",{expectedElement=tag});result.complete=false;
+                continue;
+            }
+            var seen={};
+            var shapes,err=structure.scan(root,info.pUri,info.aUri,true,function(view,n){
+                var id=view.id;
+                var ctx={shapeId=id;shapeName=view.name;element=view.kind};
+                if(n!==1 || id===null) issue("shape-id",part,"形状必须有一个带有效无符号 Id 的 cNvPr",ctx);
+                elseif(seen[id]) issue("shape-id-duplicate",part,"同一形状部件内有重复 Id",ctx);
+                else seen[id]=true;
+            });
+            if(!shapes){issue("shape-tree",part,err);result.complete=false;}
+            else counts.shapePartsChecked++;
+            references(root,part,rels,false);
+        }
+    }
+    result.issuesTruncated=counts.errors+counts.warnings>#result.issues;
+    result.ok=result.complete && counts.errors===0;
+    return result;
+}
+
+/*****intellisense()
+fsys.openXml.pptx.audit = PPTX 巡检的内部实现；应用入口 fsys.openXml.pptx.verify。
+end intellisense*****/

@@ -1,0 +1,876 @@
+import process.blender;
+import process.mutex;
+import sqlite;
+import JSON;
+import fsys;
+import string.uuid;
+
+namespace autos.skills.blender.apidocs;
+
+schema = 2; // 2: node props record the value right after nodes.new (data.initial) when node init overrides the RNA default
+var builderCode = $"~/lib/autos/skills/blender/.res/apidocs.py";
+var kindNames = {type=1;node=1;module=1;op=1;func=1;prop=1;socket=1;enum=1};
+var rowColumns = "e.id,e.path,e.kind,e.parent,e.leaf,e.name,e.sig,e.summary,e.rank,e.prior";
+
+rootDir = function(){
+	return ..io.createDir(..io.appData("aardio/autos/blender/api"));
+}
+
+var registryFile = function(){
+	return ..io.joinpath(rootDir(),"registry.json");
+}
+
+var loadRegistry = function(){
+	var reg = ..JSON.load(registryFile());
+	if(type(reg) != "table" || type(reg[["items"]]) != "table") reg = {items={}};
+	return reg;
+}
+
+var exeStamp = function(exe){
+	var t = ..fsys.getTime(exe);
+	return {exe=exe;size=..io.getSize(exe);mtime=t ? tostring(t.write) : ""};
+}
+
+var findRegistered = function(exe){
+	var stamp = exeStamp(exe);
+	var reg = loadRegistry();
+	for(i=1;#reg.items){
+		var item = reg.items[i];
+		if(..string.cmp(item.exe,stamp.exe) == 0 && item.size == stamp.size && item.mtime == stamp.mtime && item.schema == schema){
+			var dir = ..io.joinpath(rootDir(),item.name);
+			if(..io.exists(..io.joinpath(dir,"api.db"))) return item,dir;
+		}
+	}
+}
+
+var register = function(item){
+	var reg = loadRegistry();
+	var items = {};
+	for(i=1;#reg.items){
+		if(..string.cmp(reg.items[i].exe,item.exe) != 0) ..table.push(items,reg.items[i]);
+	}
+	..table.push(items,item);
+	reg.items = items;
+	return ..JSON.save(registryFile(),reg,true);
+}
+
+var dbCache = {};
+var closeCached = function(){
+	for(path,db in dbCache) db.close();
+	dbCache = {};
+}
+var openDb = function(dir){
+	var path = ..io.joinpath(dir,"api.db");
+	var db = dbCache[path];
+	if(!db){
+		db = ..sqlite(path,null,1/*_SQLITE_OPEN_READONLY*/);
+		dbCache[path] = db;
+	}
+	return db;
+}
+
+var readMeta = function(db){
+	var meta = {};
+	var rows = db.getTable("SELECT key,value FROM meta");
+	for(i=1;#rows) meta[rows[i].key] = ..JSON.parse(rows[i].value);
+	return meta;
+}
+
+var resolveExe = function(options){
+	if(options[["blender"]]){
+		var exe = ..io.exists(options.blender);
+		if(!exe) return null,"指定的 blender.exe 不存在";
+		return exe;
+	}
+	if(options[["client"]]){
+		var bin,err = options.client.eval("bpy.app.binary_path");
+		if(!bin) return null,"无法从会话读取 bpy.app.binary_path：" ++ (err : "");
+		var exe = ..io.exists(bin);
+		if(!exe) return null,"会话报告的 Blender 路径不存在：" ++ bin;
+		return exe;
+	}
+	var exe = ..process.blender.findPath();
+	if(!exe) return null,"未找到 Blender（findPath 不会自动安装）";
+	return exe;
+}
+
+var buildFor = function(exe){
+	var root = rootDir();
+	var tmp = ..io.createDir(..io.joinpath(root,"build-" ++ ..string.uuid()));
+	if(!tmp) return null,"无法创建索引构建目录";
+	var resultPath = ..io.joinpath(tmp,"result.json");
+	// JSON is embedded as a Python string, then decoded; never interpolate paths into Python literals.
+	var script = 'import json\nconfig = json.loads(' ++ ..JSON.stringify(..JSON.stringify({outDir=tmp})) ++ ')\nresult_path = ' ++ ..JSON.stringify(resultPath) ++ '\n' ++ builderCode;
+	var oldPath = ..process.blender.path;
+	..process.blender.path = exe;
+	var p,err = ..process.blender.exec(script);
+	..process.blender.path = oldPath;
+	if(!p) return null,err : "无法启动后台 Blender",{directory=tmp};
+	var output,stderr,exitCode = p.readAll();
+	var logPath = ..io.joinpath(tmp,"build.log");
+	..string.save(logPath,output : "");
+	var message = ..JSON.load(resultPath);
+	if(exitCode != 0 || !message[["ok"]]){
+		return null,message[["error"]] : "API 索引构建失败",{exitCode=exitCode;traceback=message[["traceback"]];log=logPath;directory=tmp};
+	}
+	var dbPath = ..io.joinpath(tmp,"api.db");
+	var db = ..sqlite(dbPath);
+	db.exec("CREATE VIRTUAL TABLE fts USING fts5(ident, words, name, extra, descr, content='entry', content_rowid='id', tokenize='porter unicode61')");
+	db.exec("INSERT INTO fts(fts) VALUES('rebuild')");
+	var ver,verText = ..sqlite.version();
+	db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES ('fts',@v)",{v=..JSON.stringify({tokenize="porter unicode61";sqlite=verText})});
+	db.close();
+	var b = message.result.blender;
+	var name = ..string.replace(b.versionString ++ "-" ++ b.buildHash,"[^\w\.\-]+","-");
+	var final = ..io.joinpath(root,name);
+	closeCached();
+	if(..io.exists(final)) ..fsys.delete(final);
+	if(!..io.rename(tmp,final)) return null,"索引已构建，但无法移动到最终目录",{directory=tmp};
+	var stamp = exeStamp(exe);
+	var item = {exe=stamp.exe;size=stamp.size;mtime=stamp.mtime;schema=schema;name=name;
+		version=b.version;versionString=b.versionString;buildHash=b.buildHash;builtAt=tostring(..time())};
+	register(item);
+	return item,final,message.result;
+}
+
+// Returns item,dir,built,buildResult or null,err,detail.
+var ensureIndex = function(options){
+	var exe,err = resolveExe(options);
+	if(!exe) return null,err;
+	var item,dir = findRegistered(exe);
+	if(item && !options[["rebuild"]]) return item,dir,false;
+	if(options[["build"]] === false) return null,"尚无此 Blender 的 API 索引；去掉 build=false 即自动构建",{exe=exe};
+	var mutex = ..process.mutex("aardio.autos.skills.blender.apidocs");
+	if(!mutex.waitOne(30*60*1000)){
+		mutex.close();
+		return null,"等待其他 API 索引构建超时",{exe=exe};
+	}
+	item,dir = findRegistered(exe);
+	if(item && !options[["rebuild"]]){
+		mutex.release(); mutex.close();
+		return item,dir,false;
+	}
+	var r1,r2,r3 = buildFor(exe);
+	mutex.release(); mutex.close();
+	if(!r1) return null,r2,r3;
+	return r1,r2,true,r3;
+}
+
+index = function(options){
+	options := {};
+	var item,dir,built,result = ensureIndex(options);
+	if(!item) return null,dir,built;
+	var db = openDb(dir);
+	var meta = readMeta(db);
+	return {
+		exe=item.exe;dir=dir;db=..io.joinpath(dir,"api.db");schema=schema;built=built;
+		versionString=item.versionString;version=item.version;buildHash=item.buildHash;builtAt=item.builtAt;
+		counts=meta.counts;seconds=meta.seconds;coverage=meta.coverage;addons=meta.addons;fts=meta.fts;
+		blender=meta.blender;apiUrl=meta.apiUrl
+	};
+}
+
+// ------------------------------------------------------------ text helpers
+
+var ftsQuote = function(t){
+	return '"' ++ ..string.replaceLiteral(t,'"','""') ++ '"';
+}
+
+var queryTerms = function(q){
+	var terms = {};
+	for t in ..string.gmatch(q,"[^\s]+") {
+		if(..string.find(t,"[A-Za-z0-9]")) ..table.push(terms,t);
+	}
+	return terms;
+}
+
+var matchExpr = function(terms,prefix,sep){
+	var parts = {};
+	for(i=1;#terms){
+		var p = ftsQuote(terms[i]);
+		if(prefix) p = p ++ "*";
+		..table.push(parts,p);
+	}
+	return ..string.join(parts,sep : " ");
+}
+
+var likeEscape = function(s){
+	return ..string.replace(s,"[\\%_]","\\\0");
+}
+
+var quoteKey = function(k){
+	return "'" ++ ..string.replace(..string.replace(k,"\\","\\\\"),"'","\\'") ++ "'";
+}
+
+var lower = function(s){
+	return s ? ..string.lower(s) : "";
+}
+
+var wordSet = function(s){
+	s = ..string.replace(s : "","([a-z0-9])([A-Z])","\1 \2");
+	var set = {};
+	for w in ..string.gmatch(..string.lower(s),"[a-z0-9]+") {
+		if(#w > 3 && ..string.endWith(w,"s")) w = ..string.left(w,#w-1);
+		set[w] = true;
+	}
+	return set;
+}
+
+var bigrams = function(s){
+	s = ..string.lower(..string.replace(s : "","[^A-Za-z0-9]",""));
+	var g,n = {},0;
+	for(i=1;#s-1){
+		var k = ..string.slice(s,i,i+1);
+		g[k] = (g[k] : 0) + 1;
+		n++;
+	}
+	return g,n;
+}
+
+similarity = function(a,b){
+	if(!#a || !#b) return 0;
+	var ga,na = bigrams(a);
+	var gb,nb = bigrams(b);
+	var dice = 0;
+	if(na && nb){
+		var inter = 0;
+		for(k,c in ga){ if(gb[k]) inter += ..math.min(c,gb[k]); }
+		dice = 2*inter/(na+nb);
+	}
+	elseif(lower(a) == lower(b)) dice = 1;
+	var wa,wb = wordSet(a),wordSet(b);
+	var inter,union = 0,0;
+	for(w,v in wa){ union++; if(wb[w]) inter++; }
+	for(w,v in wb){ if(!wa[w]) union++; }
+	var s = 0.55*dice + 0.45*(union ? inter/union : 0);
+	var la,lb = lower(a),lower(b);
+	if(#la >= 3 && #lb >= 3 && (..string.indexOf(lb,la) || ..string.indexOf(la,lb))) s += 0.15;
+	return s;
+}
+
+// ------------------------------------------------------------ search
+
+var kindSql = function(kinds){
+	if(!kinds) return "";
+	if(type(kinds) == "string") kinds = [kinds];
+	var list = {};
+	for(i=1;#kinds){
+		if(!kindNames[kinds[i]]) return null,"kind 只能是 type/node/module/op/func/prop/socket/enum";
+		..table.push(list,"'" ++ kinds[i] ++ "'");
+	}
+	if(!#list) return "";
+	return " AND e.kind IN (" ++ ..string.join(list,",") ++ ")";
+}
+
+var openIndex = function(options){
+	var item,dir,built = ensureIndex(options);
+	if(!item) return null,dir,built;
+	return openDb(dir),item,dir;
+}
+
+var compactRow = function(r){
+	var out = {path=r.path;kind=r.kind;sig=r.sig;summary=r.summary};
+	if(#r.name && r.name != r.leaf) out.name = r.name;
+	return out;
+}
+
+// ------------------------------------------------------------ describe
+
+var rowByPath = function(db,path,nocase){
+	return db.stepQuery("SELECT " ++ rowColumns ++ ",e.data FROM entry e WHERE e.path=@p" ++ (nocase ? " COLLATE NOCASE" : "") ++ " LIMIT 1",{p=path});
+}
+
+var parsedData = function(row){
+	if(row.parsed === null) row.parsed = ..JSON.parse(row.data : "{}") : {};
+	return row.parsed;
+}
+
+var typeData = function(db,name,cache){
+	if(!name) return;
+	var d = cache[name];
+	if(d === null){
+		var row = rowByPath(db,"bpy.types." ++ name);
+		d = (row && (row.kind == "type" || row.kind == "node")) ? parsedData(row) : false;
+		cache[name] = d;
+	}
+	return d;
+}
+
+var findMember = function(db,typeName,name,cache){
+	var t = typeName;
+	var guard = 0;
+	while(t && guard < 64){
+		guard++;
+		var base = "bpy.types." ++ t ++ "." ++ name;
+		var r = rowByPath(db,base);
+		if(r && (r.kind == "prop" || r.kind == "func")) return r,t;
+		r = rowByPath(db,base ++ "()");
+		if(r) return r,t;
+		var td = typeData(db,t,cache);
+		t = td ? td.base;
+	}
+}
+
+var memberCandidates = function(db,typeName,name,cache,limit){
+	var types = {};
+	var t = typeName;
+	while(t && #types < 64){
+		..table.push(types,t);
+		var td = typeData(db,t,cache);
+		t = td ? td.base;
+	}
+	var scored = {};
+	for(i=1;#types){
+		var rows = db.getTable("SELECT " ++ rowColumns ++ " FROM entry e WHERE e.parent=@p AND e.kind IN ('prop','func')",{p="bpy.types." ++ types[i]});
+		for(j=1;#rows){
+			var r = rows[j];
+			r.score = ..math.max(similarity(name,r.leaf),similarity(name,r.name));
+			if(r.score >= 0.25) ..table.push(scored,r);
+		}
+	}
+	..table.sort(scored,lambda(b) owner.score > b.score);
+	var out = {};
+	for(i=1;..math.min(#scored,limit : 8)){
+		var c = compactRow(scored[i]);
+		c.score = ..math.round(scored[i].score,2);
+		..table.push(out,c);
+	}
+	return out;
+}
+
+var globalCandidates = function(db,name,limit){
+	var terms = {};
+	for(w,v in (wordSet(name))) ..table.push(terms,w);
+	if(!#terms) return {};
+	var ok,rows = call(db.getTable,db,"SELECT " ++ rowColumns ++ " FROM fts JOIN entry e ON e.id=fts.rowid WHERE fts MATCH @q ORDER BY bm25(fts,10.0,6.0,5.0,2.0,1.0) LIMIT 300",{q=matchExpr(terms,true," OR ")});
+	if(!ok) return {};
+	var scored = {};
+	for(i=1;#rows){
+		var r = rows[i];
+		r.score = ..math.max(similarity(name,r.leaf),similarity(name,r.name)) + 0.05*(r.prior : 0);
+		if(r.score >= 0.3) ..table.push(scored,r);
+	}
+	..table.sort(scored,lambda(b) owner.score > b.score);
+	var out = {};
+	for(i=1;..math.min(#scored,limit : 8)){
+		var c = compactRow(scored[i]);
+		c.score = ..math.round(scored[i].score,2);
+		..table.push(out,c);
+	}
+	return out;
+}
+
+var sameName = function(db,name){
+	var rows = db.getTable("SELECT e.path FROM entry e WHERE e.leaf=@x COLLATE NOCASE AND e.kind IN ('prop','func','op','type','node') ORDER BY e.prior DESC LIMIT 12",{x=name});
+	var out = {};
+	for(i=1;#rows) ..table.push(out,rows[i].path);
+	return out;
+}
+
+var parsePath = function(path){
+	var segs = {};
+	var pos,n = 1,#path;
+	while(pos <= n){
+		var c = path[pos];
+		if(c == '.'# || c == ' '#){ pos++; continue; }
+		var s,e,v = ..string.find(path,"^([A-Za-z_][A-Za-z0-9_]*)",pos);
+		if(s){ ..table.push(segs,{name=v}); pos = e + 1; continue; }
+		s,e,v = ..string.find(path,"^\[\s*'([^']*)'\s*\]",pos);
+		if(!s) s,e,v = ..string.find(path,`^\[\s*"([^"]*)"\s*\]`,pos);
+		if(s){ ..table.push(segs,{key=v}); pos = e + 1; continue; }
+		s,e,v = ..string.find(path,"^\[\s*(\-?\d+)\s*\]",pos);
+		if(s){ ..table.push(segs,{key=v;index=tonumber(v)}); pos = e + 1; continue; }
+		return;
+	}
+	return segs;
+}
+
+var rootOf = function(db,segs,cache){
+	var s1,s2,s3 = segs[1][["name"]],segs[2][["name"]],segs[3][["name"]];
+	if(s1 == "bpy"){
+		if(s2 == "data") return {type="BlendData"},3,"bpy.data";
+		if(s2 == "context") return {type="Context";context=true},3,"bpy.context";
+		if(s2 == "types" && typeData(db,s3,cache)) return {type=s3},4,"bpy.types." ++ s3;
+		return;
+	}
+	if(s1 == "D") return {type="BlendData"},2,"bpy.data";
+	if(s1 == "C") return {type="Context";context=true},2,"bpy.context";
+	if(!s1) return;
+	if(typeData(db,s1,cache)) return {type=s1},2,"bpy.types." ++ s1;
+	var row = db.stepQuery("SELECT e.leaf FROM entry e WHERE e.parent='bpy.types' AND e.kind IN ('type','node') AND e.leaf=@x COLLATE NOCASE LIMIT 1",{x=s1});
+	if(row) return {type=row.leaf;alias=s1},2,"bpy.types." ++ row.leaf;
+}
+
+// Walk an attribute path through RNA pointer/collection types. Returns {row,path,state,definer} or null,failure.
+var walk = function(db,segs,cache){
+	var state,i,cur = rootOf(db,segs,cache);
+	if(!state) return null,{reason="no_root"};
+	var res = {path=cur;state=state;alias=state.alias};
+	while(i <= #segs){
+		var seg = segs[i];
+		if(seg.key !== null){
+			if(state.coll){
+				cur = cur ++ "[" ++ (seg.index !== null ? seg.key : quoteKey(seg.key)) ++ "]";
+				if(!state.elem) return null,{reason="element_unknown";at=cur};
+				state = {type=state.elem};
+				res = {path=cur;state=state;typeOnly=true;alias=res.alias};
+				i++;
+				continue;
+			}
+			if(state.enumRow){
+				var r = rowByPath(db,state.enumRow.path ++ "[" ++ quoteKey(seg.key) ++ "]");
+				if(!r) return null,{reason="enum_item";at=cur;missing=seg.key;enumRow=state.enumRow};
+				return {row=r;path=cur ++ "[" ++ quoteKey(seg.key) ++ "]";state={};alias=res.alias};
+			}
+			return null,{reason="not_subscriptable";at=cur;missing=seg.key};
+		}
+		var name = seg.name;
+		var row,definer;
+		if(state.coll){
+			if(state.collType) row,definer = findMember(db,state.collType,name,cache);
+			if(!row) return null,{reason="collection_member";at=cur;missing=name;searchType=state.collType;elem=state.elem};
+		}
+		elseif(state.type){
+			row,definer = findMember(db,state.type,name,cache);
+			if(row && definer == state.type) definer = null;
+			if(!row && state.context){
+				row = rowByPath(db,"bpy.context." ++ name);
+				if(row) definer = "bpy.context";
+			}
+			if(!row) return null,{reason="member";at=cur;missing=name;searchType=state.type};
+		}
+		elseif(state.enumRow){
+			var r = rowByPath(db,state.enumRow.path ++ "[" ++ quoteKey(name) ++ "]");
+			if(!r) return null,{reason="enum_item";at=cur;missing=name;enumRow=state.enumRow};
+			return {row=r;path=cur ++ "[" ++ quoteKey(name) ++ "]";state={};alias=res.alias};
+		}
+		else return null,{reason="not_container";at=cur;missing=name};
+		cur = cur ++ "." ++ name;
+		var d = parsedData(row);
+		if(row.kind == "func") state = {};
+		elseif(d.types){
+			var t = d.types[1];
+			state = (t && typeData(db,t[1],cache)) ? (t[2] ? {coll=true;elem=t[1]} : {type=t[1]}) : {};
+		}
+		elseif(d.type == "pointer") state = {type=d.fixedType};
+		elseif(d.type == "collection") state = {coll=true;collType=d.collectionType;elem=d.fixedType};
+		elseif(d.type == "enum") state = {enumRow=row};
+		else state = {};
+		res = {row=row;path=cur;state=state;definer=definer;alias=res.alias};
+		i++;
+	}
+	return res;
+}
+
+var normalizePath = function(path){
+	var q = ..string.trim(path);
+	if(..string.endWith(q,")")){
+		var s = ..string.find(q,"\(");
+		if(s && s > 1) q = ..string.left(q,s-1);
+	}
+	return q;
+}
+
+var socketRow = function(db,nodePath,io,key){
+	var r = rowByPath(db,nodePath ++ "." ++ io ++ "[" ++ quoteKey(key) ++ "]");
+	if(r) return r;
+	var rows = db.getTable("SELECT " ++ rowColumns ++ ",e.data FROM entry e WHERE e.parent=@p AND e.kind='socket' AND e.path LIKE @io AND (e.name=@k COLLATE NOCASE OR e.leaf=@k COLLATE NOCASE) ORDER BY e.id",
+		{p=nodePath;io=nodePath ++ "." ++ io ++ "[%";k=key});
+	if(#rows) return rows[1],rows;
+}
+
+var resolveNode = function(db,q,cache){
+	var r = rowByPath(db,q) || rowByPath(db,q,true) || rowByPath(db,"bpy.types." ++ q) || rowByPath(db,"bpy.types." ++ q,true);
+	if(r && r.kind == "node") return r;
+	var rows = db.getTable("SELECT " ++ rowColumns ++ ",e.data FROM entry e WHERE e.kind='node' AND (e.name=@x COLLATE NOCASE OR e.leaf=@x COLLATE NOCASE) ORDER BY e.prior DESC",{x=q});
+	if(#rows) return rows[1],rows;
+}
+
+// Resolve to an entry row (or a virtual argument row). Returns row,info or null,failure.
+var resolve = function(db,q,cache){
+	var r = rowByPath(db,q);
+	if(r) return r,{via="path"};
+	r = rowByPath(db,q,true);
+	if(r) return r,{via="case_insensitive"};
+	for(i,prefix in ["bpy.types.","bpy.ops.","bpy."]){
+		r = rowByPath(db,prefix ++ q) || rowByPath(db,prefix ++ q,true);
+		if(r) return r,{via="prefix"};
+	}
+	// Node sockets: Node.inputs['Name'] / Node.inputs.Name / "Principled BSDF.inputs['Base Color']".
+	var nodePart,io,key = ..string.match(q,"^(.+)\.(inputs)\[\s*['""]?(.*?)['""]?\s*\]$");
+	if(!nodePart) nodePart,io,key = ..string.match(q,"^(.+)\.(outputs)\[\s*['""]?(.*?)['""]?\s*\]$");
+	if(!nodePart) nodePart,io,key = ..string.match(q,"^(.+)\.(inputs)\.(.+)$");
+	if(!nodePart) nodePart,io,key = ..string.match(q,"^(.+)\.(outputs)\.(.+)$");
+	if(nodePart){
+		var node = resolveNode(db,nodePart,cache);
+		if(node){
+			var idx = tonumber(key);
+			var sock,all;
+			if(idx !== null){
+				sock = db.stepQuery("SELECT " ++ rowColumns ++ ",e.data FROM entry e WHERE e.parent=@p AND e.kind='socket' AND e.path LIKE @io AND e.data LIKE @ix LIMIT 1",
+					{p=node.path;io=node.path ++ "." ++ io ++ "[%";ix='%"index":' ++ idx ++ ',%'});
+			}
+			else sock,all = socketRow(db,node.path,io,key);
+			if(sock) return sock,{via="socket";alternatives=(all && #all > 1) ? ..table.map(all,lambda(v) v.path) : null};
+			return null,{reason="socket";node=node;io=io;missing=key};
+		}
+	}
+	var segs = parsePath(q);
+	if(segs && #segs >= 2){
+		// Operator/function arguments: bpy.ops.mesh.primitive_cube_add.size, bpy.types.ObjectModifiers.new.type
+		var last = segs[#segs][["name"]];
+		var parentPath = ..string.match(q,"^(.+)\.[A-Za-z_][A-Za-z0-9_]*$");
+		if(last && parentPath){
+			var pr = rowByPath(db,parentPath) || rowByPath(db,parentPath,true) || rowByPath(db,"bpy.ops." ++ parentPath) || rowByPath(db,"bpy.types." ++ parentPath);
+			if(pr && (pr.kind == "op" || pr.kind == "func")){
+				var d = parsedData(pr);
+				for(i=1;#d.args){
+					if(d.args[i].identifier == last){
+						return {kind="arg";path=pr.path ++ "." ++ last;parent=pr.path;leaf=last;name=d.args[i].name;sig=d.args[i].sig;
+							summary=d.args[i].description;parsed=d.args[i];argOf=pr},{via="argument"};
+					}
+				}
+				return null,{reason="argument";owner=pr;missing=last};
+			}
+		}
+	}
+	if(segs){
+		var w,fail = walk(db,segs,cache);
+		if(w){
+			if(w.row && !w.typeOnly) return w.row,{via="walk";walked=w.path;definer=w.definer;alias=w.alias};
+			if(w.state.type){
+				var tr = rowByPath(db,"bpy.types." ++ w.state.type);
+				if(tr) return tr,{via="walk";walked=w.path;alias=w.alias;note="路径指向此类型的实例"};
+			}
+		}
+		elseif(fail.reason != "no_root") return null,fail;
+	}
+	var node,nodes = resolveNode(db,q,cache);
+	if(node) return node,{via="node_label";alternatives=(nodes && #nodes > 1) ? ..table.map(nodes,lambda(v) v.path) : null};
+	var rows = db.getTable("SELECT " ++ rowColumns ++ ",e.data FROM entry e WHERE e.leaf=@x AND e.kind IN ('op','type','node','module','func') ORDER BY e.prior DESC LIMIT 20",{x=q});
+	if(#rows == 1) return rows[1],{via="unique_leaf"};
+	if(#rows > 1) return null,{reason="ambiguous";matches=..table.map(rows,lambda(v) v.path)};
+	return null,{reason="unknown"};
+}
+
+var moduleOf = function(db,path){
+	var p = path;
+	while(p){
+		var r = db.stepQuery("SELECT e.path FROM entry e WHERE e.path=@p AND e.kind='module'",{p=p});
+		if(r) return r.path;
+		p = ..string.match(p,"^(.+)\.[^\.]+$");
+	}
+}
+
+var apiUrl = function(db,meta,row){
+	var base = meta.apiUrl;
+	if(!base) return;
+	var path = row.path;
+	var kind = row.kind;
+	if(kind == "enum" || kind == "socket" || kind == "arg") path = row.parent;
+	if(..string.endWith(path,"()")) path = ..string.left(path,#path-2);
+	var t,member = ..string.match(path,"^bpy\.types\.([A-Za-z0-9_]+)\.?(.*)$");
+	if(t){
+		var page = base ++ "bpy.types." ++ t ++ ".html";
+		return #member ? page ++ "#bpy.types." ++ t ++ "." ++ member : page;
+	}
+	var mod,op = ..string.match(path,"^bpy\.ops\.([A-Za-z0-9_]+)\.?([A-Za-z0-9_]*)");
+	if(mod) return base ++ "bpy.ops." ++ mod ++ ".html" ++ (#op ? "#bpy.ops." ++ mod ++ "." ++ op : "");
+	if(..string.startWith(path,"bpy.context.")) return base ++ "bpy.context.html#" ++ path;
+	var m = moduleOf(db,path);
+	if(m) return base ++ m ++ ".html" ++ (m != path ? "#" ++ path : "");
+}
+
+var manualUrl = function(db,row){
+	var path = row.path;
+	if(row.kind == "enum" || row.kind == "socket" || row.kind == "arg") path = row.parent;
+	if(..string.endWith(path,"()")) path = ..string.left(path,#path-2);
+	var r = db.stepQuery("SELECT prefix,url FROM manual WHERE @id GLOB pattern ORDER BY ord LIMIT 1",{id=lower(path)});
+	if(r) return r.prefix ++ r.url;
+}
+
+// Every node class repeats these RNA class functions; listing them on each node only buries the real members.
+var nodeClassFuncs = {is_registered_node_type=1;input_template=1;output_template=1};
+
+var memberList = function(db,typePath,isNode){
+	var rows = db.getTable("SELECT e.leaf,e.kind,e.sig,e.summary FROM entry e WHERE e.parent=@p AND e.kind IN ('prop','func') ORDER BY e.id",{p=typePath});
+	var out = {};
+	for(i=1;#rows){
+		var r = rows[i];
+		if(isNode && r.kind == "func" && nodeClassFuncs[r.leaf]) continue;
+		..table.push(out,{name=r.leaf;kind=r.kind;sig=r.sig;summary=r.summary});
+	}
+	return out;
+}
+
+var render = function(db,meta,row,info,options){
+	var d = ..table.assign({},parsedData(row));
+	d.defaultStr = null;
+	var out = {path=row.path;kind=row.kind;sig=row.sig;summary=row.summary};
+	if(#row.name && row.name != row.leaf) out.name = row.name;
+	if(row.parent && #row.parent) out.parent = row.parent;
+	out.data = d;
+	if(row.kind == "arg") out.argOf = row.argOf.path;
+	if(info.definer && info.definer != "bpy.context") out.inheritedFrom = info.definer;
+	if(info.walked && info.walked != row.path) out.walked = info.walked;
+	if(info.alias) out.rootAlias = info.alias;
+	if(info.note) out.note = info.note;
+	if(info.alternatives) out.alternatives = info.alternatives;
+	if(info.via != "path") out.resolvedVia = info.via;
+	out.url = apiUrl(db,meta,row);
+	out.manual = manualUrl(db,row);
+	if((row.kind == "type" || row.kind == "node") && options.members !== false){
+		out.members = memberList(db,row.path,row.kind == "node");
+		if(d.bases && #d.bases){
+			var inherited = {};
+			for(i=1;#d.bases){
+				var rows = db.getTable("SELECT e.leaf FROM entry e WHERE e.parent=@p AND e.kind IN ('prop','func') ORDER BY e.id",{p="bpy.types." ++ d.bases[i]});
+				if(#rows) ..table.push(inherited,{from=d.bases[i];names=..table.map(rows,lambda(v) v.leaf)});
+			}
+			if(#inherited) out.inherited = inherited;
+		}
+		if(d.pyMembers) out.pyMembers = d.pyMembers;
+	}
+	if(row.kind == "module" && options.members !== false){
+		var rows = db.getTable("SELECT e.leaf,e.kind,e.sig,e.summary FROM entry e WHERE e.parent=@p ORDER BY e.id",{p=row.path});
+		out.members = ..table.map(rows,lambda(r) {name=r.leaf;kind=r.kind;sig=r.sig;summary=r.summary});
+	}
+	if(row.kind == "node" && options.tree && d.node[["otherTrees"]][[options.tree]]){
+		out.treeView = {tree=options.tree;data=d.node.otherTrees[options.tree]};
+	}
+	return out;
+}
+
+var failureDetail = function(db,q,fail,cache){
+	var detail = {query=q;reason=fail.reason};
+	var missing = fail.missing;
+	if(fail.at) detail.resolved = fail.at;
+	if(missing) detail.missing = missing;
+	if(fail.reason == "member" || fail.reason == "collection_member"){
+		detail.candidates = memberCandidates(db,fail.searchType,missing,cache);
+		// Small types: the full member vocabulary beats fuzzy global guesses (CollectionObject only has light_linking).
+		if(fail.searchType){
+			var names = {};
+			var t = fail.searchType;
+			var guard = 0;
+			while(t && guard < 64){
+				guard++;
+				var rows = db.getTable("SELECT e.leaf FROM entry e WHERE e.parent=@p AND e.kind IN ('prop','func') ORDER BY e.id",{p="bpy.types." ++ t});
+				for(i=1;#rows) ..table.push(names,rows[i].leaf);
+				var td = typeData(db,t,cache);
+				t = td ? td.base;
+			}
+			if(#names <= 40) detail.typeMembers = {type=fail.searchType;names=names};
+		}
+		if(fail.reason == "collection_member" && fail.elem){
+			detail.hint = "这是 " ++ fail.elem ++ " 的集合；元素成员需先下标，例如 [0] 或 ['Name']";
+			var elemC = memberCandidates(db,fail.elem,missing,cache,4);
+			if(#elemC) detail.elementCandidates = elemC;
+		}
+	}
+	elseif(fail.reason == "enum_item"){
+		var items = {};
+		var d = parsedData(fail.enumRow);
+		for(i=1;#d.enumItems) ..table.push(items,{id=d.enumItems[i][1];score=similarity(missing,d.enumItems[i][1])});
+		for(i=1;#d.liveItems) ..table.push(items,{id=d.liveItems[i];score=similarity(missing,d.liveItems[i])});
+		..table.sort(items,lambda(b) owner.score > b.score);
+		detail.candidates = ..table.map(..table.slice(items,1,6),lambda(v) fail.enumRow.path ++ "[" ++ quoteKey(v.id) ++ "]");
+	}
+	elseif(fail.reason == "socket"){
+		var rows = db.getTable("SELECT " ++ rowColumns ++ " FROM entry e WHERE e.parent=@p AND e.kind='socket' AND e.path LIKE @io",{p=fail.node.path;io=fail.node.path ++ "." ++ fail.io ++ "[%"});
+		for(i=1;#rows) rows[i].score = ..math.max(similarity(missing,rows[i].name),similarity(missing,rows[i].leaf));
+		..table.sort(rows,lambda(b) owner.score > b.score);
+		detail.candidates = {};
+		for(i=1;..math.min(#rows,6)) ..table.push(detail.candidates,compactRow(rows[i]));
+	}
+	elseif(fail.reason == "argument"){
+		var d = parsedData(fail.owner);
+		var items = {};
+		for(i=1;#d.args) ..table.push(items,{id=d.args[i].identifier;score=similarity(missing,d.args[i].identifier)});
+		..table.sort(items,lambda(b) owner.score > b.score);
+		detail.candidates = ..table.map(..table.slice(items,1,6),lambda(v) fail.owner.path ++ "." ++ v.id);
+	}
+	elseif(fail.reason == "ambiguous"){
+		detail.candidates = fail.matches;
+	}
+	var leaf = missing : (..string.match(q,"([A-Za-z_][A-Za-z0-9_]*)['""\]\s]*$") : q);
+	if(fail.reason != "ambiguous"){
+		var same = sameName(db,leaf);
+		if(#same) detail.sameNameElsewhere = same;
+		if(!detail.candidates || !#detail.candidates) detail.candidates = globalCandidates(db,leaf);
+		else detail.globalCandidates = globalCandidates(db,leaf,4);
+	}
+	return detail;
+}
+
+search = function(query,options){
+	options := {};
+	if(type(query) != "string" || !#..string.trim(query)) return null,"query 不能为空";
+	query = ..string.trim(query);
+	var db,item,dir = openIndex(options);
+	if(!db) return null,item,dir;
+	var ks,err = kindSql(options.kind);
+	if(ks === null) return null,err;
+	var ps = "";
+	var params = {};
+	if(#options.prefix){
+		ps = " AND (e.path = @p OR e.path LIKE @p1 ESCAPE '\' OR e.path LIKE @p2 ESCAPE '\')";
+		params.p = options.prefix;
+		params.p1 = likeEscape(options.prefix) ++ ".%";
+		params.p2 = likeEscape(options.prefix) ++ "[%";
+	}
+	var limit = ..math.min(..math.max(options.limit : 20,1),200);
+	var found,list = {},{};
+	var add = function(rows){
+		if(!rows) return;
+		for(i=1;#rows){
+			var r = rows[i];
+			var old = found[r.id];
+			if(!old){
+				found[r.id] = r;
+				..table.push(list,r);
+			}
+			elseif(old.score === null && r.score !== null) old.score = r.score;
+		}
+	}
+	var ftsSql = "SELECT " ++ rowColumns ++ ",bm25(fts,10.0,6.0,5.0,2.0,1.0) AS score FROM fts JOIN entry e ON e.id=fts.rowid WHERE fts MATCH @q" ++ ks ++ ps ++ " ORDER BY score LIMIT 300";
+	var runFts = function(m){
+		params.q = m;
+		var ok,rows = call(db.getTable,db,ftsSql,params);
+		if(ok) return rows;
+	}
+	var terms = queryTerms(query);
+	if(#terms){
+		add(runFts(matchExpr(terms)));
+		if(#list < limit) add(runFts(matchExpr(terms,true)));
+		if(#list < limit && #terms > 1) add(runFts(matchExpr(terms,true," OR ")));
+	}
+	var single = #terms == 1 && !..string.find(query,"\s");
+	var leafQ = ..string.match(query,"([A-Za-z_][A-Za-z0-9_]*)['""\]\)\s]*$") : query;
+	params.x = query;
+	params.y = single ? leafQ : ..string.join(terms,"_");
+	var exactSql = "SELECT " ++ rowColumns ++ " FROM entry e WHERE ";
+	add(db.getTable(exactSql ++ "e.path = @x COLLATE NOCASE" ++ ks ++ ps ++ " LIMIT 5",params));
+	for(i,prefix in ["bpy.types.","bpy.ops.","bpy."]){
+		params.z = prefix ++ query;
+		add(db.getTable(exactSql ++ "e.path = @z COLLATE NOCASE" ++ ks ++ ps ++ " LIMIT 5",params));
+	}
+	add(db.getTable(exactSql ++ "e.leaf = @y COLLATE NOCASE" ++ ks ++ ps ++ " LIMIT 300",params));
+	add(db.getTable(exactSql ++ "e.name = @x COLLATE NOCASE" ++ ks ++ ps ++ " LIMIT 100",params));
+	// Attribute paths such as bpy.data.objects.new resolve through RNA types to the canonical entry.
+	var walkedId;
+	if(single && ..string.find(query,"[\.\[]")){
+		var wr = resolve(db,normalizePath(query),{});
+		if(wr && wr.id){
+			walkedId = wr.id;
+			add({wr});
+		}
+	}
+	var ql,leafl = lower(query),lower(params.y);
+	var qPaths = {[ql]=true;["bpy.types." ++ ql]=true;["bpy.ops." ++ ql]=true;["bpy." ++ ql]=true};
+	// Multi-word queries written like a path ("modifiers new"): leaf == last word, other words in the path.
+	var lastTerm = !single && #terms ? lower(terms[#terms]) : null;
+	var otherTerms = {};
+	if(lastTerm) for(i=1;#terms-1){ for(w,v in (wordSet(terms[i]))) ..table.push(otherTerms,w); }
+	for(i=1;#list){
+		var r = list[i];
+		var s = r.score : -3;
+		if(qPaths[lower(r.path)] || r.id == walkedId) s -= 1000;
+		elseif(lower(r.leaf) == leafl) s -= 25;
+		elseif(lower(r.name) == ql) s -= 15;
+		elseif(lastTerm && lower(r.leaf) == lastTerm){
+			var pw = wordSet(r.parent);
+			var all = true;
+			for(j=1;#otherTerms){ if(!pw[otherTerms[j]]) { all = false; break; } }
+			if(all) s -= 12;
+		}
+		s = s - 1.5*(r.prior : 0) + 0.3*(r.rank : 5);
+		r.final = s;
+	}
+	..table.sort(list,lambda(b) owner.final < b.final);
+	var results = {};
+	for(i=1;..math.min(limit,#list)) ..table.push(results,compactRow(list[i]));
+	var out = {query=query;count=#results;matched=#list;results=results;blender=item.versionString};
+	if(!#results) out.hint = "无结果：换用更短的英文词、标识符片段或 apiDescribe 的候选；kind/prefix 过滤也可能过窄";
+	return out;
+}
+
+// ------------------------------------------------------------ live (read-only) session queries
+
+var liveRunner = /*
+def _aa_api_live():
+    scope = {'args': args}
+    exec(compile(args['script'], '<autos.skills.blender.apidocs>', 'exec'), scope)
+    return scope['result']
+result = _aa_api_live()
+del _aa_api_live
+*/;
+
+var liveCall = function(client,action,options,timeoutMs){
+	var timeout = client.rpc.timeoutMs;
+	if(timeoutMs) client.rpc.timeoutMs = timeoutMs;
+	var response,err,detail = client.exec(liveRunner,{script=builderCode;options=options;action=action});
+	client.rpc.timeoutMs = timeout;
+	if(!response) return null,err,detail;
+	return response.result;
+}
+
+var isLivePath = function(q){
+	return q == "D" || q == "C" || ..string.startWith(q,"bpy.data") || ..string.startWith(q,"bpy.context")
+		|| ..string.startWith(q,"D.") || ..string.startWith(q,"C.") || ..string.startWith(q,"D[");
+}
+
+var liveLookup = function(client,q,options){
+	var t = ..string.match(q,"^bpy\.types\.([A-Za-z_][A-Za-z0-9_]*)$") : ..string.match(q,"^([A-Z][A-Za-z0-9_]*)$");
+	if(t){
+		var r = liveCall(client,"type",{name=t},options.timeoutMs);
+		if(r) return r,"bpy.types." ++ t;
+	}
+	var m,n = ..string.match(q,"^bpy\.ops\.([a-z0-9_]+)\.([a-z0-9_]+)$");
+	if(!m) m,n = ..string.match(q,"^([a-z0-9_]+)\.([a-z0-9_]+)$");
+	if(m){
+		var ok,r = call(liveCall,null,client,"op",{module=m;name=n},options.timeoutMs);
+		if(ok && r) return r,"bpy.ops." ++ m ++ "." ++ n;
+	}
+}
+
+describe = function(path,options){
+	options := {};
+	if(type(path) != "string" || !#..string.trim(path)) return null,"path 不能为空";
+	var db,item,dir = openIndex(options);
+	if(!db) return null,item,dir;
+	var meta = readMeta(db);
+	var cache = {};
+	var q = normalizePath(path);
+	var client = options.client;
+	var live,liveErr,liveDetail;
+	if(client && isLivePath(q)){
+		live,liveErr,liveDetail = liveCall(client,"path",{path=q;itemLimit=options.itemLimit;enumItems=options.enumItems},options.timeoutMs);
+	}
+	var row,info = resolve(db,q,cache);
+	if(!row){
+		if(live) return {path=q;kind="live";live=live;blender=item.versionString;note="静态索引没有对应条目；live 为实时会话的只读结果"};
+		if(client && !isLivePath(q)){
+			var lt,ltPath = liveLookup(client,q,options);
+			if(lt) return {path=ltPath;kind=lt.kind;data=lt;origin="live";blender=item.versionString;note="此条目只在当前会话注册（插件等），不在工厂设置索引中"};
+		}
+		var detail = failureDetail(db,q,info,cache);
+		if(liveErr) detail.liveError = {error=liveErr;detail=liveDetail};
+		return null,"未找到 API：" ++ path,detail;
+	}
+	var out = render(db,meta,row,info,options);
+	if(q != row.path) out.query = path;
+	out.blender = item.versionString;
+	if(live) out.live = live;
+	elseif(liveErr) out.liveError = {error=liveErr;detail=liveDetail};
+	return out;
+}
+
+/*****intellisense(autos.skills.blender.apidocs)
+schema = 索引结构版本。
+rootDir() = 索引根目录 %LOCALAPPDATA%\aardio\autos\blender\api。
+index(options) = 查看或构建 API 索引。
+search(query,options) = 关键词检索。
+describe(path,options) = 条目全文与候选。
+similarity(a,b) = 标识符相似度 0..1+。
+end intellisense*****/

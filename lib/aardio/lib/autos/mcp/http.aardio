@@ -1,0 +1,270 @@
+import web.rest.jsonClient;
+import autos.mcp.protocol;
+import thread.table;
+import JSON;
+
+namespace autos.mcp;
+
+// Short-lived I/O thread per POST, not a global MCP worker or subscription.
+// Only bytes and HTTP metadata cross threads; client owns JSON-RPC dispatch.
+var runHttpPost=function(config,text,headers,expectResponse,httpMethod,control){
+    import web.rest.jsonClient;
+    import thread.table;
+    var h=..web.rest.jsonClient({userAgent="autos.mcp/0.3.3";proxy=config.proxy;proxyBypass=config.proxyBypass});
+    var net=h._http;
+    h.acceptType="application/json, text/event-stream";
+    h.defaultHeaders=headers;
+    h.setTimeouts(config.ioTimeout,config.ioTimeout,config.ioTimeout);
+    net.disableRedirects();net.disableCookies();
+    net.enable(0x40000|0x200,true); // NO_AUTH | NO_UI
+    net.securityFlagIgnoreUnknownCa=false;
+    net.securityFlagIgnoreCertCnInvalid=false;
+    net.securityFlagIgnoreCertDateInvalid=false;
+    net.securityFlagIgnoreWrongUsage=false;
+    net.securityFlagIgnoreRevocation=false;
+    ..table.clear(net._defaultRequestErrHandle);
+    // MCP sends one object, never the optional JSON-array streaming format.
+    net.tryParseJsonStreamData=null;
+    h.parseResponseResult=lambda(s) s;
+    var registered=false,baseEnd=net.endRequest;
+    net.endRequest=function(){
+        if(registered){
+            var request=..thread.call(function(name){
+                var s=..global[name];var v=s.request;s.request=null;return v;
+            },null,control.name);
+            net.requestHandle=null;
+            if(request) ::InternetCloseHandle(topointer(request));
+            registered=false;
+        }
+        invoke(baseEnd,net);
+    };
+    h.beforeSend=function(){
+        registered=..thread.call(function(name,request){
+            var s=..global[name];if(s.cancelled) return false;
+            s.request=request;s.started=true;return true;
+        },null,control.name,tonumber(net.requestHandle));
+        if(!registered) error("HTTP request cancelled before send");
+    };
+    var fault;
+    var sse,body,wireBytes,eventCount=false,"",0,0;
+    var receive=net.read;
+    net.read=function(size){
+        var chunk,n=receive(size);
+        wireBytes+=n : 0;
+        if(wireBytes>config.maxBytes){
+            fault={kind="limit";delivery="unknown";message="MCP HTTP 响应超出大小限制"};
+            error(fault.message);
+        }
+        return chunk,n;
+    };
+    h.afterSend=function(status,length){
+        var mime=..string.lower(..string.trim((..string.split(net.responseContentType : "",";"))[1] : ""));
+        var sid=(h.readHeader("MCP-Session-Id"));
+        var challenge=(h.readHeader("WWW-Authenticate")) : "";
+        control.meta={status=status;mime=mime;sessionId=sid;wwwAuthenticate=..string.left(challenge,8192)};
+        if(httpMethod=="DELETE") {h.endRequest();return;}
+        if(status<200 || status>=300){
+            var kind="http";
+            if(status==401 || status==403) kind="auth";
+            if(status==404 && headers["MCP-Session-Id"]) kind="session";
+            fault={kind=kind;delivery="responded";httpStatus=status;wwwAuthenticate=..string.left(challenge,8192);message="MCP HTTP 状态码："+status};
+            // Read errors here: REST's error/readAll path can bypass the stream callback.
+            // Opaque body stays private; only modern 400/404 JSON reaches RPC validation.
+            var limit=..math.min(config.maxBytes,65536),parts=[],size=0;
+            if(length && length>limit) fault={kind="limit";delivery="responded";httpStatus=status;message="MCP HTTP 错误正文超出大小限制"};
+            else {
+                while(!control.cancelled){
+                    var chunk,n=net.read(..math.min(4096,limit-size+1));
+                    if(!n) break;
+                    size+=n;
+                    if(size>limit){fault={kind="limit";delivery="responded";httpStatus=status;message="MCP HTTP 错误正文超出大小限制"};break;}
+                    ..table.push(parts,chunk);
+                }
+                if(fault.kind!="limit" && !control.cancelled && (net.lastReadErrCode || (length && size<length))) fault={kind="protocol";delivery="unknown";httpStatus=status;message="MCP HTTP 错误正文未完整接收"};
+                if(fault.kind==="http" || fault.kind==="auth" || fault.kind==="session"){
+                    var errorBody=..string.join(parts);
+                    if(config.modern && expectResponse && (status==400 || status==404) && mime=="application/json" && #errorBody) control.push(errorBody);
+                }
+            }
+            h.endRequest();return;
+        }
+        elseif(expectResponse && status==202){
+            fault={kind="protocol";delivery="unknown";httpStatus=202;message="MCP 请求仅返回 202，没有最终 JSON-RPC 响应"};
+        }
+        elseif(!expectResponse && status!=202){
+            fault={kind="protocol";delivery="responded";httpStatus=status;message="MCP 通知/应答必须返回 202 空响应"};
+        }
+        elseif(expectResponse && mime!="application/json" && mime!="text/event-stream"){
+            fault={kind="protocol";delivery="unknown";message="MCP HTTP 响应类型必须为 JSON 或 SSE"};
+        }
+        elseif(!config.modern && sid!==null && (!#sid || #sid>8192 || !..string.match(sid,"^[!-~]+$"))){
+            fault={kind="protocol";delivery="responded";message="无效 MCP-Session-Id"};
+        }
+        elseif(length && length>config.maxBytes){
+            fault={kind="limit";delivery="unknown";message="MCP HTTP 响应超出大小限制"};
+        }
+        sse=mime=="text/event-stream";
+        if(fault) h.endRequest();
+    };
+    var onReceive=function(chunk){
+        if(control.cancelled) return false;
+        if(sse){
+            var data=chunk[["data"]];
+            if(type(data)=="string" && #data){
+                eventCount++;
+                if(eventCount>10000){fault={kind="limit";delivery="unknown";message="MCP SSE 消息数量超出限制"};return false;}
+                control.push(data);
+            }
+        }
+        else body++=chunk;
+    };
+    var ok,result,err,code=call(function(){return h.request(config.url,text,httpMethod,null,onReceive);},null);
+    if(!fault && !control.cancelled && httpMethod!="DELETE"){
+        if(!ok || !result){
+            fault={kind=code==12002 ? "timeout" : "http";delivery=control.started ? "unknown" : "not_sent";message="MCP HTTP 传输失败";code=code};
+        }
+        elseif(!expectResponse && wireBytes>0){
+            fault={kind="protocol";delivery="responded";message="MCP 202 应答不应包含正文"};
+        }
+        elseif(expectResponse && !sse && #body) control.push(body);
+    }
+    h.close();
+    if(fault) control.fault=fault;
+    control.done=true;
+    if(control.releaseOnExit) control.release();
+}
+
+class http {
+    ctor(config){
+        this.config=..table.clone(config);
+        this.maxBytes=config.maxMessageBytes : 16777216;
+        this.closed=false;
+        this.protocolVersion=null;
+        ..table.gc(this,"close");
+    };
+    makeHeaders=function(initializing,message){
+        var headers=..table.assign({},this.config.headers);
+        headers["Content-Type"]="application/json";
+        if(this.protocolVersion) headers["MCP-Protocol-Version"]=this.protocolVersion;
+        if(this.protocolVersion!=="2026-07-28" && !initializing && this.sessionId) headers["MCP-Session-Id"]=this.sessionId;
+        if(this.config.authToken) headers["Authorization"]="Bearer " ++ this.config.authToken;
+        if(this.protocolVersion==="2026-07-28"){
+            if(!message || message.id===null) return null,"2026 HTTP 不发送反向应答或取消通知";
+            var extra,err=..autos.mcp.protocol.requestHeaders(message,this.toolBindings);
+            if(!extra) return null,err;
+            ..table.assign(headers,extra);
+        }
+        var size=0;
+        for k,v in headers{size+=#k+#v+4;}
+        if(size>65536) return null,"HTTP 请求头超出 64 KB 限制";
+        return headers;
+    };
+    startPost=function(text,deadline,expectResponse,initializing,httpMethod="POST"){
+        var headers,err=this.makeHeaders(initializing,text ? ..JSON.tryParse(text));
+        if(!headers) return null,err,"argument",{delivery="not_sent"};
+        var control=..thread.table();
+        var cfg={url=this.config.url;proxy=this.config.proxy;proxyBypass=this.config.proxyBypass;modern=this.protocolVersion==="2026-07-28";maxBytes=this.maxBytes;ioTimeout=..math.max(100,..math.min(30000,deadline-..time.tick()))};
+        var handle=..thread.create(runHttpPost,cfg,text,headers,expectResponse,httpMethod,control);
+        if(!handle){control.release();return null,"无法创建 HTTP I/O 线程","start",{delivery="not_sent"};}
+        return {handle=handle;control=control;initializing=initializing};
+    };
+    stopPost=function(job){
+        if(!job) return;
+        var request=..thread.call(function(name){
+            var s=..global[name];s.cancelled=true;var v=s.request;s.request=null;return v;
+        },null,job.control.name);
+        // Atomically transfer handle ownership so the I/O thread never closes it twice.
+        if(request) ::InternetCloseHandle(topointer(request));
+        var until=..time.tick()+1000;
+        while(::Kernel32.WaitForSingleObject(job.handle,0)==258 && ..time.tick()<until) ..thread.delay(5);
+        if(::Kernel32.WaitForSingleObject(job.handle,0)==0) job.control.release();
+        else{
+            job.control.releaseOnExit=true;
+            if(::Kernel32.WaitForSingleObject(job.handle,0)==0) job.control.release();
+        }
+        ..raw.closeHandle(job.handle);
+    };
+    rememberHeaders=function(){
+        if(!this.pending) return;
+        var meta=this.pending.control.meta;
+        if(!meta) return;
+        this.lastStatusCode=meta.status;
+        this.lastContentType=meta.mime;
+        if(this.protocolVersion!=="2026-07-28" && this.pending.initializing) this.sessionId=meta.sessionId;
+    };
+    send=function(text,deadline,stop){
+        if(this.closed) return null,"MCP HTTP 连接已关闭","closed",{delivery="not_sent"};
+        if(stop && stop()) return null,"调用前已取消","cancelled",{delivery="not_sent"};
+        if(..time.tick()>=deadline) return null,"发送前已超时","timeout",{delivery="not_sent"};
+        var message=..JSON.tryParse(text);
+        this.lastStatusCode=null;this.lastContentType=null;
+        var expectResponse=message.method!==null && message.id!==null;
+        var job,err,kind,detail=this.startPost(text,deadline,expectResponse,message.method=="initialize");
+        if(!job) return null,err,kind,detail;
+        if(expectResponse){this.pending=job;return true;}
+        // Independent POST/202 for notifications and responses while a request is streaming.
+        var fault;
+        while(!job.control.done){
+            var cancelled=stop && stop();
+            if(cancelled || ..time.tick()>=deadline){
+                fault={kind=cancelled ? "cancelled" : "timeout";delivery=job.control.started ? "unknown" : "not_sent";message="MCP HTTP 通知/应答等待已终止"};break;
+            }
+            ..thread.delay(5);
+        }
+        fault=fault : job.control.fault;
+        this.stopPost(job);
+        if(fault) return null,fault.message,fault.kind,fault;
+        return true;
+    };
+    takeLine=function(){
+        this.rememberHeaders();
+        if(this.pending) return this.pending.control.shift();
+    };
+    poll=function(){
+        if(this.closed) return null,"MCP HTTP 连接已关闭","closed";
+        this.rememberHeaders();
+        if(this.pending){
+            var control=this.pending.control;
+            var fault=control.fault;
+            if(control.len()) return true;
+            if(fault) return null,fault.message,fault.kind,fault;
+            if(control.done && !control.len()) return null,"MCP HTTP 响应结束，但未收到匹配的最终应答（不自动续接或重发）","closed",{delivery="unknown"};
+        }
+        return true;
+    };
+    finishRequest=function(){
+        this.rememberHeaders();
+        var job=this.pending;this.pending=null;
+        this.stopPost(job);
+    };
+    close=function(abort=false){
+        if(this.closed) return true;
+        this.finishRequest();
+        if(!abort && this.sessionId && this.protocolVersion && this.protocolVersion!=="2026-07-28"){
+            var deadline=..time.tick()+300;
+            var job=this.startPost(null,deadline,false,false,"DELETE");
+            if(job){
+                while(!job.control.done && ..time.tick()<deadline) ..thread.delay(5);
+                this.closeStatus=job.control.meta[["status"]];
+                this.stopPost(job);
+            }
+        }
+        this.closed=true;this.sessionId=null;
+        return true;
+    };
+}
+
+/*****intellisense()
+autos.mcp.http(.(config) = 内部 Streamable HTTP 传输。复用 web.rest.jsonClient 与 SSE 解析；每个 POST 使用可取消的短期 I/O 线程。请通过 autos.mcp.connect 创建。
+autos.mcp.http() = !autosMcpHttp.
+end intellisense*****/
+/*****intellisense(!autosMcpHttp)
+send(.(jsonText,deadline,shouldStop) = 请求开始后由 client 读取消息；通知/应答等待独立 POST 的 202。失败返回 null,err,kind,detail。
+takeLine() = 取一条完整 JSON-RPC 文本，传输不解释 MCP 业务字段。
+poll() = 非阻塞检查当前请求状态，无长期 GET 事件流。
+finishRequest() = 读到最终响应后终止当前读取，即使服务器仍保持 SSE 连接。
+close(.(abort) = 有界清理。2025正常关闭尝试 DELETE；2026从不发送DELETE/会话头。abort=true仅释放本地资源，不伪造远端撤销。
+sessionId = 初始化分配的可选 MCP-Session-Id（敏感会话数据，勿记录日志）。
+lastStatusCode = 最近 HTTP 状态码。
+lastContentType = 最近响应 MIME 类型。
+end intellisense*****/

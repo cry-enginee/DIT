@@ -1,0 +1,180 @@
+//editor 结构化精确编辑
+//literal-only / unique-by-default / atomic / preserve-by-default。
+
+import textkit.editCore;
+namespace textkit.editor;
+version = "2026.10.02.1";
+var core = ..textkit.editCore;
+
+process = function(text,args){
+    var invalid = function(field,message){return null,message,{code="invalid_argument";field=field};}
+    if(type(text) != "string") return invalid("text","text 必须是字符串。");
+    if(type(args) != "table") return invalid("args","args 必须是参数表。");
+    var op = args.operation;
+    if(!..table.find(["replace","insertBefore","insertAfter","replaceBetween","deleteBetween","replaceLines"],op)){
+        return invalid("operation","请选择 replace、insertBefore、insertAfter、replaceBetween、deleteBetween 或 replaceLines。");
+    }
+    var operationFields = {
+        replace=["oldText"];
+        insertBefore=["anchor"];
+        insertAfter=["anchor"];
+        replaceBetween=["anchor","beginAnchor","endAnchor","includeAnchors"];
+        deleteBetween=["anchor","beginAnchor","endAnchor","includeAnchors"];
+        replaceLines=["startLine","endLine","expectedOldText"];
+    };
+    for i,field in ["oldText","anchor","beginAnchor","endAnchor","includeAnchors","startLine","endLine","expectedOldText"] {
+        if(args[field] !== null && !..table.find(operationFields[op],field)){
+            return invalid(field,"此参数不适用于当前 operation；请省略，或选择对应的操作。不会静默忽略定位或保护参数。");
+        }
+    }
+    var maxBytes,err = core.budget(args);
+    if(maxBytes === null) return invalid("previewMaxBytes",err);
+    for i,name in ["replaceAll","includeAnchors","preserveEol","changePreview"] {
+        if(args[name] !== null && type(args[name]) != "boolean") return invalid(name,"可选开关必须是布尔值。");
+    }
+    if(op != "deleteBetween" && type(args.newText) != "string"){
+        return invalid("newText","必须显式指定 newText；删除请明确传空字符串，不要省略参数。");
+    }
+    if(op == "deleteBetween" && args.newText !== null) return invalid("newText","deleteBetween 不接收 newText；要写入内容请用 replaceBetween。");
+
+    var expected = args.expectedCount;
+    if(expected !== null && (type(expected) != "number" || expected < 1 || expected != ..math.floor(expected))){
+        return invalid("expectedCount","expectedCount 必须是正整数；全部替换用 replaceAll=true，零命中仍会报错。");
+    }
+    if(expected === null && !args.replaceAll) expected = 1;
+    var limit;
+    if(expected !== null) limit = ..math.max(7,expected+1);
+    var v = core.view(text,args.preserveEol);
+    var edits = [];
+    if(op == "replace" || op == "insertBefore" || op == "insertAfter"){
+        var target = args.anchor;
+        var field = "anchor";
+        if(op == "replace") {target=args.oldText;field="oldText";}
+        if(type(target) != "string" || !#target) return invalid(field,"必须提供非空的准确旧文本或锚点。");
+        target = core.input(v,target);
+        var positions,limited = core.find(v.text,target,limit,expected == 1 && !args.replaceAll);
+        if(!#positions || (expected !== null && #positions != expected) || limited){
+            return null,"命中次数不符合要求；未应用编辑。",core.matchError(v.text,target,positions,limited,expected,maxBytes);
+        }
+        var newText = core.input(v,args.newText);
+        for i,pos in positions {
+            var oldValue,newValue = target,newText;
+            if(op == "insertBefore") newValue = newText ++ target;
+            elseif(op == "insertAfter") newValue = target ++ newText;
+            ..table.push(edits,core.makeEdit(v,pos,oldValue,newValue));
+        }
+    }
+    elseif(op == "replaceBetween" || op == "deleteBetween"){
+        var ba = args.beginAnchor;
+        if(ba === null) ba = args.anchor;
+        if(args.beginAnchor !== null && args.anchor !== null && args.anchor !== args.beginAnchor){
+            return invalid("beginAnchor","beginAnchor 与 anchor 不得指定不同值；只传一个即可。");
+        }
+        var ea = args.endAnchor;
+        if(type(ba) != "string" || !#ba || type(ea) != "string" || !#ea){
+            return invalid("beginAnchor/endAnchor","必须提供非空 beginAnchor（或 anchor）与 endAnchor。");
+        }
+        ba,ea = core.input(v,ba),core.input(v,ea);
+        var newText = "";
+        if(op == "replaceBetween") newText = core.input(v,args.newText);
+        if(!args.includeAnchors && #newText >= #ba+#ea && core.slice(newText,1,#ba) === ba && ..string.right(newText,#ea) === ea){
+            return invalid("includeAnchors","newText 已含首尾锚点；请设置 includeAnchors=true，或从 newText 中去掉锚点。");
+        }
+        var pos,positions,limited = 1,[],false;
+        while(true){
+            var a = ..string.indexOf(v.text,ba,pos);
+            if(!a) break;
+            var b = ..string.indexOf(v.text,ea,a+#ba);
+            if(!b){
+                return null,"起始锚点之后未找到结束锚点；整单已拒绝。",{
+                    code="end_anchor_not_found";line=core.lineOfIndex(v.text,a);
+                    hint="补全正确的 endAnchor；不会跳过未闭合区块或应用前面已匹配的区块。";
+                };
+            }
+            if(ba !== ea){
+                var nested = ..string.indexOf(v.text,ba,a+#ba);
+                if(nested && nested < b){
+                    return null,"锚点区间嵌套或有歧义，整单已拒绝。",{code="nested_anchors";line=core.lineOfIndex(v.text,nested);hint="增加锚点上下文，或用 textkit.patch.apply 精确替换该区块；不要放宽空白或猜测嵌套。"};
+                }
+            }
+            if(limit && #positions >= limit){limited=true;break;}
+            ..table.push(positions,a);
+            var first,last = a+#ba,b;
+            if(args.includeAnchors) first,last = a,b+#ea;
+            var e = core.makeEdit(v,first,core.slice(v.text,first,last-1),newText);
+            e.matchStart,e.matchEnd = core.rawPos(v,a),core.rawPos(v,b+#ea);
+            ..table.push(edits,e);
+            pos = b+#ea;
+        }
+        if(!#positions || (expected !== null && #positions != expected) || limited){
+            return null,"区块命中次数不符合要求；未应用编辑。",core.matchError(v.text,ba,positions,limited,expected,maxBytes);
+        }
+    }
+    else {
+        if(args.replaceAll || expected != 1) return invalid("expectedCount","replaceLines 是一个行区间，不使用 replaceAll 或多次命中。");
+        var a,b = args.startLine,args.endLine;
+        if(b === null) b = a;
+        if(type(a) != "number" || type(b) != "number" || a < 1 || b < a || a != ..math.floor(a) || b != ..math.floor(b)){
+            return invalid("startLine/endLine","行号必须是从 1 开始的整数，且 endLine 不小于 startLine。");
+        }
+        var first,last,contentEnd,totalLines = core.lineRange(text,a,b);
+        if(!first) return null,"行号超出文件范围。",{code="line_out_of_range";totalLines=totalLines};
+        var original = core.slice(text,first,last-1);
+        var body = core.slice(text,first,contentEnd-1);
+        if(args.expectedOldText !== null){
+            if(type(args.expectedOldText) != "string") return invalid("expectedOldText","expectedOldText 必须是字符串；空字符串表示要求原行为空。");
+            var expectedText = core.input(v,args.expectedOldText);
+            if(expectedText !== core.input(v,body) && expectedText !== core.input(v,original)){
+                return null,"指定行的当前内容与 expectedOldText 不一致。",{
+                    code="old_text_mismatch";startLine=a;endLine=b;
+                    diagnostics=core.diagnose(core.input(v,body),expectedText,maxBytes,1,a-1);
+                    hint="重新读取目标行；expectedOldText 可含或不含最后一行的行尾换行。";
+                };
+            }
+        }
+        var replacement = core.replacement(v,args.newText,first);
+        var ending = core.slice(text,contentEnd,last-1);
+        if(#replacement && #ending && replacement[#replacement] != 10 && replacement[#replacement] != 13){
+            replacement ++= ending;
+        }
+        var rawView = {original=text;text=text;crlf=[];normalize=false};
+        ..table.push(edits,core.makeEdit(rawView,first,original,replacement));
+    }
+    if(args.changePreview === false) maxBytes = 0;
+    return core.finish(text,edits,maxBytes);
+}
+
+//@guide [结构化编辑](doc://library/textkit/editor/) [textkit 主库](doc://library/textkit/)
+
+/******details(操作选择)
+## 最小参数
+
+| 需求 | operation | 必要字段 |
+|---|---|---|
+| 准确旧片段替换 | replace | oldText, newText |
+| 锚点前 / 后插入 | insertBefore / insertAfter | anchor, newText |
+| 替换完整行 | replaceLines | startLine, newText；endLine 可省略 |
+| 保留两端锚点，替换中间 | replaceBetween | beginAnchor, endAnchor, newText |
+| 保留两端锚点，删除中间 | deleteBetween | beginAnchor, endAnchor |
+
+Minimal args：只传当前操作对应字段；不适用的定位、保护参数会报错。newText 不能省略；空字符串才表示删除。deleteBetween 不接收 newText。
+
+Copy old / format new：oldText、anchor、expectedOldText 复制当前原文，不 trim/dedent，不重新排版。新片段可显式用 textkit.indent/dedent 调整。编辑器不推测缩进，不提供正则、模糊匹配或空白放宽。
+
+## 多处与行尾
+
+- Unique by default：只允许一处匹配。replaceAll=true 处理全部非重叠命中；expectedCount=N 是断言准确次数，不是“前N处”或“第N处”。零命中始终失败。
+- replaceLines 修改包含两端的完整行；空字符串删除行，而非留下空行；原区间带行尾换行且新文本未提供时自动衔接，有换行则不重复加。
+- expectedOldText 可包含或省略区间最后一个行尾换行；它是可选保护，不需要时省略。空字符串表示要求原行为空。
+- between 默认保留锚点；newText 包含首尾锚点时设 includeAnchors=true。嵌套、缺少结束锚点均拒绝，不会应用前面已匹配的部分。
+
+EOL-only tolerance：默认仅忽略 CRLF/LF/CR 差异，新内容采用局部行尾；SPACE/TAB、行尾空格、大小写仍严格。preserveEol=false 禁用换行等价；replaceLines 的整行行尾衔接规则仍有效。禁止为“修复匹配”规范整份原文。
+
+预览预算与 textkit.patch 相同；失败先读 info.code / hint，再读取对应区域。诊断是建议检查的位置，不参与写入。此库只处理字符串，文件备份/编译/写入由文件工具负责。
+end details******/
+
+/*****intellisense()
+textkit.editor = 结构化编辑引擎，供文件编辑工具使用：literal-only / unique-by-default / atomic。\nRoute: patch 标记冲突、整行编辑、锚点插入或明确批量替换→process。Copy old, format new；不自动缩进、不模糊回退；仅处理字符串。
+textkit.editor.version = 实现版本
+textkit.editor.process(.(text,args) = →newText,null,info；失败→null,err,info，无部分结果。\nMinimal args: replace(oldText,newText)；insertBefore/After(anchor,newText)；replaceBetween(beginAnchor,endAnchor,newText)；deleteBetween(beginAnchor,endAnchor)；replaceLines(startLine,newText[,endLine,expectedOldText])。这些是operation值，不是子方法。\n默认唯一；replaceAll=true=全部非重叠命中；expectedCount=N=准确次数断言，不是上限/第N处；零命中失败。\nnewText 显式传入，空串=删除（deleteBetween 不传）；插入不自动加换行；between 默认保留锚点、拒绝嵌套/缺尾，includeAnchors=true 才包含锚点。\nreplaceLines：1-based闭区间整行；空串删除整行；有原行尾且新文本缺行尾时沿用。expectedOldText 可含/不含末行EOL。\npreserveEol 默认true：仅EOL等价，新文本适配局部EOL，未动部分字节保真；false=禁用等价，不取消整行衔接。\npreviewMaxBytes 默认1024，0..4096；0关闭文本回显，不限制编辑。失败按info.code/hint重读原文，禁止trim/dedent旧片段后模糊重试。
+end intellisense*****/

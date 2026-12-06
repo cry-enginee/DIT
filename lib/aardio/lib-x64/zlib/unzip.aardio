@@ -1,0 +1,414 @@
+//unzip 解压缩
+import zlib;
+import fsys;
+import fsys.file;
+import string.builder;
+
+var dll = zlib._dll;
+namespace zlib;
+ 
+class unzip{
+	ctor(path,extractDir){
+		var bufferPrev;
+
+		var path = ..io.exists(path);
+		if(!path) return null,"zip文件路径错误";
+		
+		//构造函数不创建任何目录。extractDir 只用于计算各条目的 extractPath，
+		//真正写文件时（例如 extract 函数）才按条目逐级创建目录，提前创建根目录并不能保证子目录可写。
+		//extractDir 为 false 表示纯内存读取：extractPath 为 null，也不做解压路径安全检查。
+		if( extractDir === false ) extractDir = null;
+		elseif( !extractDir ) extractDir = ..string.match(path,"(.+)\.\w+$");
+		
+		var unzFile = unzOpen64(path); 
+		if(!unzFile)return null,"打开压缩文件失败"
+		 
+		var globalInfo = unz_global_info64();
+		this.globalInfo = globalInfo;
+		if (unzGetGlobalInfo64(unzFile, globalInfo) != 0/*_UNZ_OK*/) { 
+			unzClose(unzFile);
+        	return null,"读取 ZIP 全局信息失败";
+    	}
+    	
+    	var fail = function(err){
+    		this.lastError = err;
+    		return null,err;
+    	}
+    	
+    	this.codepage = 0;
+    	..table.gc(this,"close");
+	} 
+	getCurrentFileInfo = function(fileInfo){
+		this.lastError = null;
+		if(!fileInfo) fileInfo = unz_file_info64();
+		
+		//先取条目名实际长度，再按长度精确读取，不能用 MAX_PATH 截断
+		var ret,fileInfo = unzGetCurrentFileInfo64P(unzFile,fileInfo,null,0,null,0,null,0);
+    	if( ret != 0/*_UNZ_OK*/ ) return fail(getErrorMessage(ret) : "读取 ZIP 条目信息失败");
+    	
+    	var nameBuffer = ..raw.buffer(fileInfo.size_filename + 1);
+    	var ret,fileInfo = unzGetCurrentFileInfo64P(unzFile,fileInfo,nameBuffer,#nameBuffer,null,0,null,0);
+    	if( ret != 0/*_UNZ_OK*/ ) return fail(getErrorMessage(ret) : "读取 ZIP 条目信息失败");
+    	
+    	var fileName = ..raw.tostring(nameBuffer,1,fileInfo.size_filename);
+    	if( ..string.indexOf(fileName,'\0') ) return fail("ZIP 条目名包含空字符");
+    	
+    	if( ( ! (fileInfo.flag & 0x800) ) && ( this.codepage != 65001 ) ){ 
+    		//第 11 位 EFS(Language encoding flag ) 标志为 0 表示文件名和注释不使用 UTF-8 编码
+    		fileName = ..string.fromto(fileName,this.codepage,65001);
+    	}
+    	
+    	var dirName;
+    	var lastChar = fileName[#fileName];
+    	var versionMadBy = fileInfo.version >> 8 & 0xFF;
+    	if(   ( lastChar == '\\'#  ) || ( lastChar == '/'# ) || ( 
+    		( versionMadBy == 0/*_VERSIONMADEBYDOS*/ || versionMadBy == 10 || versionMadBy == 14 ) &&  ( fileInfo.external_fa & 0x10/*_FILE_ATTRIBUTE_DIRECTORY*/) 
+    		)  || ( ( versionMadBy == 3/*UNIX*/ ) && ( ( ( fileInfo.external_fa >> 16 ) & 0xF000/*S_IFMT*/ ) == 0x4000/*S_IFDIR*/ ) ) ) {
+    		dirName = fileName; 
+    		fileName = null;
+    	} 
+    	
+    	var extractPath;
+    	if( extractDir ){
+    		//禁止绝对路径、盘符、NTFS 数据流以及 .. 段越出解压目录（Zip Slip）。
+    		//这里只按条目名做纯字符串判断，不依赖受 MAX_PATH 限制的路径 API。
+    		var entryName = fileName : dirName;
+    		var unsafe = ( entryName[1] == '/'# ) || ( entryName[1] == '\\'# ) || ..string.indexOf(entryName,":");
+    		if( !unsafe ){
+    			for i,segment in ( ..string.split(entryName,'/\\') ) {
+    				if( segment == ".." ){ unsafe = true; break; }
+    			}
+    		}
+    		if( unsafe ) return fail("ZIP 条目名包含不安全的路径：" + entryName );
+    		extractPath = ..io.joinpath(extractDir,entryName);
+    	}
+
+    	return dirName,fileName,extractPath,fileInfo
+	}; 
+    eachReadCurrentFile = function(password,bufSize = 0xA00000 ){
+    	unzCloseCurrentFile(unzFile);  
+    	
+    	this.lastError = null;
+		var err = unzOpenCurrentFilePassword(unzFile,password);
+    	if ( ( bufSize<=0 ) || ( err != 0/*_UNZ_OK*/ ) ){
+    		this.lastError = "解压当前文件失败：" + (getErrorMessage(err):"缓冲区不能为空");
+    		return function(){};
+    	}
+    	
+    	var buffer;
+    	if( #bufferPrev == bufSize ){
+    		buffer = bufferPrev;
+    	}
+    	else{
+    		buffer = ..raw.buffer(bufSize);
+    		bufferPrev = buffer;
+    	};
+    	
+    	return function(){
+    		var readSize = unzReadCurrentFile(unzFile,buffer,bufSize) 
+    		if(readSize<=0)return null;
+    		return buffer,readSize;
+    	},function(){
+    		unzCloseCurrentFile(unzFile);
+    	} 
+    } 
+    readCurrentFile = function(password,maxSize){
+    	unzCloseCurrentFile(unzFile);
+    	this.lastError = null;
+    	
+    	var ret,fileInfo = unzGetCurrentFileInfo64P(unzFile,unz_file_info64(),null,0,null,0,null,0);
+    	if( ret != 0/*_UNZ_OK*/ ) return fail(getErrorMessage(ret) : "读取 ZIP 条目信息失败");
+    	
+    	var size = ..math.size64(fileInfo.uncompressed_size,fileInfo.uncompressed_size_high);
+    	if( ( maxSize !== null ) && size.greaterThan(maxSize) ) return fail("ZIP 条目原始大小超出限制");
+    	if( size.greaterThan(0x7FFFFFFE) ) return fail("ZIP 条目过大，不能一次读入内存");
+    	if( ( fileInfo.flag & 1 ) && ( !password ) ) return fail("ZIP 条目已加密，需要密码");
+    	
+    	var expected = tonumber(size);
+    	var err = unzOpenCurrentFilePassword(unzFile,password);
+    	if( err != 0/*_UNZ_OK*/ ) return fail("解压当前文件失败：" + (getErrorMessage(err) : err));
+    	
+    	//多申请一个字节：如果还能读到数据，说明实际大小与中央目录声明不符
+    	var builder = ..string.builder();
+    	builder.resize(expected + 1);
+    	var total,readError = 0;
+    	while(true){
+    		var n = unzReadCurrentFile(unzFile,builder.pointer(total),expected + 1 - total);
+    		if( n < 0 ){ readError = "解压读取失败：" + (getErrorMessage(n) : n); break; }
+    		if( n == 0 ) break;
+    		total += n;
+    		if( total > expected ){ readError = "实际解压大小与声明不符"; break; }
+    	}
+    	
+    	var closed = unzCloseCurrentFile(unzFile);
+    	if( readError ) return fail(readError);
+    	if( closed != 0/*_UNZ_OK*/ ) return fail( closed == -105/*_UNZ_CRCERROR*/ ? "CRC 校验错误" : (getErrorMessage(closed) : ("关闭条目失败：" + closed)) );
+    	if( total != expected ) return fail("解压数据长度不完整");
+    	
+    	builder.resize(total);
+    	return tostring(builder);
+    }
+    eachFile = function() { 
+    	var fileInfo = unz_file_info64();
+    	var pos = 0;
+    	var status = 0;
+    	this.lastError = null;
+    	if( tonumber(this.globalInfo.number_entry) > 0 ) status = unzGoToFirstFile(unzFile);
+    	else status = -100/*_UNZ_END_OF_LIST_OF_FILE*/;
+    	
+    	return function(){ 
+    		if ( pos ) status = unzGoToNextFile(unzFile);
+    		if ( status != 0/*_UNZ_OK*/ ){
+    			//正常遍历到尾部返回 -100，其他状态码表示中央目录损坏
+    			if( status != -100/*_UNZ_END_OF_LIST_OF_FILE*/ ) this.lastError = getErrorMessage(status) : ("遍历 ZIP 目录失败：" + status);
+    			return null; 
+    		}
+    		pos++;
+    			 
+    		var dirName,fileName,extractPath,info = this.getCurrentFileInfo(fileInfo);
+    		if( this.lastError ) return null;
+    		return pos,dirName,fileName,extractPath,info;
+    	} 
+    };
+	getPos = function(){
+		var err,pos = unzGetFilePos64(unzFile,{LONG directoryOffset;LONG fileNumber});
+		if ( err != 0/*_UNZ_OK*/ ){
+			return null,getErrorMessage(err) : ("获取 ZIP 条目位置失败：" + err);
+		}
+		
+		return pos;
+	};
+	setPos = function(pos){
+		if( type(pos) != "table" || pos.directoryOffset === null || pos.fileNumber === null ) return null,"ZIP 条目位置参数无效";
+		if( !pos._struct ) pos = {LONG directoryOffset = pos.directoryOffset;LONG fileNumber = pos.fileNumber};
+		
+		var saved,current = unzGetFilePos64(unzFile,{LONG directoryOffset;LONG fileNumber});
+		var err = unzGoToFilePos64(unzFile,pos);
+		if ( err != 0/*_UNZ_OK*/ ){
+			//minizip 定位失败会将当前条目标记为无效，之后 getPos/locate 都会失败，这里恢复到定位前的条目
+			if( ( saved != 0/*_UNZ_OK*/ ) || ( unzGoToFilePos64(unzFile,current) != 0/*_UNZ_OK*/ ) ) unzGoToFirstFile(unzFile);
+			return null,getErrorMessage(err) : ("定位 ZIP 条目失败：" + err);
+		}
+		
+		return true;
+	};
+	locate = function(fileName,caseSensitivity=0){
+		if( type(fileName) != "string" || !#fileName ) return null,"条目名参数无效";
+		
+		var err;
+		if( #fileName < 256/*UNZ_MAXFILENAMEINZIP*/ ){
+			err = unzLocateFile(unzFile,fileName,caseSensitivity);
+		}
+		else {
+			//minizip 的 unzLocateFile 不支持 256 字节以上的条目名，这里改为按原始字节线性扫描
+			var saved,current = unzGetFilePos64(unzFile,{LONG directoryOffset;LONG fileNumber});
+			var info = unz_file_info64();
+			var nameBuffer = ..raw.buffer(#fileName + 1);
+			err = unzGoToFirstFile(unzFile);
+			while( err == 0/*_UNZ_OK*/ ){
+				var ret,info = unzGetCurrentFileInfo64P(unzFile,info,nameBuffer,#nameBuffer,null,0,null,0);
+				if( ret != 0/*_UNZ_OK*/ ){ err = ret; break; }
+				if( info.size_filename == #fileName ){
+					var entryName = ..raw.tostring(nameBuffer,1,info.size_filename);
+					if( ( caseSensitivity == 1 ) ? ( entryName == fileName ) : ( ..string.cmp(entryName,fileName) == 0 ) ) break;
+				}
+				err = unzGoToNextFile(unzFile);
+			}
+			if( ( err != 0/*_UNZ_OK*/ ) && ( saved == 0/*_UNZ_OK*/ ) ) unzGoToFilePos64(unzFile,current);
+		}
+		
+		if ( err != 0/*_UNZ_OK*/ ){
+			return null,( err == -100/*_UNZ_END_OF_LIST_OF_FILE*/ ) ? "ZIP 中不存在该条目" : ( getErrorMessage(err) : ("查找 ZIP 条目失败：" + err) );
+		}
+		return true;
+	};
+	close = function(){
+		if(unzFile){
+			unzClose(unzFile);
+			unzFile = null;
+		}
+	}
+}
+namespace unzip{ 
+	class unz_global_info64{
+    	LONG number_entry;
+    	INT size_comment;
+	}  
+	class unz_file_info64 {
+    	INT version; 
+    	INT version_needed;
+    	INT flag; 
+    	INT compression_method;  
+    	INT dosDate;
+    	int crc; 
+    	INT compressed_size;  
+    	INT compressed_size_high;  
+    	INT uncompressed_size; 
+    	INT uncompressed_size_high; 
+    	INT size_filename;
+    	INT size_file_extra;
+    	INT size_file_comment;
+    	INT disk_num_start;
+    	INT internal_fa;
+    	INT external_fa;
+    	struct tmu_date = {
+    		INT second; 
+    		INT minute;
+    		INT hour;
+    		INT day; 
+    		INT month;
+    		INT year;
+		}; 
+	};	
+	
+	unzOpen64 = dll.api("unzOpen64W","pointer(ustring path)"); 
+	unzClose = dll.api("unzClose","int(pointer file)");  
+	unzGetGlobalInfo64 = dll.api("unzGetGlobalInfo64","int(pointer file,struct &pGlobalInfo)"); 
+	unzGoToNextFile = dll.api("unzGoToNextFile","int(pointer file)"); 
+	unzGoToFirstFile = dll.api("unzGoToFirstFile","int(pointer file)"); 
+	unzGetCurrentFileInfo64 = dll.api("unzGetCurrentFileInfo64","int(pointer file,struct &pfile_info,str &fileName
+		,INT fileNameSize,pointer extraField,INT extraFieldBufferSize,string szComment,INT commentBufferSize)"); 
+	
+	//指针版本：条目名缓冲区由调用者按 size_filename 精确分配，允许传 null 仅获取条目信息
+	unzGetCurrentFileInfo64P = dll.api("unzGetCurrentFileInfo64","int(pointer file,struct &pfile_info,pointer fileName
+		,INT fileNameSize,pointer extraField,INT extraFieldBufferSize,pointer szComment,INT commentBufferSize)"); 
+	unzOpenCurrentFilePassword = dll.api("unzOpenCurrentFilePassword","int(pointer file,string password)");   
+	unzCloseCurrentFile = dll.api("unzCloseCurrentFile","int(pointer file)"); 
+	unzReadCurrentFile = dll.api("unzReadCurrentFile","int(pointer file,POINTER buf,INT len)");  
+	unzGetFilePos64 = dll.api("unzGetFilePos64","int(pointer file,struct &pos)");
+	unzGoToFilePos64 = dll.api("unzGoToFilePos64","int(pointer file,struct pos)");
+	unzLocateFile = dll.api("unzLocateFile","int(pointer file,string fileName,int caseSensitivity)");
+
+	extract = function(path,extractDir,proc,password,initProc ){
+		var path = ..io.exists(path);
+		if(!path) return null,"zip文件路径错误";
+			
+		if( !extractDir ) 
+			extractDir = ..string.match(path,"(.+)\.\w+$")
+			
+		extractDir = ..fsys.createDir(extractDir);
+		if(!extractDir) return null,"解压目录错误"
+			
+		var unzip,err = ..zlib.unzip(path,extractDir)
+		if(!unzip) return false,err;
+		
+		if( initProc ) initProc ( unzip.globalInfo.number_entry );
+		
+		var ftm = ..fsys.time(); 
+		ftm.local();
+		
+		for(pos,dirName,fileName,extractPath,fileInfo in unzip.eachFile() ){   
+			if( dirName ) { 
+				..fsys.createDir(extractPath);
+				if( proc ) proc( dirName, ,fileInfo )
+				continue;
+			}
+			
+			var size = ..math.size64(fileInfo.uncompressed_size,fileInfo.uncompressed_size_high);
+			if( proc &&  ( !proc( fileName,extractPath,fileInfo,tonumber(size),1," bytes" ) ) ){
+				continue;
+			}
+	 		
+	 		..fsys.createParentDir(extractPath) 
+			var file = ..io.file( extractPath,"w+b" );
+			if(!file)
+				continue;
+				
+			var readOk;
+			for(buffer,readSize in unzip.eachReadCurrentFile(password) ){
+				file.writeBuffer(buffer,readSize); 
+				readOk = true;
+			}
+			file.close() 
+
+			if( (!readOk) &&  size.greaterThan(0) ){
+				..io.remove(extractPath);
+				unzip.close();
+				
+				return null,..string.concat(unzip.lastError || ( password?"密码错误":"解压失败" )," ",fileName);
+			}
+			
+			var file,err = ..fsys.file(extractPath,"r+"); 
+			if(!file){
+				unzip.close(); 
+				return null,..string.concat(err:"文件解压后无法访问"," ",extractPath);
+			} 
+			 
+			ftm.fromDosTime( fileInfo.dosDate );  
+			var ftmUtc = ftm.utc(true);//参数 true 用于避免将 ftc 自身转为 UTC 时间导致下次转换被忽略  
+			 
+			
+			file.setFileTime( creation = ftmUtc ;access = ftmUtc ;write = ftmUtc )
+			file.close(); 
+		}
+		
+		//遍历过程中遇到损坏的中央目录或越界条目名时 eachFile 会提前结束并记录错误
+		var err = unzip.lastError;
+		unzip.close(); 
+		if( err ) return null,err;
+		return true;
+	}
+	
+	getErrorMessage = function(err){
+		return (({
+			[-100] = "遇到文件尾";
+			[-1] = "未知错误";
+			[-102] = "参数错误";
+			[-103] = "不是有效的ZIP文件";
+			[-104] = "内部错误";
+			[-105] = "CRC校验错误";
+		})[err])
+	}
+} 
+
+
+/**intellisense() 
+zlib.unzip(.(zip路径,解压目录) = 创建解压对象。\n参数 @2 可选指定解压目录，仅用于计算各条目的 extractPath，省略则默认为 zip 文件同目录下的同名目录。\n构造函数不会创建任何目录，写文件前请自行调用 fsys.createParentDir(extractPath)。\n参数 @2 指定为 false 则为纯内存读取：extractPath 为 null，不做解压路径安全检查，适合遍历、随机读取 ZIP 条目。\n失败返回 null,错误信息（例如路径错误、不是有效的 ZIP 文件）。
+zlib.unzip() = !unzip.
+!unzip.codepage =  指定zip文件名使用的代码页,数值。\n默认为 0 （系统默认代码页），条目名的 EFS 标志为 UTF-8 时忽略此设置。\n指定为 65001 则条目名始终按原始字节返回，不做任何转换。
+!unzip.lastError = 最后一次遍历、读取条目失败的错误信息，成功时为 null 。\n遍历 eachFile 提前结束后应检查此值以区分正常结束与 ZIP 目录损坏。
+!unzip.eachFile() = !unz_file_info.
+!unzip.globalInfo.number_entry = 文件与目录总数
+!unz_file_info.dosDate = DOS时间格式
+!unz_file_info.crc = 原始文件CRC32校验值(允许负整数)
+!unz_file_info.flag = 选项，第 0 位为 1 表示加密，第 11 位为 1 表示条目名使用 UTF-8 编码
+!unz_file_info.compression_method = 压缩方法，0 表示存储，8 表示 Deflate
+!unz_file_info.disk_num_start = 起始分卷编号，非 0 表示分卷 ZIP
+!unz_file_info.compressed_size = 压缩大小
+!unz_file_info.compressed_size_high = 压缩大小,高位
+!unz_file_info.uncompressed_size = 原始大小
+!unz_file_info.uncompressed_size_high = 原始大小,高位 
+!unz_file_info.size_filename = 条目名字节长度
+!unz_file_info.external_fa = 外部文件属性
+!unzip.eachFile( ) = @for(pos,dirName,fileName,extractPath,fileInfo in ??.eachFile() ){ 
+	if( dirName ) continue;
+	 
+	..fsys.createParentDir(extractPath) 
+	var file = io.file( extractPath,"w+b" )
+	for(buffer,readSize in ??.eachReadCurrentFile() ){
+		file.writeBuffer(buffer,readSize); 
+	}
+	file.close();__
+}
+!unzip.eachReadCurrentFile(解压密码,缓冲区大小) = @for(buffer,readSize in ??.eachReadCurrentFile() ){
+	file.writeBuffer(buffer,readSize); 
+}
+!unzip.readCurrentFile(.(解压密码,最大原始大小) = 将当前条目完整解压并读入内存，返回二进制字符串（空文件返回空字符串）。\n会校验实际解压长度与中央目录声明是否一致，并校验 CRC。\n参数 @2 可选限制允许读取的原始大小（字节），超出直接失败不解压。\n失败返回 null,错误信息，同时记录到 lastError 。
+!unzip.getPos() = 返回当前条目在中央目录中的位置对象（含 directoryOffset,fileNumber 字段），可传给 setPos 随机定位。\n失败返回 null,错误信息。
+!unzip.setPos(.(位置对象) = 直接跳转到 getPos 返回的条目位置，跳转后可调用 readCurrentFile、eachReadCurrentFile 或 getCurrentFileInfo 。\n成功返回 true，失败返回 null,错误信息。
+!unzip.locate(.(条目名,大小写敏感) = 按条目名跳转到指定条目，条目名以 ZIP 中存储的原始字节比较。\n参数 @2 为 0 使用系统默认（Windows 忽略大小写），1 区分大小写，2 忽略大小写。\n成功返回 true，找不到返回 null,错误信息。
+!unzip.getCurrentFileInfo() = 返回当前条目的 dirName,fileName,extractPath,fileInfo 。\n目录条目 fileName 为 null，文件条目 dirName 为 null；构造参数 @2 为 false 时 extractPath 为 null。\n指定解压目录时会拒绝越出该目录的条目名（Zip Slip），失败返回 null,错误信息。
+!unzip.close() = 关闭 ZIP 文件，可重复调用。
+
+_UNZ_OK=@0/*_UNZ_OK*/
+_UNZ_END_OF_LIST_OF_FILE=@-100/*_UNZ_END_OF_LIST_OF_FILE*/
+_UNZ_ERRNO=@-1/*_UNZ_ERRNO*/
+_UNZ_EOF=@0/*_UNZ_EOF*/
+_UNZ_PARAMERROR=@-102/*_UNZ_PARAMERROR*/
+_UNZ_BADZIPFILE=@-103/*_UNZ_BADZIPFILE*/
+_UNZ_INTERNALERROR=@-104/*_UNZ_INTERNALERROR*/
+_UNZ_CRCERROR=@-105/*_UNZ_CRCERROR*/
+
+zlib.unzip.extract(zip文件路径,解压目录,筛选函数,解压密码) = @.extract( "/my.zip","/my",\n	function(fileName,extractPath,fileInfo,size){\n		if(extractPath){ \n			return true__/*是否解压该文件*/;\n		}\n	}, ,\n	function(numEntries){\n		\n	}\n)	
+
+end intellisense**/

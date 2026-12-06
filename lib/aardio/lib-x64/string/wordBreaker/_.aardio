@@ -1,0 +1,179 @@
+if(_WIN10_LATER){
+    import string.wordsSegmenter;
+}
+import com.interface;
+import win.reg;
+
+namespace com.interface {
+    class IWordBreaker {
+        ctor(){ this = ..com.interface.IUnknown(); };
+        ptr Init = "int(bool query,INT maxTokenSize,bool &license)";
+        ptr BreakText = "int(struct source,ptr wordSink,ptr phraseSink)";
+    }
+    IWordBreaker.IID = "{D53552C8-77E3-101A-B552-08002B33B0E6}";
+
+    class IWordSink {
+        ctor(){ this = ..com.interface.IUnknown(); };
+        ptr PutWord = "int(INT cwc,ptr text,INT sourceLength,INT sourcePosition)";
+        ptr PutAltWord = "int(INT cwc,ptr text,INT sourceLength,INT sourcePosition)";
+        ptr StartAltPhrase = "int()";
+        ptr EndAltPhrase = "int()";
+        ptr PutBreak = "int(int breakType)";
+    }
+    IWordSink.IID = "{CC907054-C058-101A-B554-08002B33B0E6}";
+}
+
+namespace string.wordBreaker {
+    var languageNames = {
+        ["zh-cn"] = "Chinese_Simplified";
+        ["zh-hans-cn"] = "Chinese_Simplified";
+        ["zh-tw"] = "Chinese_Traditional";
+        ["zh-hant-tw"] = "Chinese_Traditional";
+        ["en-us"] = "English_US";
+        ["en-gb"] = "English_UK";
+        ["ja-jp"] = "Japanese_Default";
+        neutral = "Neutral";
+        und = "Neutral";
+    };
+    var languageRoot = "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\ContentIndex\Language\";
+
+    // 整段文本一次传入；回调表示没有后续文本。保持回调引用直到模块释放。
+    var fillText = ..raw.tostdcall(lambda(source) 0x80041780/*WBREAK_E_END_OF_TEXT*/,"int(ptr source)");
+
+    // 仅用于旧系统：每次分词独立创建并释放 COM 对象。
+    var breakLegacy = function(text,clsid,withTokens=false){
+        if(text === null) text = "";
+        if(type(text)!=="string") return null,"参数 text 必须为字符串或 null。";
+        if(!#text) return [];
+
+        // com.interface.create 失败会抛出异常，在接口边界转换为 null,err。
+        var ok,breaker = call(..com.interface.create,null,clsid,..com.interface.IWordBreaker,1);
+        if(!ok) return null,"创建分词器失败：" ++ tostring(breaker);
+
+        var hr = breaker.Init(true,2000,false);
+        if(hr<0){
+            ..com.Release(breaker);
+            return null,..string.format("IWordBreaker.Init 失败：0x%08X",hr);
+        }
+
+        var items = [];
+        var sink = ..com.interface({
+            PutWord = function(cwc,word,sourceLength,sourcePosition){
+                // word 不保证以 NUL 结尾，必须按 UTF-16 单元数精确读取。
+                if(cwc){
+                    var part = ..string.fromto(..raw.tostring(word,1,cwc*2),1200,65001);
+                    if(withTokens) ..table.push(items,{
+                        text = part;
+                        startPosition = sourcePosition;
+                        length = sourceLength;
+                        alternateForms = [];
+                    });
+                    else ..table.push(items,part);
+                }
+                return 0;
+            };
+            PutAltWord = lambda(cwc,word,sourceLength,sourcePosition) 0;
+            StartAltPhrase = lambda() 0;
+            EndAltPhrase = lambda() 0;
+            PutBreak = lambda(breakType) 0;
+        },..com.interface.IWordSink);
+
+        var utf16 = ..string.fromto(text,65001,1200);
+        var source = {
+            ptr pfnFillTextBuffer = fillText;
+            ptr awcBuffer = utf16;
+            INT iEnd = #utf16/2;
+            INT iCur = 0;
+        };
+        hr = breaker.BreakText(source,sink,null);
+        ..com.Release(breaker);
+        if(hr<0) return null,..string.format("IWordBreaker.BreakText 失败：0x%08X",hr);
+        return items;
+    }
+    
+    var llmTokens  = function(str){
+		
+		var count = 0;
+		
+		var words,err = owner.getWords(str)
+		if(!words) return 0;
+		
+		count = #words;
+		if(count == 0) return 0;
+		count = count + count * 0.34;
+		
+		var logBaseValue = 10.65; 
+		
+		var thresholds = {
+  			{ count = 20000, logBase = 4.5 };
+		}
+		
+		for(i=1; #thresholds){
+  			var t = thresholds[i];
+  			if(count < t.count)  logBaseValue = t.logBase; 
+  			else break; 
+		}
+		
+		var adjustment = 0.58 / (1 + ..math.log(count / 180, logBaseValue) / 14);
+		return ..math.round(count * (1.05 + adjustment));
+	}
+
+    create = function(language){
+        if(_WIN10_LATER) return ..string.wordsSegmenter.create(language);
+
+        if(language === null) language = "zh-CN";
+        if(type(language)!=="string" || !#language)
+            return null,"参数 language 必须为非空语言名称，例如 zh-CN、en-US 或 und。";
+
+        var name = languageNames[..string.lower(language)] : language;
+        var clsid = ..win.reg.query(languageRoot ++ name,"WBreakerClass");
+        if(!#clsid) return null,"未找到系统分词器：" ++ language;
+
+        return {
+            language = language;
+            resolvedLanguage = language;
+            getWords = function(text){ return breakLegacy(text,clsid); };
+            getTokens = function(text){ return breakLegacy(text,clsid,true); };
+            getTokenAt = function(text,startIndex){
+                if(text === null) text = "";
+                if(type(text)!=="string") return null,"参数 text 必须为字符串或 null。";
+                if(type(startIndex)!=="number" || startIndex<0 || startIndex%1!=0 || startIndex>=#..string.fromto(text,65001,1200)/2)
+                    return null,"startIndex 必须为小于文本 UTF-16 长度的非负整数。";
+                var tokens,err = breakLegacy(text,clsid,true);
+                if(tokens === null) return null,err;
+                for(i=1;#tokens){
+                    var token = tokens[i];
+                    if(startIndex < token.startPosition + token.length) return token;
+                }
+                return null;
+            };
+            llmTokens = llmTokens;
+        };
+    }
+
+    // 保留旧的具名调用；直接调用 string.wordBreaker(...) 现在与 wordsSegmenter 一样创建分词器。
+    breakText = function(text,language){
+        var segmenter,err = create(language);
+        if(!segmenter) return null,err;
+        return segmenter.getWords(text);
+    }
+    self@ = { _call = create };
+}
+
+/*****intellisense()
+string.wordBreaker = 系统分词器统一入口。\nWindows 10 及以后使用 string.wordsSegmenter；旧系统使用 IWordBreaker。
+string.wordBreaker(.(language="zh-CN") = 创建分词器，省略或 null 使用 zh-CN。\n与 string.wordBreaker.create(language) 等价；失败返回 null,err。
+string.wordBreaker() = !wordBreakerObject.
+string.wordBreaker.create(.(language="zh-CN") = 创建分词器。\nWindows 10 及以后返回 string.wordsSegmenter 分词器；旧系统依赖已注册的 IWordBreaker。
+string.wordBreaker.create() = !wordBreakerObject.
+wordBreakerObject.getWords(.(text) = 返回 UTF-8 词数组；null 视为空文本；失败返回 null,err。
+wordBreakerObject.getTokens(.(text) = 返回词信息数组；旧系统不提供替代形式（alternateForms 为空数组）。
+wordBreakerObject.getTokenAt(.(text,startIndex) = 获取包含或紧随指定 UTF-16 位置的词；索引从 0 开始。
+wordBreakerObject.language = 创建分词器时指定的语言。
+wordBreakerObject.resolvedLanguage = 实际选用的分词语言；旧系统返回请求的语言。
+wordBreakerObject.llmTokens( = 估算文本用于调用 AI 大模型的 token 数。
+wordBreakerObject.llmTokens(.(text) = 估算参数 text 指定文本用于 AI 大模型所消耗的 token 数。\n返回值可调用 math.format.size(tokens," tokens") 函数格式化为类似“21K tokens”的文本。\n此函数适合估算主流大模型的分词计数（结果仅供参考），OpenAI GPT4o/GPT5 系列模型请改用 string.gpt.tokens 函数估算。
+string.wordBreaker.breakText(.(text,language="zh-CN") = 兼容原有具名接口：直接返回词数组。\nWindows 10 及以后使用 string.wordsSegmenter 的 getWords。
+end intellisense*****/
+
+//@guide [使用指南](doc://library/string/wordBreaker/)

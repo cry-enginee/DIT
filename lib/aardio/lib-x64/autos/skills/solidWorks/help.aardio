@@ -1,0 +1,337 @@
+import JSON;
+import crypt;
+import zlib.unzip;
+
+namespace autos.skills.solidWorks;
+
+// 仅保存 ZIP 与目录索引；不执行文档中的代码，也不解压路径到文件系统。
+var repository = "pedropaulovc/offline-solidworks-api-docs";
+var maxArchiveBytes = 256 * 1024 * 1024;
+var maxPageBytes = 16 * 1024 * 1024;
+
+var isInteger = function(value,minimum,maximum){
+    return type(value)=="number" && value>=minimum && value<=maximum && value==..math.floor(value);
+};
+
+var replaceFile = function(from,to){
+    if(::Kernel32.MoveFileExW(from,to,9/*REPLACE_EXISTING | WRITE_THROUGH*/)) return true;
+    return null,"不能提交文档缓存：" ++ tostring(..lasterr());
+};
+
+var describePath = function(path){
+    if(type(path)!="string" || !..string.endsWith(path,".md",true)) return null;
+    if(..string.indexOf("/"+path+"/","/../") || ..string.indexOf("/"+path+"/","/./")
+        || ..string.indexOf(path,"\") || ..string.indexAny(path,'\0\r\n:')) return null;
+    var scope = ..string.match(path,"^([^/]+)/");
+    if(path=="README.md") scope="root";
+    if(!..table.find(["types","enums","examples","docs","index","root"],scope)) return null;
+    var name,member = ..string.match(path,"^types/([^/]+)/([^/]+)\.md$");
+    var title;
+    if(name){
+        title=name;
+        if(member!="_overview") title=name+"."+member;
+    }
+    else{
+        title=..string.match(path,"([^/]+)\.md$");
+        // 兼容枚举一文件和旧版枚举一目录两种布局。
+        if(title=="_overview") title=..string.match(path,"/([^/]+)/_overview\.md$");
+    }
+    return {path=path;title=title;scope=scope};
+};
+
+var readEntry = function(zip,entry){
+    var ok,err=zip.setPos(entry.position);
+    if(!ok) return null,err;
+    var dir,name,out,info=zip.getCurrentFileInfo();
+    if(zip.lastError) return null,zip.lastError;
+    if(name!=entry.path || info.uncompressed_size!=entry.bytes) return null,"ZIP 条目与缓存索引不符，未返回可能错配的文档。";
+    return zip.readCurrentFile(,maxPageBytes);
+};
+
+var scanArchive = function(path){
+    var zip,err=..zlib.unzip(path,false);
+    if(!zip) return null,err;
+    if(zip.globalInfo.number_entry>100000){zip.close();return null,"文档包条目数超过限制。";}
+    var rows=[],seen={},categories={},bytes=0;
+    for n,dir,name,out,info in zip.eachFile(){
+        if(!name) continue;
+        var entry=describePath(name);
+        if(!entry) continue;
+        var key=..string.lower(name);
+        if(seen[key]){zip.close();return null,"文档包包含重名条目："+name;}
+        seen[key]=true;
+        if(info.uncompressed_size_high || info.uncompressed_size>maxPageBytes){
+            zip.close();return null,"单篇文档过大："+name;
+        }
+        bytes+=info.uncompressed_size;
+        if(bytes>512*1024*1024){zip.close();return null,"文档包解压总大小超过限制。";}
+        var pos,posError=zip.getPos();
+        if(!pos){zip.close();return null,posError;}
+        // 安装时逐篇校验解压长度与 CRC；已有缓存不重复扫描 ZIP 目录。
+        var text,readError=zip.readCurrentFile(,maxPageBytes);
+        if(text===null){zip.close();return null,name+"："+readError;}
+        ..table.push(rows,[name,tonumber(pos.directoryOffset),tonumber(pos.fileNumber),info.uncompressed_size]);
+        categories[entry.scope]=(categories[entry.scope]:0)+1;
+    }
+    err=zip.lastError;
+    zip.close();
+    if(err) return null,err;
+    if(!seen["readme.md"] || !categories.types) return null,"ZIP 不是预期的 SOLIDWORKS LLM 文档包。";
+    return {rows=rows;categories=categories;uncompressedBytes=bytes};
+};
+
+var makeState = function(root,catalog,fromCache){
+    if(type(catalog)!="table" || catalog.format!==1 || type(catalog.info)!="table") return null,"文档缓存索引无效。";
+    var info=catalog.info;
+    if(type(info.sha256)!="string" || !..string.match(info.sha256,"^[0-9a-f]{64}$")
+        || info.archive!="docs-"+info.sha256+".zip") return null,"文档缓存文件名或摘要无效。";
+    if(!..table.isArray(catalog.rows) || #catalog.rows<1 || #catalog.rows>100000
+        || #catalog.rows!=info.fileCount) return null,"文档目录索引不完整。";
+    var state={root=root;archivePath=..io.joinpath(root,info.archive);entries=[];byPath={};bySymbol={};info=..table.clone(info)};
+    for i,row in catalog.rows {
+        if(!..table.isArray(row) || #row!=4 || !isInteger(row[2],0,maxArchiveBytes)
+            || !isInteger(row[3],0,100000) || !isInteger(row[4],0,maxPageBytes)) return null,"文档目录位置无效。";
+        var entry=describePath(row[1]);
+        if(!entry) return null,"文档目录路径无效。";
+        var key=..string.lower(entry.path);
+        if(state.byPath[key]) return null,"文档目录包含重名路径。";
+        entry.position={directoryOffset=row[2];fileNumber=row[3]};
+        entry.bytes=row[4];
+        entry.lowerTitle=..string.lower(entry.title);
+        entry.searchText=entry.lowerTitle+" "+key;
+        state.byPath[key]=entry;
+        // 有歧义的短名称必须改用精确路径，不擅自选择第一篇。
+        if(state.bySymbol[entry.lowerTitle]!==null) state.bySymbol[entry.lowerTitle]=false;
+        else state.bySymbol[entry.lowerTitle]=entry;
+        ..table.push(state.entries,entry);
+    }
+    state.info.cacheDir=root;
+    state.info.archivePath=state.archivePath;
+    state.info.fromCache=fromCache;
+    return state;
+};
+
+var loadCache = function(root){
+    var catalog=..JSON.load(..io.joinpath(root,"current.json"));
+    var state,err=makeState(root,catalog,true);
+    if(!state) return null,err;
+    if(..io.getSize(state.archivePath)!=state.info.size) return null,"文档缓存不存在或大小不符。";
+    var bytes,readError=..string.load(state.archivePath);
+    if(!bytes) return null,readError;
+    if(..crypt.sha256(bytes,false)!=state.info.sha256) return null,"文档缓存 SHA-256 校验失败。";
+    return state;
+};
+
+var installLatest = function(root){
+    // 惰性导入：缓存命中不连接网络，也无需 SOLIDWORKS/COM。
+    import ..web.rest.github;
+    import ..web.rest.githubMirrors;
+    import ..inet.httpFile;
+    var api=..web.rest.github.repo(repository);
+    if(!api) return null,"无法连接 GitHub 文档仓库。";
+    var release,err=api.releases.latest.get();
+    if(!release) return null,"获取文档 Release 失败："+(err:"网络错误或接口限流");
+    var asset;
+    for i,item in release.assets {
+        if(type(item.name)=="string" && ..string.match(..string.lower(item.name),"llms.*\.zip$")){
+            asset=item;break;
+        }
+    }
+    if(!asset) return null,"最新 Release 中未找到 llms ZIP 文档附件。";
+    if(!isInteger(asset.size,1,maxArchiveBytes) || type(asset.browser_download_url)!="string"
+        || !..string.startsWith(asset.browser_download_url,"https://github.com/"+repository+"/releases/download/")){
+        return null,"Release 附件的地址或大小无效。";
+    }
+    var expected;
+    if(asset.digest!==null){
+        if(type(asset.digest)=="string") expected=..string.match(..string.lower(asset.digest),"^sha256\:([0-9a-f]{64})$");
+        if(!expected) return null,"Release 附件的 SHA-256 摘要格式无效。";
+    }
+    var works=..web.rest.githubMirrors();
+    if(!works) return null,"无法发现 GitHub 下载镜像，请在网络恢复后重试。";
+    var mirror=works.pop(1,true);
+    works.quit();
+    if(!mirror) return null,"没有可用的 GitHub 下载镜像，请稍后重试。";
+    var dir,dirError=..io.createDir(root);
+    if(!dir) return null,dirError;
+    var stage=..io.joinpath(root,".download-"+..string.random(20)+".zip");
+    var downloadUrl=..string.trimRight(mirror,"/")+"/"+asset.browser_download_url;
+    var httpFile=..inet.httpFile(downloadUrl,stage);
+    httpFile.session.setTimeouts(10000,20000,30000);
+    var ok,downloadError=httpFile.download();
+    httpFile.close();
+    httpFile.removeResumeFile();
+    if(!ok){..io.remove(stage);return null,"镜像下载文档失败："+(downloadError:"下载已取消");}
+    var bytes,fileError=..string.load(stage);
+    if(!bytes || #bytes!=asset.size){..io.remove(stage);return null,fileError:"下载文件大小与 Release 不符。";}
+    var sha=..crypt.sha256(bytes,false);
+    bytes=null;
+    if(expected && sha!=expected){..io.remove(stage);return null,"镜像文件 SHA-256 与 GitHub Release 不符，未更改原缓存。";}
+    var scanned,scanError=scanArchive(stage);
+    if(!scanned){..io.remove(stage);return null,"文档包校验失败："+scanError;}
+    var catalog={format=1;rows=scanned.rows;info={
+        repository=repository;release=release.tag_name;publishedAt=release.published_at;
+        asset=asset.name;assetId=asset.id;sourceUrl=asset.browser_download_url;
+        mirror=mirror;size=asset.size;sha256=sha;checksumVerified=expected!==null;
+        archive="docs-"+sha+".zip";downloadedAt=tostring(..time(),"%Y-%m-%d %H:%M:%S");
+        fileCount=#scanned.rows;categories=scanned.categories;uncompressedBytes=scanned.uncompressedBytes;
+    }};
+    var state,stateError=makeState(root,catalog,false);
+    if(!state){..io.remove(stage);return null,stateError;}
+    var manifestStage=stage+".json";
+    var saved,saveError=..JSON.save(manifestStage,catalog);
+    if(!saved){..io.remove(stage);..io.remove(manifestStage);return null,saveError;}
+    // 先放入按内容摘要命名的完整 ZIP，最后原子切换索引；失败不破坏旧版。
+    var committed,commitError=replaceFile(stage,state.archivePath);
+    if(committed) committed,commitError=replaceFile(manifestStage,..io.joinpath(root,"current.json"));
+    ..io.remove(stage);
+    ..io.remove(manifestStage);
+    if(!committed) return null,commitError;
+    // 不删除旧摘要的 ZIP：此前创建的 help 实例仍可继续读取旧文档。
+    return state;
+};
+
+var normalizeTopic = function(topic){
+    topic=..string.trim(topic);
+    if(..string.startsWith(topic,"[[") && ..string.endsWith(topic,"]]")) topic=..string.slice(topic,3,-3);
+    topic=..string.replaceLiteral(topic,"::",".");
+    topic=..string.replaceLiteral(topic,"\","/");
+    return ..string.lower(topic);
+};
+
+var matchesAll = function(text,terms){
+    for i,term in terms {if(!..string.indexOf(text,term)) return false;}
+    return true;
+};
+
+var getSnippet = function(text,terms){
+    // 略过机器元数据与重复标题，让摘要优先显示用途、参数或命中的正文。
+    text=..string.replace(text,"^---\r?\n.+?\r?\n---\r?\n","");
+    text=..string.replace(text,"^\s*#[ \t]+[^\r\n]+\r?\n","");
+    text=..string.trim(text);
+    var lower=..string.lower(text),pos=1;
+    for i,term in terms {
+        var found=..string.indexOf(lower,term);
+        if(found){pos=found;break;}
+    }
+    var charPos=1;
+    if(pos>1) charPos=..string.len(text,1,pos-1)+1;
+    var snippet=..string.slice(text,..math.max(1,charPos-70),charPos+180,true);
+    return (..string.replace(snippet,"\s+"," "));
+};
+
+class help{
+    ctor(options){
+        if(options===null) options={};
+        if(type(options)!="table") return null,"options 应为表，可选指定 cacheDir。";
+        var root=options.cacheDir;
+        if(root===null) root=..io.getSpecial(0x1C/*LOCAL_APPDATA*/,"aardio\autos\solidWorks\help");
+        if(type(root)!="string" || !#..string.trim(root)) return null,"cacheDir 应为非空目录路径。";
+        root=..io.fullpath(root);
+        var state,err=loadCache(root);
+        if(!state) state,err=installLatest(root);
+        if(!state) return null,err;
+        this.$state=state;
+    };
+    info = function(){
+        return ..table.clone(this.$state.info);
+    };
+    update = function(){
+        var state,err=installLatest(this.$state.root);
+        if(!state) return null,err;
+        this.$state=state;
+        return this.info();
+    };
+    read = function(topic,options){
+        if(type(topic)!="string" || !#..string.trim(topic)) return null,"请指定 API 名称或 search 返回的 path。";
+        if(options===null) options={};
+        if(type(options)!="table") return null,"读取选项应为表。";
+        var start=options.start,limit=options.limit;
+        if(start===null) start=1;
+        if(limit===null) limit=16000;
+        if(!isInteger(start,1,0x7FFFFFFF) || !isInteger(limit,1,100000)) return null,"start 应为正整数；limit 应为 1 到 100000 个字符。";
+        var key=normalizeTopic(topic);
+        var entry=this.$state.byPath[key];
+        if(!entry) entry=this.$state.bySymbol[key];
+        if(entry===false) return null,"文档名称有歧义，请使用 search 返回的完整 path。";
+        if(!entry) return null,"本地文档未收录该名称，请用 search 查找；未找到不代表 API 不存在。";
+        var zip,err=..zlib.unzip(this.$state.archivePath,false);
+        if(!zip) return null,err;
+        var text,readError=readEntry(zip,entry);
+        zip.close();
+        if(text===null) return null,readError;
+        var total=..string.len(text);
+        if(#text && !total) return null,"该文档不是有效的 UTF-8 文本。";
+        var last=..math.min(total,start+limit-1);
+        var result={path=entry.path;title=entry.title;release=this.$state.info.release;start=start;end=last;totalChars=total;text="";truncated=last<total};
+        if(start<=total) result.text=..string.slice(text,start,last,true);
+        if(result.truncated) result.nextStart=last+1;
+        return result;
+    };
+    search = function(query,options){
+        if(type(query)!="string" || !#..string.trim(query) || #query>512) return null,"query 应为 1 到 512 字节的非空关键词。";
+        if(options===null) options={};
+        if(type(options)!="table") return null,"查询选项应为表。";
+        var limit=options.limit,offset=options.offset,scope=options.scope;
+        if(limit===null) limit=10;
+        if(offset===null) offset=0;
+        if(!isInteger(limit,1,100) || !isInteger(offset,0,0x7FFFFFFF)) return null,"limit 应为 1 到 100；offset 应为非负整数。";
+        if(options.fullText!==null && type(options.fullText)!="boolean") return null,"fullText 应为布尔值。";
+        if(scope!==null && (type(scope)!="string" || !#..string.trim(scope))) return null,"scope 应为目录，例如 types、enums、examples、docs、index 或 types/IModelDoc2。";
+        if(scope!==null) scope=..string.trimRight(normalizeTopic(scope),"/")+"/";
+        var normalized=normalizeTopic(query);
+        if(!#..string.trim(normalized)) return null,"关键词不能为空。";
+        var terms=..string.splitEx(normalized,"\s+");
+        var matches=[],zip;
+        if(options.fullText){
+            var err;
+            zip,err=..zlib.unzip(this.$state.archivePath,false);
+            if(!zip) return null,err;
+        }
+        for i,entry in this.$state.entries {
+            if(scope && !..string.startsWith(..string.lower(entry.path),scope)) continue;
+            var named=matchesAll(entry.searchText,terms),found=named;
+            if(!found && options.fullText){
+                var text,err=readEntry(zip,entry);
+                if(text===null){zip.close();return null,entry.path+"："+err;}
+                found=matchesAll(entry.searchText+" "+..string.lower(text),terms);
+            }
+            if(!found) continue;
+            var score=10;
+            if(named) score=100;
+            if(entry.lowerTitle==normalized || ..string.lower(entry.path)==normalized) score=1000;
+            elseif(..string.endsWith(entry.lowerTitle,"."+normalized)) score=800;
+            elseif(..string.startsWith(entry.lowerTitle,normalized)) score=500;
+            ..table.push(matches,{entry=entry;score=score;matchedIn=named?"name":"content"});
+        }
+        ..table.sort(matches,function(next){
+            if(owner.score!=next.score) return owner.score>next.score;
+            return owner.entry.path<next.entry.path;
+        });
+        var report={query=query;release=this.$state.info.release;total=#matches;offset=offset;limit=limit;items=[];truncated=false;fullText=options.fullText===true};
+        if(#matches>offset && !zip){
+            var err;
+            zip,err=..zlib.unzip(this.$state.archivePath,false);
+            if(!zip) return null,err;
+        }
+        for i=offset+1,..math.min(#matches,offset+limit) {
+            var match=matches[i],entry=match.entry;
+            var text,err=readEntry(zip,entry);
+            if(text===null){zip.close();return null,entry.path+"："+err;}
+            ..table.push(report.items,{path=entry.path;title=entry.title;scope=entry.scope;bytes=entry.bytes;matchedIn=match.matchedIn;snippet=getSnippet(text,terms)});
+        }
+        if(zip) zip.close();
+        report.truncated=offset+#report.items<report.total;
+        if(report.truncated) report.nextOffset=offset+#report.items;
+        return report;
+    };
+}
+
+/*****intellisense()
+autos.skills.solidWorks.help() = 创建离线 SOLIDWORKS API 文档助手。首次缺少缓存时自动获取最新 Release，使用 web.rest.githubMirrors 镜像下载并校验；已有缓存完全离线复用。\n无需调用 download，也不连接 SOLIDWORKS。失败返回 null,err。\n!sw_help.
+autos.skills.solidWorks.help(.(options) = 可选指定 {cacheDir="缓存目录"}；默认 %LOCALAPPDATA%\aardio\autos\solidWorks\help。缓存为 ZIP + JSON 目录索引，不解压大量小文件。\n!sw_help.
+sw_help.info() = 返回缓存纯数据摘要：release（文档包版本，不是 SOLIDWORKS 版本）、fileCount、categories、cacheDir、archivePath、sha256、checksumVerified、fromCache、sourceUrl。
+sw_help.search(.(query,options) = 忽略大小写的字面关键词查询；空白分隔多个关键词，全部匹配（AND），不是正则。默认先查 API 名称/路径。\n可选 {fullText=true;scope="examples";limit=10;offset=0}；scope 可为 types/enums/examples/docs/index 或 types/IModelDoc2 等目录。limit 1..100，offset 从 0 开始。\n返回 {items=[{path,title,scope,bytes,matchedIn,snippet}],total,truncated,nextOffset,release}，失败返回 null,err。全文查询会扫描所选范围的正文。
+sw_help.read(.(topic,options) = 读取 API 名称、类型/枚举名或 search 返回的 path；例如 IFeatureManager.FeatureExtrusion3、IFeatureManager::FeatureExtrusion3、[[IModelDoc2]]、swDocumentTypes_e。同名歧义须用精确路径。\n可选 {start=1;limit=16000}，均按 Unicode 字符计数，limit 1..100000。\n返回 {text,path,title,release,start,end,totalChars,truncated,nextStart}，按 nextStart 续读，不截断 UTF-8 字符。失败返回 null,err。
+sw_help.update() = 强制重新查询最新 Release 并镜像下载，即使版本未变也重新下载；成功返回 info 摘要，失败返回 null,err 并保留当前实例和旧缓存。一般无需调用。
+end intellisense*****/

@@ -1,0 +1,449 @@
+//restClient 客户端
+
+import web.rest.jsonClient;
+import JSON;
+import fsys;
+
+namespace web.feishu;
+
+class restClient {
+    ctor(conf){
+        if(!conf) conf = {};
+        if(!conf.appId || !conf.appSecret){
+            return null, "appId and appSecret are required";
+        }
+        this.appId = conf.appId;
+        this.appSecret = conf.appSecret;
+        this.domain = conf.domain : "https://open.feishu.cn";
+        this.source = conf.source : "aardio-feishu";
+        this.markdownCardMaxBytes = 30 * 1024;
+        if(conf.markdownCardMaxBytes !== null){
+            this.markdownCardMaxBytes = conf.markdownCardMaxBytes;
+        }
+
+        this.tenantToken = null;
+        this.tenantTokenExpires = 0;
+        this.http = null;
+    };
+
+    _apiRoot = function(){
+        return ..string.trimRight(this.domain,"/");
+    };
+
+    _fullUrl = function(url){
+        if(!url) return null;
+        if(..string.startWith(url, "http://") || ..string.startWith(url, "https://")){
+            return url;
+        }
+        return this._apiRoot() ++ url;
+    };
+
+    _userAgent = function(){
+        return "oapi-sdk-aardio/0.1 source/" ++ (this.source || "aardio");
+    };
+
+    _newHttp = function(){
+        var http = ..web.rest.jsonClient();
+        http.setHeaders({
+            locale = "zh";
+            ["User-Agent"] = this._userAgent();
+        });
+        return http;
+    };
+
+    _ensureHttp = function(){
+        var token, err = this.getTenantToken();
+        if(!token) return null, "获取 Token 失败: " ++ (err || "");
+
+        if(!this.http){
+            this.http = this._newHttp();
+        }
+        this.http.setAuthToken(token);
+        return this.http;
+    };
+
+    _lastError = function(err){
+        if(err) return err;
+        if(this.http){
+            var e = this.http.lastResponseError();
+            if(e) return e[["msg"]] || e[["message"]] || e[["error"]] || ..JSON.stringify(e);
+            return this.http.lastResponseString();
+        }
+    };
+
+    _resultError = function(res, defaultMsg){
+        return res[["msg"]] || res[["message"]] || defaultMsg;
+    };
+
+    _validateFile = function(path, maxSize, name="file"){
+        if(!path) return null, name ++ " path is required";
+
+        var fullpath = ..io.exists(path,4/*可读文件*/);
+        if(!fullpath) return null, name ++ " not found or unreadable: " ++ tostring(path);
+
+        var size = ..io.getSize(fullpath);
+        if(!size || size <= 0) return null, name ++ " is empty: " ++ fullpath;
+        if(maxSize && size > maxSize){
+            return null, name ++ " is too large: " ++ ..fsys.formatSize(size) ++ " > " ++ ..fsys.formatSize(maxSize);
+        }
+
+        return fullpath, size;
+    };
+
+    getEndpoint = function(){
+        var http = this._newHttp();
+        var res, err = http.post(this._apiRoot() ++ "/callback/ws/endpoint",{
+            AppID = this.appId;
+            AppSecret = this.appSecret;
+        });
+
+        if(!res) return null, err;
+        if(res.code !== 0) return null, (res.msg || "get endpoint failed"), res;
+        if(!res.data || !res.data.URL) return null, "endpoint URL is empty", res;
+
+        return res.data.URL, res.data.ClientConfig, res;
+    };
+
+    getTenantToken = function(){
+        var now = ..time.tick();
+        if(this.tenantToken && this.tenantTokenExpires && (this.tenantTokenExpires - now > 60000)){
+            return this.tenantToken;
+        }
+
+        var http = this._newHttp();
+        var res, err = http.post(this._apiRoot() ++ "/open-apis/auth/v3/tenant_access_token/internal", {
+            app_id = this.appId;
+            app_secret = this.appSecret;
+        });
+
+        if(!res) return null, err;
+        if(res.code !== 0) return null, (res.msg || "get tenant_access_token failed"), res;
+
+        this.tenantToken = res.tenant_access_token;
+        this.tenantTokenExpires = now + (res.expire * 1000);
+        return this.tenantToken;
+    };
+
+    request = function(url, method, data){
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        var fullUrl = this._fullUrl(url);
+
+        var res, err;
+        if(method == "POST" || method == "post" || !method){
+            res, err = http.post(fullUrl, data);
+        }
+        elseif(method == "GET" || method == "get"){
+            res, err = http.get(fullUrl, data);
+        }
+        elseif(method == "DELETE" || method == "delete"){
+            res, err = http.delete(fullUrl, data);
+        }
+        elseif(method == "PUT" || method == "put"){
+            res, err = http.put(fullUrl, data);
+        }
+        elseif(method == "PATCH" || method == "patch"){
+            res, err = http.patch(fullUrl, data);
+        }
+        else {
+            return null, "unsupported HTTP method: " ++ tostring(method);
+        }
+
+        if(!res){
+            return null, this._lastError(err);
+        }
+        return res;
+    };
+
+    reply = function(messageId, msgType, contentTable){
+        if(!messageId) return null, "messageId is required";
+        var url = "/open-apis/im/v1/messages/" ++ messageId ++ "/reply";
+        return this.request(url, "POST", {
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    replyText = function(messageId, text){
+        return this.reply(messageId, "text", { text = text });
+    };
+
+    send = function(receiveId, receiveIdType, msgType, contentTable){
+        if(!receiveId) return null, "receiveId is required";
+        var url = "/open-apis/im/v1/messages?receive_id_type=" ++ (receiveIdType : "open_id");
+        return this.request(url, "POST", {
+            receive_id = receiveId;
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    sendText = function(receiveId, receiveIdType, text){
+        return this.send(receiveId, receiveIdType, "text", { text = text });
+    };
+
+    markdownCard = function(markdown, title, template="blue"){
+        var card = {
+            schema = "2.0"; // JSON 2.0 结构支持完整 Markdown 语法（标题、引用等）
+            body = {
+                elements = [
+                    {
+                        tag = "markdown";
+                        content = tostring(markdown);
+                    }
+                ];
+            };
+        };
+
+        if(#title){
+            card.header = {
+                template = template;
+                title = {
+                    tag = "plain_text";
+                    content = tostring(title);
+                };
+            };
+        }
+
+        return card;
+    };
+
+    replyCard = function(messageId, card){
+        return this.reply(messageId, "interactive", card);
+    };
+
+    sendCard = function(receiveId, receiveIdType, card){
+        return this.send(receiveId, receiveIdType, "interactive", card);
+    };
+
+    replyMarkdown = function(messageId, markdown, title, template="blue"){
+        var card = this.markdownCard(markdown, title, template);
+
+        if(this.markdownCardMaxBytes){
+            var cardJson = ..JSON.stringify(card);
+            if(#cardJson > this.markdownCardMaxBytes){
+                return this.replyText(messageId, markdown);
+            }
+        }
+
+        return this.replyCard(messageId, card);
+    };
+
+    sendMarkdown = function(receiveId, receiveIdType, markdown, title, template="blue"){
+        var card = this.markdownCard(markdown, title, template);
+
+        if(this.markdownCardMaxBytes){
+            var cardJson = ..JSON.stringify(card);
+            if(#cardJson > this.markdownCardMaxBytes){
+                return this.sendText(receiveId, receiveIdType, markdown);
+            }
+        }
+
+        return this.sendCard(receiveId, receiveIdType, card);
+    };
+
+
+    updateMessage = function(messageId, msgType, contentTable){
+        if(!messageId) return null, "messageId is required";
+        var url = "/open-apis/im/v1/messages/" ++ messageId;
+        return this.request(url, "PUT", {
+            msg_type = msgType;
+            content = ..JSON.stringify(contentTable);
+        });
+    };
+
+    updateText = function(messageId, text){
+        return this.updateMessage(messageId, "text", { text = text });
+    };
+
+    uploadImagePath = function(path, imageType="message", progressCb){
+        var fullpath, err = this._validateFile(path, 10 * 1024 * 1024, "image");
+        if(!fullpath) return null, err;
+
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        http.sendMultipartForm({
+            image_type = imageType;
+            image = "@" ++ fullpath;
+        }, progressCb);
+        var res, err = http.post(this._fullUrl("/open-apis/im/v1/images"));
+
+        if(!res) return null, this._lastError(err);
+        if(res.code !== 0) return null, this._resultError(res, "upload image failed"), res;
+
+        var imageKey = res[["data"]][["image_key"]];
+        if(!imageKey) return null, "image_key is empty", res;
+        return imageKey, res;
+    };
+
+    uploadFilePath = function(path, fileType="stream", fileName, duration, progressCb){
+        var fullpath, err = this._validateFile(path, 30 * 1024 * 1024, "file");
+        if(!fullpath) return null, err;
+
+        if(!fileName){
+            fileName = ..io.splitpath(fullpath).file || "file";
+        }
+
+        var formData = {
+            file_type = fileType;
+            file_name = fileName;
+            file = "@" ++ fullpath;
+        };
+        if(duration !== null) formData.duration = duration;
+
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        http.sendMultipartForm(formData, progressCb);
+        var res, err = http.post(this._fullUrl("/open-apis/im/v1/files"));
+
+        if(!res) return null, this._lastError(err);
+        if(res.code !== 0) return null, this._resultError(res, "upload file failed"), res;
+
+        var fileKey = res[["data"]][["file_key"]];
+        if(!fileKey) return null, "file_key is empty", res;
+        return fileKey, res;
+    };
+
+    download = function(url, savePath, progressCb){
+        var http, err = this._ensureHttp();
+        if(!http) return null, err;
+
+        if(!savePath) savePath = ..io.tmpname("feishu-download-", ".bin");
+        savePath = ..io.fullpath(savePath);
+        ..fsys.createParentDir(savePath);
+
+        var receiver, err = http.receiveFile(savePath, progressCb);
+        if(!receiver) return null, err;
+
+        var ok, err = receiver.get(this._fullUrl(url));
+        if(!ok) return null, this._lastError(err);
+        return savePath, ok;
+    };
+
+    downloadImage = function(imageKey, savePath, progressCb){
+        if(!imageKey) return null, "imageKey is required";
+        if(!savePath) savePath = ..io.tmpname("feishu-image-", ".img");
+        return this.download("/open-apis/im/v1/images/" ++ imageKey, savePath, progressCb);
+    };
+
+    downloadFile = function(fileKey, savePath, progressCb){
+        if(!fileKey) return null, "fileKey is required";
+        if(!savePath) savePath = ..io.tmpname("feishu-file-", ".bin");
+        return this.download("/open-apis/im/v1/files/" ++ fileKey, savePath, progressCb);
+    };
+
+    downloadMessageResource = function(messageId, fileKey, typ="file", savePath, progressCb){
+        if(!messageId) return null, "messageId is required";
+        if(!fileKey) return null, "fileKey is required";
+        if(!savePath) savePath = ..io.tmpname("feishu-resource-", ".bin");
+
+        var url = "/open-apis/im/v1/messages/" ++ messageId
+            ++ "/resources/" ++ fileKey
+            ++ "?type=" ++ (typ : "file");
+        return this.download(url, savePath, progressCb);
+    };
+
+    sendImage = function(receiveId, receiveIdType, imageKey){
+        if(!imageKey) return null, "imageKey is required";
+        return this.send(receiveId, receiveIdType, "image", { image_key = imageKey });
+    };
+
+    replyImage = function(messageId, imageKey){
+        if(!imageKey) return null, "imageKey is required";
+        return this.reply(messageId, "image", { image_key = imageKey });
+    };
+
+    sendFile = function(receiveId, receiveIdType, fileKey){
+        if(!fileKey) return null, "fileKey is required";
+        return this.send(receiveId, receiveIdType, "file", { file_key = fileKey });
+    };
+
+    replyFile = function(messageId, fileKey){
+        if(!fileKey) return null, "fileKey is required";
+        return this.reply(messageId, "file", { file_key = fileKey });
+    };
+
+    sendImagePath = function(receiveId, receiveIdType, path, imageType="message", progressCb){
+        var imageKey, uploadRes = this.uploadImagePath(path, imageType, progressCb);
+        if(!imageKey) return null, uploadRes;
+
+        var res, err = this.sendImage(receiveId, receiveIdType, imageKey);
+        if(!res) return null, err, imageKey, uploadRes;
+        return res, null, imageKey, uploadRes;
+    };
+
+    replyImagePath = function(messageId, path, imageType="message", progressCb){
+        var imageKey, uploadRes = this.uploadImagePath(path, imageType, progressCb);
+        if(!imageKey) return null, uploadRes;
+
+        var res, err = this.replyImage(messageId, imageKey);
+        if(!res) return null, err, imageKey, uploadRes;
+        return res, null, imageKey, uploadRes;
+    };
+
+    sendFilePath = function(receiveId, receiveIdType, path, fileType="stream", fileName, duration, progressCb){
+        var fileKey, uploadRes = this.uploadFilePath(path, fileType, fileName, duration, progressCb);
+        if(!fileKey) return null, uploadRes;
+
+        var res, err = this.sendFile(receiveId, receiveIdType, fileKey);
+        if(!res) return null, err, fileKey, uploadRes;
+        return res, null, fileKey, uploadRes;
+    };
+
+    replyFilePath = function(messageId, path, fileType="stream", fileName, duration, progressCb){
+        var fileKey, uploadRes = this.uploadFilePath(path, fileType, fileName, duration, progressCb);
+        if(!fileKey) return null, uploadRes;
+
+        var res, err = this.replyFile(messageId, fileKey);
+        if(!res) return null, err, fileKey, uploadRes;
+        return res, null, fileKey, uploadRes;
+    };
+}
+
+/**intellisense(web.feishu)
+restClient = 飞书开放平台 REST API 客户端。\n用于发送消息、上传下载文件等操作。\n!feishuRestClient.
+restClient(.(配置表) = 创建飞书 REST API 客户端。\n配置表必须包含 appId、appSecret 字段，\n可选字段 domain（默认 "https://open.feishu.cn"）、source。\n!feishuRestClient.
+end intellisense**/
+
+/**intellisense(!feishuRestClient)
+appId = 飞书应用 App ID
+appSecret = 飞书应用 App Secret
+domain = 飞书 API 域名，默认 "https://open.feishu.cn"
+source = 来源标识，用于 User-Agent
+markdownCardMaxBytes = Markdown 卡片 content JSON 最大字节数，默认 30KB。\n超出时 replyMarkdown/sendMarkdown 自动退化为 text 消息，设为 0/null 可关闭退化判断
+tenantToken = 缓存的 tenant_access_token
+tenantTokenExpires = tenant_access_token 过期时间戳（毫秒）
+http = 内部 HTTP 客户端\n!web_rest_jsonClient.
+getEndpoint() = 获取长连接 endpoint 地址。\n返回 url, clientConfig, response。\n失败返回 null, 错误信息
+getTenantToken() = 获取 tenant_access_token。\n自动缓存并在过期前 60 秒刷新。\n返回 token 或 null, 错误信息
+request(.(url,method,data) = 发送 REST 请求。\nurl 可以是相对路径或完整 URL。\nmethod 可选 "GET"/"POST"/"PUT"/"DELETE"/"PATCH"，默认 POST。\n返回响应对象或 null, 错误信息
+reply(.(messageId,msgType,contentTable) = 回复指定消息。\nmsgType 如 "text"/"image"/"file" 等。\ncontentTable 为消息内容表，会自动 JSON 序列化
+replyText(.(messageId,text) = 快捷回复文本消息
+send(.(receiveId,receiveIdType,msgType,contentTable) = 主动发送消息。\nreceiveIdType 可选 "open_id"/"user_id"/"union_id"/"email"/"chat_id"
+sendText(.(receiveId,receiveIdType,text) = 快捷发送文本消息
+markdownCard(.(markdown,title,template) = 创建只包含 Markdown 组件的飞书卡片。\ntitle 可选，template 默认 "blue"
+replyCard(.(messageId,card) = 回复飞书交互卡片消息
+sendCard(.(receiveId,receiveIdType,card) = 发送飞书交互卡片消息
+replyMarkdown(.(messageId,markdown,title,template) = 用 Markdown 卡片回复消息。\n卡片 JSON 超过 markdownCardMaxBytes 时自动退化为 text 消息
+sendMarkdown(.(receiveId,receiveIdType,markdown,title,template) = 发送 Markdown 卡片消息。\n卡片 JSON 超过 markdownCardMaxBytes 时自动退化为 text 消息
+updateMessage(.(messageId,msgType,contentTable) = 编辑消息。\n仅支持 text/post 类型，最多编辑 20 次
+updateText(.(messageId,text) = 快捷编辑文本消息
+uploadImagePath(.(path,imageType,progressCb) = 上传图片文件。\nimageType 默认 "message"，可选 "avatar"。\n图片限制 10MB。\n返回 imageKey, response 或 null, 错误信息
+uploadFilePath(.(path,fileType,fileName,duration,progressCb) = 上传文件。\nfileType 默认 "stream"，可选 "opus"/"mp4"/"pdf"/"doc"/"xls"/"ppt"。\n文件限制 30MB。\n返回 fileKey, response 或 null, 错误信息
+download(.(url,savePath,progressCb) = 下载文件到本地。\n返回 savePath, response 或 null, 错误信息
+downloadImage(.(imageKey,savePath,progressCb) = 下载机器人上传的图片
+downloadFile(.(fileKey,savePath,progressCb) = 下载机器人上传的文件
+downloadMessageResource(.(messageId,fileKey,typ,savePath,progressCb) = 下载消息中的资源文件。\ntyp 默认 "file"，可选 "image"
+sendImage(.(receiveId,receiveIdType,imageKey) = 发送图片消息
+replyImage(.(messageId,imageKey) = 回复图片消息
+sendFile(.(receiveId,receiveIdType,fileKey) = 发送文件消息
+replyFile(.(messageId,fileKey) = 回复文件消息
+sendImagePath(.(receiveId,receiveIdType,path,imageType,progressCb) = 上传并发送图片。\n返回 response, null, imageKey, uploadRes
+replyImagePath(.(messageId,path,imageType,progressCb) = 上传并回复图片
+sendFilePath(.(receiveId,receiveIdType,path,fileType,fileName,duration,progressCb) = 上传并发送文件。\n返回 response, null, fileKey, uploadRes
+replyFilePath(.(messageId,path,fileType,fileName,duration,progressCb) = 上传并回复文件
+end intellisense**/
+

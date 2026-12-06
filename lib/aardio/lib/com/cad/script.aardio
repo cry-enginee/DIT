@@ -1,0 +1,237 @@
+import com.cad.task;
+import com.cad.csharp;
+import process.dotnet;
+import process.mutex;
+import JSON;
+import crypt;
+import string.uuid;
+
+namespace com.cad.script;
+
+var hostSource=$"~\lib\com\cad\.res\script-host.cs";
+var compilerSource=$"~\lib\com\cad\.res\script-compiler.cs";
+var loader=$"~\lib\com\cad\.res\script-loader.lsp";
+loader=..string.replaceLiteral(loader,"__NETLOAD_FUNCTION__",..com.cad._netLoadLisp);
+var prepared={};
+
+var validOptions=function(options){
+    if(options===null) return {};
+    if(type(options)!="table") return null,"options 必须是表";
+
+    if(options.sdkOptions!==null && type(options.sdkOptions)!="table") return null,"sdkOptions 必须是表";
+    if(options.hostDirectory!==null && (type(options.hostDirectory)!="string" || !#options.hostDirectory)) return null,"hostDirectory 必须是目录路径";
+    return options;
+};
+
+var prepareCore=function(app,options,info){
+    info.phase="cad";
+    if(!app) return null,"请显式传入 CAD Application";
+    if(type(app.Path)!="string" || !#app.Path) return null,"CAD Application 缺少有效安装路径";
+    var target,err=..com.cad.csharp.resolveRuntime(app);
+    if(!target) return null,err;
+    ..table.assign(info,target);
+    if(target.product!="AutoCAD") return null,"RunCSharp 短脚本宿主目前仅支持 AutoCAD；" ++ target.product ++ " 可使用 CompileCSharp DLL 或 COM/LISP";
+    if(target.backend!="sdk") return null,"短脚本宿主需要 .NET 8+ AutoCAD；旧 Framework CAD 请使用 CompileCSharp 插件路线";
+    var cadPath=..io.fullpath(app.Path);
+    info.phase="sdk";
+    // The compiler runs INSIDE CAD: use Roslyn from a matching SDK, not arbitrarily newer runtime assemblies.
+    var dotnet,err,detail=..process.dotnet(target.series : "latest",options.sdkOptions);
+    if(!dotnet){info.sdkError=detail;return null,err;}
+    var common=..io.joinpath(dotnet.sdkDir,"Roslyn/bincore/Microsoft.CodeAnalysis.dll");
+    var csharp=..io.joinpath(dotnet.sdkDir,"Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll");
+    if(!..io.exists(common) || !..io.exists(csharp)) return null,"所选 SDK 缺少 Roslyn 编译程序集";
+    var parts=[hostSource,compilerSource,cadPath,app.Version,dotnet.version,target.series : "latest"];
+    for i,name in ["AcCoreMgd.dll","AcDbMgd.dll","AcMgd.dll"] {
+        var data=..string.load(..io.joinpath(cadPath,name));
+        if(!data) return null,"无法读取 CAD 托管程序集："++name;
+        ..table.push(parts,..crypt.sha256(data));
+    }
+    var key=..crypt.sha256(..string.join(parts,'\0'));
+    var root=..io.fullpath(options.hostDirectory : ..io.getSpecial(0x1c,"aardio/com.cad/script-hosts"));
+    var cacheFile=..io.joinpath(root,key+".json");
+    info.phase="cache";info.cacheFile=cacheFile;
+    var cacheKey=..string.lower(cacheFile);
+    var cached=prepared[cacheKey];
+    if(!cached && ..io.exists(cacheFile)) cached=..JSON.load(cacheFile);
+    var valid=function(value){
+        return type(value)=="table" && value.key===key && type(value.dll)=="string"
+            && value.entry=="AA_CSHARP_HOST_"++value.id && ..io.exists(value.dll)
+            && type(value.compilerDll)=="string" && ..io.exists(value.compilerDll)
+            && ..io.exists(..io.joinpath(..io.splitpath(value.dll).dir,"Microsoft.CodeAnalysis.dll"))
+            && ..io.exists(..io.joinpath(..io.splitpath(value.dll).dir,"Microsoft.CodeAnalysis.CSharp.dll"));
+    };
+    if(valid(cached)){
+        prepared[cacheKey]=cached;
+        return ..table.assign({},cached,{reused=true});
+    }
+    var mutex=..process.mutex("Local\aardio-cad-script-"++key,false);
+    var locked=false;
+    var ok,host,err=call(function(){
+        locked=mutex.waitOne(120000);
+        if(!locked) return null,"等待 ScriptHost 构建锁超时";
+        if(..io.exists(cacheFile)) cached=..JSON.load(cacheFile);
+        if(valid(cached)) return ..table.assign({},cached,{reused=true});
+        info.phase="compiler_build";
+        var compilerDll,err,compilerBuild=..com.cad.csharp.compile(app,compilerSource,{
+            directory=root;references=[common,csharp];sdkOptions=options.sdkOptions;
+        });
+        info.compilerBuild=compilerBuild;
+        if(!compilerDll) return null,err;
+        info.phase="build";
+        var id=..string.left(key,24);
+        var source=..string.replaceLiteral(hostSource,"HOST_TOKEN",id);
+        source=..string.replaceLiteral(source,"COMPILER_FILE_TOKEN",..io.splitpath(compilerDll).file);
+        var dll,err,build=..com.cad.csharp.compile(app,source,{
+            directory=root;sdkOptions=options.sdkOptions;
+        });
+        info.build=build;
+        if(!dll) return null,err;
+        var outputDir=..io.splitpath(dll).dir;
+        for i,path in [compilerDll,common,csharp] {
+            if(!..io.copy(path,..io.joinpath(outputDir,..io.splitpath(path).file))) return null,"复制编译器组件失败："++path;
+        }
+        compilerDll=..io.joinpath(outputDir,..io.splitpath(compilerDll).file);
+        var host={key=key;id=id;entry="AA_CSHARP_HOST_"++id;dll=dll;cacheFile=cacheFile;compilerDll=compilerDll;
+            targetFramework=build.targetFramework;compilerSdkVersion=dotnet.version;
+            warning=build.warning;build=build;compilerBuild=compilerBuild;reused=false};
+        if(!..JSON.save(cacheFile,host,true)) return null,"宿主已编译，但缓存清单写入失败："++cacheFile;
+        return host;
+    });
+    if(locked) mutex.release();
+    mutex.close();
+    if(!ok) return null,tostring(host);
+    if(!host) return null,err;
+    prepared[cacheKey]=host;
+    info.phase="complete";
+    return host;
+};
+
+prepare=function(app,options){
+    var options,err=validOptions(options);
+    if(!options) return null,err;
+    var info={};
+    var ok,host,err=call(prepareCore,null,app,options,info);
+    if(!ok) return null,tostring(host),info;
+    return host,err,info;
+};
+
+var makeTask=function(task,meta){
+    var decode=function(raw,err){
+        if(!raw) return null,err;
+        raw.taskPath=task.path;
+        if(!raw.ok) return raw,err : raw.error;
+        if(type(raw.data)=="table" && raw.data.scriptLoadError){
+            raw.transportState=raw.state;raw.state="error";
+            raw.ok=false;raw.phase="host_load";raw.error=raw.data.scriptLoadError;
+            return raw,raw.error;
+        }
+        var ok,reply=call(..JSON.parse,null,raw.data);
+        if(!ok || type(reply)!="table" || reply.api!=="aardio.cad.script" || reply.version!==1
+            || reply.hostId!==meta.hostId
+            || (reply.requestId!==meta.id && !(reply.requestId===null && !reply.ok && reply.phase=="request"))){
+            raw.transportState=raw.state;raw.state="error";
+            raw.ok=false;raw.phase="script_response";raw.error="C# 回执无效或身份不匹配";
+            return raw,raw.error;
+        }
+        reply.taskPath=task.path;reply.taskId=task.id;reply.terminal=true;reply.nudged=raw.nudged;
+        reply.transportState=raw.state;reply.state=reply.ok?"completed":"error";
+        if(!reply.ok) return reply,reply.error;
+        return reply;
+    };
+    return {
+        path=task.path;id=task.id;target=task.target;requestPath=meta.path;hostId=meta.hostId;
+        submit=function(doc){return task.submit(doc)};
+        read=function(){return decode(task.read())};
+        wait=function(timeout){return decode(task.wait(timeout))};
+        cancel=function(){return task.cancel()};
+        nudge=function(){return task.nudge()};
+    };
+};
+
+var createRequest=function(app,doc,request,options){
+    if(!app || !doc) return null,"请显式传入 com.cad 实例和 Document";
+    if(doc.Application.HWND!=app.HWND) return null,"doc 不属于当前 com.cad 实例";
+    var options,err=validOptions(options);
+    if(!options) return null,err;
+    request.id=..string.uuid("%x");
+    var text=..JSON.stringify(request);
+    if(#text>4*1024*1024) return null,"C# 请求不能超过 4 MiB";
+    var host,err=prepare(app,options);
+    if(!host) return null,err;
+    var path=..io.getSpecial(0x1c,"aardio/com.cad/script-requests",request.id+".json");
+    if(!..string.save(path,text)) return null,"无法写入 C# 请求："++path;
+    var task,err=app.CreateLispTask(loader,[host.dll,host.entry,path,..crypt.sha256(text)],doc,options);
+    if(!task){..io.remove(path);return null,err;}
+    var meta={format=1;id=request.id;path=path;hostId=host.id};
+    if(!..JSON.save(..io.joinpath(task.path,"script.meta.json"),meta,true)) return null,"C# 恢复元数据写入失败，尚未提交："++task.path;
+    return makeTask(task,meta);
+};
+
+var createSource=function(app,source,args,doc,options){
+    if(!type.isString(source)) return null,"请指定 C# 源码或 .cs 文件路径";
+    if(type(source)=="buffer") source=..raw.tostring(source);
+    source=..string.removeBom(..string.fromUtf16If(source));
+    if(#source<4096 && !..string.find(source,"[\r\n]") && ..string.endsWith(source,".cs",true)){
+        var path=..io.fullpath(source);
+        source=..string.load(path);
+        if(!source) return null,"无法读取 C# 源码："++path;
+        source=..string.removeBom(..string.fromUtf16If(source));
+    }
+    if(!#..string.trim(source)) return null,"C# 源码不能为空";
+    return createRequest(app,doc,{operation="run";source=source;args=args},options);
+};
+
+create=function(app,source,args,doc,options){
+    var ok,task,err=call(createSource,null,app,source,args,doc,options);
+    if(!ok) return null,tostring(task);
+    return task,err;
+};
+
+run=function(app,source,args,doc,options){
+    var started=..time.tick();
+    var task,err=create(app,source,args,doc,options);
+    if(!task) return null,err;
+    var result,err=..com.cad.task.runTask(task,doc,options);
+    if(result) result.elapsed=..time.tick()-started;
+    return result,err,task;
+};
+
+open=function(path,doc){
+    if(type(path)!="string" || !#path) return null,"请指定 C# 任务目录路径";
+    var ok,meta=call(..JSON.load,null,..io.joinpath(path,"script.meta.json"));
+    if(!ok || type(meta)!="table" || meta.format!==1 || type(meta.id)!="string"
+        || type(meta.path)!="string" || type(meta.hostId)!="string") return null,"无效的 C# 任务恢复元数据";
+    var task,err=..com.cad.task.open(path,doc);
+    if(!task) return null,err;
+    return makeTask(task,meta);
+};
+
+stats=function(app,collect=false,doc,options){
+    if(type(collect)!="boolean") return null,"collect 必须是布尔值；true 才显式请求全局GC诊断";
+    var ok,task,err=call(createRequest,null,app,doc,{operation="stats";collect=collect},options);
+    if(!ok) return null,tostring(task);
+    if(!task) return null,err;
+    return ..com.cad.task.runTask(task,doc,options);
+};
+
+//@guide [C# 短脚本](doc://library/com/cad/csharp-scripts.md)
+/*****intellisense()
+com.cad.script = AutoCAD .NET8+ 短脚本宿主。复用 com.cad.task，不依赖Autos、不新建IPC，不是沙箱或完整热卸载机制。
+com.cad.script.prepare(.(app,options) = 编译或复用小型常驻宿主，返回host,err,info；不会NETLOAD或修改信任设置。\noptions可指定hostDirectory、sdkOptions。内部按实际CAD运行时选择Roslyn，缓存键包含源码/CAD引用/编译器版本。\n通常由run/create自动调用。
+com.cad.script.create(.(cad,source,args,doc,options) = 创建但不提交C#任务，显式传入原增强cad并绑定doc；不从doc.Application重取宿主。source为完整C#源码或.cs文件，args为JSON数据。\n成功返回任务对象，先保存path再submit；失败null,err。\n固定入口：public static object Script.Execute(Document doc, Database db, Editor ed, Transaction tr, JsonElement args)。\noptions沿用任务timeout/method/directory/nudge；另有hostDirectory/sdkOptions。\n首次宿主加载与NetLoad共用内部实现，CAD提示由用户处理；完成加载与设置恢复后才执行脚本。\n!comCadCSharpTask.
+com.cad.script.run(.(cad,source,args,doc,options) = 创建、单次提交并等待，返回result,err,task。\n检查result.ok；编译/入口/运行/结果编码错误由phase区分。\ntimeout为等待快照，不取消或重发；task.path可用open恢复。\n编译失败无执行；宿主事务在结果编码成功后提交，异常时释放未提交事务。不得在脚本中自行Commit/Dispose宿主事务或切换文档。\n不承诺任意副作用回滚、强行停止代码或ALC必然回收。
+com.cad.script.open(.(path,doc) = 重开原C#任务，read/wait解析脚本回执；省略doc可离线读取，不准备SDK或重新提交。\n!comCadCSharpTask.
+com.cad.script.stats(.(cad,collect,doc,options) = 经同一任务入口读取宿主运行时、引用数、ALC弱引用及内存快照。\n返回result,err,task；数据在result.data。collect默认false；true诊断性触发全局GC，可能暂停CAD，不用于日常每次调用。\nalive仅为当时尚存活的上下文数，不代表已定位GC根或泄漏内存大小。
+end intellisense*****/
+/*****intellisense(!comCadCSharpTask)
+path = C#任务回执目录，应在submit前保存。
+id = 底层LISP任务ID。
+target = 原文档与CAD实例身份快照。
+requestPath = UTF-8 JSON源码/参数请求文件；提交后不可修改，宿主验证SHA256。
+hostId = 固定宿主构建身份，不是每次业务程序集名。
+submit(.(doc) = 委托现有任务协议，最多提交一次；重开任务需传入原doc。超时不重放。
+read() = 读取并解码C#结果，返回result,err；不访问CAD。result.ok表示传输及C#均成功。
+wait(.(timeout) = 等待并解码C#回执；0只读快照。超时不会中断代码/撤销加载/回滚。
+cancel() = 沿用执行前取消。不能停止已经开始执行的C#。
+nudge() = 显式沿用任务队列刷新；可能阻塞，默认不调用。
+end intellisense*****/

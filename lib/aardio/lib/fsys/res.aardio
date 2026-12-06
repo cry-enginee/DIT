@@ -1,0 +1,366 @@
+﻿//res 资源文件
+import fsys;
+namespace fsys.res;
+
+var enumResourceNames = ::Kernel32.api("EnumResourceNamesW","bool(pointer hModule,ustring type,pointer func,pointer lParam)");
+var beginUpdateResource = ::Kernel32.api("BeginUpdateResourceW","pointer(ustring filename,bool delExisting)");
+var endUpdateResource = ::Kernel32.api("EndUpdateResourceW","bool(pointer hUpdate,bool fDiscard)");
+var updateResource = ::Kernel32.api("UpdateResourceW","bool(pointer hUpdate,ustring type,ustring name,WORD lang,string data,INT cb)");
+var enumResourceTypes = ::Kernel32.api("EnumResourceTypesW","bool(pointer,pointer,pointer)");
+var enumResourceLanguages = ::Kernel32.api("EnumResourceLanguagesW","bool(pointer,ustring,ustring,pointer,pointer)");
+var findResource = ::Kernel32.api("FindResourceW","pointer(pointer,ustring,ustring)");
+var findResourceEx = ::Kernel32.api("FindResourceExW","pointer(pointer,ustring,ustring,WORD)");
+
+var systemError = function(operation,code){
+	return null,..lasterr(code,operation);
+};
+
+var checkIdentifier = function(value){
+	if(type(value)==type.number){
+		if(value>=0 && value<=65535 && value%1==0) return true;
+	}
+	elseif(type(value)==type.string){
+		if(!..string.indexOf(value,'\0')) return true;
+	}
+	elseif(type(value)==type.pointer) return true;
+	return null,"资源名称或类型必须是 0～65535 的整数、无 NUL 的字符串或有效资源指针",87;
+};
+
+var checkResource = function(name,typ){
+	var ok,err,code = checkIdentifier(name);
+	if(!ok) return null,err,code;
+	return checkIdentifier(typ);
+};
+
+var checkLanguage = function(lang){
+	if(type(lang)==type.number && lang>=0 && lang<=65535 && lang%1==0) return true;
+	return null,"资源语言必须是 0～65535 的整数 LANGID",87;
+};
+
+var checkPath = function(path){
+	if(type(path)==type.string && #path && !..string.indexOf(path,'\0')) return true;
+	return null,"必须指定无 NUL 的非空文件路径",87;
+};
+
+makeIntResource = function(name){
+	var ok,err,code = checkIdentifier(name);
+	if(!ok) return null,err,code;
+	if(type(name)==type.number) return topointer(name);
+	return name;
+};
+
+getName = function(name){
+	// 原生回调中的空指针是 MAKEINTRESOURCE(0)，不是缺失的资源名。
+	if(name===null) return 0;
+	if(type(name)==type.pointer){
+		var id = tonumber(name);
+		if(id<=65535) return id;
+		// 高位指针必须指向有效、以 NUL 结尾的 UTF-16 资源名称。
+		return ..string.fromUtf16(name,,-1);
+	}
+	return name;
+};
+
+load = function(path,flags){
+	var ok,err,code = checkPath(path);
+	if(!ok) return null,err,code;
+	if(flags===null) flags = 2/*_LOAD_LIBRARY_AS_DATAFILE*/;
+	if(type(flags)!=type.number || flags<0 || flags>4294967295 || flags%1)
+		return null,"加载标志必须是 32 位无符号整数",87;
+	var module = ::Kernel32.LoadLibraryExP(..io.localpath(path) : path,null,flags);
+	if(!module) return systemError("加载资源模块");
+	return module;
+};
+
+free = function(module){
+	if(!module) return true;
+	if(type(module)!=type.pointer) return null,"模块句柄必须是指针",87;
+	if(!::Kernel32.FreeLibrary(module)) return systemError("释放资源模块");
+	return true;
+};
+
+// 路径参数自动加载并释放；借用的模块不释放。call 只用于保证异常路径上的清理。
+var withModule = function(module,proc){
+	var owned = false;
+	if(type(module)==type.string){
+		var err,code;
+		module,err,code = load(module);
+		if(!module) return null,err,code;
+		owned = true;
+	}
+	elseif(!module) module = _HINSTANCE;
+	elseif(type(module)!=type.pointer) return null,"模块必须是文件路径或有效模块指针",87;
+	var ok,result,err,code = call(proc,null,module);
+	if(owned) ::Kernel32.FreeLibrary(module);
+	if(!ok) error(result,2);
+	return result,err,code;
+};
+
+// kind: 0=类型，1=名称，2=语言；原生指针在回调内立即解码，对外只返回普通数组。
+var collect = function(kind,module,resType,resName){
+	var array = [];
+	var callback;
+	// 必须用 pointer 接收名称，再按 IS_INTRESOURCE 解码，包括 ID 0 和 65535。
+	if(kind==0) callback = ..raw.tostdcall(function(h,typ,param){
+		..table.push(array,(getName(typ)));
+		return true;
+	},"bool(pointer,pointer,pointer)");
+	elseif(kind==1) callback = ..raw.tostdcall(function(h,typ,name,param){
+		..table.push(array,(getName(name)));
+		return true;
+	},"bool(pointer,pointer,pointer,pointer)");
+	else callback = ..raw.tostdcall(function(h,typ,name,lang,param){
+		..table.push(array,lang);
+		return true;
+	},"bool(pointer,pointer,pointer,WORD,pointer)");
+	var ok;
+	if(kind==0) ok = enumResourceTypes(module,callback,null);
+	elseif(kind==1) ok = enumResourceNames(module,makeIntResource(resType),callback,null);
+	else ok = enumResourceLanguages(module,makeIntResource(resType),makeIntResource(resName),callback,null);
+	if(!ok){
+		var code = ::Kernel32.GetLastError();
+		// 查询不存在的集合返回空数组，其它系统错误照常返回。
+		if(code>=1812 && code<=1815) return [];
+		return systemError("枚举资源",code);
+	}
+	..table.sort(array,function(next){
+		if(type(owner)!=type(next)) return type(owner)==type.number;
+		return owner<next;
+	});
+	return array;
+};
+
+names = function(resType="RES",module){
+	var ok,err,code = checkIdentifier(resType);
+	if(!ok) return null,err,code;
+	return withModule(module,function(h){return collect(1,h,resType);});
+};
+
+// 普通 aardio 回调，与 names 共用枚举实现；回调期间模块保持有效。
+enum = function(proc,resType="RES",module){
+	if(type(proc)!=type.function) return null,"资源枚举回调必须是函数",87;
+	return withModule(module,function(h){
+		var items,err,code = names(resType,h);
+		if(!items) return null,err,code;
+		var typ = getName(resType);
+		for i,name in items {
+			if(proc(h,typ,name)===false) break;
+		}
+		return true;
+	});
+};
+
+types = function(module){
+	return withModule(module,function(h){return collect(0,h);});
+};
+
+languages = function(resName,resType="RES",module){
+	var ok,err,code = checkResource(resName,resType);
+	if(!ok) return null,err,code;
+	return withModule(module,function(h){return collect(2,h,resType,resName);});
+};
+
+var find = function(module,resName,resType,lang){
+	var res = findResource(module,makeIntResource(resName),makeIntResource(resType));
+	if(!res) return systemError("查找资源");
+	if(lang!==null){
+		// FindResourceExW 本身也会回退。先核对真实语言，确保显式 lang（包括 0）精确匹配。
+		var langs,err,code = collect(2,module,resType,resName);
+		if(!langs) return null,err,code;
+		var exists = false;
+		for i,value in langs {if(value===lang){exists=true;break;}}
+		if(!exists) return systemError("找不到指定语言资源 " ++ tostring(lang),1815);
+		res = findResourceEx(module,makeIntResource(resType),makeIntResource(resName),lang);
+		if(!res) return systemError("查找资源");
+	}
+	return res;
+};
+
+var resourceSize = function(module,res){
+	::Kernel32.SetLastError(0);
+	var size = ::Kernel32.SizeofResource(module,res);
+	var code = ::Kernel32.GetLastError();
+	if(!size && code) return systemError("读取资源大小",code);
+	return size;
+};
+
+loadRes = function(resName,resType="RES",module,lang){
+	var ok,err,code = checkResource(resName,resType);
+	if(!ok) return null,err,code;
+	if(lang!==null){ok,err,code=checkLanguage(lang);if(!ok) return null,err,code;}
+	
+	return withModule(module,function(h){
+		var res,err,code = find(h,resName,resType,lang);
+		if(!res) return null,err,code;
+		var size,err,code = resourceSize(h,res);
+		if(err) return null,err,code;
+		if(size===0) return "";
+		var data = ::Kernel32.LoadResourceP(h,res);
+		if(!data) return systemError("加载资源数据");
+		var pointer = ::Kernel32.LockResourceP(data);
+		if(!pointer) return systemError("锁定资源数据");
+		// 返回独立的二进制字符串，释放模块后仍然有效，不受 NUL 截断。
+		return ..raw.tostring(pointer,1,size);
+	});
+};
+
+
+list = function(resType,module){
+	if(resType!==null){
+		var ok,err,code = checkIdentifier(resType);
+		if(!ok) return null,err,code;
+	}
+	return withModule(module,function(h){
+		var allTypes,err,code;
+		if(resType===null) allTypes,err,code = collect(0,h);
+		else allTypes = [getName(resType)];
+		if(!allTypes) return null,err,code;
+		var entries = [];
+		for i,typ in allTypes {
+			var allNames,err,code = collect(1,h,typ);
+			if(!allNames) return null,err,code;
+			for j,name in allNames {
+				var langs,err,code = collect(2,h,typ,name);
+				if(!langs) return null,err,code;
+				for k,lang in langs {
+					var res = findResourceEx(h,makeIntResource(typ),makeIntResource(name),lang);
+					if(!res) return systemError("查找资源");
+					var size,err,code = resourceSize(h,res);
+					if(err) return null,err,code;
+					..table.push(entries,{type=typ;name=name;lang=lang;size=size});
+				}
+			}
+		}
+		return entries;
+	});
+};
+
+open = function(path,delExisting){
+	var ok,err,code = checkPath(path);
+	if(!ok) return null,err,code;
+	var hUpdate = beginUpdateResource(..io.fullpath(path),delExisting);
+	if(!hUpdate) return systemError("打开资源更新");
+	
+	return {
+		update = function(resType,resName,resData,lang=0){
+			if(!hUpdate) return null,"资源更新器已关闭",6;
+			var ok,err,code = checkResource(resName,resType);
+			if(!ok) return null,err,code;
+			ok,err,code = checkLanguage(lang);
+			if(!ok) return null,err,code;
+			if(resData!==null && !type.isString(resData)) return null,"资源数据必须是字符串、buffer 或 null（删除）",87;
+			if(resData!==null && !#resData) return null,"Win32 不支持写入零长度资源；删除资源请明确传入 null",87;
+			if(!updateResource(hUpdate,makeIntResource(resType),makeIntResource(resName),lang,resData,#resData))
+				return systemError("更新资源");
+			return true;
+		};
+		close = function(fDiscard){
+			if(!hUpdate) return true;
+			var handle = hUpdate;
+			hUpdate = null;
+			if(!endUpdateResource(handle,fDiscard)) return systemError("关闭资源更新");
+			return true;
+		};
+	};
+};
+
+saveRes = function(srcDir="/",target="/"){
+	/*
+	资源路径自动转为大写（必须大写）。
+	如果一定要小写，aardio 里可以打包解包的库太多了。
+	例如:  sevenZip.lzma.tar($"\你要嵌入的打包文件.tar.lzma","\运行时解包路径")
+	*/
+	srcDir = ..string.upper( ..string.replace(srcDir,"@\","/") );
+	if( srcDir[1] != '/'#)
+		srcDir =  '/' + srcDir;
+	
+	if( _STUDIO_INVOKED ){ 
+		target = ..io.joinpath(target , srcDir); 
+		if( ..io.exists(target) ) return;
+		return ..fsys.copy( ..io.joinpath(srcDir,"/*"),..fsys.createDir( target )  );  
+	}
+		
+	var resources,err,code = names("RES");
+	if(!resources) return null,err,code;
+	
+	for i,name in resources {
+		if(type(name)==type.string && ..string.startsWith(name,srcDir)){
+			var data,err,code = loadRes(name,"RES");
+			if(data===null) return null,err,code;
+			
+			var ok,err = ..string.save(..io.joinpath(target,name),data);
+			if(!ok) return null,err;
+		}
+	}
+	return true;
+}
+
+saveAppData = function(resDir="/",target){
+    if(#target<6) error("参数@2必须大于6个这符",2)
+    target = ..io.joinpath("/aardio-res/",target);
+	var appdata = ..io.appData( target )
+
+	if( ..fsys.res.saveRes(resDir,appdata) ){
+		return ..io.exists( ..io.joinpath(appdata,resDir) )
+	} 
+}
+
+//@guide [资源枚举、加载与保存](doc://library/fsys/res/)
+
+/******details(接口约定)
+- `enum/loadRes/saveRes` 是枚举、加载和保存 aardio EXE 内嵌文件的主要入口，默认资源类型为字符串 `"RES"`；枚举内嵌库可指定 `"LIB"`。
+- `enum` 回调参数为 `module,resType,resName`；字符串保持字符串，数字 ID 为 number。不返回值继续，明确返回 false 停止。路径加载的模块只在调用期间有效。
+- `names/types/languages/list` 提供数组查询；`loadMenu/decodeMenu` 是按需使用的菜单解码辅助接口。
+- Windows API 常量只提供编辑器自动完成提示，不作运行时声明；实际代码使用 `4/*_RT_MENU*/` 或直接写 `4`。
+- `loadRes` 始终返回独立二进制字符串；空资源返回 `""`。
+- 字符串类型 `"MENU"` 仍是自定义类型名，数字菜单类型为 `4/*_RT_MENU*/`；数值名称 `0`、`65535` 均支持。
+- 显式指定语言（包括 `0`）精确匹配；省略语言才使用 Windows 回退。路径参数自动释放，借用模块不释放。
+end details******/
+
+/*****intellisense(fsys.res)
+load(.("DLL或EXE路径",加载标志) = 默认以 LOAD_LIBRARY_AS_DATAFILE(2) 映射，不执行文件代码\n返回模块指针；失败返回 null,错误文本,系统错误码。必须用 free 释放。\n通常直接向 loadRes/names/list 等函数传路径，无须手工加载。\n显式加载标志按 LoadLibraryExW 语义执行，0 可加载执行 DLL 入口。
+free(.(模块指针) = 释放 load 返回的模块；空值安全忽略\n只释放自己拥有的模块，不要释放 _HINSTANCE；不要重复释放非空句柄。\n失败返回 null,错误文本,系统错误码。
+
+enum(.(回调函数,资源类型="RES",模块句柄或路径) = 枚举资源，对每个名称调用普通 aardio 函数\n回调参数为 module,resType,resName；自定义类型和名称为 string，数字 ID 为 number。\n回调不需要返回值，只有明确返回 false 才停止后续回调。\n默认枚举当前 EXE 的 "RES"；可指定 "LIB" 或其它资源类型。\n传路径自动加载并释放，回调期间 module 有效，可直接传给 loadRes；不要在回调内释放它。\n顺序与 names 相同：先收集排序，再逐项回调。成功（包括提前停止或无匹配资源）返回 true；失败返回 null,错误文本,系统错误码。
+names(.(资源类型="RES",模块句柄或路径) = 返回指定类型的名称纯数组，数字 ID 自动转为 number，文本名称为 string\n数值在前、文本在后，分别升序，稳定可序列化。不存在的集合返回 []；其它错误返回 null,错误文本,系统错误码。\n路径自动加载并释放，不必手工调用 load/free。
+types(.(模块句柄或路径) = 返回全部资源类型的纯数组，数字与字符串自动转换、排序\n不存在资源返回 []；其它错误返回 null,错误文本,系统错误码。
+languages(.(资源名,资源类型="RES",模块句柄或路径) = 返回真实存在的 LANGID 数值纯数组，升序，可能包含 0\n不存在的集合返回 []；其它错误返回 null,错误文本,系统错误码。
+list(.(资源类型,模块句柄或路径) = 返回资源清单纯数组，每项为 {type;name;lang;size}\n省略资源类型列出全部类型；每个语言版本一项。数值 ID 与文本名称保持区分。\n仅读取大小元信息，不加载全部数据。路径自动加载/释放。\n错误返回 null,错误文本,系统错误码。
+
+makeIntResource(.(资源名或类型) = 将 0～65535 的整数转换为资源指针，字符串/指针原样返回\n不把数字字符串转成整数。错误返回 null,错误文本,87；整数 0 转为空指针是合法的 MAKEINTRESOURCE(0)。
+getName(.(原生资源名称或类型) = 将低位资源指针转为数值 ID，将有效 UTF-16 名称指针转为 UTF-8 字符串\n数值/字符串原样返回；原生空指针转为资源 ID 0。高位指针必须指向有效的 NUL 结尾 UTF-16 名称。
+
+open(.(文件路径,是否删除全部旧资源=false) = 打开 PE 文件准备更新，返回资源更新器\n失败返回 null,错误文本,系统错误码。update 只暂存；close(false) 提交，close(true) 丢弃。
+loadRes(.(资源名,资源类型="RES",模块句柄或路径,语言ID) = 读取 PE 资源，统一返回独立的二进制字符串（保留 NUL）\n失败返回 null,错误文本,系统错误码。空资源返回 ""。\n模块省略时使用当前 EXE；路径自动加载/释放，借用句柄不释放。\n省略语言使用 Windows 默认选择；显式指定则精确匹配，包括 0，不回退到其它语言。\n数字与字符串名称保持区分；"MENU" 不会隐式改为 4，请用 4/*_RT_MENU*/。
+saveRes(.(源目录,目标目录) = 保存当前 EXE 的内嵌资源目录为硬盘文件\n所有参数可省略。资源路径自动转为大写。
+saveAppData(.(资源目录,目标子目录) = 保存当前 EXE 内嵌资源目录到系统 AppData 目录\n参数 @2 必须是子目录名，不是完整路径。
+end intellisense*****/
+
+/*****intellisense()
+fsys.res.open() = !fsys_res_updater.
+!fsys_res_updater.update(.(资源类型,资源名,字符串或buffer或null,语言ID=0) = 暂存更新或添加指定语言资源；数据 null 明确表示删除\nWin32 不支持写入零长度资源；空字符串不会隐式删除。\n成功返回 true；失败返回 null,错误文本,系统错误码。关闭后不可再更新。
+!fsys_res_updater.close(.(是否丢弃更改=false) = 关闭并提交更新；参数 true 丢弃全部暂存更改\n重复关闭安全忽略；失败返回 null,错误文本,系统错误码。
+_RT_CURSOR=@1/*_RT_CURSOR*/
+_RT_BITMAP=@2/*_RT_BITMAP*/
+_RT_ICON=@3/*_RT_ICON*/
+_RT_MENU=@4/*_RT_MENU*/
+_RT_DIALOG=@5/*_RT_DIALOG*/
+_RT_STRING=@6/*_RT_STRING*/
+_RT_FONTDIR=@7/*_RT_FONTDIR*/
+_RT_FONT=@8/*_RT_FONT*/
+_RT_ACCELERATOR=@9/*_RT_ACCELERATOR*/
+_RT_RCDATA=@10/*_RT_RCDATA*/
+_RT_MESSAGETABLE=@11/*_RT_MESSAGETABLE*/
+_RT_GROUP_CURSOR=@12/*_RT_GROUP_CURSOR*/
+_RT_GROUP_ICON=@14/*_RT_GROUP_ICON*/
+_RT_VERSION=@16/*_RT_VERSION*/
+_RT_DLGINCLUDE=@17/*_RT_DLGINCLUDE*/
+_RT_PLUGPLAY=@19/*_RT_PLUGPLAY*/
+_RT_VXD=@20/*_RT_VXD*/
+_RT_ANICURSOR=@21/*_RT_ANICURSOR*/
+_RT_ANIICON=@22/*_RT_ANIICON*/
+_RT_HTML=@23/*_RT_HTML*/
+_RT_MANIFEST=@24/*_RT_MANIFEST*/
+_RT_TYPELIB=@"TYPELIB"
+_VS_VERSION_INFO=@1/*_VS_VERSION_INFO*/
+end intellisense*****/

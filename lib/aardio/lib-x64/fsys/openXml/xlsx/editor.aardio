@@ -1,0 +1,553 @@
+//editor 受控编辑
+
+import fsys.openXml;
+import fsys.openXml.editor;
+import fsys.openXml.xlsx;
+import fsys.openXml.xlsx.address;
+import fsys.openXml.writer;
+import fsys.openXml.uri;
+import fsys.file;
+
+namespace fsys.openXml.xlsx.editor;
+
+var ox=..fsys.openXml,packageEditor=..fsys.openXml.editor,x=..fsys.openXml.xml,address=..fsys.openXml.xlsx.address,writer=..fsys.openXml.writer,uri=..fsys.openXml.uri;
+var sns="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+var sStrict="http://purl.oclc.org/ooxml/spreadsheetml/main";
+var rTrans="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var rStrict="http://purl.oclc.org/ooxml/officeDocument/relationships";
+var pns="http://schemas.openxmlformats.org/package/2006/relationships";
+var xmlns="http://www.w3.org/XML/1998/namespace";
+var sheetMime="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+var bookMime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+var tableMime="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+var calcChainMime="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml";
+var errorValues={"#NULL!":true;"#DIV/0!":true;"#VALUE!":true;"#REF!":true;"#NAME?":true;"#NUM!":true;"#N/A":true};
+
+var isSheetRoot=function(node){return node && node.baseName==="worksheet" && (node.namespaceURI===sns || node.namespaceURI===sStrict);}
+var isBookRoot=function(node){return node && node.baseName==="workbook" && (node.namespaceURI===sns || node.namespaceURI===sStrict);}
+var isRelType=function(r,name){return r && (r.type===rTrans++"/"++name || r.type===rStrict++"/"++name);}
+var lower=function(v){return ..string.lower(v);}
+var finite=function(v){return type(v)==="number" && v==v && (v-v)==0;}
+var intIn=function(v,lo,hi){return type(v)==="number" && v==v && v%1==0 && v>=lo && v<=hi;}
+var flag=function(v){return v==="1" || v==="true";}
+var push=..table.push;
+
+var parseCellRef=function(ref){
+    var rc,err=address.parse(ref);
+    if(!rc) return null,err;
+    if(rc.rowCount!=1 || rc.columnCount!=1) return null,"必须是单元格坐标："++tostring(ref);
+    return rc.startRow,rc.startColumn,rc.ref;
+}
+var parseDimension=function(ref){
+    if(ref===null || ref==="") return null;
+    var rc,err=address.parse(ref);
+    if(!rc) return null,err;
+    return rc;
+}
+var contains=function(rc,row,col){return rc && row>=rc.startRow && row<=rc.endRow && col>=rc.startColumn && col<=rc.endColumn;}
+var overlap=function(a,b){return a.startRow<=b.endRow && b.startRow<=a.endRow && a.startColumn<=b.endColumn && b.startColumn<=a.endColumn;}
+
+// ST_Xstring 单次解码，排除注音节点；与 xlsx 读取器保持同一语义。
+var decodeString=function(text){
+    var parts=[],pos=1;
+    while(true){
+        var a,b,h=..string.find(text,"_x([0-9A-Fa-f]{4})_",pos);
+        if(!a) break;
+        push(parts,..string.sub(text,pos,a-1));
+        var n=tonumber(h,16);
+        if(n>=0xD800 && n<=0xDBFF){
+            var nextHex=..string.match(..string.sub(text,b+1,b+7),"^_x([0-9A-Fa-f]{4})_$");
+            var low;if(nextHex) low=tonumber(nextHex,16);
+            if(low===null || low<0xDC00 || low>0xDFFF) return null,"ST_Xstring 含孤立高代理项";
+            n=0x10000+(n-0xD800)*1024+low-0xDC00;b+=7;
+        }
+        elseif(n>=0xDC00 && n<=0xDFFF) return null,"ST_Xstring 含孤立低代理项";
+        push(parts,..string.fromCharCode(n));pos=b+1;
+    }
+    if(pos==1) return text;
+    push(parts,..string.sub(text,pos));
+    return ..string.join(parts,"");
+}
+var richText=function(node,namespaceUri){
+    var parts=[];
+    for i,n in (x.children(node,namespaceUri)){
+        var texts=[];
+        if(n.baseName==="t") texts=[n];
+        elseif(n.baseName==="r") texts=x.children(n,namespaceUri,"t");
+        for j,t in texts{
+            var value,err=decodeString(x.text(t));if(value===null) return null,err;
+            push(parts,value);
+        }
+    }
+    return ..string.join(parts,"");
+}
+
+var numberText=function(v){
+    if(!finite(v)) return null,"数值必须是有限数";
+    var a=..math.abs(v);
+    if(a>0 && a<2.2250738585072014e-308) return null,"数值低于 Excel 普通双精度范围";
+    return ..string.format("%.17g",v);
+}
+var leap=function(y){return y%4==0 && (y%100!=0 || y%400==0);}
+var monthDays=[31,28,31,30,31,30,31,31,30,31,30,31];
+var daysBefore=function(y){y--;return 365*y+..math.floor(y/4)-..math.floor(y/100)+..math.floor(y/400);}
+var ordinal=function(y,m,d){var n=daysBefore(y)+d-1;for(i=1,m-1)n+=monthDays[i];if(m>2 && leap(y))n++;return n;}
+var dateSerial=function(v,kind,date1904){
+    var y,m,d,h,mi,se,ms;
+    if(..time.is(v)) y,m,d,h,mi,se,ms=v.year,v.month,v.day,v.hour,v.minute,v.second,v.milliseconds;
+    else {
+        if(type(v)!="string" || #v>23) return null,"日期必须是 time 或严格的无时区 ISO 文本";
+        var yy,mm,dd=..string.match(v,"^(\d{4})-(\d{2})-(\d{2})$");
+        h,mi,se,ms=0,0,0,0;
+        if(!yy){
+            var hh,mn,ss,frac;
+            yy,mm,dd,hh,mn,ss,frac=..string.match(v,"^(\d{4})-(\d{2})-(\d{2})T(\d{2})\:(\d{2})\:(\d{2})(<\.\d{1,3}>?)$");
+            if(!yy) return null,"日期不是 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS[.fff]（不接收时区）";
+            h,mi,se=tonumber(hh),tonumber(mn),tonumber(ss);if(#frac)ms=..math.round(tonumber("0"++frac)*1000);
+        }
+        y,m,d=tonumber(yy),tonumber(mm),tonumber(dd);
+    }
+    if(!intIn(y,1899,9999) || !intIn(m,1,12) || !intIn(d,1,31) || !intIn(h,0,23) || !intIn(mi,0,59) || !intIn(se,0,59) || !intIn(ms,0,999)) return null,"日期字段超出范围";
+    var maxDay=monthDays[m];if(m==2 && leap(y))maxDay++;if(d>maxDay)return null,"日期日字段无效";
+    if(kind==="date" && (h || mi || se || ms)) return null,"kind=date 不能丢弃非零时间，请使用 datetime";
+    var day=ordinal(y,m,d),serial;
+    if(date1904) serial=day-ordinal(1904,1,1);
+    else {serial=day-ordinal(1899,12,31);if(day>=ordinal(1900,3,1))serial++;}
+    if(serial<0)return null,"日期早于当前工作簿日期基准";
+    return serial+(h*3600000+mi*60000+se*1000+ms)/86400000;
+}
+
+// 文本校验及 SpreadsheetML 的 _xHHHH_ / CR 保护。返回写入 DOM 的原始文本，不是 XML 实体。
+var textValue=function(value,label){
+    if(type(value)!="string") return null,label++" 必须是字符串";
+    var n=0;if(#value)n=::Kernel32.MultiByteToWideChar(65001,8,value,#value,null,0);
+    if((#value && !n) || n>32767) return null,label++" 必须是有效 UTF-8 且不超过 32767 个 UTF-16 单位";
+    var escaped,err=writer.escape(value);if(escaped===null)return null,err;
+    var out=..string.replace(value,"_<[xX][0-9A-Fa-f]{4}_>?=","_x005F_");
+    out=..string.replaceLiteral(out,'\r',"_x000D_");
+    return out;
+}
+var formulaValue=function(value){
+    if(type(value)!="string") return null,"formula 必须是字符串";
+    var f=..string.trim(value);if(f[[1]]==="=")f=..string.trim(..string.sub(f,2));
+    if(!#f || f[[1]]==="=")return null,"formula 不能为空或重复等号";
+    var n=0;if(#f)n=::Kernel32.MultiByteToWideChar(65001,8,f,#f,null,0);
+    if((#f && !n) || n>8192)return null,"formula 必须是有效 UTF-8 且不超过 8192 个 UTF-16 单位";
+    var escaped,err=writer.escape(f);if(escaped===null)return null,err;
+    return f;
+}
+
+var normalizeValue;
+var normalizeAction=function(input,state){
+    if(input===null)return {mode="skip"};
+    if(type(input)!="table"){
+        if(input===null)return {mode="skip"};
+        var kind=null;if(..time.is(input))kind="datetime";
+        return normalizeValue(input,kind,state);
+    }
+    for k,v in input{
+        if(type(k)!="string" || !({value=true;kind=true;formula=true;clear=true})[k])return null,"写入描述含未知字段："++tostring(k);
+    }
+    var hasValue=input.value!==null,hasFormula=input.formula!==null,hasClear=input.clear!==null;
+    if((hasValue?1:0)+(hasFormula?1:0)+(hasClear?1:0)!=1)return null,"写入描述必须在 value/formula/clear 中选择一项";
+    if(hasClear){if(input.clear!==true)return null,"clear 必须为 true";if(input.kind!==null)return null,"clear 不能指定 kind";return {mode="clear"};}
+    if(hasFormula){if(input.kind!==null || input.value!==null)return null,"formula 不能与 value/kind 同时指定";var f,err=formulaValue(input.formula);if(f===null)return null,err;return {mode="formula";formula=f};}
+    if(input.value===null)return null,"value 不能为 null，请使用 clear=true";
+    var kind=input.kind;if(kind===null && ..time.is(input.value))kind="datetime";
+    return normalizeValue(input.value,kind,state);
+}
+normalizeValue=function(value,kind,state){
+    if(kind!==null && kind!="date" && kind!="datetime" && kind!="error")return null,"kind 仅支持 date/datetime/error";
+    var typ=type(value),action={mode="value";value=value;kind=kind};
+    if(kind==="date" || kind==="datetime"){
+        var serial,err=dateSerial(value,kind,state.date1904);if(serial===null)return null,err;
+        action.storageType="number";action.storageText=numberText(serial);return action;
+    }
+    if(kind==="error"){
+        if(typ!="string" || !errorValues[value])return null,"不支持的 Excel 错误码";
+        action.storageType="error";action.storageText=value;return action;
+    }
+    if(..time.is(value))return null,"time 值必须使用 date/datetime 或自动推断的日期值";
+    if(typ==="string"){
+        var text,err=textValue(value,"value");if(text===null)return null,err;
+        action.storageType="inlineStr";action.storageText=text;return action;
+    }
+    if(typ==="number"){action.storageType="number";action.storageText,action.error=numberText(value);if(action.storageText===null)return null,action.error;return action;}
+    if(typ==="boolean"){action.storageType="boolean";action.storageText=value?"1":"0";return action;}
+    return null,"value 必须是字符串、有限数值、布尔值或 time 对象";
+}
+
+var getShared;
+var parseStoredCell=function(state,node,namespaceUri){
+    var typ=x.attribute(node,"t") : "";
+    if(!({[""]=true;n=true;s=true;b=true;str=true;inlineStr=true;e=true;d=true})[typ])return null,"不支持的单元格类型："++typ;
+    var vs=x.children(node,namespaceUri,"v"),fs=x.children(node,namespaceUri,"f"),iss=x.children(node,namespaceUri,"is");
+    if(#vs>1 || #fs>1 || #iss>1)return null,"单元格含重复 v/f/is 元素";
+    var cell={node=node;type=typ;valueType="blank";value=null;raw=null;hasValue=false;hasFormula=#fs>0;hasCachedValue=false;hasContent=(#vs>0 || #fs>0 || #iss>0 || x.attribute(node,"t")!==null)};
+    var style=x.attribute(node,"s");
+    if(style!==null){if(!intIn(tonumber(style),0,4294967295))return null,"样式索引无效";cell.styleIndex=tonumber(style);}
+    if(#fs){
+        var f=fs[1];cell.formula=x.text(f);cell.formulaType=x.attribute(f,"t") : "normal";cell.formulaRef=x.attribute(f,"ref");
+        var si=x.attribute(f,"si");if(si!==null){if(!intIn(tonumber(si),0,4294967295))return null,"共享公式索引无效";cell.sharedIndex=tonumber(si);}
+        cell.special=cell.formulaType!="normal" || cell.formulaRef!==null || cell.sharedIndex!==null;
+    }
+    if(#vs)cell.raw=x.text(vs[1]);
+    if(typ==="inlineStr"){
+        if(#vs || #fs)return null,"inlineStr 单元格不能同时含 v/f";
+        if(#iss){var text,err=richText(iss[1],namespaceUri);if(text===null)return null,err;cell.value=text;cell.hasValue=true;cell.valueType="string";}
+    }
+    elseif(#iss){
+        if(!cell.hasFormula)return null,"非 inlineStr 单元格不能包含 is";
+        var cachedText,cacheErr=richText(iss[1],namespaceUri);if(cachedText===null)return null,cacheErr;cell.value=cachedText;cell.hasValue=true;cell.valueType="string";
+    }
+    elseif(cell.raw!==null && (cell.raw!=="" || typ==="str")){
+        var value,err;
+        if(typ==="s"){
+            var index=tonumber(..string.trim(cell.raw));if(!intIn(index,0,4294967295))return null,"共享字符串索引无效";
+            var shared,err=getShared(state);if(shared===null)return null,err;
+            if(index>=#shared)return null,"共享字符串索引越界";value=shared[index+1];cell.sharedStringIndex=index;cell.valueType="string";
+        }
+        elseif(typ==="b"){
+            var raw=..string.trim(cell.raw);if(raw==="0" || raw==="false")value=false;elseif(raw==="1" || raw==="true")value=true;else return null,"布尔单元格值无效";cell.valueType="boolean";
+        }
+        elseif(typ==="str"){value,err=decodeString(cell.raw);if(value===null)return null,err;cell.valueType="string";}
+        elseif(typ==="e"){value=cell.raw;cell.valueType="error";cell.error=cell.raw;}
+        elseif(typ==="d"){value=cell.raw;cell.valueType="date";}
+        else {
+            var rawNum=..string.trim(cell.raw);if(!..string.match(rawNum,"^[+-]?\d+<\.\d*>?<[eE][+-]?\d+>?$") && !..string.match(rawNum,"^[+-]?\.\d+<[eE][+-]?\d+>?$"))return null,"单元格数值格式无效";
+            value=tonumber(rawNum);if(!finite(value))return null,"单元格数值不是有限数";cell.valueType="number";
+        }
+        cell.value=value;cell.hasValue=true;
+    }
+    if(cell.hasFormula)cell.hasCachedValue=cell.hasValue || #iss>0 || #vs>0 || x.attribute(node,"t")!==null;
+    return cell;
+}
+
+getShared=function(state){
+    if(state.sharedStrings!==null)return state.sharedStrings;
+    if(state.sharedPart===null)return null,"单元格引用共享字符串，但工作簿缺少 sharedStrings 关系";
+    var root,err=state.pkg.readXml(state.sharedPart);if(!root)return null,err;
+    if(root.baseName!=="sst" || (root.namespaceURI!==sns && root.namespaceURI!==sStrict))return null,"共享字符串根元素无效";
+    var result=[];
+    for i,n in (x.children(root,root.namespaceURI,"si")){var text,err=richText(n,root.namespaceURI);if(text===null)return null,err;push(result,text);}
+    state.sharedStrings=result;return result;
+}
+
+var scanSheet=function(state,sheet,root){
+    if(!isSheetRoot(root))return null,"工作表根元素或命名空间无效："++sheet.partName;
+    var namespaceUri=root.namespaceURI,containers=x.children(root,namespaceUri,"sheetData");
+    if(#containers!=1)return null,"工作表必须包含一个 sheetData："++sheet.name;
+    var cells={@{_readonly=false}},list=[],rows={@{_readonly=false}},rowList=[];
+    var formulas=[],previousRow=0;
+    for i,rowNode in (x.children(containers[1],namespaceUri,"row")){
+        var rowText=x.attribute(rowNode,"r"),row=previousRow+1;
+        if(rowText!==null)row=tonumber(rowText);
+        else for j,c in (x.children(rowNode,namespaceUri,"c")){var ref=x.attribute(c,"r");if(ref!==null){var rr,cc,canon= parseCellRef(ref);rr,cc= parseCellRef(ref);row=rr;break;}}
+        if(!intIn(row,1,1048576) || row<=previousRow)return null,"工作表行号无效、重复或未递增："++sheet.name;
+        previousRow=row;rows[row]=rowNode;push(rowList,{row=row;node=rowNode});var previousCol=0;
+        for j,node in (x.children(rowNode,namespaceUri,"c")){
+            var ref=x.attribute(node,"r"),cellRow,cellCol,canon;
+            if(ref!==null){cellRow,cellCol,canon=parseCellRef(ref);if(cellRow===null)return null,cellCol;if(cellRow!=row)return null,"单元格坐标与行号不符："++ref;}
+            else {cellCol=previousCol+1;cellRow=row;canon=address.columnName(cellCol)++tostring(row);}
+            if(!intIn(cellCol,1,16384) || cellCol<=previousCol)return null,"单元格列号无效、重复或未递增："++canon;
+            previousCol=cellCol;
+            var cell,err=parseStoredCell(state,node,namespaceUri);if(!cell)return null,"单元格 "++canon++"："++err;
+            cell.ref=canon;cell.row=row;cell.column=cellCol;
+            if(cells[canon]!==null)return null,"单元格重复："++canon;
+            cells[canon]=cell;push(list,cell);
+            if(cell.hasFormula)push(formulas,cell);
+        }
+    }
+    return {root=root;namespaceUri=namespaceUri;sheetData=containers[1];cells=cells;cellList=list;rows=rows;rowList=rowList;formulas=formulas;formulaCount=#formulas};
+}
+
+var parseMerges=function(root,namespaceUri,sheetName){
+    var result=[],container=x.child(root,namespaceUri,"mergeCells");
+    for i,n in (x.children(container,namespaceUri,"mergeCell")){
+        var ref=x.attribute(n,"ref");var rc,err=parseDimension(ref);if(!rc)return null,"合并区域无效："++sheetName++"："++tostring(err);
+        if(rc.rowCount<2 && rc.columnCount<2)return null,"合并区域不能是单格："++ref;
+        for j,old in result if(overlap(rc,old))return null,"合并区域重叠："++sheetName++"："++ref;
+        rc.anchor=address.format(rc.startRow,rc.startColumn,rc.startRow,rc.startColumn);push(result,rc);
+    }
+    return result;
+}
+var parseTables=function(state,sheet,root,namespaceUri){
+    var result=[],parts=x.children(x.child(root,namespaceUri,"tableParts"),namespaceUri,"tablePart");
+    if(!#parts)return result;
+    var rels,err=state.pkg.getRelationships(sheet.partName);if(!rels)return null,err;
+    var byId={};for i,r in rels byId[r.id]=r;
+    for i,n in parts{
+        var id=x.attribute(n,"id",state.rUri),r=byId[id];
+        if(!r || r.external || !isRelType(r,"table"))return null,"表对象关系缺失、外部或类型无效："++sheet.name;
+        if(state.pkg.getContentType(r.partName)!=tableMime)return null,"表对象部件类型无效："++r.partName;
+        var tRoot,err=state.pkg.readXml(r.partName);if(!tRoot)return null,err;
+        var ref=x.attribute(tRoot,"ref");var rc,e=parseDimension(ref);if(!rc)return null,"表对象区域无效："++tostring(e);
+        push(result,{ref=rc.ref;range=rc;partName=r.partName});
+    }
+    return result;
+}
+
+var partIndex=function(pkg){
+    var list,err=pkg.listParts();if(!list)return null,err;var map={@{_readonly=false}};
+    for i,p in list map[lower(p.name)]=p;
+    return map,list;
+}
+var dependencyWarnings=function(entries){
+    var warning=null;
+    for i,p in entries{
+        var name=lower(p.name),ct=lower(p.contentType : "");
+        if(..string.indexOf(name,"/charts/") || ..string.indexOf(ct,"chart+xml") || ..string.indexOf(ct,"pivotcache") || ..string.indexOf(ct,"table+xml") || ..string.indexOf(ct,"externallink") || ..string.indexOf(name,"externalLinks/") || ..string.indexOf(name,"pivotCache")){warning={code="dependent-cache-not-updated";message="工作簿包含图表、透视缓存、表对象或外部链接；原生编辑保留部件但不更新其依赖缓存。"};break;}
+    }
+    return warning;
+}
+
+var chooseSheet=function(state,selector){
+    if(selector===null)selector=1;
+    if(type(selector)==="table")selector=selector.partName : selector.path : selector.name : selector.index;
+    var found;
+    for i,s in state.sheets{
+        if(type(selector)==="number" && selector==i)found=s;
+        elseif(type(selector)==="string" && (selector===s.name || selector===s.partName))found=s;
+        if(found)break;
+    }
+    if(!found)return null,"工作表不存在："++tostring(selector);
+    if(found.kind!=="worksheet")return null,"目标不是普通 worksheet："++found.name;
+    return found;
+}
+var mergeAt=function(sheet,row,col){for i,m in sheet.merges if(contains(m,row,col))return {ref=m.ref;anchor=m.anchor;isAnchor=row==m.startRow && col==m.startColumn;};}
+var specialAt=function(scan,sheet,row,col){
+    var cell=scan.cells[address.columnName(col)++tostring(row)];
+    if(cell && cell.special)return cell;
+    for i,f in scan.formulas if(f.special && f.formulaRef!==null){var rc=parseDimension(f.formulaRef);if(rc && contains(rc,row,col))return f;}
+}
+
+var resultCell=function(state,sheet,scan,row,col){
+    var ref=address.columnName(col)++tostring(row),cell=scan.cells[ref],merge=mergeAt(sheet,row,col);
+    if(!cell)return {ref=ref;row=row;column=col;exists=false;hasValue=false;value=null;valueType="blank";hasFormula=false;formula=null;hasCachedValue=false;raw=null;styleIndex=null;merge=merge};
+    return {ref=ref;row=row;column=col;exists=true;hasValue=cell.hasValue;value=cell.value;valueType=cell.valueType;hasFormula=cell.hasFormula;formula=cell.formula;formulaType=cell.formulaType;formulaRef=cell.formulaRef;sharedIndex=cell.sharedIndex;hasCachedValue=cell.hasCachedValue;raw=cell.raw;styleIndex=cell.styleIndex;merge=merge};
+}
+var cloneRoot=function(root,state,label){if(!root)return null,"DOM 克隆根节点为空："++tostring(label);var data,err=x.serialize(root);if(data===null)return null,"DOM 克隆序列化失败："++tostring(label)++"；"++tostring(err);var copy,parseErr=x.parse(data,state.options);if(!copy)return null,"DOM 克隆解析失败："++tostring(label)++"；"++tostring(parseErr);return copy;}
+
+var actionEqual=function(existing,action,state){
+    if(action.mode==="clear")return existing===null || !existing.hasContent;
+    if(action.mode==="formula")return existing!==null && existing.hasFormula && existing.formula===action.formula;
+    if(existing===null || existing.hasFormula || !existing.hasValue)return false;
+    if(action.kind==="error")return existing.valueType==="error" && existing.value===action.value;
+    if(action.storageType==="inlineStr")return existing.valueType==="string" && existing.value===action.value;
+    if(action.storageType==="number")return existing.valueType==="number" && existing.value===tonumber(action.storageText);
+    if(action.storageType==="boolean")return existing.valueType==="boolean" && existing.value==action.value;
+    return false;
+}
+
+var arrayLength=function(value,cap,label){
+    if(type(value)!="table" || ..time.is(value))return null,label++" 必须是数组";
+    var meta=value@,declared=value.length,n=0;
+    if(meta && meta[["length"]]!==null){if(declared!==null && declared!==meta.length)return null,label++" 的两个 length 不一致";declared=meta.length;}
+    if(declared!==null && !intIn(declared,0,cap))return null,label++".length 无效";
+    for k,v in value{
+        if(k==="length")continue;
+        if(!intIn(k,1,cap))return null,label++" 索引无效";
+        if(k>n)n=k;
+    }
+    if(declared!==null){if(n>declared)return null,label++" 索引超过 length";n=declared;}
+    return n;
+}
+var actionFields=function(options){
+    if(options===null)options={};if(type(options)!="table")return null,"写入选项必须是表";
+    for k,v in options if(type(k)!="string" || k!=="allowFormulaOverwrite")return null,"写入选项含未知字段："++tostring(k);
+    if(options.allowFormulaOverwrite!==null && type(options.allowFormulaOverwrite)!="boolean")return null,"allowFormulaOverwrite 必须是布尔值";
+    return options;
+}
+
+var removeContents=function(node,namespaceUri){
+    for i,n in (x.children(node,namespaceUri,"f"))node.removeChild(n);
+    for i,n in (x.children(node,namespaceUri,"v"))node.removeChild(n);
+    for i,n in (x.children(node,namespaceUri,"is"))node.removeChild(n);
+}
+var cellColumn=function(node,namespaceUri,previous){
+    var ref=x.attribute(node,"r");if(ref!==null){var r,c,canon=parseCellRef(ref);r,c=parseCellRef(ref);if(r!==null)return c;}
+    return previous+1;
+}
+var ensureCell=function(scan,root,row,col,ref){
+    var namespaceUri=scan.namespaceUri,rowNode=scan.rows[row];
+    if(!rowNode){
+        rowNode=root.ownerDocument.createNode(1,"row",namespaceUri);rowNode.setAttribute("r",tostring(row));
+        var next=null;for i,item in (x.children(scan.sheetData,namespaceUri,"row")){var nr=tonumber(x.attribute(item,"r"));if(nr>row){next=item;break;}}
+        if(next)scan.sheetData.insertBefore(rowNode,next);else scan.sheetData.appendChild(rowNode);
+        scan.rows[row]=rowNode;
+    }
+    var existing=scan.cells[ref];if(existing)return existing.node;
+    var node=root.ownerDocument.createNode(1,"c",namespaceUri);node.setAttribute("r",ref);
+    var previous=0,next=null;
+    for i,item in (x.children(rowNode,namespaceUri,"c")){var c=cellColumn(item,namespaceUri,previous);if(c>col){next=item;break;}previous=c;}
+    if(next)rowNode.insertBefore(node,next);else rowNode.appendChild(node);
+    return node;
+}
+var writeCellAction=function(scan,root,item){
+    var node=ensureCell(scan,root,item.row,item.column,item.ref),namespaceUri=scan.namespaceUri;
+    removeContents(node,namespaceUri);node.removeAttribute("t");
+    if(item.action.mode==="clear")return node;
+    if(item.action.mode==="formula"){
+        var f=root.ownerDocument.createNode(1,"f",namespaceUri);f.text=item.action.formula;node.appendChild(f);return node;
+    }
+    var action=item.action;
+    if(action.storageType==="inlineStr"){
+        node.setAttribute("t","inlineStr");var is=root.ownerDocument.createNode(1,"is",namespaceUri),t=root.ownerDocument.createNode(1,"t",namespaceUri);t.setAttribute("xml:space","preserve");t.text=action.storageText;is.appendChild(t);node.appendChild(is);
+    }
+    else {
+        if(action.storageType==="boolean")node.setAttribute("t","b");elseif(action.storageType==="error")node.setAttribute("t","e");
+        var v=root.ownerDocument.createNode(1,"v",namespaceUri);v.text=action.storageText;node.appendChild(v);
+    }
+    return node;
+}
+var updateDimension=function(root,namespaceUri,items){
+    var dimension=x.child(root,namespaceUri,"dimension"),old,err;
+    if(dimension){old=parseDimension(x.attribute(dimension,"ref"));if(!old)return null,err : "worksheet dimension 无效";}
+    var minRow=old && old.startRow,minCol=old && old.startColumn,maxRow=old && old.endRow,maxCol=old && old.endColumn;
+    for i,item in items{
+        if(minRow===null || item.row<minRow)minRow=item.row;if(minCol===null || item.column<minCol)minCol=item.column;if(maxRow===null || item.row>maxRow)maxRow=item.row;if(maxCol===null || item.column>maxCol)maxCol=item.column;
+    }
+    if(minRow===null)return true;
+    var ref=address.format(minRow,minCol,maxRow,maxCol);
+    if(!dimension){dimension=root.ownerDocument.createNode(1,"dimension",namespaceUri);dimension.setAttribute("ref",ref);var first=x.child(root,namespaceUri,"sheetViews");if(first)root.insertBefore(dimension,first);else root.appendChild(dimension);}
+    else dimension.setAttribute("ref",ref);
+    return true;
+}
+
+var clearFormulaCaches=function(scan){
+    var count=0,cleared=0;
+    for i,cell in scan.formulas{
+        count++;var node=cell.node,had=#x.children(node,scan.namespaceUri,"v") || #x.children(node,scan.namespaceUri,"is") || x.attribute(node,"t")!==null;
+        if(had){for j,n in (x.children(node,scan.namespaceUri,"v"))node.removeChild(n);for j,n in (x.children(node,scan.namespaceUri,"is"))node.removeChild(n);node.removeAttribute("t");cleared++;}
+    }
+    return count,cleared;
+}
+
+var calcPrUpdate=function(root,namespaceUri){
+    var items=x.children(root,namespaceUri,"calcPr");if(#items>1)return null,"workbook 含重复 calcPr";
+    var calc=items[1];if(!calc){calc=root.ownerDocument.createNode(1,"calcPr",namespaceUri);root.appendChild(calc);}
+    calc.setAttribute("calcMode","auto");calc.setAttribute("fullCalcOnLoad","1");calc.setAttribute("forceFullCalc","1");return true;
+}
+var removeCalcChain=function(state,root){
+    var removed=false,relChanged=false;
+    for i,n in (x.children(root,pns,"Relationship"))if(isRelType({type=x.attribute(n,"Type")},"calcChain")){root.removeChild(n);removed=true;relChanged=true;}
+    return removed,relChanged;
+}
+
+var makeReport=function(state,operationCount,operationSheets,operationParts,formulaCount,cleared,removed,outputPath,operation){
+    var changed=state.pkg.changedParts();
+    return {operation=operation;operationChangedCellCount=operationCount;operationChangedSheets=operationSheets;operationChangedParts=operationParts;changedCellCount=state.changedCellCount;changedSheets=..table.clone(state.changedSheetList);changedParts=changed;formulaCount=formulaCount;clearedFormulaCacheCount=cleared;removedCalcChain=removed;recalcRequested=state.changedCellCount>0;warnings=..table.clone(state.warnings);sourcePath=state.sourcePath;outputPath=outputPath};
+}
+
+var performWrite=function(state,items,writeOptions,operation){
+    if(state.closed)return null,"编辑会话已关闭";
+    var allow=writeOptions.allowFormulaOverwrite===true,changed=[],sheetMap={@{_readonly=false}};
+    for i,item in items{
+        var sheet=item.sheet;if(sheet.protected)return null,"目标工作表受保护："++sheet.name;
+        var scan=sheet.scan,merge=mergeAt(sheet,item.row,item.column);if(merge && !merge.isAnchor)return null,"只能编辑合并区域主单元格："++merge.ref;
+        var special=specialAt(scan,sheet,item.row,item.column);if(special)return null,"目标位于共享/数组/数据表公式结构："++item.ref;
+        var existing=scan.cells[item.ref],same=actionEqual(existing,item.action,state);
+        if(same)continue;
+        if(existing && existing.hasFormula && item.action.mode!=="clear" && !allow)return null,"目标已有公式；请指定 allowFormulaOverwrite=true";
+        push(changed,item);sheetMap[sheet.partName]=sheet;
+    }
+    if(!#changed)return 0,null,makeReport(state,0,[],[],state.formulaCount,0,false,null,operation);
+
+    var clones={@{_readonly=false}},cloneScans={@{_readonly=false}};
+    for i,sheet in state.sheets if(sheet.kind==="worksheet" && (sheet===changed[1].sheet || sheet.hasCachedFormula)){
+        var root,err=cloneRoot(sheet.root,state,"工作表 "++sheet.name);if(!root)return null,err;clones[sheet.partName]=root;
+    }
+    var target=changed[1].sheet,targetRoot=clones[target.partName],targetScan,err;
+    targetScan,err=scanSheet(state,target,targetRoot);if(!targetScan)return null,err;
+    for i,item in changed writeCellAction(targetScan,targetRoot,item);
+    var ok,err=updateDimension(targetRoot,targetScan.namespaceUri,changed);if(!ok)return null,err;
+    targetScan,err=scanSheet(state,target,targetRoot);if(!targetScan)return null,err;
+    cloneScans[target.partName]=targetScan;
+
+    var formulaCount=0,cleared=0;
+    for i,sheet in state.sheets if(sheet.kind==="worksheet"){
+        var clone=clones[sheet.partName],scan;
+        if(clone){if(cloneScans[sheet.partName]===null){scan,err=scanSheet(state,sheet,clone);if(!scan)return null,err;cloneScans[sheet.partName]=scan;}scan=cloneScans[sheet.partName];var n,c=clearFormulaCaches(scan);cleared+=c;var refreshed,refreshErr=scanSheet(state,sheet,clone);if(!refreshed)return null,refreshErr;cloneScans[sheet.partName]=refreshed;formulaCount+=refreshed.formulaCount;}
+        else formulaCount+=sheet.scan.formulaCount;
+    }
+
+    var bookRoot,bookErr=cloneRoot(state.bookRoot,state,"工作簿");if(!bookRoot)return null,bookErr;
+    ok,err=calcPrUpdate(bookRoot,state.bookNamespace);if(!ok)return null,err;
+    var relRoot,relChanged=false,removed=false;
+    if(state.workbookRelsRoot){relRoot,err=cloneRoot(state.workbookRelsRoot,state,"工作簿关系");if(!relRoot)return null,err;removed,relChanged=removeCalcChain(state,relRoot);}
+    var parts=[],operationParts=[];
+    for i,sheet in state.sheets{
+        var changedRoot=clones[sheet.partName];if(changedRoot){var data,e=x.serialize(changedRoot);if(data===null)return null,e;push(parts,{name=sheet.partName;data=data});push(operationParts,sheet.partName);}
+    }
+    var bookData,e=x.serialize(bookRoot);if(bookData===null)return null,e;push(parts,{name=state.bookPart;data=bookData});push(operationParts,state.bookPart);
+    if(relChanged){var relData,e=x.serialize(relRoot);if(relData===null)return null,e;push(parts,{name=state.workbookRelsPart;data=relData});push(operationParts,state.workbookRelsPart);}
+    if(removed && state.calcChainPart!==null){push(parts,{name=state.calcChainPart;remove=true});push(operationParts,state.calcChainPart);}
+    ok,err=state.pkg.applyParts(parts);if(!ok)return null,err;
+    for i,sheet in state.sheets if(clones[sheet.partName]){sheet.root=clones[sheet.partName];sheet.scan=cloneScans[sheet.partName];sheet.hasCachedFormula=false;}
+    state.bookRoot=bookRoot;if(relChanged)state.workbookRelsRoot=relRoot;if(removed)state.calcChainPart=null;
+    state.formulaCount=formulaCount;state.clearedFormulaCacheCount+=cleared;if(removed)state.removedCalcChain=true;state.changedCellCount+=#changed;
+    var opSheets=[];
+    for i,item in changed if(!state.changedSheetNames[item.sheet.name]){state.changedSheetNames[item.sheet.name]=true;push(state.changedSheetList,item.sheet.name);}for i,item in changed{var seen=false;for j,n in opSheets if(n===item.sheet.name)seen=true;if(!seen)push(opSheets,item.sheet.name);}
+    return #changed,null,makeReport(state,#changed,opSheets,operationParts,formulaCount,cleared,removed,null,operation);
+}
+
+open=function(path,options){
+    if(options===null)options={};if(type(options)!="table")return null,"options 必须是表";
+    var ext=lower(..io.splitpath(path).ext : "");if(ext!==".xlsx")return null,"xlsx.editor 只接受普通 .xlsx 文件";
+    var pkg,err=packageEditor.open(path,options);if(!pkg)return null,err;
+    var entries,index;index,entries=partIndex(pkg);if(!index){pkg.close();return null,entries;}
+    for i,p in entries{var name=lower(p.name),ct=lower(p.contentType : "");if(..string.startsWith(name,"_xmlsignatures/") || ..string.startsWith(ct,"application/vnd.openxmlformats-package.digital-signature")){pkg.close();return null,"不支持编辑含数字签名的包";}}
+    var bookPart,err=pkg.getMainPart();if(!bookPart){pkg.close();return null,err;}
+    if(pkg.getContentType(bookPart)!=bookMime){pkg.close();return null,"主文档不是普通 XLSX SpreadsheetML 工作簿";}
+    var bookRoot,err=pkg.readXml(bookPart);if(!bookRoot){pkg.close();return null,err;}if(!isBookRoot(bookRoot)){pkg.close();return null,"工作簿根元素无效";}
+    var bookNamespace=bookRoot.namespaceURI,rUri=bookNamespace===sStrict?rStrict:rTrans;
+    if(x.child(bookRoot,bookNamespace,"workbookProtection")){pkg.close();return null,"工作簿受保护，拒绝受控编辑";}
+    var rels,err=pkg.getRelationships(bookPart);if(!rels){pkg.close();return null,err;}
+    var relById={@{_readonly=false}},sharedPart=null,calcPart=null;
+    for i,r in rels{relById[r.id]=r;if(isRelType(r,"sharedStrings")){if(sharedPart || r.external){pkg.close();return null,"共享字符串关系重复或外部";}sharedPart=r.partName;}if(isRelType(r,"calcChain")){if(calcPart || r.external){pkg.close();return null,"calcChain 关系重复或外部";}calcPart=r.partName;}}
+    var sheetsNode=x.child(bookRoot,bookNamespace,"sheets");if(!sheetsNode){pkg.close();return null,"工作簿缺少 sheets";}
+    var sheets=[],names={@{_readonly=false}},targets={@{_readonly=false}};
+    for i,n in (x.children(sheetsNode,bookNamespace,"sheet")){
+        var rawName=x.attribute(n,"name");var sheetName,decodeErr=decodeString(rawName : "");if(sheetName===null){pkg.close();return null,decodeErr;}
+        var rid=x.attribute(n,"id",rUri),r=relById[rid];if(!#sheetName || !r || r.external || targets[r.partName]){pkg.close();return null,"工作表名称为空、关系缺失或目标重复";}
+        var kind="unsupported",ct=pkg.getContentType(r.partName);if(isRelType(r,"worksheet")){if(ct!=sheetMime){pkg.close();return null,"工作表部件类型无效："++r.partName;}kind="worksheet";}elseif(isRelType(r,"chartsheet"))kind="chartsheet";elseif(isRelType(r,"dialogsheet"))kind="dialogsheet";
+        var sheet={index=i;name=sheetName;sheetId=x.attribute(n,"sheetId");rid=rid;partName=r.partName;path=r.partName;kind=kind;state=x.attribute(n,"state") : "visible";protected=false;root=null;scan=null;merges=[];tables=[];hasCachedFormula=false};
+        if(sheet.state!=="visible" && sheet.state!=="hidden" && sheet.state!=="veryHidden"){pkg.close();return null,"工作表 state 无效";}
+        if(kind==="worksheet"){
+            var root,e=pkg.readXml(r.partName);if(!root || !isSheetRoot(root)){pkg.close();return null,e : "工作表根元素无效："++r.partName;}
+            sheet.root=root;sheet.protected=x.child(root,root.namespaceURI,"sheetProtection")!==null;sheet.merges,e=parseMerges(root,root.namespaceURI,sheetName);if(!sheet.merges){pkg.close();return null,e;}
+            var tempState={pkg=pkg;sharedPart=sharedPart;sharedStrings=null;options=options};sheet.scan,e=scanSheet(tempState,sheet,root);if(!sheet.scan){pkg.close();return null,e;}
+            for j,f in sheet.scan.formulas if(f.hasCachedValue)sheet.hasCachedFormula=true;
+            sheet.tables,e=parseTables(tempState,sheet,root,root.namespaceURI);if(!sheet.tables){pkg.close();return null,e;}
+        }
+        push(sheets,sheet);names[lower(sheetName)]=true;targets[r.partName]=true;
+    }
+    var relPart,e=uri.relationshipPart(bookPart);if(!relPart){pkg.close();return null,e;}
+    var relRoot=pkg.readXml(relPart);if(!relRoot || !x.isElement(relRoot,pns,"Relationships")){pkg.close();return null,e : "工作簿关系部件无效";}
+    var lock=null;if(options.lockSource!==false){lock=..fsys.file(pkg.path,0x80000000,1,3);if(!lock){pkg.close();return null,"无法建立源文件只读共享锁";}}
+    var state={pkg=pkg;sourcePath=pkg.path;options=options;bookPart=bookPart;bookNamespace=bookNamespace;bookRoot=bookRoot;workbookRelsPart=relPart;workbookRelsRoot=relRoot;rUri=rUri;bookNamespace=bookNamespace;sharedPart=sharedPart;sharedStrings=null;calcChainPart=calcPart;index=index;entries=entries;sheets=sheets;closed=false;formulaCount=0;changedCellCount=0;changedSheetNames={@{_readonly=false}};changedSheetList=[];warnings=[];sourceLock=lock;dependentWarning=dependencyWarnings(entries);clearedFormulaCacheCount=0;removedCalcChain=false};
+    for i,s in sheets if(s.kind==="worksheet")state.formulaCount+=s.scan.formulaCount;
+    if(state.dependentWarning)push(state.warnings,state.dependentWarning);
+    var object={path=state.sourcePath;sourcePath=state.sourcePath};
+    object.listSheets=function(){if(state.closed)return null,"编辑会话已关闭";var out=[];for i,s in state.sheets push(out,{index=s.index;name=s.name;sheetId=s.sheetId;rid=s.rid;state=s.state;path=s.path;partName=s.partName;kind=s.kind;protected=s.protected});return out;}
+    object.getCell=function(sheetSelector,ref){if(state.closed)return null,"编辑会话已关闭";var sheet,err=chooseSheet(state,sheetSelector);if(!sheet)return null,err;var row,col,canon=parseCellRef(ref);if(row===null)return null,col;return resultCell(state,sheet,sheet.scan,row,col);}
+    object.getRange=function(sheetSelector,ref,rangeOptions){if(state.closed)return null,"编辑会话已关闭";var sheet,err=chooseSheet(state,sheetSelector);if(!sheet)return null,err;var rc,e=parseDimension(ref);if(!rc)return null,e;if(rangeOptions===null)rangeOptions={};if(type(rangeOptions)!="table")return null,"rangeOptions 必须是表";for k,v in rangeOptions if(type(k)!="string" || (k!=="includeRows" && k!=="maxMatrixCells"))return null,"rangeOptions 含未知字段："++tostring(k);if(rangeOptions.includeRows!==null && type(rangeOptions.includeRows)!="boolean")return null,"includeRows 必须是布尔值";var cells=[],values=null;for i,c in sheet.scan.cellList if(contains(rc,c.row,c.column))push(cells,resultCell(state,sheet,sheet.scan,c.row,c.column));var result={sheet=object.listSheets()[sheet.index];ref=rc.ref;startRow=rc.startRow;startColumn=rc.startColumn;endRow=rc.endRow;endColumn=rc.endColumn;rowCount=rc.rowCount;columnCount=rc.columnCount;cells=cells;cellCount=#cells};if(rangeOptions.includeRows===true){var limit=rangeOptions.maxMatrixCells : 1000000;if(!intIn(limit,1,10000000) || rc.rowCount*rc.columnCount>limit)return null,"矩形展开超过 maxMatrixCells";values=[];for(i=1,rc.rowCount){var row=[];row.length=rc.columnCount;push(values,row);}for i,c in cells values[c.row-rc.startRow+1][c.column-rc.startColumn+1]=c.value;result.values=values;result.rows=values;}return result;}
+    object.setCell=function(sheetSelector,ref,input,writeOptions){if(state.closed)return null,"编辑会话已关闭";var opts,e=actionFields(writeOptions);if(!opts)return null,e;var sheet,err=chooseSheet(state,sheetSelector);if(!sheet)return null,err;var row,col,canon=parseCellRef(ref);if(row===null)return null,col;var action,err=normalizeAction(input,state);if(!action)return null,err;if(action.mode==="skip")return 0,null,makeReport(state,0,[],[],state.formulaCount,0,false,null,"setCell");return performWrite(state,[{sheet=sheet;row=row;column=col;ref=canon;action=action}],opts,"setCell");}
+    object.setRange=function(sheetSelector,ref,values,writeOptions){if(state.closed)return null,"编辑会话已关闭";var opts,e=actionFields(writeOptions);if(!opts)return null,e;var sheet,err=chooseSheet(state,sheetSelector);if(!sheet)return null,err;var rc,e=parseDimension(ref);if(!rc)return null,e;var valueRows,rowsErr=arrayLength(values,1048576,"values");if(rowsErr!==null)return null,rowsErr;if(valueRows!=rc.rowCount)return null,"values 行数必须与 range 完全一致";var items=[];for r=1,rc.rowCount{var row=values[r];var valueColumns,rowErr=arrayLength(row,16384,"values 行");if(rowErr!==null || valueColumns!=rc.columnCount)return null,rowErr : "values 必须是完整二维矩形数组";for c=1,rc.columnCount{var input=row[c];if(input===null)continue;var action,err=normalizeAction(input,state);if(!action)return null,err;if(action.mode==="skip")continue;push(items,{sheet=sheet;row=rc.startRow+r-1;column=rc.startColumn+c-1;ref=address.columnName(rc.startColumn+c-1)++tostring(rc.startRow+r-1);action=action});}}return performWrite(state,items,opts,"setRange");}
+    object.save=function(outputPath,saveOptions){if(state.closed)return null,"编辑会话已关闭";if(type(outputPath)!="string" || lower(..io.splitpath(outputPath).ext : "")!==".xlsx")return null,"save 只接受 .xlsx 输出路径";if(saveOptions===null)saveOptions={};if(type(saveOptions)!="table")return null,"saveOptions 必须是表";var output,err=state.pkg.save(outputPath,saveOptions);if(!output)return null,err,makeReport(state,0,[],[],state.formulaCount,state.clearedFormulaCacheCount,state.removedCalcChain,outputPath,"save");return output,null,makeReport(state,0,[],[],state.formulaCount,state.clearedFormulaCacheCount,state.removedCalcChain,outputPath,"save");}
+    object.close=function(){if(!state.closed){state.closed=true;if(state.sourceLock)state.sourceLock.close();state.pkg.close();}return true;}
+    ..table.gc(object,"close");
+    return object;
+}
+
+/*****intellisense()
+fsys.openXml.xlsx.editor = 普通 .xlsx 固定坐标内容编辑器；不依赖 Office/WPS/.NET，不计算公式，不编辑宏启用/旧格式/签名包。
+fsys.openXml.xlsx.editor.open(path,options) = 打开只读源会话；支持普通 .xlsx，拒绝数字签名与工作簿保护；源文件只读锁定，失败 null,err。
+!xlsxEditor.listSheets() = 返回工作表序号、名称、关系、类型和保护状态；chartsheet/dialogsheet 只能列出，不能作为单元格目标。
+!xlsxEditor.getCell(sheet,ref) = 读取会话视图；返回 ref,row,column,exists,hasValue,value,valueType,formula,hasFormula,hasCachedValue,raw,styleIndex,merge 等；公式 value 仅是保存缓存。
+!xlsxEditor.getRange(sheet,ref,options) = 读取有限 A1 矩形并返回明确边界与稀疏 cells；includeRows=true 时附加 values/rows，默认 maxMatrixCells=1000000。
+!xlsxEditor.setCell(sheet,ref,{value=v|formula=f|clear=true},options) = 原子修改单元格；空字符串/0/false 有效，null 不是清除；普通覆盖已有公式需 allowFormulaOverwrite=true；失败不提交。
+!xlsxEditor.setRange(sheet,ref,values,options) = 严格完整二维矩形；null 跳过；任一校验失败整批不提交；返回实际变化单元格数,null,report。
+!xlsxEditor.save(outputPath,options) = 另存普通 .xlsx；默认不覆盖且拒绝源文件/硬链接别名；内容改变后保留公式、清除全簿缓存、移除 calcChain 并请求打开时重算；成功返回路径,null,report。
+!xlsxEditor.close() = 丢弃未保存内存修改并关闭源会话。
+end intellisense*****/

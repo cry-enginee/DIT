@@ -1,0 +1,209 @@
+//check 版式预检
+/*
+PPTX 生成前版式预检（不启动 Office）：文字溢出、表格被内容撑高、超出页面、文字框重叠。
+先用 builder.buildParts 做完全相同的输入校验，再用 layout 解析几何与文字、metrics 估算高度。
+结果是估算预警，不是排版引擎；不修改输入，不写文件。
+*/
+
+import fsys.openXml.pptx.builder;
+import fsys.openXml.pptx.layout;
+import fsys.openXml.pptx.metrics;
+namespace fsys.openXml.pptx.check;
+
+var builder = ..fsys.openXml.pptx.builder;
+var layout = ..fsys.openXml.pptx.layout;
+var metrics = ..fsys.openXml.pptx.metrics;
+
+var value = function(obj,key,def){ var v=obj[[key]]; if(v===null) return def; return v; }
+var round = function(n){ return ..math.round(n,1); }
+
+// 旋转后的外接矩形（以中心旋转，与 PowerPoint 一致）。
+var boundsOf = function(geo,rotation){
+    var l,t,w,h=geo.left,geo.top,geo.width,geo.height;
+    // 0°/180° 外接框不变；其余角度按中心旋转求外接框。
+    if(!rotation || rotation%180==0) return {left=l;top=t;right=l+w;bottom=t+h};
+    var rad=rotation*..math.pi/180;
+    var c,s=..math.abs(..math.cos(rad)),..math.abs(..math.sin(rad));
+    var bw,bh=w*c+h*s,w*s+h*c;
+    var cx,cy=l+w/2,t+h/2;
+    return {left=cx-bw/2;top=cy-bh/2;right=cx+bw/2;bottom=cy+bh/2};
+}
+
+
+// 文字是否空白（空串、只含空格/TAB/换行）。空白文字不参与重叠与溢出判断。
+var blank = function(text){ return !..string.find(text,"[^\s]"); }
+
+var textArea = function(model,width,height){
+    var m=model.margin;
+    return width-(m.left+m.right)/12700,height-(m.top+m.bottom)/12700;
+}
+
+// 一个表格：逐行逐单元格估算所需行高，与设定行高比较。
+// PowerPoint 会把放不下内容的行自动增高，表格总高度随之变大。
+var checkTable = function(sess,s,geo,options,issue,where){
+    var rows=s.rows;
+    var nc=#rows[1];
+    var cx,cy=layout.emu(geo.width),layout.emu(geo.height);
+    var columns=layout.segments(s.columnWidths,nc,cx,"columnWidths");
+    var heights=layout.segments(s.rowHeights,#rows,cy,"rowHeights");
+    var grownTotal,grownRows=0,[];
+    var merged=layout.tableMerges(#rows,nc,s.merges),required=[],spanning=[];
+    for(k=1,#rows) required[k]=heights[k]/12700;
+    for(k=1,#rows){
+        var row=rows[k];
+        for(l=1,nc){
+            var range=merged.cells[k][l];
+            if(range.row!=k || range.column!=l) continue;
+            var cell=row[l];
+            // 与 builder 的单元格样式合并规则保持一致。
+            var cs=..table.assign({},s);cs.text="";cs.paragraphs=null;cs.margin=value(s,"margin",3);
+            if(k==1 && s.header!==null) ..table.assign(cs,s.header);
+            if(type(cell)=="table") ..table.assign(cs,cell);
+            else cs.text=layout.simpleText(cell);
+            var margin=layout.margins(cs.margin,3);
+            cs.margin=0;cs.valign="top";
+            var model=layout.text(cs,options,"a:txBody");
+            var w=0;for(c=l,l+range.colSpan-1) w+=columns[c]/12700;
+            w-=(margin.left+margin.right)/12700;
+            // 空单元格在 PowerPoint 中仍占一行（按段尾字号），与文本测量一致。
+            var m=metrics.measureText(sess,model,w > 1 ? w : 1);
+            var h=m.height+(margin.top+margin.bottom)/12700;
+            if(range.rowSpan==1) required[k]=..math.max(required[k],h);
+            else ..table.push(spanning,{row=k;rowSpan=range.rowSpan;height=h});
+        }
+    }
+    // 跨行格按合计高度检查；不足量保守地分配给末行，仅总增高用于边界。
+    for i,span in spanning {
+        var total=0;for(r=span.row,span.row+span.rowSpan-1) total+=required[r];
+        if(span.height>total) required[span.row+span.rowSpan-1]+=span.height-total;
+    }
+    for(k=1,#rows){
+        var rowHeight=heights[k]/12700,need=required[k];
+        if(need>rowHeight+0.5){
+            ..table.push(grownRows,{row=k;height=round(rowHeight);needed=round(need)});
+            grownTotal+=need-rowHeight;
+        }
+    }
+    if(#grownRows){
+        issue({code="tableGrow";severity="warning";
+            message=where ++ "表格有 " ++ #grownRows ++ " 行放不下内容，PowerPoint 会自动增高约 " ++ round(grownTotal) ++ "pt";
+            rows=grownRows;grow=round(grownTotal)});
+    }
+    return grownTotal;
+}
+
+run = function(slides,options,checkOptions){
+    if(options===null) options={};
+    if(checkOptions===null) checkOptions={};
+    // 先做与生成完全相同的校验；不合法的输入直接失败，不给出半截预检结果。
+    var imageRects=[];
+    var parts,err=builder.$buildParts(slides,options,imageRects);
+    if(!parts) return null,err;
+    parts=null;
+    var pageWidth,pageHeight=value(options,"width",960),value(options,"height",540);
+    var tolerance=value(checkOptions,"tolerance",0.5);
+    var overlapMin=value(checkOptions,"overlapMinArea",4);
+    var ignore={};
+    if(checkOptions.ignore!==null){
+        for i,code in checkOptions.ignore ignore[code]=true;
+    }
+    var issues=[],counts={};
+    var sess=metrics.session();
+    var ok,result=call(function(){
+        for(i=1,#slides){
+            var slide=slides[i];
+            var shapes=layout.slideShapes(slide,options,null,i);
+            var boxes=[];
+            for(j=1,#shapes){
+                var s=shapes[j];
+                var kind=value(s,"kind","text");
+                var name=value(s,"name","Shape" ++ value(s,"id",j+1));
+                var where="第 " ++ i ++ " 页形状 " ++ name ++ "：";
+                var issue=function(item){
+                    if(ignore[item.code] || value(s,"checkIgnore",null)===true) return;
+                    var own=s.checkIgnore;
+                    if(type(own)=="table") for k,c in own { if(c==item.code) return; }
+                    item.slide=i;item.shape=name;
+                    ..table.push(issues,item);
+                    counts[item.code]=(counts[item.code] : 0)+1;
+                }
+                // 以写出的图片矩形为准：contain 的偏移、裁剪后推导的尺寸均已计算。
+                var geo=imageRects[i][j] : layout.geometry(s,kind=="shape" ? value(s,"geometry","rect") : kind);
+                var rotation=s.rotation;
+                if(rotation!==null) rotation=rotation%360;
+                var extraHeight=0;
+                var hasText=(kind=="text") || (kind=="shape" && (s.text!==null || s.paragraphs!==null));
+                if(hasText){
+                    var model=layout.text(s,options,"p:txBody");
+                    if(!blank(model.text)){
+                        var aw,ah=textArea(model,geo.width,geo.height);
+                        if(aw<=0 || ah<=0){
+                            issue({code="overflow";severity="error";message=where ++ "内边距大于形状尺寸，没有文字空间";
+                                needed=0;available=round(ah);lines=0});
+                        }
+                        else {
+                            var m=metrics.measureText(sess,model,aw);
+                            if(m.height>ah+tolerance){
+                                issue({code="overflow";severity="warning";
+                                    message=where ++ "文字可能溢出：约需 " ++ round(m.height) ++ "pt，可用 " ++ round(ah) ++ "pt（" ++ m.lines ++ " 行）";
+                                    needed=round(m.height);available=round(ah);lines=m.lines;
+                                    overflow=round(m.height-ah)});
+                            }
+                            ..table.push(boxes,{name=name;rect=boundsOf(geo,rotation);text=true;issue=issue});
+                        }
+                    }
+                }
+                elseif(kind=="table"){
+                    extraHeight=checkTable(sess,s,geo,options,issue,where);
+                    ..table.push(boxes,{name=name;rect=boundsOf(geo,rotation);text=true;issue=issue;grow=extraHeight});
+                }
+                // 超出页面：表格按自动增高后的高度判断。
+                var b=boundsOf({left=geo.left;top=geo.top;width=geo.width;height=geo.height+extraHeight},rotation);
+                // 简单外阴影不随形状旋转；对已旋转的形状外接框求阴影并集，模糊半径按保守边界计。
+                var shadow=layout.shadow(s.shadow);
+                if(shadow && shadow.opacity>0){
+                    var angle=shadow.angle*..math.pi/180;
+                    var dx=shadow.distance*..math.cos(angle),dy=shadow.distance*..math.sin(angle);
+                    b={left=..math.min(b.left,b.left+dx-shadow.blur);top=..math.min(b.top,b.top+dy-shadow.blur);
+                       right=..math.max(b.right,b.right+dx+shadow.blur);bottom=..math.max(b.bottom,b.bottom+dy+shadow.blur)};
+                }
+                var out=[];
+                if(b.left< -tolerance) ..table.push(out,"左侧 " ++ round(-b.left) ++ "pt");
+                if(b.top< -tolerance) ..table.push(out,"上方 " ++ round(-b.top) ++ "pt");
+                if(b.right>pageWidth+tolerance) ..table.push(out,"右侧 " ++ round(b.right-pageWidth) ++ "pt");
+                if(b.bottom>pageHeight+tolerance) ..table.push(out,"下方 " ++ round(b.bottom-pageHeight) ++ "pt");
+                if(#out){
+                    var reason=extraHeight>0 ? "（含表格自动增高）" : "";
+                    if(shadow && shadow.opacity>0) reason ++= "（含外阴影保守边界）";
+                    issue({code="offSlide";severity="warning";message=where ++ "超出页面" ++ reason ++ "：" ++ ..string.join(out,"、");
+                        bounds={left=round(b.left);top=round(b.top);right=round(b.right);bottom=round(b.bottom)}});
+                }
+            }
+            // 文字框重叠：只比较含文字的形状与表格；文字叠在无字卡片/图片上是常见设计，不报。
+            for(a=1,#boxes){
+                for(c=a+1,#boxes){
+                    var A,B=boxes[a].rect,boxes[c].rect;
+                    var ix=..math.min(A.right,B.right)-..math.max(A.left,B.left);
+                    var iy=..math.min(A.bottom,B.bottom)-..math.max(A.top,B.top);
+                    if(ix>tolerance && iy>tolerance && ix*iy>=overlapMin){
+                        boxes[c].issue({code="overlap";severity="warning";
+                            message="第 " ++ i ++ " 页形状 " ++ boxes[c].name ++ " 与 " ++ boxes[a].name ++ " 的文字区域重叠约 " ++ round(ix) ++ "×" ++ round(iy) ++ "pt";
+                            other=boxes[a].name;area=round(ix*iy)});
+                    }
+                }
+            }
+        }
+    },null);
+    var missing=[];
+    for face in sess.missing ..table.push(missing,face);
+    sess.delete();
+    if(!ok) return null,tostring(result);
+    var errors=0;
+    for i,item in issues { if(item.severity=="error") errors++; }
+    return {ok=!#issues;issues=issues;counts=counts;errors=errors;warnings=#issues-errors;missingFonts=missing};
+}
+
+/*****intellisense()
+fsys.openXml.pptx.check = PPTX 生成前版式预检；不启动 Office，不写文件，不修改输入。\n建议通过 builder.check 调用。
+fsys.openXml.pptx.check.run(slides,options,checkOptions) = 与 builder.write 相同的 slides/options；输入不合法返回 null,err。\n成功返回 {ok,issues,counts,errors,warnings,missingFonts}；issues 含 code,severity,message,slide,shape 及细节字段。\ncode: overflow 文字溢出 / tableGrow 表格被撑高 / offSlide 超出页面 / overlap 文字区域重叠。\ncheckOptions: tolerance=0.5pt, overlapMinArea=4pt², ignore=[code...]；形状可设 checkIgnore=true 或 [code...]。
+end intellisense*****/

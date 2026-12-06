@@ -1,0 +1,282 @@
+//flicker 单帧闪烁检测
+/*
+找“单帧闪现”：某一帧在局部区域里比前后两帧都突兀地更强（或更弱），下一帧又退回去。
+例如入场首帧误用完全不透明——只有 33ms，联系表和单帧截图都看不出来，人眼却能察觉“闪一下”。
+
+做法：每帧按格子（短边 36 格）统计亮度标准差（局部对比度：随元素的不透明度线性变化，与前景/背景谁亮无关）
+和平均亮度（补上大块纯色的闪现：纯色块内部没有对比度），再对多个窗口做 5 帧判据：中间帧须是局部极值，
+且同时偏离左右两侧的线性外推。标准差用 3×3、4×4、6×6 格窗口；平均亮度只用 6×6、9×9 格大窗口（快速运动在大窗口里抵消）。
+台阶（硬切、punch 命中）、平滑加减速、白闪转场的三角形亮度曲线都不算；快速运动在较大的窗口里会抵消。
+有意的逐帧急变（转场、镜头震动、数字滚动等）由调用方用 exclude 参数排除。
+阈值按 av.film 三条目标成片标定：用户验收的成片最高约 0.8，v0.1 的入场闪现 ≥1.07。
+超过阈值的候选再做运动复核（checkMotion）：规则纹理快速平移（城市窗格）能用平移解释、且前后帧也在动的，
+归入 motion 而不报；单帧丢失、单帧错位（抖一下）前后帧不动，照样报。
+已知误报：小物体边转边飞、每帧移动超过短边约 9%（如《月亮的补丁》32.1 秒针起飞），平移解释不了，看逐帧条带即可排除。
+*/
+import av.video;
+import av.video.kernel;
+
+namespace av.video;
+
+class flicker{
+	ctor(width,height,opt){
+		opt = opt : {};
+		var n = opt.grid : 36;
+		var cell = ..math.min(width,height) / n;
+		this.width = width;
+		this.height = height;
+		this.cols = ..math.max(1,..math.round(width / cell));
+		this.rows = ..math.max(1,..math.round(height / cell));
+		this.windows = opt.windows : {{3;20};{4;14};{6;7};{6;10;"mean"};{9;6;"mean"}};
+		this.threshold = opt.threshold : 1;
+		this.frames = 0;
+		this.events = {};
+		this.motion = {};
+		this.motionCandidates = {};
+		this.top = {};
+		this.ring = {};
+		this.m = this.cols * this.rows;
+		this.sd = ..raw.buffer(this.m * 4);
+		this.mean = ..raw.buffer(this.m * 4);
+		//每格至少约 15×15 个采样点（720p 逐像素、1080p 隔 2 像素、4K 隔 4 像素）；
+		//实测 720p 隔 2 像素（10×10）时采样噪声使验收成片的最高分从 0.83 升到 0.99，余量没了
+		this.step = opt.step : ..math.max(1,..math.floor(cell / 15));
+		//运动复核用的缩略亮度图：短边 135 格（1080p 每格 8 像素，格内 2×2 采样），只在候选事件上用
+		var tcell = ..math.min(width,height) / 135;
+		this.tcols = ..math.max(1,..math.round(width / tcell));
+		this.trows = ..math.max(1,..math.round(height / tcell));
+		this.tstep = ..math.max(1,..math.floor(tcell / 2));
+		//平移搜索半径：约短边的 9%（1080p 约 ±97 像素/帧）
+		this.tsearch = ..math.max(2,..math.ceil(0.09 * ..math.min(width,height) / (height / this.trows)));
+		this.verify = opt.verify !== false;
+	};
+	//按顺序送入一帧（自上而下 BGRA；buf 可为 buffer 或指针）。
+	//exclude 作用于这一帧：true = 整帧不查；区域数组 {{x0;y0;x1;y1},...}（像素）= 这些区域不查
+	add = function(buf,stride,exclude){
+		var K = ..av.video.kernel;
+		stride = stride : this.width * 4;
+		K.lumaStats(buf,this.width,this.height,stride,this.cols,this.rows,this.mean,this.sd,this.step);
+		var boxes = {};
+		for(i,w in this.windows){
+			var win = w[1];
+			var bw,bh = this.cols - win + 1,this.rows - win + 1;
+			if(bw < 1 || bh < 1) continue;
+			var out = ..raw.buffer(bw * bh * 4);
+			K.boxMean(w[3] == "mean" ? this.mean : this.sd,this.cols,this.rows,win,out);
+			boxes[i] = out;
+		}
+		var thumb;
+		if(this.verify){
+			//复用最老一帧的缩略图缓冲（它马上出环）
+			if(#this.ring >= 5) thumb = this.ring[1].thumb;
+			if(!thumb) thumb = ..raw.buffer(this.tcols * this.trows * 4);
+			K.lumaStats(buf,this.width,this.height,stride,this.tcols,this.trows,thumb,null,this.tstep);
+		}
+		..table.push(this.ring,{index = this.frames;boxes = boxes;exclude = exclude;thumb = thumb});
+		this.frames++;
+		if(#this.ring > 5) ..table.remove(this.ring,1);
+		if(#this.ring == 5) this.evaluate();
+	};
+	/*
+	运动复核：规则纹理（窗格、栅栏、网格）快速平移时，格子统计量会随相位起伏，被当成“单帧闪现”。
+	在缩略亮度图上分别找前一帧→这一帧、这一帧→后一帧的平移，对齐后预测中间帧：
+	平移能解释掉大部分突变（残差 ≤ 35%，≥ 1 格/帧时 ≤ 45%）且确实在动（≥ 半格/帧）的，归为“快速运动”而不是闪现。
+	运动还必须在前后帧上延续：单帧丢失（方块“移出区域再移回来”）、单帧错位（抖一下）也能被一对来回的平移解释，
+	但它们在第 1→2 帧、第 4→5 帧不动。跟着内容（区域按平移挪过去）再找这两对帧的移动，都不到中间速度的一半就不算运动。
+	规则纹理的平移可能差一个周期（速度接近半个周期时方向会来回跳），所以只比速度大小、不比方向。
+	返回 {ratio;speed（像素/帧）;outer（前后帧速度，像素/帧）;explained}
+	*/
+	checkMotion = function(ev){
+		var r = this.ring;
+		for(i=1;5) if(!r[i].thumb) return;
+		var K = ..av.video.kernel;
+		var cols,rows,S = this.tcols,this.trows,this.tsearch;
+		var tcw,tch = this.width / cols,this.height / rows;
+		var m = 2;
+		var x0 = ..math.floor(ev.x / tcw) - m;
+		var y0 = ..math.floor(ev.y / tch) - m;
+		var x1 = ..math.ceil((ev.x + ev.width) / tcw) - 1 + m;
+		var y1 = ..math.ceil((ev.y + ev.height) / tch) - 1 + m;
+		var mc = K.motionCheck(r[2].thumb,r[3].thumb,r[4].thumb,cols,rows,x0,y0,x1,y1,S);
+		if(mc.e0 <= 0) return;
+		var ratio = mc.emc / mc.e0;
+		var len = function(x,y){ return ..math.sqrt(x * x + y * y) };
+		var mv = ..math.max(len(mc.d1x,mc.d1y),len(mc.d2x,mc.d2y));
+		//纵深视差与推拉变焦让一个平移解释不全：明显在动（≥ 1 格/帧）时放宽到 45%。真闪现实测 ≥ 69%
+		var explained = mv >= 0.5 && (ratio <= 0.35 || (ratio <= 0.45 && mv >= 1));
+		var res = {ratio = ..math.round(ratio,3);speed = ..math.round(mv * tcw,1)};
+		if(explained){
+			//这一帧的内容在第 2 帧位于 区域 - d1，在第 4 帧位于 区域 + d2
+			var dx,dy = ..math.round(mc.d1x),..math.round(mc.d1y);
+			var before = K.motionCheck(r[1].thumb,r[2].thumb,r[3].thumb,cols,rows,x0 - dx,y0 - dy,x1 - dx,y1 - dy,S);
+			dx,dy = ..math.round(mc.d2x),..math.round(mc.d2y);
+			var after = K.motionCheck(r[3].thumb,r[4].thumb,r[5].thumb,cols,rows,x0 + dx,y0 + dy,x1 + dx,y1 + dy,S);
+			var outer = 0;
+			if(before.n > 0) outer = len(before.d1x,before.d1y);
+			if(after.n > 0) outer = ..math.max(outer,len(after.d2x,after.d2y));
+			//两侧都移出了画面：无从判断，按运动
+			if(before.n == 0 && after.n == 0) outer = mv;
+			res.outer = ..math.round(outer * tcw,1);
+			if(outer < 0.5 * mv) explained = false;
+		}
+		res.explained = explained;
+		return res;
+	};
+	//评估环形缓存的中间帧（add 自动调用）
+	evaluate = function(){
+		var K = ..av.video.kernel;
+		var r = this.ring;
+		var mid = r[3];
+		var ex = mid.exclude;
+		if(ex === true) return;
+		var cols,rows = this.cols,this.rows;
+		var mask;
+		if(type(ex) == "table" && #ex){
+			mask = ..raw.buffer(this.m);
+			for(i,rc in ex){
+				var x0,y0,x1,y1;
+				if(rc.x0 !== null) x0,y0,x1,y1 = rc.x0,rc.y0,rc.x1,rc.y1;
+				else x0,y0,x1,y1 = rc[1],rc[2],rc[3],rc[4];
+				var c0 = ..math.max(0,..math.floor(x0 / this.width * cols));
+				var c1 = ..math.min(cols - 1,..math.floor(x1 / this.width * cols));
+				var r0 = ..math.max(0,..math.floor(y0 / this.height * rows));
+				var r1 = ..math.min(rows - 1,..math.floor(y1 / this.height * rows));
+				for(y=r0;r1) for(x=c0;c1) mask[y * cols + x + 1] = 1;
+			}
+		}
+		var cw,ch = this.width / cols,this.height / rows;
+		//同一帧最多找 6 处：快速平移的区域被归为运动后遮住（向外多遮半个窗口），继续找同一帧别处真正的闪现
+		for(round=1;6){
+			var best,bi,barg,bsgn = 0;
+			for(i,w in this.windows){
+				if(!mid.boxes[i]) continue;
+				var s,arg,sgn = K.flickerScore(r[1].boxes[i],r[2].boxes[i],mid.boxes[i],r[4].boxes[i],r[5].boxes[i],cols,rows,w[1],w[2],mask);
+				if(s > best){ best,bi,barg,bsgn = s,i,arg,sgn; }
+			}
+			if(best <= 0) return;
+			var win = this.windows[bi][1];
+			var bw = cols - win + 1;
+			var gx,gy = barg % bw,..math.floor(barg / bw);
+			var ev = {
+				frame = mid.index;score = ..math.round(best,2);sign = bsgn;window = win;channel = this.windows[bi][3] : "sd";
+				x = ..math.round(gx * cw);y = ..math.round(gy * ch);
+				width = ..math.round(win * cw);height = ..math.round(win * ch)
+			};
+			var above = best >= this.threshold;
+			if(above && this.verify){
+				var mv = this.checkMotion(ev);
+				if(mv){
+					ev.motionRatio = mv.ratio;
+					if(mv.explained) ev.motion = mv.speed;
+					else {
+						ev.motionSpeed = mv.speed;
+						//平移解释得了、但前后帧不动：单帧跳位或丢失
+						if(mv.outer !== null) ev.motionOuter = mv.outer;
+					}
+				}
+			}
+			if(round == 1 || above){
+				var top = this.top;
+				..table.push(top,ev);
+				if(#top > 16){
+					..table.sort(top,lambda(b) owner.score > b.score);
+					..table.pop(top);
+				}
+			}
+			if(!above) return;
+			if(!ev.motion){
+				//真闪现：每帧只记最强的一处（与以前相同）
+				..table.push(this.events,ev);
+				return;
+			}
+			..table.push(this.motionCandidates,ev);
+			//遮住这一处，再找同一帧的别处
+			if(!mask) mask = ..raw.buffer(this.m);
+			var pad = ..math.ceil(win / 2);
+			for(y=..math.max(0,gy - pad);..math.min(rows - 1,gy + win - 1 + pad)){
+				for(x=..math.max(0,gx - pad);..math.min(cols - 1,gx + win - 1 + pad)) mask[y * cols + x + 1] = 1;
+			}
+		}
+	};
+	//结束：相邻（≤ 2 帧）且位置重叠的事件只留最强的，返回闪现事件数组 {frame;score;sign;x;y;width;height;window}；
+	//归为快速运动的候选合并成时间段 this.motion：{from;to;frames;maxScore;speed;x;y;width;height}
+	finish = function(){
+		//同一处：两个窗口各向外扩一个窗口后相交（一块闪现常被相邻的几个窗口各报一次）
+		var near = function(a,b){
+			var ax0,ay0,ax1,ay1 = a.x - a.width,a.y - a.height,a.x + a.width * 2,a.y + a.height * 2;
+			return !(ax1 <= b.x || b.x + b.width <= ax0 || ay1 <= b.y || b.y + b.height <= ay0);
+		}
+		var merged = {};
+		for(i,ev in this.events){
+			var hit;
+			for(j=#merged;1;-1){
+				var m = merged[j];
+				if(ev.frame - m.frame > 2) break;
+				if(near(ev,m)){ hit = j; break; }
+			}
+			if(!hit) ..table.push(merged,ev);
+			elseif(ev.score > merged[hit].score) merged[hit] = ev;
+		}
+		this.events = merged;
+		var segs = {};
+		for(i,ev in this.motionCandidates){
+			var last = segs[#segs];
+			if(last && ev.frame - last.to <= 3){
+				last.to = ev.frame;
+				last.frames++;
+				if(ev.score > last.maxScore){ last.maxScore = ev.score; last.x,last.y,last.width,last.height = ev.x,ev.y,ev.width,ev.height; }
+				if(ev.motion > last.speed) last.speed = ev.motion;
+			}
+			else ..table.push(segs,{from = ev.frame;to = ev.frame;frames = 1;maxScore = ev.score;speed = ev.motion;x = ev.x;y = ev.y;width = ev.width;height = ev.height});
+		}
+		this.motion = segs;
+		..table.sort(this.top,lambda(b) owner.score > b.score);
+		return merged;
+	};
+}
+
+namespace flicker{
+	
+	/*
+	扫描视频文件（用 sys.mediaFoundation.reader 解码），返回 事件数组,检测器对象；打不开返回 null,错误信息。
+	exclude(frame,time) 可选，返回值同 add 的 exclude。事件带 time 字段（秒）。
+	*/
+	scanFile = function(path,exclude,opt){
+		import sys.mediaFoundation.reader;
+		var reader,err = ..sys.mediaFoundation.reader(..io.fullpath(path));
+		if(!reader) return null,err;
+		var info = reader.info.video;
+		if(!info){ reader.close(); return null,"没有视频轨"; }
+		var det = ..av.video.flicker(info.width,info.height,opt);
+		var times = {};
+		for(bmp,t,idx in reader.eachFrame()){
+			var bd = bmp.lockMemory(,0xE200B/*PARGB*/);
+			det.add(bd.Scan0,bd.Stride,exclude ? exclude(det.frames,t) : null);
+			bmp.unlockMemory(bd);
+			..table.push(times,t);
+		}
+		reader.close();
+		var events = det.finish();
+		for(i,ev in events) ev.time = times[ev.frame + 1];
+		for(i,ev in det.top) ev.time = times[ev.frame + 1];
+		for(i,sg in det.motion){ sg.fromTime = times[sg.from + 1]; sg.toTime = times[sg.to + 1]; }
+		return events,det;
+	}
+}
+
+/**intellisense()
+av.video.flicker = 单帧闪烁检测：找某一帧在局部区域里比前后帧都突兀地更强或更弱的“闪现”
+av.video.flicker(width,height,opt) = 创建检测器；opt: grid(短边格数，默认 36),threshold(默认 1),step(采样步长，默认按格子大小),\nwindows({{窗口格数,阈值,通道},...}，通道 "sd"（默认）或 "mean"）,\nverify(默认 true：超过阈值的候选做运动补偿复核，平移能解释、且前后帧也在动的归入 motion 而不报闪现)\n!avVideoFlicker.
+av.video.flicker.scanFile(path,exclude,opt) = 扫描视频文件，返回 事件数组,检测器；\nexclude(frame,time) 可选，返回 true（整帧不查）或区域数组 {{x0;y0;x1;y1}}（像素）
+end intellisense**/
+
+/**intellisense(!avVideoFlicker)
+add(buf,stride,exclude) = 按顺序送入一帧（自上而下 BGRA，buffer 或指针）；\nexclude: true 整帧不查，或区域数组 {{x0;y0;x1;y1}}（像素）
+finish() = 结束并返回闪现事件数组（相邻 2 帧内位置重叠的只留最强的）：{frame;score;sign;x;y;width;height;window;channel}\nscore ≥1 即超过阈值；sign +1 为突然更强（如首帧误用完全不透明），-1 为突然更弱（如丢帧）；\n做过运动复核的带 motionRatio（平移后残差比）、motionSpeed（像素/帧），平移解释得了但前后帧不动（单帧丢失/错位）的另带 motionOuter
+events = 闪现事件数组
+motion = 快速运动时间段（finish 后）：{from;to;frames;maxScore;speed;x;y;width;height}，frame 计；speed 为像素/帧；\n超过阈值、但用平移就能解释的候选（规则纹理快速平移时格子统计量随相位起伏），不是单帧闪现；scanFile 另给 fromTime/toTime
+top = 按分数排序的最高 16 个候选（含阈值以下，用于标定）；归为运动的带 motion 字段（像素/帧）
+frames = 已送入的帧数
+cols = 格子列数
+rows = 格子行数
+end intellisense**/

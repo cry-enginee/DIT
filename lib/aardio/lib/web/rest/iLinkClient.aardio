@@ -1,0 +1,674 @@
+//iLinkClient - 微信机器人
+import string.uuid;
+import web.rest.jsonClient;
+import crypt.aes;
+
+namespace web.rest;
+
+class iLinkClient{
+	ctor(config){
+		this = ..web.rest.jsonClient(config);
+		
+		//轮询微信服务端时会阻塞直到有新的消息
+		this.setTimeouts(10000, 10000, 60000);
+		
+		if(this.config.tokenPath){
+			var data = ..string.load(this.config.tokenPath);
+			if(data){
+				data = ..string.split(data,'\n');
+				if(#data==2){
+					this.setAuthToken(data[1]);
+					this.config.randomUin = data[2];
+				}
+			}
+		}
+		
+		// 生成随机 X-WECHAT-UIN（官方规范：随机 uint32 → 十进制字符串 → Base64）
+		this.config.randomUin = this.config.randomUin || ..crypt.encodeBin(..string.random(10,"0123456789"));
+		
+		// iLink 协议通用 HTTP 头
+		this.setHeaders({
+			["AuthorizationType"] = "ilink_bot_token";
+			["X-WECHAT-UIN"] = this.config.randomUin;
+			["iLink-App-Id"] = this.config.ilinkAppId;// 可选
+			["iLink-App-ClientVersion"] = this.config.ilinkAppClientVersion;// 可选
+			["SKRouteTag"] = this.config.routeTag// 可选
+		});
+		
+		// iLink Bot API 基址
+		this.defaultUrlTemplate = "https://ilinkai.weixin.qq.com/ilink/bot";
+		this.config.lastGetUpdatesBuf = "";
+		
+		// CDN 基址（用于文件上传/下载）
+		this.config.cdnBaseUrl = this.config.cdnBaseUrl || "https://novac2c.cdn.weixin.qq.com/c2c";
+		
+		// base_info：官方 SDK 每个请求都附带
+		this.config.channelVersion = this.config.channelVersion : "1.0.3";
+		this.config.botAgent = this.config.botAgent : "aardio-iLinkClient/1.0.0";
+		
+		//官方 SDK 要求每个请求都附带
+		this.extraParameters =  {
+			channel_version = this.config.channelVersion;
+			bot_agent = this.config.botAgent;
+		};
+	};
+	
+	// 获取登录二维码
+	getQrCode = function(botType){
+		botType = botType : 3;
+		
+		this.config.qrcode = null;
+		var result,err,errCode = this.api().get_bot_qrcode.get({
+			bot_type = botType
+		});
+		
+		if(result[["qrcode"]]){
+			this.config.qrcode = result[["qrcode"]];
+			result.qrcode_url = "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode="+result[["qrcode"]]+"&bot_type=" + botType;
+		}
+		
+		return result,err,errCode; 
+	};
+	
+	checkQrCodeStatus = function(qrcode){
+		var res,err,errCode = this.api().get_qrcode_status.get({
+			qrcode = qrcode || this.config.qrcode
+		});
+		
+		if(res[["status"]] == "confirmed" && res[["bot_token"]]){
+			this.config.qrcode = null;
+			this.config.lastGetUpdatesBuf = "";
+			
+			if(this.config.tokenPath){
+				..string.save(this.config.tokenPath,res.bot_token+'\n'+this.config.randomUin)
+			}
+			this.setAuthToken(res.bot_token);
+		}
+		elseif(res[["status"]] == "scaned"){ // 是的，scaned 少了一个 n，其实根本不会发这个消息
+			if(this.onQrCodeScanned){ 
+				this.onQrCodeScanned(qrcode);
+			}
+		}
+		
+		return res,err,errCode;
+	};
+	
+	getUpdates = function(buf){
+		var data,err,errCode = this.api().getupdates.post({
+			get_updates_buf = buf || this.config.lastGetUpdatesBuf || "";
+		});
+		
+		if(!data){
+			// 4xx~5xx 是 HTTP 错误，大于 5xx 通常是请求根本没发出去的纯客户端错误代码
+			return null,err,errCode;
+		}
+		
+		/*
+		data.ret  可能为 null，可能为 0，
+		错误代码可能是 data.ret 也可能是 data.errcode，
+		据说是腾讯接口祖传特色，文档不一致，无法确认，实测大概是这样。
+		*/
+		var errcode = data.ret || data.errcode;
+		if(errcode){ 
+			if(errcode===-14){
+				if(this.config.tokenPath){
+					..io.remove(this.config.tokenPath);
+				}	
+			}
+				
+			//腾讯错误码都是负数
+			return null,data.errmsg || "未知的业务错误",errcode; 	
+		}
+		
+		this.config.lastGetUpdatesBuf = data.get_updates_buf;
+		return data;
+	};
+	
+	sendMessage = function(fromMsg, content){
+		if(type(content)==="string"){
+			content = [{
+				["type"]=1,
+				["text_item"]={["text"]= content}
+			}]
+		}
+		
+		var data,err,errCode = this.api().sendmessage.post({
+			msg = {
+				from_user_id = ""; // 必须传空字符串
+				to_user_id = fromMsg.from_user_id;
+				client_id = ..string.uuid(); // 核心：每条消息唯一的 UUID
+				message_type = 2; // 核心：2 代表 BOT
+				message_state = 2; // 核心：2 代表 FINISH
+				context_token = fromMsg.context_token;
+				item_list = content;
+			};
+		});
+		
+		if(!data){
+			return null,err,errCode 
+		}
+		
+		var errcode = data.ret || data.errcode;
+		if(errcode){
+			if(errcode===-1){
+				return null,"系统繁忙或内部未知错误（通常是微信服务器一过性的抖动）",-2
+			}
+			elseif(errcode==-2){
+				return null,"触发了频率限制（例如你发消息太快）",-2
+			}
+			elseif(errcode===-14){
+				if(this.config.tokenPath){
+					..io.remove(this.config.tokenPath);
+				}
+				
+				return null,"登录会话已过期",-14
+			}
+			
+			return null,"业务错误",errcode
+		}
+		
+		return data; 
+	};
+	
+	waitQrCodeStatus = function(qrcode,maxRetries,pollInterval){
+		maxRetries = maxRetries : 60;
+		pollInterval = pollInterval : 1000;
+ 
+		for(i=1; maxRetries; 1){
+			var statusRes = this.checkQrCodeStatus(qrcode);
+			
+			if(statusRes){ 
+				
+				//wait 是等待扫码，scaned 是已扫码等待确认
+				if(statusRes.status == "confirmed"){
+					return statusRes;
+				}
+				elseif(statusRes.status == "expired"){
+					return null, "二维码已过期";
+				}
+			}
+			..thread.delay(pollInterval);
+		}
+		
+		return null, "登录超时";
+	};
+	
+	getUploadUrl = function(params){
+		return this.api().getuploadurl.post(params);
+	};
+	 
+	getConfig = function(fromMsg){
+		var data,err,errCode = this.api().getconfig.post({
+  			["ilink_user_id"]= fromMsg.from_user_id,
+  			["context_token"]= fromMsg.context_token
+		});
+		
+		if(!data){
+			return null,err,errCode 
+		}
+		
+		var errcode = data.ret || data.errcode;
+		if(errcode){
+			if(errcode===-1){
+				return null,"系统繁忙或内部未知错误（通常是微信服务器一过性的抖动）",-2
+			}
+			elseif(errcode==-2){
+				return null,"触发了频率限制（例如你发消息太快）",-2
+			}
+			elseif(errcode===-14){
+				if(this.config.tokenPath){
+					..io.remove(this.config.tokenPath);
+				}
+				
+				return null,"登录会话已过期",-14
+			}
+			
+			return null,"业务错误",errcode
+		}
+		
+		data.ilink_user_id = fromMsg.from_user_id;
+		return data; 
+	};
+	
+	sendTyping = function(params,status){
+		if(!params[["typing_ticket"]]) {
+			var err,errCode;
+			params,err,errCode = this.getConfig(params);
+			if(!params) return null,err,errCode;
+		}
+		params.status = status;
+		
+		return this.api().sendtyping.post(params);
+	};
+	
+	// ---------- 生命周期通知 ----------
+	
+	// 通知微信服务器：客户端正在启动（网关启动 / 频道启动时调用）
+	notifyStart = function(){
+		return this.api().msg.notifystart.post();
+	};
+	
+	// 通知微信服务器：客户端正在停止（网关关闭 / 频道停止时调用）
+	notifyStop = function(){
+		return this.api().msg.notifystop.post();
+	};
+	
+	// ---------- 文件上传相关 ----------
+	
+	// AES-128-ECB 填充后大小（PKCS7 填充至 16 字节边界）
+	aesEcbPaddedSize = function(plaintextSize){
+		return ..math.ceil((plaintextSize + 1) / 16) * 16;
+	};
+	
+	// AES-128-ECB 加密（用于 CDN 上传）
+	aesEcbEncrypt = function(plaintext, key){
+		var aes = ..crypt.aes();
+		aes.setPassword(key);
+		aes.setKeyParamMode(2/*_CRYPT_MODE_ECB*/);
+		return aes.encrypt(plaintext);
+	};
+	
+	// AES-128-ECB 解密（用于 CDN 下载）
+	aesEcbDecrypt = function(ciphertext, key){
+		var aes = ..crypt.aes();
+		aes.setPassword(key);
+		aes.setKeyParamMode(2/*_CRYPT_MODE_ECB*/);
+		return aes.decrypt(ciphertext);
+	};
+	
+	// 解析 aes_key: 兼容 TypeScript 格式（base64 of hex string）和旧格式（base64 of raw bytes）
+	_parseAesKey = function(aesKeyBase64){
+		var decoded = ..crypt.decodeBin(aesKeyBase64);
+		// 格式1：base64 of raw 16 bytes（旧格式兼容）
+		if(#decoded == 16){
+			return decoded;
+		}
+		// 格式2：base64 of hex string (32 chars) - TypeScript 官方格式
+		if(#decoded == 32 && ..string.match(decoded,"^[0-9a-fA-F]{32}$")){
+			return ..string.unhex(decoded);
+		}
+		return null, "无法解析 aes_key: 长度=" + #decoded;
+	};
+	
+	// 上传文件到微信 CDN（流式加密上传，支持大文件）
+	// 参数: filePath 文件路径, toUserId 目标用户ID, mediaType 媒体类型(1=IMAGE,2=VIDEO,3=FILE,4=VOICE)
+	// 返回: {filekey, downloadEncryptedQueryParam, aeskey, fileSize, fileSizeCiphertext}
+	uploadFile = function(filePath, toUserId, mediaType){
+		mediaType = mediaType : 1; // 默认图片
+		
+		// 打开文件
+		var file,openErr = ..io.file(filePath, "rbR");
+		if(!file) return null,"无法打开文件: " + filePath, openErr;
+		
+		var rawsize = file.size();
+		var filesize = this.aesEcbPaddedSize(rawsize);
+		
+		// 流式 MD5（分块计算，避免一次性加载整个文件）
+		var bufSize = 0xA00000; // 10MB 分块
+		var buf = ..raw.buffer(bufSize);
+		var md5Ctx = ..crypt().createHashByMd5();
+		while(true){
+			var readSize = file.readBuffer(buf);
+			if(readSize <= 0) break;
+			md5Ctx.hashBuffer(buf, readSize);
+		}
+		var rawfilemd5 = md5Ctx.getHexValue();
+		md5Ctx.destroy();
+		
+		// 生成随机 filekey (32字符 hex) 和 aeskey (16字节)
+		var filekeyBuf = ..string.random(16);
+		var filekey = ..string.hex(filekeyBuf);
+		var aeskey = ..string.random(16);
+		var aeskeyHex = ..string.hex(aeskey);
+		
+		// 获取 CDN 上传预签名参数
+		var uploadRes, uploadErr, uploadErrCode = this.getUploadUrl({
+			filekey = filekey;
+			media_type = mediaType;
+			to_user_id = toUserId;
+			rawsize = rawsize;
+			rawfilemd5 = rawfilemd5;
+			filesize = filesize;
+			no_need_thumb = true;
+			aeskey = aeskeyHex;
+		});
+		
+		if(!uploadRes) {
+			file.close();
+			return null, "getUploadUrl 失败: " + (uploadErr || "未知错误"), uploadErrCode;
+		}
+		
+		// 构建 CDN 上传 URL
+		var uploadFullUrl = uploadRes.upload_full_url;
+		var uploadParam = uploadRes.upload_param;
+		var cdnUrl;
+		if(uploadFullUrl && #(..string.trim(uploadFullUrl))){
+			cdnUrl = ..string.trim(uploadFullUrl);
+		}
+		else {
+			cdnUrl = this.config.cdnBaseUrl + "/upload?encrypted_query_param=" 
+				+ ..inet.url.encode(uploadParam) 
+				+ "&filekey=" + ..inet.url.encode(filekey);
+		}
+		
+		// AES-128-ECB 流式加密上传（最多重试 3 次）
+		for(attempt=1;3;1){
+			file.seek("set", 0);
+			
+			var aes = ..crypt.aes();
+			aes.setPassword(aeskey);
+			aes.setKeyParamMode(2/*_CRYPT_MODE_ECB*/);
+			
+			var http = ..inet.http();
+			http.setTimeouts(30000, 30000, 120000);
+			
+			// 预注册要捕获的响应头
+			http.responseHeaders = {
+				["x-encrypted-param"] = "";
+			};
+			
+			// onSendBegin：告知密文总长度
+			http.onSendBegin = function(){
+				return filesize;
+			};
+			
+			// onSend：分块读取文件 → AES 加密 → 返回密文块
+			http.onSend = function(remainSize){
+				var readSize = file.readBuffer(buf);
+				if(readSize <= 0) return null;
+				
+				// 检测是否还有更多数据（file.read(0) 不移动文件指针）
+				var hasMore = file.read(0) ? true : false;
+				
+				if(!hasMore && readSize == bufSize){
+					// 最后一块恰好填满：创建多 1 字节的缓冲区以触发 final=true（PKCS7 填充）
+					var tmpBuf = ..raw.buffer(readSize + 1, buf);
+					var enc, len = aes.encrypt(tmpBuf, readSize);
+					return ..raw.tostring(enc, 1, len);
+				}
+				else{
+					// readSize < bufSize → final=true（自动 PKCS7 填充）
+					// readSize == bufSize 且 hasMore → final=false（无填充）
+					var enc, len = aes.encrypt(buf, readSize);
+					return ..raw.tostring(enc, 1, len);
+				}
+			};
+			
+			// POST 上传（payload 为 null，触发 onSend 回调流式发送）
+			var _, postErr, postErrCode = http.post(cdnUrl, null, "Content-Type: application/octet-stream");
+			
+			if(#http.responseHeaders["x-encrypted-param"]){
+				file.close();
+				return {
+					filekey = filekey;
+					downloadEncryptedQueryParam = http.responseHeaders["x-encrypted-param"];
+					aeskey = aeskeyHex;
+					fileSize = rawsize;
+					fileSizeCiphertext = filesize;
+				};
+			}
+			
+			if(attempt === 3){
+				file.close();
+				return null, postErr, postErrCode;
+			}
+			
+			..thread.delay(1000);
+		}
+		
+		file.close();
+		return null, "上传失败：超出重试次数";
+	};
+	
+	// ---------- 发送媒体消息 ----------
+	
+	// 构建 CDNMedia 引用（将上传结果转为消息中的媒体引用）
+	// 对应 TypeScript: Buffer.from(uploaded.aeskey).toString("base64")
+	// uploaded.aeskey 是 32 字符 hex 字符串，aes_key 是 base64 编码的 hex 字符串 UTF-8 字节
+	_buildCdnMedia = function(uploaded){
+		// uploaded.aeskey 是 hex 字符串（如 "61367A37..."），直接 base64 编码
+		// 对应 TS 代码: Buffer.from(uploaded.aeskey).toString("base64")
+		var aesKeyBase64 = ..crypt.encodeBin(uploaded.aeskey);
+		return {
+			encrypt_query_param = uploaded.downloadEncryptedQueryParam;
+			aes_key = aesKeyBase64;
+			encrypt_type = 1;
+		};
+	};
+	
+	// 发送图片消息
+	// 参数: fromMsg 接收的消息对象, filePath 图片路径, text 可选附带文本
+	// 当 text 不为空时，文本和图片作为两条独立消息发送（与官方 SDK 行为一致）
+	sendImage = function(fromMsg, filePath, text){
+		var uploaded, err, errCode = this.uploadFile(filePath, fromMsg.from_user_id, 1/*IMAGE*/);
+		if(!uploaded) return null, err, errCode;
+		
+		var media = this._buildCdnMedia(uploaded);
+		
+		var imageItem = {
+			["type"] = 2; // IMAGE
+			image_item = {
+				media = media;
+				mid_size = uploaded.fileSizeCiphertext;
+			};
+		};
+		
+		// 如果有文本，先发文本再发图片
+		if(text && #text){
+			var ret, err2, code2 = this.sendMessage(fromMsg, text);
+			if(!ret && code2) return null, err2, code2;
+		}
+		
+		return this.sendMessage(fromMsg, [imageItem]);
+	};
+	
+	// 发送视频消息
+	sendVideo = function(fromMsg, filePath, text){
+		var uploaded, err, errCode = this.uploadFile(filePath, fromMsg.from_user_id, 2/*VIDEO*/);
+		if(!uploaded) return null, err, errCode;
+		
+		var media = this._buildCdnMedia(uploaded);
+		
+		var videoItem = {
+			["type"] = 5; // VIDEO
+			video_item = {
+				media = media;
+				video_size = uploaded.fileSizeCiphertext;
+			};
+		};
+		
+		if(text && #text){
+			var ret, err2, code2 = this.sendMessage(fromMsg, text);
+			if(!ret && code2) return null, err2, code2;
+		}
+		
+		return this.sendMessage(fromMsg, [videoItem]);
+	};
+	
+	// 发送文件消息
+	sendFile = function(fromMsg, filePath, fileName, text){
+		fileName = fileName : ..io.splitpath(filePath).file;
+		
+		var uploaded, err, errCode = this.uploadFile(filePath, fromMsg.from_user_id, 3/*FILE*/);
+		if(!uploaded) return null, err, errCode;
+		
+		var media = this._buildCdnMedia(uploaded);
+		
+		var fileItem = {
+			["type"] = 4; // FILE
+			file_item = {
+				media = media;
+				file_name = fileName;
+				len = ..tostring(uploaded.fileSize);
+			};
+		};
+		
+		if(text && #text){
+			var ret, err2, code2 = this.sendMessage(fromMsg, text);
+			if(!ret && code2) return null, err2, code2;
+		}
+		
+		return this.sendMessage(fromMsg, [fileItem]);
+	};
+	
+	// 发送媒体文件（自动根据扩展名检测类型）
+	// 支持的扩展名: .jpg/.jpeg/.png/.gif/.bmp/.webp → 图片, .mp4/.avi/.mov/.mkv/.wmv → 视频, 其他 → 文件
+	sendMediaByPath = function(fromMsg, filePath, text, fileName){
+		var ext = ..string.lower(..io.splitpath(filePath).ext);
+		
+		var imageExts = ".jpg.jpeg.png.gif.bmp.webp.svg.ico.tif.tiff.";
+		var videoExts = ".mp4.avi.mov.mkv.wmv.flv.webm.3gp.";
+		
+		if(..string.indexOf(imageExts, ext ++ ".")){
+			return this.sendImage(fromMsg, filePath, text);
+		}
+		elseif(..string.indexOf(videoExts, ext ++ ".")){
+			return this.sendVideo(fromMsg, filePath, text);
+		}
+		else {
+			return this.sendFile(fromMsg, filePath, fileName, text);
+		}
+	};
+	
+	// ---------- 下载媒体 ----------
+	
+	// 下载并解密 CDN 媒体文件（用于接收消息中的图片/文件/视频等）
+	// 参数: media CDNMedia 对象, savePath 保存路径（可选）
+	// 返回: buffer 对象（如果不指定 savePath）或 true（指定了 savePath）
+	downloadMedia = function(media, savePath){
+		if(!media) return null,"media 参数不能为空";
+		
+		var encryptQueryParam = media.encrypt_query_param;
+		var aesKeyBase64 = media.aes_key;
+		var fullUrl = media.full_url;
+		
+		if(!encryptQueryParam && !fullUrl) return null,"缺少 encrypt_query_param 或 full_url";
+		
+		// 构建下载 URL
+		var downloadUrl;
+		if(fullUrl && #(..string.trim(fullUrl))){
+			downloadUrl = ..string.trim(fullUrl);
+		}
+		else {
+			downloadUrl = this.config.cdnBaseUrl + "/download?encrypted_query_param=" 
+				+ ..inet.url.encode(encryptQueryParam);
+		}
+		
+		// 下载加密数据
+		var http = ..inet.http();
+		http.setTimeouts(30000,30000,120000);
+		var encrypted, err, errCode = http.get(downloadUrl);
+		if(!encrypted){
+			return null,"CDN 下载失败: " + (err || "未知错误"), errCode;
+		}
+		
+		// 如果有 aes_key 则解密
+		if(aesKeyBase64){
+			var key, keyErr = this._parseAesKey(aesKeyBase64);
+			if(!key) return null, keyErr;
+			
+			var decrypted = this.aesEcbDecrypt(encrypted, key);
+			if(!decrypted){
+				return null,"AES 解密失败";
+			}
+			
+			if(savePath){
+				..string.save(savePath, decrypted);
+				return true;
+			}
+			
+			return ..raw.buffer(decrypted);
+		}
+		
+		// 无加密，直接返回
+		if(savePath){
+			..string.save(savePath, encrypted);
+			return true;
+		}
+		
+		return ..raw.buffer(encrypted);
+	};
+	
+	// 从接收的消息中提取并下载媒体
+	// 参数: fromMsg 接收的消息对象, itemIndex 消息项索引(可选,默认1), savePath 保存路径(可选)
+	// 返回: buffer 或 true（取决于是否指定 savePath）
+	downloadMsgMedia = function(fromMsg, itemIndex, savePath){
+		itemIndex = itemIndex : 1;
+		var itemList = fromMsg.item_list;
+		if(!itemList || #itemList < itemIndex){
+			return null,"消息中没有 item_list[" + itemIndex + "]";
+		}
+		
+		var item = itemList[itemIndex];
+		var media;
+		
+		if(item.image_item){
+			media = item.image_item.media;
+		}
+		elseif(item.video_item){
+			media = item.video_item.media;
+		}
+		elseif(item.file_item){
+			media = item.file_item.media;
+		}
+		elseif(item.voice_item){
+			media = item.voice_item.media;
+		}
+		
+		if(!media) return null,"消息项不包含媒体数据";
+		
+		return this.downloadMedia(media, savePath);
+	};
+}
+
+/**intellisense()
+web.rest.iLinkClient = 微信 iLink Bot API 客户端。\n基于 web.rest.jsonClient，请求与返回数据均为 JSON。\n用于合规的微信个人账号 Bot 开发，\n支持扫码登录、长轮询接收消息、发送消息、\n发送图片/视频/文件、下载接收到的媒体文件等。\n\n授权方式：\n- 初始使用 AuthorizationType: ilink_bot_token + 随机 X-WECHAT-UIN\n- 扫码确认后自动切换为 Authorization: Bearer <bot_token>
+web.rest.iLinkClient( = 创建 iLink Bot 客户端。
+web.rest.iLinkClient(.(config) = 创建 iLink Bot 客户端。\nconfig 可选指定以下字段：\n- userAgent,proxy,proxyBypass,httpFlags 等 HTTP 客户端参数\n- tokenPath: Bot token 持久化路径\n- cdnBaseUrl: CDN 基址（默认 "https://novac2c.cdn.weixin.qq.com/c2c"）\n- channelVersion: 渠道版本号（默认 "1.0.3"）\n- botAgent: Bot 标识（默认 "aardio-iLinkClient/1.0.0"）\n- ilinkAppId: iLink-App-Id 头（可选）\n- ilinkAppClientVersion: iLink-App-ClientVersion 头（可选）\n- routeTag: SKRouteTag 头（可选）
+web.rest.iLinkClient(.(iLinkClient) = 可将界面线程的 web.rest.iLinkClient 作为参数，\n在工作线程中重建具有相同构造参数与认证令牌的 iLink Bot 客户端。\
+web.rest.iLinkClient() = !web_restILinkClient.
+end intellisense**/
+
+/*****intellisense(!web_restILinkClient)
+getAuthToken() = 获取认证令牌（token）。\n扫码登录或创建对象的参数表指定了 tokenPath 字段都会自动设置令牌
+setTimeouts(.(连接超时,请求超时,接收超时) = 设置超时,以亳秒为单位（1秒为1000毫秒）。
+lastResponseObject() = 获取最后一次服务器返回的对象（已将响应文本解析为对象）。\n请求失败，或者下载文件时此属性值为空。
+lastResponse() = 获取最后一次服务器返回的数据。\n如果控制台已打开或在开发环境中导入 console 库则在控制台输出数据\n下载文件时该值为空
+lastResponseString() =  获取最后一次服务器返回的原始数据\n请求失败，或者下载文件时此属性值为空
+lastResponseError() =  返回服务器最后一次返回的错误响应，并转换为错误对象。\n与调用 API 时转换响应数据一样，支持相同的服务器响应格式 。\n如果错误来自本地（lastStatusCode 属性为 null）则此函数返回 null 。\n如果最后一次发生请求成功，则此函数返回 null 。\n\n如果在参数 @1 中指定返回字段，且错误对象包含该字段则使用直接下标获取并返回字段值。\n获取字段失败返回 null 而非抛出异常
+lastStatusCode = 获取最近一次请求返回的HTTP状态码\n100 ~ 101 为信息提示\n200 ~ 206 表示请求成功\n300 ~ 305 表示重定向\n400 ~ 415 表求客户端请求出错\n500 ~ 505 表示服务端错误
+lastStatusMessage() = 获取最近返回的HTTP状态码文本描述\n第二个返回值为状态码
+lastRequestUrl = 获取最后一次请求的 URL。\n允许的 beforeRequestHeaders 事件中修改此属性以改变请求地址。
+ok() = 最后一次请求是否成功\n服务器应答并且状态码为2XX该函数返回真
+setHeaders( = 设置所有请求默认添加的HTTP头
+setHeaders(.(headers) = 参数 @headers 必须指定一个表中,\n用该表中的键值对更新 defaultHeaders 属性中的键值\n如果addHeaders的原属性值不是一个表,则先清空该属性
+defaultHeaders = 替换所有请求默认添加的HTTP头\n请求结束时不会清空此属性\n该值可以是一个字符串,也可以是键值对组成的table对象
+get(.(网址,参数表) = 使用该GET方法提交请求,获取资源\n请求参数将会自动转换为URL附加参数,\n请求参数可以指定表或字符串,如果是表请求前会转换为字符串\n成功返回数据,失败返回空值,错误信息,错误代码
+post(.(网址,参数表) = 使用该POST方法提交请求,新增或修改资源\n请求参数可以指定表或字符串,如果是表请求前会转换为字符串\n成功返回数据,失败返回空值,错误信息,错误代码
+close() = 关闭对象释放资源
+_http = inet.http客户端，用于执行 http 请求\n!inet_http.
+
+getQrCode(.(botType) = 获取登录二维码。\n@botType 可选，默认为 3（个人账号）。\n成功返回包含 qrcode_url 字段的对象
+checkQrCodeStatus(.(qrcode) = 检查二维码扫码状态。\n扫码确认后自动绑定 bot_token
+getUpdates(.(buf) = 长轮询获取最新消息。\n成功返回包含 msgs 数组的对象
+sendMessage(.(fromMsg,content) = 发送消息。\n@content 可为字符串（支持 Markdown）或数组。\n同一个 @fromMsg 可多次回复
+waitQrCodeStatus(.(qrcode,maxRetries,pollInterval) = 阻塞式等待扫码登录成功
+getConfig(.(fromMsg) = 获取账号配置（含 typing_ticket）。\n返回值可作为 sendTyping 的第一个参数
+sendTyping(.(linkConfig,status) = 发送输入状态。\n@linkConfig getConfig 方法获取，省略则自动获取。\n可使用 \n@status 为 1 表示正在输入，2 表示取消输入
+getUploadUrl(.(params) = 获取 CDN 上传预签名参数。\n一般使用 uploadFile 方法即可，无需直接调用此方法
+uploadFile(.(filePath,toUserId,mediaType) = 上传文件到微信 CDN。\n@filePath 文件路径\n@toUserId 目标用户 ID\n@mediaType 媒体类型: 1=IMAGE, 2=VIDEO, 3=FILE, 4=VOICE\n成功返回 {filekey,downloadEncryptedQueryParam,aeskey,fileSize,fileSizeCiphertext}
+sendImage(.(fromMsg,filePath,text) = 发送图片消息。\n@fromMsg 接收的消息对象\n@filePath 图片文件路径\n@text 可选附带文本（有文本时文本与图片分开发送）
+sendVideo(.(fromMsg,filePath,text) = 发送视频消息
+sendFile(.(fromMsg,filePath,fileName,text) = 发送文件消息。\n@fileName 可选，默认使用文件名
+sendMediaByPath(.(fromMsg,filePath,text,fileName) = 发送媒体文件（自动根据扩展名检测类型）
+downloadMedia(.(media,savePath) = 下载并解密 CDN 媒体。\n@media CDNMedia 对象（含 encrypt_query_param, aes_key 字段）\n@savePath 可选保存路径。不指定则返回 buffer
+downloadMsgMedia(.(fromMsg,itemIndex,savePath) = 从接收消息中提取并下载媒体。\n@fromMsg 接收的消息对象\n@itemIndex 消息项索引（默认 1）\n@savePath 可选保存路径
+notifyStart() = 通知微信服务器客户端正在启动（可选调用）
+notifyStop() = 通知微信服务器客户端正在停止（可选调用）
+aesEcbEncrypt(.(plaintext,key) = AES-128-ECB 加密（用于 CDN）
+aesEcbDecrypt(.(ciphertext,key) = AES-128-ECB 解密
+aesEcbPaddedSize(.(plaintextSize) = 计算 AES-128-ECB PKCS7 填充后大小
+onQrCodeScanned = function(qrcode){\n    __/*已扫码但未确认时回调此事件*/\n}
+end intellisense*****/
+
+//@guide [▶ 微信 iLink 接口文档](https://github.com/Tencent/openclaw-weixin/blob/main/README.zh_CN.md) [▶ 登录与发送消息范例](doc://examples/Web/REST/iLink/login.aardio) [▶ 发送文件范例](doc://examples/Web/REST/iLink/download-media.aardio)

@@ -1,0 +1,141 @@
+//gif GIF 动图编码
+/*
+逐帧写 GIF89a：每帧自适应调色板（变化区域里不超过 256 种颜色时无损，超过时方差切分 + k-means）；
+只写与上一帧不同的矩形，矩形里没变的像素记为透明（播放器保留上一帧），静止处不会因为每帧换调色板而闪；
+完全相同的帧并入上一帧的延时。延时按累计时间取整到厘秒，总时长不漂移。
+量化与 LZW 在 av.video.kernel（C）里完成，不依赖 soImage、GDI+ 编码器或外部程序。
+当前只输出不透明背景：输入的半透明像素按 matte 铺底；帧差用的透明索引不代表源 alpha 透传。
+*/
+import gdip.bitmap;
+import av.video.kernel;
+
+namespace av.video;
+
+var K = ..av.video.kernel;
+var u16 = function(v){ return ..string.pack(v & 0xFF,(v >> 8) & 0xFF) };
+
+class gif{
+	ctor(path,width,height,opt){
+		if(type(width) != "number" || type(height) != "number" || width < 1 || height < 1 || width > 65535 || height > 65535 || width % 1 || height % 1) error("GIF 宽高必须是 1~65535 的整数",2);
+		opt = opt : {};
+		this.width = width;
+		this.height = height;
+		this.fps = opt.fps;
+		if(this.fps === null) this.fps = 12.5;
+		if(type(this.fps) != "number" || !(this.fps > 0) || this.fps > 50) error("GIF 帧率须大于 0 且不超过 50",2);
+		this.colors = opt.colors;
+		if(this.colors === null) this.colors = 256;
+		if(type(this.colors) != "number" || this.colors < 2 || this.colors > 256) error("colors 须在 2~256 之间",2);
+		this.tolerance = opt.tolerance;
+		if(this.tolerance === null) this.tolerance = 0;
+		this.dither = opt.dither ? 1 : 0;
+		this.matte = opt.matte;
+		if(this.matte === null) this.matte = 0xFFFFFF;
+		this.path = ..io.fullpath(path);
+		..io.createDir(..io.splitpath(this.path).dir);
+		var file,err = ..io.file(this.path,"w+b");
+		if(!file) error("无法创建 GIF 文件：" + this.path + "；" + tostring(err),2);
+		this.file = file;
+		this.$ref = ..raw.buffer(width * height * 4);
+		this.$pal = ..raw.buffer(768);
+		this.$idx = ..raw.buffer(width * height);
+		this.$cap = width * height * 2 + 1024;
+		this.$lzw = ..raw.buffer(this.$cap);
+		this.$first = 1;
+		this.$time = 0;
+		this.$cs = 0;
+		this.frames = 0;
+		//文件头 + 逻辑屏幕（没有全局调色板，每帧带自己的）
+		file.write("GIF89a",u16(width),u16(height),'\x70\x00\x00');
+		var loop = opt.loop;
+		if(loop !== false){
+			if(loop === null || loop === true) loop = 0;
+			file.write('\x21\xFF\x0BNETSCAPE2.0\x03\x01',u16(loop),'\x00');
+		}
+		..table.gc(this,"close");
+	};
+	//写出待定帧（延时要等下一帧到来才知道是否并帧）
+	$flush = function(){
+		var p = this.$pending;
+		if(!p) return;
+		var delay = p.endCs - this.$cs;
+		if(delay < 2) delay = 2;//小于 2 厘秒很多播放器会改成 10 厘秒
+		if(delay > 65535) delay = 65535;
+		this.$cs += delay;
+		var packed = (1 << 2/*保留：下一帧画在本帧上面*/) | (p.trans >= 0 ? 1 : 0);
+		this.file.write('\x21\xF9\x04',..string.pack(packed),u16(delay),..string.pack(p.trans >= 0 ? p.trans : 0),'\x00',p.block);
+		this.frames++;
+		this.$pending = null;
+	};
+	write = function(frame,seconds){
+		if(!this.file) error("GIF 已关闭",2);
+		if(seconds === null) seconds = 1 / this.fps;
+		if(type(seconds) != "number" || !(seconds > 0)) error("帧时长必须是正数（秒）",2);
+		var w,h = this.width,this.height;
+		var buf,tmp;
+		if(type(frame) == type.string){
+			tmp = ..gdip.bitmap(frame);
+			if(!tmp) error("无法读取图片：" + frame,2);
+			frame = tmp;
+		}
+		if(type(frame) == type.buffer) buf = frame;
+		elseif(type(frame) == type.table && frame[["buffer"]]){
+			if(frame.width != w || frame.height != h) error("帧尺寸 " + frame.width ++ "×" ++ frame.height ++ " 与 GIF 不一致",2);
+			if(frame.flush) frame.flush();
+			buf = frame.buffer;
+		}
+		elseif(type(frame) == type.table && frame[["pBitmap"]]){
+			if(frame.width != w || frame.height != h){
+				var fw,fh = frame.width,frame.height;
+				if(tmp) tmp.delete();
+				error("帧尺寸 " + fw ++ "×" ++ fh ++ " 与 GIF 不一致",2);
+			}
+			var d = frame.lockMemory(null,0xE200B/*_GdipPixelFormat32bppPARGB*/,1/*_GdipImageLockModeRead*/);
+			buf = d.scan0;
+			frame.unlockMemory(d);
+			if(tmp) tmp.delete();
+		}
+		else error("帧须为 gdip.bitmap、av.video.frame、图片路径或预乘 BGRA buffer",2);
+		if(#buf < w * h * 4) error("帧 buffer 小于 宽×高×4",2);
+		this.$time += seconds;
+		var endCs = ..math.round(this.$time * 100);
+		var n,x,y,rw,rh,ncol,trans = K.gifQuant(buf,w,h,this.$ref,this.$first,this.matte,this.colors,this.tolerance,this.dither,this.$pal,this.$idx,0,0,0,0,0,0);
+		this.$first = 0;
+		if(!n){
+			this.$pending.endCs = endCs;//与上一帧相同：延长上一帧
+			return true;
+		}
+		this.$flush();
+		var bits = 1;
+		while((1 << bits) < ncol) bits++;
+		var nbytes = K.gifLzw(this.$idx,rw * rh,bits < 2 ? 2 : bits,this.$lzw,this.$cap);
+		if(nbytes < 0) error("GIF LZW 缓冲区不足",2);
+		var block = ..string.concat('\x2C',u16(x),u16(y),u16(rw),u16(rh),..string.pack(0x80 | (bits - 1)),
+			..raw.tostring(this.$pal,1,ncol * 3),..string.repeat(3 * ((1 << bits) - ncol),'\0'),
+			..raw.tostring(this.$lzw,1,nbytes));
+		this.$pending = {block = block;trans = trans;endCs = endCs};
+		return true;
+	};
+	close = function(){
+		if(!this.file) return this.info;
+		this.$flush();
+		this.file.write(";");
+		this.file.close();
+		this.file = null;
+		var bytes = ..io.getSize(this.path);
+		this.info = {path = this.path;width = this.width;height = this.height;frames = this.frames;seconds = this.$cs / 100;bytes = bytes;kb = ..math.round(bytes / 1024,1)};
+		return this.info;
+	};
+}
+
+/**intellisense()
+av.video.gif = GIF 动图编码：每帧自适应调色板，只写变化区域，相同帧自动合并；C 内核量化与 LZW，不依赖外部组件
+av.video.gif(path,width,height,opt) = 创建 GIF 写出器：opt: fps(write 省略时长时的帧率，默认 12.5，最高 50),loop(默认无限循环；false 只播一遍；数字为重复次数),\ncolors(每帧最多颜色数 2~256，默认 256),dither(true 用误差扩散，照片、渐变有色带时用),\nmatte(半透明像素的铺底色 0xRRGGBB，默认白),tolerance(各通道差不超过它的像素视为没变，默认 0)\n!avVideoGif.
+end intellisense**/
+
+/**intellisense(!avVideoGif)
+write(frame,seconds) = 写一帧：frame 为 gdip.bitmap、av.video.frame、图片路径或预乘 BGRA buffer，尺寸须与 GIF 一致；\nseconds 为本帧显示时长（秒，默认 1/fps）。与上一帧完全相同的帧并入上一帧的延时
+close() = 写完并关闭文件，返回 {path;width;height;frames(实际写出的帧数);seconds;bytes;kb}
+frames = 已写出的帧数
+path = 输出文件完整路径
+end intellisense**/

@@ -1,0 +1,354 @@
+/*
+Internal Autos process test runner. 
+Jobs/handles belong to a supervisor, not the chat thread.
+*/
+import process.job.limitKill;
+import thread.event;
+import string.uuid;
+import JSON;
+import JSON.strict;
+import fsys;
+import ide;
+
+namespace autos.tools.processRunner;
+
+var registryName = "(Autos.ExecuteProcess.v1)";
+var childSource = $"~/lib/autos/tools/processRunner/.res/child.aardio";
+var outputLimit = 262144;
+var resultLimit = 4194304;
+var cleanupBudget = 5000;
+var validMs = lambda(ms) type(ms)=="number" && ms>=0 && ms<=600000 && ms==..math.floor(ms);
+var invalid = lambda(message) {ok=false;status="invalid_arguments";error=message};
+
+// Only plain data crosses the shared-state boundary; never put Job/process objects here.
+var state = function(action,id,value){
+    if(action==="publish" && value.done){
+        // Canonical wire JSON avoids lossy cross-thread serialization of nested math.size64 values.
+        // Keep the table during in-process rolling reloads for older awaitReport closures.
+        value.reportJson=..JSON.stringify(value.report);
+        value.bytes=#value.reportJson*2;
+    }
+    return ..thread.call(function(name,action,id,value,now){
+        var store = ..global[name];
+        if(!store){store={items={};finished=[];bytes=0;};..global[name]=store;}
+        while(#store.finished){
+            var first=store.finished[1];
+            if(#store.finished<=32 && store.bytes<=16777216 && now-first.at<1800000) break;
+            ..table.remove(store.finished,1);
+            store.bytes-=first.bytes;
+            store.items[first.id]=null;
+        }
+        if(action==="cancelScope"){
+            var count=0;
+            for k,v in store.items {
+                if(!v.done && v.scope===value){v.cancelled=true;count++;}
+            }
+            return count;
+        }
+        var item=store.items[id];
+        if(action==="register"){
+            var active=0;
+            for k,v in store.items {if(!v.done) active++;}
+            if(active>=16) return null;
+            store.items[id]={report=value;scope=value.scope;cancelled=false;detached=false;done=false;};
+            return true;
+        }
+        if(!item) return null;
+        if(action==="publish"){
+            item.report=value.report;item.reportJson=value.reportJson;item.outputPath=value.outputPath;
+            if(value.done){
+                item.done=true;item.outputPath=null;
+                ..table.push(store.finished,{id=id;at=now;bytes=value.bytes});
+                store.bytes+=value.bytes;
+            }
+        }
+        elseif(action==="cancel" && !item.done) item.cancelled=true;
+        elseif(action==="detach") item.detached=true;
+        if(action==="control") return {cancelled=item.cancelled;detached=item.detached;done=item.done};
+        return item;
+    },null,registryName,action,id,value,..time.tick());
+}
+
+validateOptions = function(args){
+    if(type(args)!=="table") return null,"Process options must be an object.";
+    if(args.appBaseDirectory!==null && (type(args.appBaseDirectory)!=="string" || ..string.indexOf(args.appBaseDirectory,'\0'))) return null,"appBaseDirectory must be a path string without NUL.";
+    var ms=args.timeoutMs;
+    if(ms===null) ms=30000;
+    if(!validMs(ms)) return null,"timeoutMs must be an integer in 0..600000.";
+    if(args.killOnTimeout!==null && type(args.killOnTimeout)!=="boolean") return null,"killOnTimeout must be boolean.";
+    if(args.killOnTimeout && ms==0) return null,"Hard timeout must be greater than zero.";
+    return {timeoutMs=ms;killOnTimeout=args.killOnTimeout===true};
+}
+
+var readBounded = function(path,limit){
+    var bytes,err=..io.file.read(path,limit+1);
+    if(bytes===null) return null,err;
+    if(#bytes>limit) return null,"Child transport exceeds its byte limit.";
+    return bytes;
+}
+var readOutput = function(path){
+    var result={};
+    if(!path || !..io.isFile(path)) return result;
+    var bytes,err=readBounded(path,outputLimit+512);
+    if(bytes===null){result.outputError=err;return result;}
+    var prints,msgboxes=[],[];
+    for line in ..string.gmatch(bytes,"([^\n]*)\n"){
+        if(#line){
+            var row,parseError=..JSON.strict.tryParse(line);
+            if(!parseError && type(row)=="table"){
+                if(row.kind==="print" && ..table.isArrayLike(row.data)) ..table.push(prints,row.data);
+                elseif(row.kind==="msgbox" && type(row.data)=="table") ..table.push(msgboxes,row.data);
+                elseif(row.kind==="truncated") result.outputTruncated=true;
+                elseif(row.kind==="uncaught") result.uncaughtError=row.data;
+                else result.outputError="Invalid output record envelope.";
+            }
+            else result.outputError=parseError || "Incomplete or invalid output record.";
+        }
+    }
+    // A killed write may leave a partial last line; complete prior records remain usable.
+    if(#bytes && bytes[#bytes]!='\n'#) result.outputIncomplete=true;
+    if(#prints) result.printOutput=prints;
+    if(#msgboxes) result.msgboxOutput=msgboxes;
+    return result;
+}
+
+var awaitReport = function(id,ms,cancel){
+    var started=..time.tick();
+    var item=state(cancel ? "cancel" : "get",id);
+    if(!item) return {ok=false;status="not_found";taskId=id;error="Unknown or expired process task ID (not a PID)."};
+    while(!item.done && ..time.tick()-started<ms){
+        ..thread.delay(..math.min(25,ms-(..time.tick()-started)));
+        item=state("get",id);
+        if(!item) return {ok=false;status="not_found";taskId=id;error="Process result expired."};
+    }
+    var report=item.report;
+    if(item.done && item.reportJson) report=..JSON.strict.parse(item.reportJson);
+    if(!item.done){
+        ..table.assign(report,readOutput(item.outputPath));
+        report.running=true;report.waitTimedOut=true;
+        if(cancel) report.cancelRequested=true;
+    }
+    return report;
+}
+
+wait = function(id,ms=2000,cancel=false){
+    if(type(id)!=="string" || !#id) return invalid("taskId must be a nonempty string returned by execute_code.");
+    if(!validMs(ms) || type(cancel)!=="boolean") return invalid("timeoutMs must be 0..600000; cancel must be boolean.");
+    return awaitReport(id,ms,cancel);
+}
+
+// Worker-only entry. The caller transfers its thread handle; only this worker closes it.
+supervise = function(cfg,stopEvent){
+    var job,prcs,gate,taskDir;
+    var assigned=false;
+    var started=..time.tick();
+    var released;
+    var report={ok=false;status="start_failed";taskId=cfg.taskId;running=false;};
+    var outputPath,resultPath;
+    var cancelReason = function(){
+        var control=state("control",cfg.taskId);
+        if(!control || control.cancelled) return "task_cancelled";
+        if(stopEvent && stopEvent.wait(0)) return "user_stop";
+        if(!control.detached && cfg.callerHandle && ::Kernel32.WaitForSingleObject(cfg.callerHandle,0)==0) return "caller_exited";
+    }
+    var work = function(){
+        var reason=cancelReason();
+        if(reason){report.status="cancelled";report.cancelled=true;report.cancelReason=reason;return;}
+        var err,systemCode;
+        job,err,systemCode=..process.job.limitKill();
+        if(!job){report.error=err;report.systemCode=systemCode;return;}
+        taskDir=..io.createDir(..io.tmpname("autos-proc-",".run"));
+        if(!taskDir){report.error="Cannot create private process task directory.";return;}
+        var codePath=..io.joinpath(taskDir,"code.aardio");
+        outputPath=..io.joinpath(taskDir,"output.jsonl");
+        resultPath=..io.joinpath(taskDir,"result.json");
+        var saved,saveError=..string.save(codePath,cfg.code);
+        if(!saved){report.error=saveError || "Cannot stage child source.";return;}
+        var gateName="Autos.Process.Gate."++cfg.taskId;
+        gate=..thread.event(gateName,true,false);
+        var childCfg={
+            taskId=cfg.taskId;gateName=gateName;codePath=codePath;
+            outputPath=outputPath;resultPath=resultPath;
+            outputLimit=outputLimit;resultLimit=resultLimit;
+        };
+        // table.tostring emits aardio literals. Do not JSON-escape Windows paths into raw quotes.
+        var wrapper="var cfg="++..table.tostring(childCfg)++';\r\n'++childSource;
+        var pid=..ide.createProcessEx(cfg.appBaseDirectory,null,..io.joinpath(cfg.appBaseDirectory,"main.aardio"),wrapper);
+        report.processId=pid;
+        if(pid===::Kernel32.GetCurrentProcessId()) {report.error="Refusing to assign the Autos host to a test Job.";return;}
+        prcs=pid ? ..process(pid) : null;
+        if(!prcs){report.error="Cannot open the newly created child process.";return;}
+        var added,addError,addCode=job.assignProcess(prcs);
+        if(!added){report.error=addError;report.systemCode=addCode;return;}
+        assigned=true;
+        report.jobAssigned=true;
+        reason=cancelReason();
+        if(reason){report.status="cancelled";report.cancelled=true;report.cancelReason=reason;return;}
+        released=..time.tick();
+        report={
+            ok=true;status="running";running=true;taskId=cfg.taskId;processId=pid;
+            jobAssigned=true;timeoutMs=cfg.timeoutMs;killOnTimeout=cfg.killOnTimeout;
+            appBaseDirectory=cfg.appBaseDirectory;
+            comment="Child is supervised by an owned Job. Use wait_process_result with taskId to wait or cancel.";
+        };
+        state("publish",cfg.taskId,{report=report;outputPath=outputPath});
+        if(!gate.set()) {report.ok=false;report.status="start_failed";report.error="Cannot release the child execution gate.";return;}
+        while(true){
+            var waitStatus=::Kernel32.WaitForSingleObject(prcs.handle,0);
+            if(waitStatus==0){report.status="exited";break;}
+            if(waitStatus!=258){report.status="runner_error";report.error="WaitForSingleObject(process) failed.";report.systemCode=::Kernel32.GetLastError();break;}
+            reason=cancelReason();
+            if(reason){report.status="cancelled";report.cancelled=true;report.cancelReason=reason;break;}
+            if(cfg.killOnTimeout && ..time.tick()-released>=cfg.timeoutMs){report.status="timeout";report.timedOut=true;break;}
+            sleep(20);
+        }
+    }
+    var called,workError=call(work,null);
+    if(!called){report.status="runner_error";report.error=workError;}
+    report.ok=false;report.running=false;
+
+    // Every exit path converges here. Closing a Job is not evidence of a drained tree.
+    var cleanupStarted=..time.tick();
+    if(released!==null) report.executionMs=cleanupStarted-released;
+    var cleanup={ok=true;treeDrained=true;jobClosed=true;filesRemoved=true;};
+    if(prcs && !assigned){
+        ::Kernel32.TerminateProcess(prcs.handle,0xE104);
+        cleanup.unassignedRootExited=::Kernel32.WaitForSingleObject(prcs.handle,cleanupBudget)==0;
+        if(!cleanup.unassignedRootExited) cleanup.ok=false;
+    }
+    if(job){
+        var before=job.stats();
+        cleanup.activeBefore=before[["active"]];
+        var killCode=0xE104;
+        if(report.timedOut) killCode=0xE103;
+        elseif(report.cancelled) killCode=0xE105;
+        var drained,drainError,drainCode=job.dispose(cleanupBudget,killCode);
+        cleanup.treeDrained=!!drained;
+        cleanup.jobClosed=!job.handle;
+        if(!drained){
+            cleanup.ok=false;cleanup.error=drainError;cleanup.systemCode=drainCode;
+            // Last-handle close is a bounded kill fallback, never reported as confirmed drain.
+            cleanup.fallbackClosed=!!job.close();
+            cleanup.jobClosed=!job.handle;
+        }
+    }
+    if(prcs){
+        // Job active=0 can precede process-handle signaling by a few milliseconds.
+        var remaining=..math.max(0,cleanupBudget-(..time.tick()-cleanupStarted));
+        var ended=::Kernel32.WaitForSingleObject(prcs.handle,remaining)==0;
+        cleanup.rootExited=ended;
+        if(ended){
+            var exitCode=prcs.getExitCode();
+            if(exitCode!==null && exitCode<0) exitCode+=0x100000000;
+            report.exitCode=exitCode;
+            if(exitCode!==null) report.exitCodeHex=..string.format("0x%08X",exitCode);
+        }
+        else {cleanup.ok=false;report.running=true;}
+        prcs.free();
+    }
+    if(gate) gate.close();
+    if(cfg.callerHandle) ..raw.closeHandle(cfg.callerHandle);
+    if(stopEvent) stopEvent.close();
+
+    var captured=readOutput(outputPath);
+    ..table.assign(report,captured);
+    var result,resultError;
+    if(resultPath && ..io.isFile(resultPath)){
+        var bytes,readError=readBounded(resultPath,resultLimit);
+        if(bytes!==null) result,resultError=..JSON.strict.tryParse(bytes);
+        else resultError=readError;
+        if(type(result)!=="table" || result.protocol!==1 || result.taskId!==cfg.taskId || type(result.ok)!=="boolean"){
+            result=null;resultError=resultError || "Invalid child result envelope.";
+        }
+    }
+    if(result){
+        report.result=result.returnResult;
+        if(result.outputTruncated) report.outputTruncated=true;
+        if(result.outputError) report.outputError=result.outputError;
+    }
+    if(report.status==="exited"){
+        if(report.exitCode!==0){
+            report.crashed=report.exitCode!==null && report.exitCode>=0x80000000;
+            if(report.crashed) report.status="native_crash";
+            report.error="Child exited with "++(report.exitCodeHex || "unknown exit code")++".";
+            var names={
+                [0xC0000005]="STATUS_ACCESS_VIOLATION";[0xC0000374]="STATUS_HEAP_CORRUPTION";
+                [0xC0000409]="STATUS_STACK_BUFFER_OVERRUN";[0xC00000FD]="STATUS_STACK_OVERFLOW";
+                [0xC0000094]="STATUS_INTEGER_DIVIDE_BY_ZERO";[0xC000001D]="STATUS_ILLEGAL_INSTRUCTION";
+                [0x80000003]="STATUS_BREAKPOINT";
+            };
+            report.nativeStatus=names[report.exitCode];
+        }
+        elseif(!result){report.status="missing_result";report.error=resultError || "Child exited without a complete result.";}
+        elseif(!result.ok || result.returnError || report.outputError){
+            report.status="runtime_error";
+            report.error=result.returnError || report.outputError || "Child execution failed.";
+        }
+        else {report.status="completed";report.ok=true;}
+    }
+    elseif(report.timedOut) report.error="Execution deadline exceeded; the owned process tree was terminated.";
+    elseif(report.cancelled) report.error="Process task cancelled; the owned process tree was terminated.";
+    if(taskDir){
+        if(cleanup.treeDrained && cleanup.rootExited!==false && cleanup.unassignedRootExited!==false){
+            cleanup.filesRemoved=!!..fsys.delete(taskDir);
+        }
+        else cleanup.filesRemoved=false;
+        if(!cleanup.filesRemoved){cleanup.ok=false;cleanup.pendingDirectory=taskDir;}
+    }
+    if(!cleanup.ok){
+        report.ok=false;report.executionStatus=report.status;report.status="cleanup_failed";
+        if(!report.error) report.error="Process task cleanup could not be confirmed.";
+    }
+    report.cleanup=cleanup;
+    report.durationMs=..time.tick()-started;
+
+    report.comment="status describes execution; cleanup reports process-tree drain and temporary-file removal separately.";
+    state("publish",cfg.taskId,{report=report;done=true});
+    return report;
+}
+
+cancelScope = function(scope){
+    if(scope===null) return 0;
+    return state("cancelScope",null,scope);
+}
+
+run = function(code,args,stopEvent,scope){
+    var options,err=validateOptions(args);
+    if(!options) return invalid(err);
+    if(type(code)!=="string") return invalid("Prepared source must be a string.");
+    var appBase=..io.fullpath(args.appBaseDirectory || "/");
+    var id=..string.uuid();
+    var initial={ok=true;status="starting";running=true;taskId=id;scope=scope;};
+    if(!state("register",id,initial)) return {ok=false;status="busy";error="At most 16 supervised process tasks may run concurrently."};
+    var handle=..thread.open(..thread.getId(),0x100000/*SYNCHRONIZE*/);
+    if(!handle){
+        var r={ok=false;status="start_failed";taskId=id;error="Cannot track caller thread lifetime."};
+        state("publish",id,{report=r;done=true;bytes=256});return r;
+    }
+    var cfg={
+        taskId=id;code=code;callerHandle=handle;
+        timeoutMs=options.timeoutMs;killOnTimeout=options.killOnTimeout;
+        appBaseDirectory=appBase;
+    };
+    var tid=..thread.invoke(function(cfg,stopEvent){
+        import autos.tools.processRunner;
+        autos.tools.processRunner.supervise(cfg,stopEvent);
+    },cfg,stopEvent);
+    if(!tid){
+        ..raw.closeHandle(handle);
+        var r={ok=false;status="start_failed";taskId=id;error="Cannot start process supervisor."};
+        state("publish",id,{report=r;done=true;bytes=256});return r;
+    }
+    var budget=options.timeoutMs;
+    if(options.killOnTimeout) budget+=15000+cleanupBudget+1000;
+    var report=awaitReport(id,budget,false);
+    if(report.running) state("detach",id);
+    return report;
+}
+
+/*****intellisense()
+autos.tools.processRunner = Autos 内部进程测试执行器；工具入口为 execute_code / wait_process_result。
+autos.tools.processRunner.run(.(code,args,stopEvent) = 运行已预处理的源码。args 支持 appBaseDirectory、timeoutMs=30000、killOnTimeout=false。返回带 taskId/status/cleanup 的报告。不要传 PID 代替 taskId。
+autos.tools.processRunner.wait(.(taskId,timeoutMs=2000,cancel=false) = 限时等待任务或请求整树取消。记录跨会话线程保留，已完成结果最多 32 个/16 MiB/30 分钟（访问时回收）。
+autos.tools.processRunner.validateOptions(args) = 校验 process 模式选项，失败 null,error；不启动进程。
+end intellisense*****/

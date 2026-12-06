@@ -1,0 +1,271 @@
+//mixer 时间线混音
+/*
+按时间把音效、音乐等片段放到总线（bus）上，渲染时依次执行：
+总线增益 → 闪避（音乐在音效响起时自动压低）→ 汇总 → 低切 → 响度归一化（默认 -16 LUFS）→ 真峰值限幅（默认 -1.5 dBTP）→ 结尾淡出。
+放置时片段的 anchor 对齐到指定时间（见 av.audio.sfx）。
+*/
+import av.audio;
+import av.audio.sfx;
+
+namespace av.audio;
+
+class mixer{
+	ctor(duration,opt){
+		opt = opt : {};
+		if(!duration || duration <= 0) error("请指定时长（秒）",2);
+		this.sampleRate = opt.sampleRate : ..av.audio.sampleRate;
+		this.frames = ..math.round(duration * this.sampleRate);
+		this.duration = this.frames / this.sampleRate;
+		this.seed = opt.seed;
+		if(this.seed === null) this.seed = 1;
+		this.buses = {};
+		this.busOrder = {};
+		this.events = {};
+		this.sfxCount = {};
+	};
+	@_meta;
+}
+
+namespace mixer{
+	
+	var math = ..math;
+	
+	var num = function(v,def){
+		if(v === null) return def;
+		return v;
+	}
+	
+	//默认总线设置：music 总线在其他总线有声音时闪避
+	var defaultBus = {
+		music = {gain = 0;duck = {amount = 4}};
+	}
+	
+	var methods = {
+		
+		//获取或创建总线：opt.gain dB；opt.duck 闪避设置 {amount=最大衰减 dB;by={触发总线名};threshold;range;attack;release}，false 关闭
+		bus = function(name,opt){
+			var b = owner.buses[name];
+			if(!b){
+				b = {name = name;clip = ..av.audio.clip(0,2,owner.sampleRate,owner.frames)};
+				..table.assign(b,defaultBus[name]);
+				owner.buses[name] = b;
+				..table.push(owner.busOrder,name);
+			}
+			if(opt) ..table.assign(b,opt);
+			return b;
+		};
+		
+		//把片段放到时间 t（clip.anchor 对齐到 t）：opt.bus 默认 "sfx"，opt.gain dB，opt.pan，opt.name 记录名
+		add = function(t,clip,opt){
+			opt = opt : {};
+			var b = owner.bus(opt.bus : "sfx");
+			b.clip.mix(clip,t,{gain = opt.gain;pan = opt.pan});
+			var ev = {
+				t = t;
+				name = opt.name : clip.name;
+				bus = b.name;
+				source = opt.source;
+				gain = opt.gain;
+				start = t - clip.anchor;
+				["end"] = t - clip.anchor + clip.duration;
+			}
+			..table.push(owner.events,ev);
+			return ev;
+		};
+		
+		//在时间 t 放置音效预设（见 av.audio.sfx）；未指定 seed 时同名音效每次自动换一个变体；返回生成的片段
+		sfx = function(t,name,opt){
+			var o = ..table.assign({},opt);
+			var n = (owner.sfxCount[name] : 0) + 1;
+			owner.sfxCount[name] = n;
+			if(o.seed === null) o.seed = owner.seed * 1000 + n;
+			var bus = o.bus;
+			var source = o.source;
+			o.bus = null;
+			o.source = null;
+			var c = ..av.audio.sfx(name,o);
+			owner.add(t,c,{bus = bus;name = name;source = source});
+			return c;
+		};
+		
+		//放置音乐片段（music 总线）：opt.at 开始时间（默认 0）、opt.gain dB、opt.fadeOut 在视频结尾前淡出的秒数
+		music = function(clip,opt){
+			opt = opt : {};
+			var c = clip;
+			if(opt.fadeOut){
+				var at = opt.at : 0;
+				var len = math.min(c.duration,owner.duration - at + c.anchor);
+				c = c.slice(0,len);
+				c.anchor = clip.anchor;
+				c.fade(0,opt.fadeOut);
+			}
+			return owner.add(opt.at : 0,c,{bus = "music";gain = opt.gain;name = opt.name : "music";source = "music"});
+		};
+		
+		//渲染混音，返回立体声 av.audio.clip（附 report 字段）：opt.lufs 目标响度（默认 -16，false 不归一化）、
+		//opt.truePeak 真峰值上限 dBTP（默认 -1.5：AAC 编码会使真峰值升高约 0.7dB，false 不限幅）、opt.maxLimit 限幅器最多衰减 dB（默认 6）、
+		//opt.lowcut 低切 Hz（默认 25）、opt.fadeOut 结尾淡出秒数（默认 0.05）、opt.bar/eventMetrics 生成可复现预检指标
+		//eventMetrics 在 duck 后、母带低切/响度归一/限幅之前测量，delta 不包含统一 master gain
+		render = function(opt){
+			opt = opt : {};
+			var sr = owner.sampleRate;
+			var n = owner.frames;
+			var report = {buses = {}};
+			
+			//总线副本（渲染可重复执行）
+			var work = {};
+			for(i,name in owner.busOrder){
+				var b = owner.buses[name];
+				var c = b.clip.copy();
+				if(b.gain) c.gain(b.gain);
+				work[name] = c;
+			}
+			
+			//闪避
+			for(i,name in owner.busOrder){
+				var b = owner.buses[name];
+				var d = b.duck;
+				var st = {lufs = work[name].loudness();peak = work[name].peak();gain = num(b.gain,0);duckReduction = 0};
+				if(d){
+					var sc = ..av.audio.clip(0,2,sr,n);
+					var has = false;
+					for(j,other in owner.busOrder){
+						var use = other != name;
+						if(d.by) use = !!..table.find(d.by,other);
+						if(use){ sc.mix(work[other],0); has = true; }
+					}
+					if(has){
+						var c = work[name];
+						st.duckReduction = ..av.audio.dsp.duck(c.buf[1],c.buf[2],n,sc.buf[1],sc.buf[2],num(d.threshold,-45),num(d.range,15),num(d.amount,4),num(d.attack,0.01),num(d.release,0.3),sr);
+						st.duckAmount = num(d.amount,4);
+					}
+				}
+				st.afterDuckLufs = work[name].loudness();
+				st.duckDrop = st.lufs - st.afterDuckLufs;
+				report.buses[name] = st;
+			}
+			
+			//汇总
+			var master = ..av.audio.clip(0,2,sr,n);
+			for(i,name in owner.busOrder) master.mix(work[name],0);
+			//局部比较必须同级：都在 duck 后、母带低切/归一化/限幅之前测量。
+			var metricMix;
+			if(opt.eventMetrics) metricMix = master.copy();
+			var lc = num(opt.lowcut,25);
+			if(lc) master.hp(lc);
+			
+			var sourceCounts = {};
+			for(i,ev in owner.events){
+				var source = ev.source;
+				if(source === null) source = ev.bus;
+				sourceCounts[source] = (sourceCounts[source] : 0) + 1;
+			}
+			report.eventsBySource = sourceCounts;
+			report.premixEvents = #owner.events;
+			var before = master.loudness();
+			report.inputLufs = before;
+			var target = opt.lufs;
+			if(target === null) target = -16;
+			var tp = opt.truePeak;
+			if(tp === null) tp = -1.5;
+			var maxLimit = num(opt.maxLimit,6);
+			
+			var out = master;
+			var gain = 0;
+			if(target !== false && before > -150) gain = target - before;
+			if(tp !== false){
+				//限幅会降低响度：按差额补偿增益后重新限幅（最多 3 轮），限幅衰减不超过 maxLimit
+				for(k=1;3){
+					out = master.copy().gain(gain).limit({ceiling = tp});
+					if(target === false || before <= -150) break;
+					var now = out.loudness();
+					var diff = target - now;
+					if(diff < 0.3) break;
+					if(out.gainReduction >= maxLimit){
+						report.warning = "响度未达目标：限幅衰减已达 " ++ math.round(out.gainReduction * 10) / 10 ++ " dB";
+						break;
+					}
+					gain = gain + diff;
+				}
+				report.limiter = math.round(out.gainReduction * 100) / 100;
+			}
+			elseif(gain){
+				out = master.copy().gain(gain);
+			}
+			report.gain = math.round(gain * 100) / 100;
+			
+			var fo = num(opt.fadeOut,0.05);
+			if(fo > 0) out.fade(0,fo);
+			
+			var a = out.analyze();
+			report.lufs = a.lufs;
+			report.truePeak = a.truePeak;
+			report.peak = a.peak;
+			report.shortTermMax = a.shortTermMax;
+			report.events = #owner.events;
+			if(opt.bar && opt.bar > 0){
+				report.bars = {};
+				var barStart = num(opt.barOffset,0) % opt.bar;
+				if(barStart > 0){
+					var firstEnd = math.min(owner.duration,barStart);
+					var first = out.slice(0,firstEnd);
+					..table.push(report.bars,{start = 0;["end"] = firstEnd;lufs = first.loudness();peak = first.peak()});
+				}
+				var a = barStart;
+				while(a < owner.duration){
+					var z = math.min(owner.duration,a + opt.bar);
+					var seg = out.slice(a,z);
+					..table.push(report.bars,{start = a;["end"] = z;lufs = seg.loudness();peak = seg.peak()});
+					a = z;
+				}
+			}
+			if(opt.eventMetrics){
+				report.eventMetrics = [];
+				report.eventMetricStage = "post-duck/pre-master";
+				report.eventMetricScope = "window-all-nonmusic";
+				for(i,ev in owner.events){
+					if(ev.bus == "music") continue;
+					var a = math.max(0,ev.start - 0.08);
+					var z = math.min(owner.duration,ev["end"] + 0.08);
+					if(z <= a) continue;
+					var all = metricMix.slice(a,z);
+					var busLufs,musicLufs = -200,-200;
+					if(work[ev.bus]) busLufs = work[ev.bus].slice(a,z).loudness();
+					if(work.music) musicLufs = work.music.slice(a,z).loudness();
+					var mixLufs = all.loudness();
+					var delta;
+					if(musicLufs > -150 && mixLufs > -150) delta = mixLufs - musicLufs;
+					..table.push(report.eventMetrics,{t = ev.t;name = ev.name;bus = ev.bus;source = ev.source;start = a;["end"] = z;busLufs = busLufs;musicLufs = musicLufs;mixLufs = mixLufs;delta = delta;musicPresent = musicLufs > -150});
+				}
+			}
+			out.report = report;
+			owner.output = out;
+			return out;
+		};
+	}
+	
+	_meta = {
+		_get = function(k){
+			return methods[k];
+		};
+	}
+}
+
+/**intellisense()
+av.audio.mixer = 时间线混音器
+av.audio.mixer(.(duration,opt) = 创建混音器：duration 总时长（秒）；opt: sampleRate,seed（音效变体基准）
+av.audio.mixer() = !avAudioMixer.
+end intellisense**/
+
+/**intellisense(!avAudioMixer)
+sfx(.(t,name,opt) = 在 t 秒放置音效预设（命中点对齐到 t），返回片段；opt 同 av.audio.sfx，另可指定 bus\n!avAudioClip.
+add(.(t,clip,opt) = 在 t 秒放置片段（clip.anchor 对齐到 t）；opt: bus（默认 "sfx"）,gain dB,pan,name
+music(.(clip,opt) = 放置音乐片段到 music 总线：opt: at,gain dB,fadeOut
+bus(.(name,opt) = 获取或设置总线：opt: gain dB,duck {amount,by,threshold,range,attack,release} 或 false
+render(.(opt) = 渲染并返回立体声片段（report 字段为指标）；\nopt: lufs（默认 -16）,truePeak（默认 -1.5）,maxLimit,lowcut,fadeOut,bar,barOffset,eventMetrics；eventMetrics 在 duck 后、母带处理前计算\n!avAudioClip.
+events = 已放置的事件数组 {t,name,bus,start,end}
+output = 最近一次 render 的结果\n!avAudioClip.
+duration = 时长（秒）
+frames = 采样帧数
+sampleRate = 采样率
+end intellisense**/

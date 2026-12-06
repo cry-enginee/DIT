@@ -1,0 +1,132 @@
+//metrics 文字测量
+/*
+PPTX 文字测量（不启动 Office）：GDI+ 通用排版格式测行数 + PowerPoint 行高经验模型。
+只读 layout 解析结果，不生成 XML、不访问文件。GDI+ 对象在本模块内创建与释放。
+模型来自对 54 个 PowerPoint 实测文本框的对照（见开发报告）：
+单倍行高 = 1.2 × 字号；百分比行距时文本框首行只计入约 47.8% 的额外行距；段前/后距照加。
+*/
+import gdip;
+import gdip.stringFormat;
+namespace fsys.openXml.pptx.metrics;
+
+var layout = ..fsys.openXml.pptx.layout;
+
+// 经验模型参数（point 单位均按 72 DPI）。
+SINGLE_LINE = 1.2;
+FIRST_LINE_EXTRA = 0.478;
+// 宽度余量：GDI+ 中文行宽比 PowerPoint 宽约 3%（标点挤压），测量时把可用宽度放大同样比例，
+// 使折行更接近 PowerPoint；设为 1 则保持 GDI+ 原始结果（更保守）。
+WIDTH_SLACK = 1.0;
+
+var FALLBACK_FACES = ["Microsoft YaHei","SimSun","Arial"];
+
+// 简单判断字符串是否包含东亚文字（UTF-8 三字节及以上字符中的 CJK 区段）。
+var hasEastAsian = function(s){
+    for m in ..string.gmatch(s,":") {
+        var code=..string.charCodeAt(m,1);
+        if(code && ((code>=0x2E80 && code<=0x9FFF) || (code>=0xAC00 && code<=0xD7AF) || (code>=0xF900 && code<=0xFAFF) || (code>=0xFF00 && code<=0xFFEF) || (code>=0x3000 && code<=0x303F))) return true;
+    }
+    return false;
+}
+
+class session {
+    ctor(){
+        this.bitmap = ..gdip.bitmap(16,16);
+        this.graphics = ..gdip.graphics(this.bitmap);
+        this.graphics.textRenderingHint = 4/*_TextRenderingHintAntiAlias*/;
+        this.format = ..gdip.stringFormat.genericTypographic();
+        this.fonts = {};
+        this.missing = {};
+    };
+    // 返回 gdip.font；字体缺失时依次回退，并记录缺失的字体名。
+    font = function(face,size,bold,italic){
+        var style = (bold ? 1 : 0) | (italic ? 2 : 0);
+        var key = face ++ "|" ++ size ++ "|" ++ style;
+        var f = this.fonts[key];
+        if(f) return f;
+        f = ..gdip.font(face,size*96/72,style,2/*_UnitPixel*/);
+        if(!f){
+            this.missing[face] = true;
+            for i,fb in FALLBACK_FACES {
+                f = ..gdip.font(fb,size*96/72,style,2/*_UnitPixel*/);
+                if(f) break;
+            }
+        }
+        this.fonts[key] = f;
+        return f;
+    };
+    // 测量单个段落（可含软换行）在给定可用宽度内的行数与最大行宽（point）。
+    // 同一段落多个运行按段内最大字号与主字体测量，这是保守估计；不模拟逐运行混排。
+    paragraph = function(p,width,slack){
+        if(slack===null) slack=1;
+        var pieces=[],maxSize=0,face,bold,italic,longest=0;
+        for i,r in p.runs {
+            if(r.softBreak){ ..table.push(pieces,'\n'); continue; }
+            ..table.push(pieces,r.text);
+            var st=r.style;
+            if(st.size>maxSize) maxSize=st.size;
+            var l=#r.text;
+            if(l>=longest || face===null){
+                longest=l;
+                // 中文内容优先用 ea 字体，否则用 latin 字体。
+                face = hasEastAsian(r.text) ? (st.ea : st.latin) : (st.latin : st.ea);
+                bold=st.bold;italic=st.italic;
+            }
+        }
+        if(!maxSize){
+            // 空段落：用段落第一个运行的样式（运行为空文本时仍有样式）。
+            for i,r in p.runs { if(r.style){maxSize=r.style.size;face=r.style.ea : r.style.latin;bold=r.style.bold;italic=r.style.italic;break;} }
+        }
+        if(!maxSize) maxSize=18;
+        if(!face) face="Microsoft YaHei";
+        var str=..string.join(pieces,"");
+        if(!#str) str=" ";
+        var font=this.font(face,maxSize,bold,italic);
+        if(!font) return 1,0,maxSize;
+        var avail=width-p.marginLeft;
+        if(avail<1) avail=1;
+        var bound,fitted,lines=this.graphics.measureString(str,font,::RECTF(0,0,avail*slack*96/72,1000000),this.format);
+        if(!lines || lines<1) lines=1;
+        return lines,bound.width*72/96,maxSize;
+    };
+    delete = function(){
+        for k,f in this.fonts { if(f) f.delete(); }
+        this.fonts = {};
+        if(this.format){ this.format.delete(); this.format=null; }
+        if(this.graphics){ this.graphics.delete(); this.graphics=null; }
+        if(this.bitmap){ this.bitmap.delete(); this.bitmap=null; }
+    };
+}
+
+// 估算解析后的文字模型（layout.text 的返回值）在给定文本区域宽度内所需的高度。
+// width/height 为文本区域（已扣除内边距）宽高，单位 point。
+// 返回 {height;lines;maxLineWidth;paragraphs=[{lines;height;width}]}
+measureText = function(sess,model,width){
+    var total,lineSum,maxWidth=0,0,0;
+    var detail=[];
+    for(i=1,#model.paragraphs){
+        var p=model.paragraphs[i];
+        var lines,w,size=sess.paragraph(p,width,WIDTH_SLACK);
+        if(w>maxWidth) maxWidth=w;
+        lineSum+=lines;
+        var spacing=1;
+        if(p.lineSpacing!==null) spacing=p.lineSpacing/100;
+        var lineHeight=SINGLE_LINE*size*spacing;
+        var first=SINGLE_LINE*size*spacing;
+        if(i==1) first=SINGLE_LINE*size*(1+(spacing-1)*FIRST_LINE_EXTRA);
+        var h=first+(lines-1)*lineHeight;
+        if(i>1 && p.spaceBefore!==null) h+=p.spaceBefore;
+        if(i<#model.paragraphs && p.spaceAfter!==null) h+=p.spaceAfter;
+        total+=h;
+        ..table.push(detail,{lines=lines;height=h;width=w;fontSize=size});
+    }
+    return {height=total;lines=lineSum;maxLineWidth=maxWidth;paragraphs=detail};
+}
+
+/*****intellisense()
+fsys.openXml.pptx.metrics = PPTX 文字高度估算；GDI+ 测行数 + PowerPoint 行高经验模型，不启动 Office。\n结果是估算值，不是排版引擎；供 builder.check 做溢出预警。
+fsys.openXml.pptx.metrics.session() = 创建测量会话（缓存 GDI+ 字体），用完必须调用 delete。\nmissing 字段记录系统缺失并已回退的字体名。
+fsys.openXml.pptx.metrics.measureText(session,model,width) = 估算 layout.text 模型在文本区宽度内的高度（point）。\n返回 height,lines,maxLineWidth,paragraphs。同段多运行按最大字号估算，偏保守。
+fsys.openXml.pptx.metrics.SINGLE_LINE = 单倍行高与字号之比，默认 1.2
+fsys.openXml.pptx.metrics.FIRST_LINE_EXTRA = 百分比行距时首行计入的额外行距比例，默认 0.478
+end intellisense*****/

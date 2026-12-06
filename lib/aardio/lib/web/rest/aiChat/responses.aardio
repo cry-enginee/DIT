@@ -1,0 +1,513 @@
+//Responses API 协议适配（web.rest.aiChat 内部模块）
+import JSON;
+
+namespace web.rest.aiChat.responses;
+
+//复制 JSON 兼容数据并保留纯数组，尤其不能把 reasoning.summary=[] 复制成 {}。
+cloneValue = function(value){
+	if(type(value)!=="table") return value;
+	return ..table.assignDeep(,value);
+}
+
+textContent = function(content){
+	var contentType = type(content);
+	if(contentType==="string") return content;
+	if(contentType!=="table") return "";
+	
+	var parts = [];
+	for(i=1;#content;1){
+		var part = content[i];
+		if(type.isString(part)){
+			..table.push(parts,part);
+		}
+		elseif(type(part)==="table"){
+			var text = part[["text"]] || part[["refusal"]];
+			if(#text) ..table.push(parts,text);
+		}
+	}
+	return ..string.join(parts,'\n\n');
+}
+
+var appendSystemText = function(parts,msg){
+	var text = textContent(msg[["content"]]);
+	if(..string.find(text,"\S")) ..table.push(parts,text);
+}
+
+messageInput = function(msg){
+	var role = msg[["role"]];
+	if(role!=="user" && role!=="assistant" && role!=="developer") return;
+	
+	var content = msg[["content"]];
+	if(type.isString(content)){
+		return {role=role;content=content};
+	}
+	if(type(content)!=="table") return;
+	
+	//Responses 的图像输入只允许来自 user。历史 assistant 内容仅保留可见文本。
+	if(role==="assistant"){
+		var text = textContent(content);
+		if(#text) return {role=role;content=text};
+		return;
+	}
+	
+	var converted = [];
+	for(i=1;#content;1){
+		var part = content[i];
+		if(type.isString(part)){
+			..table.push(converted,{type="input_text";text=part});
+		}
+		elseif(type(part)==="table"){
+			var partType = part[["type"]];
+			if(role==="developer" && partType==="input_text"){
+				if(#part[["text"]]) ..table.push(converted,cloneValue(part));
+			}
+			elseif(partType==="text" || partType==="input_text"){
+				if(#part[["text"]]) ..table.push(converted,{type="input_text";text=part.text});
+			}
+			elseif(role==="developer"){
+				//旧通用消息也允许只有 text 字段的文本块。
+				var text = part[["text"]] || part[["refusal"]];
+				if(#text) ..table.push(converted,{type="input_text";text=text});
+			}
+			elseif(partType==="image_url"){
+				var image = part[["image_url"]];
+				var imageUrl = image[["url"]] || image;
+				if(#imageUrl){
+					..table.push(converted,{
+						type = "input_image";
+						image_url = imageUrl;
+						detail = image[["detail"]];
+					});
+				}
+			}
+			elseif(partType==="input_image" || partType==="input_file"){
+				..table.push(converted,cloneValue(part));
+			}
+		}
+	}
+	
+	if(#converted) return {role=role;content=converted};
+}
+
+requestInput = function(client,chatMessages){
+	var input = [];
+	var prefix = [];
+	var first = 1;
+	//仅连续的前置 system 可合并；即使某条非 system 不生成 input，也不能跨过它。
+	while(first<=#chatMessages && chatMessages[first][["role"]]==="system"){
+		appendSystemText(prefix,chatMessages[first]);
+		first++;
+	}
+	var hasDeveloper = #prefix>0;
+	if(hasDeveloper) ..table.push(input,{role="developer";content=..string.join(prefix,'\n\n')});
+	
+	var turn = [];
+	for(i=first;#chatMessages;1){
+		var msg = chatMessages[i];
+		var role = msg[["role"]];
+		if(role==="system"){
+			appendSystemText(turn,msg);
+			continue;
+		}
+		//原生 item 保留所有字段（含思考密文、工具结果）；不改写工作历史。
+		var item = msg[["type"]] ? cloneValue(msg) : messageInput(msg);
+		if(!item) continue;
+		if(role==="developer"){
+			if(..string.find(textContent(item[["content"]]),"\S")) hasDeveloper = true;
+			elseif(!msg[["type"]]) continue; //不为普通历史生成空 developer 消息
+		}
+		..table.push(input,item);
+	}
+	//有实际 developer 规则时避免兼容网关在 instructions 为空时注入整套默认提示词。
+	if(hasDeveloper && !#turn) return input,"Follow the developer guidance in input.";
+	return input,..string.join(turn,'\n\n');
+}
+
+convertTools = function(tools){
+	if(!tools) return;
+	var result = [];
+	for(i=1;#tools;1){
+		var tool = tools[i];
+		if(tool[["type"]]==="function" && tool[["function"]]){
+			var func = tool.function;
+			..table.push(result,{
+				type = "function";
+				name = func[["name"]];
+				description = func[["description"]];
+				parameters = func[["parameters"]];
+				strict = func[["strict"]];
+			});
+		}
+		else {
+			..table.push(result,cloneValue(tool));
+		}
+	}
+	return result;
+}
+
+reasoningConfig = function(reasoning){
+	if(type(reasoning)!=="table") return reasoning;
+	
+	var result = cloneValue(reasoning);
+	var exclude = result[["exclude"]];
+	result.exclude = null;
+	result.maxTokens = null;
+	if(result[["summary"]]===null && !exclude && result[["effort"]]!=="none"){
+		result.summary = "auto";
+	}
+	return result;
+}
+
+includeEncryptedReasoning = function(params,cfg){
+	//工具链需要在 store=false 的后续请求中原样重放 reasoning。
+	//即使调用方没有显式配置 reasoning，推理模型也可能按默认策略返回 reasoning item。
+	if(!#cfg.tools || cfg.reasoning[["effort"]]==="none") return;
+	
+	var includeItems = params[["include"]];
+	if(type.isString(includeItems)) includeItems = [includeItems];
+	elseif(type(includeItems)!=="table") includeItems = [];
+	else includeItems = cloneValue(includeItems);
+	
+	if(!..table.find(includeItems,"reasoning.encrypted_content")){
+		..table.push(includeItems,"reasoning.encrypted_content");
+	}
+	params.include = includeItems;
+}
+
+buildParams = function(client,chatMessages,sendBackProtocol){
+	var cfg = client.config;
+	var input,turnInstructions = requestInput(client,chatMessages);
+	var reasoning = reasoningConfig(cfg.reasoning);
+	
+	var apiUrlInfo = ..inet.url.split(cfg.url);
+	if(apiUrlInfo[["host"]]==="ark.cn-beijing.volces.com" && type(reasoning)==="table"){
+		reasoning.summary = null;
+	}
+	
+	var params = {
+		model = cfg.model;
+		input = input;
+		instructions = turnInstructions;
+		max_output_tokens = cfg.maxTokens;
+		temperature = cfg.temperature;
+		top_p = cfg.topP;
+		tools = convertTools(cfg.tools);
+		reasoning = reasoning;
+		thinking = cloneValue(cfg.thinking);//非官方兼容字段
+		tool_choice = (sendBackProtocol===null) ? cfg.toolChoice : null;
+		store = false;
+	};
+	
+	includeEncryptedReasoning(params,cfg);
+	return params;
+}
+
+parseOutput = function(client,response){
+	var textParts = [];
+	var reasoningParts = [];
+	var toolCallings = [];
+	var output = response[["output"]];
+	
+	for(i=1;#output;1){
+		var item = output[i];
+		if(item[["type"]]==="message"){
+			var content = item[["content"]];
+			for(k=1;#content;1){
+				var part = content[k];
+				if(part[["type"]]==="output_text" && #part[["text"]]){
+					..table.push(textParts,part.text);
+				}
+				elseif(part[["type"]]==="refusal" && #part[["refusal"]]){
+					..table.push(textParts,part.refusal);
+				}
+			}
+		}
+		elseif(item[["type"]]==="reasoning"){
+			var summary = item[["summary"]];
+			 
+			for(k=1;#summary;1){
+				if(#summary[k][["text"]]) ..table.push(reasoningParts,summary[k].text);
+			}
+			var content = item[["content"]];
+			for(k=1;#content;1){
+				if(#content[k][["text"]]) ..table.push(reasoningParts,content[k].text);
+			}
+		}
+		elseif(item[["type"]]==="function_call"){
+			..table.push(toolCallings,{
+				id = item[["call_id"]];
+				call_id = item[["call_id"]];
+				name = item[["name"]];
+				arguments = item[["arguments"]];
+			});
+		}
+	}
+	
+	var text = ..string.join(textParts,"");
+	if(!#text) text = response[["output_text"]] || "";
+	var reasoning = ..string.join(reasoningParts,'\n\n');
+	response.output_text = text;
+	client.reasoningContent = reasoning;
+	client.toolCallings = #toolCallings ? toolCallings : null;
+	return text,reasoning,toolCallings;
+}
+
+newStreamState = function(){
+	return {
+		text = "";
+		reasoning = "";
+		toolCallings = [];
+		toolMap = {};
+		outputItems = [];
+	};
+}
+
+appendStreamToolCall = function(streamState,data,item,argumentsDone){
+	data = data || {};
+	item = item || {};
+	
+	var callId = item[["call_id"]] || data[["call_id"]];
+	var itemId = item[["id"]] || data[["item_id"]];
+	var outputIndex = data[["output_index"]];
+	var keys = [];
+	if(#callId) ..table.push(keys,"call:" + callId);
+	if(#itemId) ..table.push(keys,"item:" + itemId);
+	if(outputIndex !== null) ..table.push(keys,"output:" + outputIndex);
+	
+	var target;
+	for(i=1;#keys;1){
+		target = streamState.toolMap[keys[i]];
+		if(target) break;
+	}
+	
+	if(!target){
+		target = {};
+		..table.push(streamState.toolCallings,target);
+		if(!#keys) ..table.push(keys,"generated:" + #streamState.toolCallings);
+	}
+	for(i=1;#keys;1) streamState.toolMap[keys[i]] = target;
+	
+	if(#callId){
+		target.id = callId;
+		target.call_id = callId;
+	}
+	if(#item[["name"]]) target.name = item.name;
+	elseif(#data[["name"]]) target.name = data.name;
+	
+	var args = item[["arguments"]];
+	if(args === null) args = data[["arguments"]];
+	if(args === null) args = data[["delta"]];
+	if(args !== null){
+		if(argumentsDone) target.arguments = args;
+		elseif(#args) target.arguments = (target[["arguments"]] || "") ++ args;
+	}
+	return target;
+}
+
+streamErrorMessage = function(data){
+	if(type.isString(data)) return data;
+	var err = data[["error"]];
+	if(type.isString(err)) return err;
+	if(err) return ..JSON.stringify(err,true,false);
+	// Responses 的扁平 error 事件把 code 与 message 放在事件本身；有 code 时必须保留整个事件，
+	// 否则 context_length_exceeded 会在上层丢失，无法触发工具历史裁剪。
+	if(data[["code"]]!==null) return ..JSON.stringify(data,true,false);
+	if(#data[["message"]]) return data.message;
+	return ..JSON.stringify(data,true,false);
+}
+
+handleStreamEvent = function(client,chatMessages,streamState,eventStream,writeDelta){
+	//SSE 终态必须幂等：部分兼容服务可能重复发送终态或畸形尾块，不能污染状态或重复提交原生 output Items。
+	if(streamState[["completed"]]) return;
+	if(streamState[["error"]]) return false;
+	
+	if(type(eventStream)==="string"){
+		if(..string.trim(eventStream)==="[DONE]") return;
+		var parsed = ..JSON.tryParse(eventStream);
+		if(!parsed){
+			streamState.error = eventStream;
+			return false;
+		}
+		eventStream = parsed;
+	}
+	
+	var data = eventStream[["data"]];
+	if(type.isString(data)){
+		if(..string.trim(data)==="[DONE]") return;
+		data = ..JSON.tryParse(data) || data;
+	}
+	if(data === null) data = eventStream;
+	if(type(data)!=="table") return;
+	
+	var eventName = eventStream[["event"]] || data[["type"]];
+	if(eventName==="response.output_text.delta"){
+		var delta = data[["delta"]] || "";
+		if(#delta){
+			streamState.text ++= delta;
+			streamState.hasContent = true;
+			return writeDelta(delta);
+		}
+		return;
+	}
+	
+	if(eventName==="response.reasoning_summary_text.delta"
+		|| eventName==="response.reasoning_text.delta"){
+		var delta = data[["delta"]] || "";
+		if(#delta){
+			streamState.reasoning ++= delta;
+			var reasoningType = eventName==="response.reasoning_summary_text.delta" ? "summary" : "text";
+			return writeDelta("",delta,reasoningType);
+		}
+		return;
+	}
+	
+	if(eventName==="response.output_item.added"){
+		var item = data[["item"]];
+		if(item[["type"]]==="function_call") appendStreamToolCall(streamState,data,item);
+		return;
+	}
+	if(eventName==="response.function_call_arguments.delta"){
+		appendStreamToolCall(streamState,data,null);
+		return;
+	}
+	if(eventName==="response.function_call_arguments.done"){
+		appendStreamToolCall(streamState,data,null,true);
+		return;
+	}
+	if(eventName==="response.output_item.done"){
+		var item = data[["item"]];
+		if(item){
+			var outputIndex = data[["output_index"]];
+			if(outputIndex !== null) streamState.outputItems[outputIndex+1] = cloneValue(item);
+			else ..table.push(streamState.outputItems,cloneValue(item));
+		}
+		if(item[["type"]]==="function_call") appendStreamToolCall(streamState,data,item,true);
+		return;
+	}
+	
+	if(eventName==="response.completed"){
+		var response = data[["response"]] || data;
+		if(response[["status"]]===null) response.status = "completed";
+		if(!#response[["output"]] && #streamState.outputItems){
+			response.output = cloneValue(streamState.outputItems);
+		}
+		streamState.response = response;
+		client.lastResponseDataObject = response;
+		
+		var text,reasoning,toolCallings = parseOutput(client,response);
+		var continueReceiving = true;
+		if(!#streamState.text && #text){
+			streamState.text = text;
+			streamState.hasContent = true;
+			if(false === writeDelta(text)) continueReceiving = false;
+		}
+		if(continueReceiving && !#streamState.reasoning && #reasoning){
+			streamState.reasoning = reasoning;
+			if(false === writeDelta("",reasoning,"summary")) continueReceiving = false;
+		}
+		
+		if(!#toolCallings){
+			var completedToolCallings = [];
+			for(i=1;#streamState.toolCallings;1){
+				var tc = streamState.toolCallings[i];
+				if(#tc[["name"]] && #tc[["call_id"]]) ..table.push(completedToolCallings,tc);
+			}
+			toolCallings = completedToolCallings;
+			client.toolCallings = #toolCallings ? toolCallings : null;
+		}
+		
+		if(!commit(client,chatMessages,response,toolCallings)){
+			client.toolCallings = null;
+			streamState.error = errorMessage(response);
+			return false;
+		}
+		
+		streamState.completed = true;
+		if(!continueReceiving) return false;
+		return; //完成状态由 messages() 收尾统一裁决
+	}
+	
+	if(eventName==="response.failed" || eventName==="response.incomplete"){
+		var response = data[["response"]] || data;
+		client.toolCallings = null;
+		streamState.response = response;
+		streamState.error = errorMessage(response);
+		client.lastResponseDataObject = response;
+		client.lastResponseErrorData = streamState.error;
+		return false;
+	}
+	if(eventName==="error"){
+		client.toolCallings = null;
+		streamState.error = streamErrorMessage(data);
+		client.lastResponseDataObject = data;
+		client.lastResponseErrorData = streamState.error;
+		return false;
+	}
+}
+
+pendingToolCallings = function(chatMessages){
+	var completed = {};
+	for(i=1;#chatMessages;1){
+		var item = chatMessages[i];
+		if(item[["type"]]==="function_call_output" && #item[["call_id"]]){
+			completed[item.call_id] = true;
+		}
+	}
+	
+	var result = [];
+	for(i=1;#chatMessages;1){
+		var item = chatMessages[i];
+		if(item[["type"]]==="function_call"
+			&& #item[["call_id"]]
+			&& !completed[item.call_id]){
+			..table.push(result,{
+				id = item.call_id;
+				call_id = item.call_id;
+				name = item[["name"]];
+				arguments = item[["arguments"]];
+			});
+		}
+	}
+	return #result ? result : null;
+}
+
+commit = function(client,chatMessages,response,toolCallings){
+	if(response[["status"]]!=="completed") return false;
+	if(!#toolCallings) return true;
+	
+	var output = response[["output"]];
+	var hasFunctionCall;
+	for(i=1;#output;1){
+		var item = output[i];
+		if(type(item)==="table"){
+			if(item[["type"]]==="function_call") hasFunctionCall = true;
+			..table.push(chatMessages,cloneValue(item));
+		}
+	}
+	
+	//兼容极少数只在事件分片中给出工具调用、completed 对象却省略 output 的服务端。
+	if(!hasFunctionCall){
+		for(i=1;#toolCallings;1){
+			var tc = toolCallings[i];
+			..table.push(chatMessages,{
+				type = "function_call";
+				call_id = tc[["call_id"]] || tc[["id"]];
+				name = tc[["name"]];
+				arguments = tc[["arguments"]];
+			});
+		}
+	}
+	return true;
+}
+
+errorMessage = function(response){
+	var err = response[["error"]];
+	if(type.isString(err)) return err;
+	if(err) return ..JSON.stringify(err,true,false);
+	
+	if(response[["status"]]==="incomplete"){
+		var detail = response[["incomplete_details"]];
+		return detail ? ..JSON.stringify(detail,true,false) : "Responses API 返回 incomplete 状态";
+	}
+	return "Responses API 未返回 completed 状态";
+}

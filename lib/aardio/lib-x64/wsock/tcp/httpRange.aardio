@@ -1,0 +1,108 @@
+//httpRange 随机范围响应
+import inet.httpRange;
+
+namespace wsock.tcp.httpRange {
+    var validSize = function(n){
+        return type(n)=="number" && n>=0 && n<=9007199254740991 && n%1==0;
+    };
+    var flushHeaders = function(response){
+        // asyncHttpServer buffers headers on an otherwise empty response.
+        if(response.open) response.open();
+        if(response.flush) response.flush();
+    };
+    var reject = function(response,status,reason){
+        response.status=status;
+        response.headers["Content-Length"]=0;
+        response.headers["Content-Range"]=null;
+        response.headers["Transfer-Encoding"]=null;
+        flushHeaders(response);
+        return null,reason;
+    };
+    var selectRange = function(response,request,size,contentType){
+        response.charset="";
+        response.contentType=contentType;
+        // simpleHttpServer writes contentType itself; avoid a duplicate Content-Type.
+        response.headers["Content-Type"]=null;
+        response.headers["Transfer-Encoding"]=null;
+        response.headers["Content-Range"]=null;
+        response.headers["Accept-Ranges"]="bytes";
+        if(request.method!="GET" && request.method!="HEAD"){
+            response.headers.Allow="GET, HEAD";
+            return reject(response,405,"Method not allowed");
+        }
+        var header;
+        // RFC 9110: Range only applies to GET, never to HEAD.
+        if(request.method=="GET") header=request.headers[["range"]];
+        var ifRange=request.headers[["if-range"]];
+        if(header && ifRange){
+            var etag=response.headers.ETag : response.headers.Etag;
+            var etagMatch = type(etag)=="string" && ..string.match(etag,`^"[!#-~]*"$`) && ifRange===etag;
+            if(!etagMatch){
+                // If-Range 也可以使用 HTTP-date；只有资源未在该时间之后修改时才使用 Range。
+                var ifRangeDate = ..time.gmt(ifRange);
+                var lastModified = response.headers[["Last-Modified"]] : response.headers[["last-modified"]];
+                var lastModifiedDate = lastModified ? ..time.gmt(lastModified);
+                if(!ifRangeDate || !lastModifiedDate || tonumber(lastModifiedDate)>tonumber(ifRangeDate)) header=null;
+            }
+        }
+        var range,err=..inet.httpRange.parse(header,size);
+        if(!range || range.status==416){
+            response.status=416;
+            response.headers["Content-Length"]=0;
+            response.headers["Content-Range"]=..string.format("bytes */%.0f",size);
+            flushHeaders(response);
+            return null,err : "Range not satisfiable";
+        }
+        response.status=range.status==206 ? "206 Partial Content" : "200 OK";
+        response.headers["Content-Length"]=range.length;
+        response.headers["Content-Range"]=range.contentRange;
+        return range;
+    };
+
+    serveView = function(response,request,view,contentType="application/octet-stream",isCancelled,options){
+        if(type(view)!="table" || !validSize(view.size) || type(view.read)!="function") return reject(response,500,"Invalid byte view");
+        if(type(contentType)!="string" || !#contentType) return reject(response,500,"Invalid content type");
+        for(i=1;#contentType){ if(contentType[i]<32 || contentType[i]==127) return reject(response,500,"Invalid content type"); }
+        if(isCancelled!==null && type(isCancelled)!="function") return reject(response,500,"Invalid cancellation predicate");
+        var chunkSize=options[["chunkSize"]];
+        if(chunkSize===null) chunkSize=65536;
+        if(!validSize(chunkSize) || !chunkSize || chunkSize>16*1024*1024) return reject(response,500,"Invalid chunk size");
+        if(isCancelled && isCancelled()) return reject(response,410,"Source cancelled");
+        var range,err=selectRange(response,request,view.size,contentType);
+        if(!range) return null,err;
+        if(request.method=="HEAD" || !range.length){flushHeaders(response);return true;}
+        var pos=range.start;
+        var abortRead = function(status,reason){
+            // Once bytes are sent, leave the advertised length intact and return:
+            // the caller must finish/close this response, never append an error page.
+            if(pos==range.start) return reject(response,status,reason);
+            response.keepAlive=false;
+            return null,reason;
+        };
+        while(pos<=range.end){
+            if(isCancelled && isCancelled()) return abortRead(410,"Source cancelled");
+            var n=..math.min(chunkSize,range.end-pos+1);
+            var body,readErr=view.read(pos,n);
+            if(isCancelled && isCancelled()) return abortRead(410,"Source cancelled");
+            if(!type.isString(body) || #body!=n) return abortRead(502,readErr : "Source short read");
+            var ok,writeErr=response.writeBuffer(body,n);
+            if(!ok){response.keepAlive=false;return null,writeErr : "Response write failed";}
+            pos+=n;
+        }
+        return true;
+    };
+
+    serveBuffer = function(response,request,data,contentType="application/octet-stream",isCancelled,options){
+        if(!type.isString(data)) return reject(response,500,"Expected string or buffer");
+        var view={size=#data;read=function(pos,n){return ..raw.slice(data,pos+1,pos+n);}};
+        return serveView(response,request,view,contentType,isCancelled,options);
+    };
+}
+
+//@guide [» HTTP Range 响应](doc://library/wsock/tcp/httpRange/index.md) [» 相关库: inet.httpRange](doc://library/inet/httpRange/index.md)
+
+/*****intellisense()
+wsock.tcp.httpRange = 把已知长度的二进制表示提供为 HTTP 单 Range 响应。不会自行启动服务、取上游、解码、缓存或管理会话。
+wsock.tcp.httpRange.serveBuffer(.(response,request,data,contentType="application/octet-stream",isCancelled,options) = 在 HTTP 请求回调中返回本函数结果；data 是字符串或 buffer，按原始字节发送。\nGET 支持单 Range 200/206/416；HEAD 忽略 Range、返回完整长度且不读数据；其他方法 405。contentType 默认 application/octet-stream。\n可选 isCancelled() 返回真时停止；options.chunkSize 默认 65536，最多 16 MiB。
+wsock.tcp.httpRange.serveView(.(response,request,view,contentType="application/octet-stream",isCancelled,options) = view={size;read(offset,count)}；偏移从 0 开始，read 须返回恰好 count 字节或 null,err。按需分块读取，不整包分配。\n成功返回 true，失败返回 null,err。发出正文前失败设置空错误响应，取消为410、读取失败为502；开始发送后失败只返回，不追加错误页，调用方应结束响应。\n适用于 simpleHttpServer/asyncHttpServer 的 request/response；请求头使用小写键名。调用前不要发送正文。\nIf-Range 使用匹配的强 ETag 或未晚于资源 Last-Modified 的 HTTP-date 时使用 Range，否则发完整200；不处理其他条件请求。身份验证、访问路径、Cache-Control、ETag、CORS由宿主设置。
+end intellisense*****/

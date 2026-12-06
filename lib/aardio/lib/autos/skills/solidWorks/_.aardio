@@ -1,0 +1,217 @@
+import com.sldWorks;
+
+namespace autos.skills.solidWorks;
+
+version = "0.7.0";
+minAutos = "4.11";
+
+// 不经 COM 的会话健康检查：主线程不泵消息时任何 COM 调用（包括连接）都会无限等待。
+preflight = function(options){
+    if(options===null) options={};
+    if(type(options)=="number") options={timeout=options};
+    if(type(options)!="table") return null,"options 应为表或超时毫秒数。";
+    var timeout=options.timeout;
+    if(timeout===null) timeout=2000;
+    if(type(timeout)!="number" || timeout<50 || timeout>60000) return null,"timeout 应为 50 到 60000 毫秒。";
+    var processId=options.processId;
+    if(processId!==null && (type(processId)!="number" || processId<=0)) return null,"processId 应为正整数。";
+    var detail=..com.sldWorks.probe(timeout,processId);
+    var report={schemaVersion=1;ok=false;running=detail.running;responsive=detail.responsive;timeout=timeout;processes=[];advice=[]};
+    for i,item in detail.processes {
+        var entry={pid=item.pid;responsive=item.responsive;windowCount=item.windowCount;threadCount=item.threadCount;hungThreads=item.hungThreads;dialogs=item.dialogs};
+        if(item.mainWindow) entry.mainWindow=item.mainWindow;
+        ..table.push(report.processes,entry);
+        if(#item.dialogs) ..table.push(report.advice,"进程 " + item.pid + " 有 " + #item.dialogs + " 个可见对话框，先读取 dialogs 的标题与文本；模态对话框会阻塞 COM。");
+        if(!item.responsive) ..table.push(report.advice,"进程 " + item.pid + " 的 UI 线程无响应；不要发送 COM 调用，也不要在代码里强杀进程，等待命令完成或交给人工处理。");
+    }
+    if(!detail.running) ..table.push(report.advice,"没有运行中的 SOLIDWORKS 进程；请先由用户启动，本技能不自动启动实例。");
+    report.ok=detail.running && detail.responsive;
+    return report;
+};
+
+// 纯数据定位凭据，不是 COM 对象、持久实体引用或事务锁。
+var identityFrom = function(app,info){
+    return {
+        processId=app.processId;
+        revision=app.revision;
+        path=info.path;
+        title=info.title;
+        documentType=info.documentType;
+        configuration=info.configuration;
+    };
+};
+
+observe = function(sw,target,options){
+    if(sw===null) return null,"请传入 com.sldWorks 返回的会话。";
+    if(target!==null && (type(target)!="string" || !#target)) return null,"target 应为完整路径或准确标题；省略时只列出会话，不默认选中活动模型。";
+    if(options===null) options={};
+    if(type(options)!="table") return null,"options 必须是表。";
+    for i,key in ["features","mass","listDocuments","faces","properties"] {
+        if(options[key]!==null && type(options[key])!="boolean") return null,key + " 必须是布尔值。";
+    }
+    if(options.probeTimeout!==null && (type(options.probeTimeout)!="number" || options.probeTimeout<50)) return null,"probeTimeout 应为不小于 50 的毫秒数。";
+    var dimensions=options.dimensions;
+    if(dimensions!==null && dimensions!==true && dimensions!==false && type(dimensions)!="string" && type(dimensions)!="table") return null,"dimensions 应为 true、特征名或特征名数组。";
+    var limit=options.featureLimit;
+    if(limit===null) limit=60;
+    if(type(limit)!="number" || limit<1 || limit>10000 || limit!=..math.floor(limit)) return null,"featureLimit 应为 1 到 10000 的整数。";
+    var dimensionLimit=options.dimensionLimit;
+    if(dimensionLimit===null) dimensionLimit=100;
+    if(type(dimensionLimit)!="number" || dimensionLimit<1 || dimensionLimit>10000 || dimensionLimit!=..math.floor(dimensionLimit)) return null,"dimensionLimit 应为 1 到 10000 的整数。";
+
+    // 先做不经 COM 的响应探测：主线程挂起时下面的每个 COM 调用都会无限等待。
+    // 只对真实 COM 会话探测；单元测试传入的普通表模拟对象不探测（可用 options.probe=true 强制）。
+    if(options.probe!==false && (..com.IsObject(sw) || options.probe===true)){
+        var responsive,probe=..com.sldWorks.isResponsive(options.probeTimeout : 1500,sw[["ProcessId"]]);
+        if(!responsive){
+            if(!probe.running) return null,"SOLIDWORKS 未运行或连接的实例已退出。",probe;
+            return null,"SOLIDWORKS 主线程无响应，已跳过全部 COM 读取；请用 preflight() 查看对话框与挂起线程。",probe;
+        }
+    }
+    // 单个外部 COM 读取边界；不重试、不尝试修复 UI/模型。
+    var called,result,message=call(function(){
+        var app=sw.GetAppInfo();
+        var report={schemaVersion=1;app=app;readOk=true;errors=[];scope="session";};
+        var active=sw.ActiveDoc;
+        if(active) report.active={title=active.GetTitle();path=active.GetPathName()};
+        if(target===null || options.listDocuments){
+            report.documents=[];
+            for i,doc in sw.eachDocument(){
+                var info,err=sw.GetDocInfo(doc);
+                if(!info) return null,err;
+                ..table.push(report.documents,{document=info;identity=identityFrom(app,info)});
+            }
+        }
+        if(target===null) return report;
+
+        var doc,err=sw.FindDoc(target);
+        if(!doc) return null,err;
+        var info,infoError=sw.GetDocInfo(doc);
+        if(!info) return null,infoError;
+        report.scope="document";
+        report.document=info;
+        report.identity=identityFrom(app,info);
+        if(options.features){
+            var items,truncated=sw.GetFeatures(doc,limit);
+            if(items){
+                var scan={scope="top-level";limit=limit;count=#items;truncated=truncated;issues=[];errorCount=0;warningCount=0;};
+                for i,item in items {
+                    if(item.code){
+                        ..table.push(scan.issues,item);
+                        if(item.isWarning) scan.warningCount++;
+                        else scan.errorCount++;
+                    }
+                }
+                report.features=items;
+                report.featureScan=scan;
+            }
+            else {
+                report.readOk=false;
+                ..table.push(report.errors,{section="features";message=truncated});
+            }
+        }
+        if(dimensions){
+            // 数组不能包含 null 元素，因此用请求表表示“整个文档”。
+            var requests=[];
+            if(dimensions===true) requests=[{}];
+            elseif(type(dimensions)=="string") requests=[{feature=dimensions}];
+            else { for i,name in dimensions { ..table.push(requests,{feature=name}); } }
+            report.dimensions=[];
+            report.dimensionScan={scope=dimensions===true ? "document" : "features";limit=dimensionLimit;truncated=false;missing=[]};
+            for i,request in requests {
+                var items,truncated=sw.GetDimensions(doc,request.feature,dimensionLimit);
+                if(items){
+                    for j,item in items { ..table.push(report.dimensions,item); }
+                    if(truncated) report.dimensionScan.truncated=true;
+                }
+                else{
+                    ..table.push(report.dimensionScan.missing,{feature=request.feature;message=truncated});
+                    report.readOk=false;
+                    ..table.push(report.errors,{section="dimensions";feature=request.feature;message=truncated});
+                }
+            }
+            report.dimensionScan.count=#report.dimensions;
+        }
+        if(options.faces){
+            if(info.documentType==1){
+                var faces,facesTruncated=sw.GetFaces(doc);
+                if(faces){
+                    report.faces=faces;
+                    report.faceScan={count=#faces;truncated=facesTruncated};
+                }
+                else{
+                    report.readOk=false;
+                    ..table.push(report.errors,{section="faces";message=facesTruncated});
+                }
+            }
+            else report.faceScan={count=0;truncated=false;state="not-applicable"};
+        }
+        if(options.properties){
+            var properties,propertiesError=sw.GetCustomProperties(doc);
+            if(properties) report.properties=properties;
+            else{
+                report.readOk=false;
+                ..table.push(report.errors,{section="properties";message=propertiesError});
+            }
+        }
+        if(options.mass){
+            if(info.documentType==3){
+                report.massState="not-applicable";
+            }
+            else {
+                var mass,massError,status=sw.GetMassProperties(doc);
+                if(mass){
+                    report.mass=mass;
+                    report.massState="available";
+                }
+                else {
+                    report.massState="unavailable";
+                    report.readOk=false;
+                    ..table.push(report.errors,{section="mass";message=massError;status=status});
+                }
+            }
+        }
+        return report;
+    });
+    if(!called) return null,"SOLIDWORKS 观察异常：" ++ tostring(result);
+    return result,message;
+};
+
+resolveTarget = function(sw,identity){
+    if(sw===null) return null,"请传入 com.sldWorks 返回的会话。";
+    if(type(identity)!="table"
+        || type(identity.processId)!="number" || identity.processId<=0
+        || type(identity.revision)!="string" || !#identity.revision
+        || type(identity.path)!="string" || type(identity.title)!="string" || !#identity.title
+        || !..table.find([1,2,3],identity.documentType)){
+        return null,"identity 不完整；请使用 observe 返回的定位凭据。";
+    }
+    if(identity.documentType!=3 && type(identity.configuration)!="string") return null,"identity 缺少配置名称。";
+
+    var called,result,message=call(function(){
+        var app=sw.GetAppInfo();
+        if(app.processId!==identity.processId || app.revision!==identity.revision) return null,"SOLIDWORKS 实例或版本已变化；请重新观察，不能沿用旧凭据。";
+        var key=identity.path;
+        if(!#key) key=identity.title;
+        var doc,err=sw.FindDoc(key);
+        if(!doc) return null,err;
+        var info,infoError=sw.GetDocInfo(doc);
+        if(!info) return null,infoError;
+        if(..string.cmp(info.path,identity.path)) return null,"文档路径已变化；请重新观察。";
+        if(!#identity.path && ..string.cmp(info.title,identity.title)) return null,"未保存文档标题已变化；请重新观察。";
+        if(info.documentType!==identity.documentType) return null,"文档类型与凭据不一致。";
+        if(info.configuration!==identity.configuration) return null,"活动配置与凭据不一致；不会自动切换配置。";
+        return doc;
+    });
+    if(!called) return null,"SOLIDWORKS 目标核对异常：" ++ tostring(result);
+    return result,message;
+};
+
+/*****intellisense()
+autos.skills.solidWorks = SOLIDWORKS 自动化技能包。\n直接复用 com.sldWorks，仅补充纯数据观察与目标身份核对；不自动建模、激活、保存或重试写操作。
+autos.skills.solidWorks.version = 技能包版本。
+autos.skills.solidWorks.minAutos = 最低 Autos 版本。
+autos.skills.solidWorks.preflight(.(options) = 不经 COM 探测 SOLIDWORKS 会话是否可用，返回纯数据 {ok,running,responsive,processes=[{pid,responsive,hungThreads,mainWindow,dialogs}],advice}。\noptions 可为超时毫秒或表 {timeout=2000,processId}。\n连接前、长任务每一步前调用；ok=false 时不要发送 COM 调用（会无限等待），先按 advice 与 dialogs 处理。\n不启动、不杀进程、不点击对话框。
+autos.skills.solidWorks.observe(.(sw,target,options) = 只读观察，返回普通表；失败返回 null,说明[,探测详情]。\nsw 为 com.sldWorks 会话；target 为完整路径或准确标题（不接受 COM 对象）。\n省略 target 仅列出会话，绝不把活动文档自动当作修改目标。\n先做不经 COM 的响应探测（probeTimeout 默认 1500 毫秒），主线程挂起时直接返回错误而不发 COM 调用。\noptions: features=false,mass=false,faces=false,properties=false,listDocuments=false,featureLimit=60,dimensions=特征名/特征名数组/true,dimensionLimit=100,probeTimeout。\n返回 app,active,document（含 units,configurations,material）,identity；会话列表每项含 document,identity。\n按需返回 features,featureScan（草图项含 constrainedStatusName）,dimensions,dimensionScan,faces,faceScan,properties,mass,massState。\nreadOk 仅表示请求的读取成功，不代表模型健康；特征扫描仅顶层，保留 truncated 与非零错误/警告；工程图 massState=not-applicable。\n不激活、不重建、不清选择、不截图、不保存。
+autos.skills.solidWorks.resolveTarget(.(sw,identity) = 核对 observe 返回的 processId,revision,path/title,documentType,configuration。\n匹配时返回原生 IModelDoc2 COM 文档；失败返回 null,说明。\n不回退到活动文档、不激活或切换配置。\n不是文件版本/实体 ID/事务锁，不检测关闭重开同一路径或同名未保存文档被替换。\n写入前仍需核对只读状态、编辑上下文、关键尺寸/特征；另存后重新观察。
+end intellisense*****/

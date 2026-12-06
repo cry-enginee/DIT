@@ -1,0 +1,86 @@
+// Internal execute_code child. The supervisor prepends the literal local cfg table.
+// No user imports, windows or user code are allowed before the parent-owned Job gate.
+::Kernel32.SetErrorMode(3/*SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX*/);
+import thread.event;
+var gate = thread.event.open(cfg.gateName);
+if(!gate || !gate.wait(15000)) ::Kernel32.ExitProcess(0xE101);
+gate.close();
+
+_CONSOLE_NO_PAUSE = true;
+_AARDIO_AUTOS_INVOKED = true;
+import JSON;
+import win;
+import fsys.atomicFile;
+
+var outputBytes = 0;
+var outputTruncated = false;
+var outputError;
+var appendOutput = function(kind,data){
+    if(outputTruncated) return;
+    var line = JSON.stringify({kind=kind;data=JSON.strip(data)}) ++ '\n';
+    if(outputBytes + #line > cfg.outputLimit){
+        outputTruncated = true;
+        line = '{"kind":"truncated"}\n';
+    }
+    var saved,err = string.save(cfg.outputPath,line,true);
+    if(!saved) outputError = err || "Cannot persist captured output";
+    outputBytes += #line;
+}
+..print = function(...){appendOutput("print",[...]);}
+var msgbox = ..win.msgbox;
+if(!cfg.async){
+    ..win.loopMessage = lambda () ..thread.delay(5000);
+    var msgboxStyles = {[35]="question";[16]="error";[64]="info";[33]="test|confirm";[48]="warn"};
+    ..win.msgbox = function(str,title,style,hwndOwner,timeout){
+        appendOutput("msgbox",{
+            message=str;title=title;style=style;styleName=msgboxStyles[style]
+        });
+        var r = msgbox(str,title,style,hwndOwner,timeout || 3000);
+        if(r === 32000/*IDTIMEOUT*/){
+            if(!style || style==="test" || style==="test|confirm" || (type(style)==="number" && (style&1))) return 1;
+            return 6;
+        }
+        return r;
+    }
+}
+
+var uncaughtError;
+global.onError = function(err,over){
+    uncaughtError = err;
+    appendOutput("uncaught",err);
+    ..win.quitMessage();
+    return true;
+}
+
+var src,readError = string.load(cfg.codePath);
+var func,loadError;
+if(src !== null) func,loadError = loadcode(src);
+var ok,result,resultError;
+if(func) ok,result,resultError = call(func,null);
+else {ok=false;result=readError || loadError || "Cannot load child source";}
+
+if(type(..win[["_form"]]) === "class") ..win._form.destroyAll();
+..win.msgbox = msgbox;
+
+var returnError,returnResult;
+if(ok){
+    if(result !== null) resultError = null;
+    returnError = uncaughtError || resultError || outputError;
+    returnResult = JSON.strip(result);
+}
+else returnError = result || uncaughtError || "Child execution failed without an error message";
+
+var response = {
+    protocol=1;taskId=cfg.taskId;ok=!!ok;
+    returnError=returnError;returnResult=returnResult;
+    outputTruncated=outputTruncated;outputError=outputError;
+};
+var encoded = JSON.stringify(response);
+if(#encoded > cfg.resultLimit){
+    encoded = JSON.stringify({
+        protocol=1;taskId=cfg.taskId;ok=false;
+        returnError="Result exceeds the 4 MiB transport limit; save large artifacts to a file and return its path.";
+    });
+}
+var committed = fsys.atomicFile.write(cfg.resultPath,encoded);
+if(!committed.ok || !committed.committed) ::Kernel32.ExitProcess(0xE102);

@@ -1,0 +1,206 @@
+import JSON;
+import inet.url;
+import win.ui;
+import web.view;
+
+namespace autos.skills.videoDownloader.toutiao;
+
+var vd = ..autos.skills.videoDownloader;
+
+$isToutiaoDomain = function(domain){
+	if(!domain) return false;
+	domain = ..string.lower(domain);
+	return domain == "toutiao.com" || ..string.right(domain,#".toutiao.com") == ".toutiao.com";
+}
+
+checkRuntime = function(){
+	var runtime = ..web.view.getRuntimeInfo();
+	if(!runtime) return null,"当前头条解析器依赖 web.view（WebView2），但本机未安装。";
+	return runtime;
+}
+
+$collectUrls = function(stream){
+	var urls = [];
+	if(!stream) return urls;
+	// 用户实测 backup_url 可直接下载，因此优先使用。
+	for i,key in ["backup_url","main_url","backupUrl","mainUrl"] {
+		var value = stream[key];
+		if(type(value) == "string"){
+			if(value && !..table.find(urls,value)) ..table.push(urls,value);
+		}
+		elseif(type(value) == "table"){
+			for j,url in value {
+				if(url && !..table.find(urls,url)) ..table.push(urls,url);
+			}
+		}
+	}
+	return urls;
+}
+
+$videoScore = function(video,index){
+	var meta = video.video_meta || {};
+	var height = tonumber(meta.vheight) || tonumber(video.height) || 0;
+	var width = tonumber(meta.vwidth) || tonumber(video.width) || 0;
+	var bitrate = tonumber(meta.bitrate) || tonumber(video.bitrate) || 0;
+	return height * 1000000000 + width * 1000000 + bitrate + index;
+}
+
+selectVideo = function(videoList){
+	if(type(videoList) != "table") return null;
+	var best,bestScore;
+	for i,video in videoList {
+		var score = $videoScore(video,i);
+		if(!best || score > bestScore) best,bestScore = video,score;
+	}
+	return best;
+}
+
+selectAudio = function(audioList){
+	if(type(audioList) != "table") return null;
+	var best,bestScore;
+	for i,audio in audioList {
+		var meta = audio.audio_meta || {};
+		var score = tonumber(meta.bitrate) || tonumber(audio.bitrate) || i;
+		if(!best || score > bestScore) best,bestScore = audio,score;
+	}
+	return best;
+}
+
+parseRenderData = function(renderData,sourceUrl){
+	if(!renderData) return null,"页面缺少 #RENDER_DATA 内容。";
+	var json = renderData;
+	if(renderData[1] != '{'# && renderData[1] != '['#) json = ..inet.url.decode(renderData);
+	if(!json) return null,"头条页面渲染数据 URL 解码失败。";
+	
+	var jsonData,parseErr = ..JSON.tryParse(json);
+	if(!jsonData) return null,parseErr || "头条页面渲染数据不是有效 JSON。";
+	var root = jsonData.data;
+	if(!root) return null,"头条页面渲染数据缺少 data 字段。";
+	var initial = root.initialVideo;
+	if(!initial) return null,"头条页面渲染数据缺少 initialVideo 字段。";
+	var info = initial.videoPlayInfo;
+	if(!info) return null,"头条页面中没有找到视频播放信息。";
+	
+	var dynamicVideo = info.dynamic_video;
+	var videoList = info.video_list;
+	var audioList;
+	if(dynamicVideo){
+		videoList = videoList || dynamicVideo.dynamic_video_list;
+		audioList = dynamicVideo.dynamic_audio_list;
+	}
+	var video = selectVideo(videoList);
+	var audio = selectAudio(audioList);
+	if(!video) return null,"头条页面没有可下载的视频流。";
+	
+	var videoMeta = video.video_meta || {};
+	var audioInfo;
+	if(audio){
+		var audioMeta = audio.audio_meta || {};
+		audioInfo = {
+			bitrate = audioMeta.bitrate || audio.bitrate;
+			urls = $collectUrls(audio);
+		};
+	}
+	return {
+		site = "toutiao";
+		sourceUrl = sourceUrl;
+		title = initial.title || "头条视频";
+		duration = info.video_duration;
+		video = {
+			width = videoMeta.vwidth || video.width;
+			height = videoMeta.vheight || video.height;
+			bitrate = videoMeta.bitrate || video.bitrate;
+			definition = videoMeta.definition;
+			codec = videoMeta.codec_type;
+			urls = $collectUrls(video);
+		};
+		audio = audioInfo;
+	};
+}
+
+resolve = function(url,timeout=30000){
+	var runtime,err = checkRuntime();
+	if(!runtime) return null,err;
+	var urlInfo = ..inet.url.split(url);
+	if(!$isToutiaoDomain(urlInfo.host)) return null,"不是受支持的头条视频地址。";
+	
+	var wb = ..web.view();
+	if(!wb || !wb.valid) return null,"无法创建用于解析头条页面的 web.view。";
+	wb.go(url);
+	var selector,waitErr = wb.waitEle2("#RENDER_DATA",timeout);
+	if(!selector){
+		wb.close();
+		return null,"等待头条页面 #RENDER_DATA 超时或失败：" + tostring(waitErr);
+	}
+	var renderData = wb.eval(`document.querySelector('#RENDER_DATA').innerText`);
+	wb.close();
+	return parseRenderData(renderData,url);
+}
+
+download = function(url,options){
+	if(!options) options = {};
+	var info,err = resolve(url,options.resolveTimeout || 30000);
+	if(!info) return null,err;
+	
+	var outputPath,pathErr;
+	if(options.outputPath) outputPath,pathErr = vd.normalizeOutputPath(options.outputPath,options.overwrite === true,".mp4");
+	else outputPath = vd.buildOutputPath(info.title,options.outputDir,".mp4",options.overwrite === true);
+	if(!outputPath) return null,pathErr || "无法确定输出路径。";
+	
+	var workDir = ..io.createDir(..io.tmpname("toutiao-download-"));
+	if(!workDir) return null,"无法创建临时下载目录。";
+	var videoPath = ..io.joinpath(workDir,"video.mp4");
+	var audioPath = ..io.joinpath(workDir,"audio.mp4");
+	var headers = { ["User-Agent"] = vd.userAgent };
+	
+	var downloaded,downloadErr = vd.downloadFirst(info.video.urls,videoPath,{
+		headers = headers;
+		referer = url;
+		userAgent = vd.userAgent;
+	});
+	if(!downloaded){
+		if(!options.keepTemp) vd.cleanupWorkDir(workDir);
+		return null,"下载头条视频流失败：" + tostring(downloadErr),workDir;
+	}
+	
+	if(info.audio){
+		downloaded,downloadErr = vd.downloadFirst(info.audio.urls,audioPath,{
+			headers = headers;
+			referer = url;
+			userAgent = vd.userAgent;
+		});
+		if(!downloaded){
+			if(!options.keepTemp) vd.cleanupWorkDir(workDir);
+			return null,"下载头条音频流失败：" + tostring(downloadErr),workDir;
+		}
+		var merged,mergeErr = vd.mergeAv(videoPath,audioPath,outputPath,info.title);
+		if(!merged){
+			if(!options.keepTemp) vd.cleanupWorkDir(workDir);
+			return null,mergeErr,workDir;
+		}
+	}
+	else {
+		var moved,moveErr = vd.moveFile(videoPath,outputPath,true);
+		if(!moved){
+			if(!options.keepTemp) vd.cleanupWorkDir(workDir);
+			return null,moveErr,workDir;
+		}
+	}
+	
+	if(options.verify !== false){
+		var verified,verifyErr = vd.verifyMedia(outputPath);
+		if(!verified) return null,verifyErr,workDir;
+	}
+	if(options.copyToClipboard) vd.copyFileToClipboard(outputPath);
+	if(!options.keepTemp) vd.cleanupWorkDir(workDir);
+	
+	return {
+		path = outputPath;
+		site = info.site;
+		title = info.title;
+		width = info.video.width;
+		height = info.video.height;
+		definition = info.video.definition;
+		separateAudio = info.audio ? true : false;
+	};
+}

@@ -1,0 +1,119 @@
+import autos.skills.solidWorks;
+import JSON;
+
+// 配置驱动的系列零件：一块带孔板 + 三行配置表（厚度 / 孔压缩 / 零件号 / 材料），
+// 再用配置表回读每个配置的质量，保存后关闭重开核对持久化。只创建自己的新零件；结束时关闭本例打开的全部文档。
+var config=...;
+if(config===null) config={};
+assert(type(config)=="table","配置必须是表。");
+var sk=autos.skills.solidWorks;
+var pre=sk.preflight();
+assert(pre.ok,pre.advice : "SOLIDWORKS 未运行或无响应。");
+var sw,err=com.sldWorks(false,config.version);
+assert(sw,err);
+var template=config.template;
+if(template===null){template,err=sw.GetDefaultTemplate(1);assert(template,err);}
+var runName="skill-series-" + tostring(time(),"%Y%m%d-%H%M%S") + "-" + time.tick();
+var root=config.outputRoot : io.getSpecial(0x1c,"aardio\sldWorks\skill-demo");
+var directory=io.createDir(io.joinpath(root,runName));
+assert(directory,"不能创建输出目录。");
+var snapshot=sw.GetDocumentList();
+var report={directory=directory;runName=runName};
+var full=0.08*0.05*0.01;
+var hole=math.pi*0.003**2*0.01;
+var near=function(a,b,tolerance=1e-12){ return type(a)=="number" && math.abs(a-b)<=tolerance; };
+var rowByName=function(sheet,name){ for i,row in sheet.rows { if(row.name==name) return row; } };
+
+var ok,exception=call(function(){
+    // 1. 基础几何：80×50×10 mm 板，一个 φ6 通孔
+    var plate,newErr=sw.NewDoc(1,template);
+    assert(plate,newErr);
+    plate.SetTitle2("AA_Series_" + runName);
+    var planes=[];
+    for i,f in sw.eachFeature(plate){ if(f.GetTypeName2()=="RefPlane") table.push(planes,f); }
+    var baseSketch,sketchErr=sw.NewSketch(plate,planes[1],function(sm){ sm.CreateCornerRectangle(-0.04,-0.025,0,0.04,0.025,0); },"AA_Base");
+    assert(baseSketch,sketchErr);
+    var boss,bossErr=sw.Extrude(plate,baseSketch,{depth=0.01;name="AA_Boss"});
+    assert(boss,bossErr);
+    var holeSketch=sw.NewSketch(plate,planes[1],function(sm){ sm.CreateCircleByRadius(-0.03,-0.015,0,0.003); },"AA_HoleSketch");
+    assert(holeSketch,"孔草图");
+    var cut,cutErr=sw.Extrude(plate,holeSketch,{cut=true;endCondition="throughAll";reverse=true;name="AA_Hole"});
+    assert(cut,cutErr);
+    assert(near(sw.GetMassProperties(plate).volume,full-hole),"基础几何体积不符。");
+
+    // 2. 找到厚度尺寸的短名（D1@AA_Boss），配置表用它作列名
+    var dims=sw.GetDimensions(plate,"AA_Boss");
+    var depthKey;
+    for i,d in dims { if(near(d.value,0.01,1e-9)) depthKey=com.sldWorks.configurationTableKey(d.fullName); }
+    assert(depthKey,"没有找到厚度尺寸。");
+    var base=sw.GetConfigurations(plate)[1].name;
+    var material=config.material : "1060 合金";
+    var heavyMaterial=config.heavyMaterial : "AISI 304";
+
+    // 3. 一张表写完系列：默认 10 mm 带孔；AA_Thick 20 mm 带孔；AA_Solid 30 mm 无孔换材料
+    var rows=[
+        {name=base;dimensions={[depthKey]=0.01};features={AA_Hole=false};properties={PartNo="PL-10"};material=material},
+        {name="AA_Thick";comment="20 mm";dimensions={[depthKey]=0.02};features={AA_Hole=false};properties={PartNo="PL-20"};material=material},
+        {name="AA_Solid";comment="30 mm 无孔";dimensions={[depthKey]=0.03};features={AA_Hole=true};properties={PartNo="PL-30"};material=heavyMaterial},
+    ];
+    var applied,applyErr,detail=sw.ApplyConfigurationTable(plate,rows);
+    if(!applied) error(applyErr ++ (detail ? " " ++ JSON.stringify(detail.failed) : ""),2);
+    assert(#applied.created==2 && applied.active==base,"配置表应新建 2 个配置并保持默认配置活动。");
+    report.applied=applied;
+
+    // 4. 每配置质量表（mass=true 会逐个激活配置并恢复），用解析体积核对
+    var sheet,sheetErr=sw.GetConfigurationTable(plate,{dimensions=depthKey;features="AA_Hole";properties="PartNo";mass=true});
+    assert(sheet,sheetErr);
+    var expected={[base]=full-hole;AA_Thick=2*full-2*hole;AA_Solid=3*full};
+    for name,volume in expected {
+        var row=rowByName(sheet,name);
+        assert(row && row.mass,"配置缺少质量：" + name);
+        assert(near(row.mass.volume,volume),"配置体积不符：" + name);
+        assert(row.material.density>1000,"配置密度未读到：" + name);
+    }
+    assert(sheet.active==base,"质量循环后应恢复默认配置。");
+    assert(table.find(sheet.differences.dimensions,depthKey) && table.find(sheet.differences.features,"AA_Hole") && sheet.differences.material===true,"差异摘要不符。");
+    report.table=sheet;
+
+    // 5. 每个配置一张等轴测图
+    report.images=[];
+    for i,row in sheet.rows {
+        var activated,why=sw.ActivateConfiguration(plate,row.name);
+        assert(activated,why);
+        var image,imageErr=sw.CaptureView(io.joinpath(directory,row.name + ".png"),plate,800,600,"isometric");
+        assert(image,imageErr);
+        table.push(report.images,{configuration=row.name;path=image.path});
+    }
+    assert(sw.ActivateConfiguration(plate,base),"恢复默认配置");
+
+    // 6. 保存、关闭、重开：配置表必须原样持久化
+    var modelPath=io.joinpath(directory,"series-" + runName + ".SLDPRT");
+    var saved,saveErr,saveWarning,saveWhy=sw.SaveAs(modelPath,,,,plate);
+    assert(saved && saveErr==0,saveWhy : "保存失败，错误码：" + saveErr);
+    var closed,closeWhy=sw.CloseDoc(plate);
+    assert(closed,closeWhy);
+    var reopened,openErr,openWarning,openWhy=sw.OpenDoc(modelPath,,,,false);
+    assert(reopened && openErr==0,openWhy : "重开失败，错误码：" + openErr);
+    var persisted,persistErr=sw.GetConfigurationTable(reopened,{dimensions=depthKey;features="AA_Hole";properties="PartNo"});
+    assert(persisted,persistErr);
+    for i,row in rows {
+        var saved=rowByName(persisted,row.name);
+        assert(saved,"重开后缺少配置：" + row.name);
+        assert(near(saved.dimensions[depthKey],row.dimensions[depthKey],1e-9),"重开后厚度不符：" + row.name);
+        assert(saved.features.AA_Hole===row.features.AA_Hole,"重开后压缩状态不符：" + row.name);
+        assert(saved.properties.PartNo==row.properties.PartNo,"重开后零件号不符：" + row.name);
+        assert(saved.material.name==row.material,"重开后材料不符：" + row.name);
+    }
+    report.persisted=persisted;
+    report.modelPath=modelPath;
+});
+report.ok=ok;
+if(!ok) report.error=tostring(exception);
+// 会话卫生：关闭本例打开的全部文档（已保存，允许丢弃未保存修改是为了失败时也能清理）。
+report.cleanup=sw.CloseNewDocs(snapshot,true);
+report.documentCountRestored=sw.GetDocumentCount()==#snapshot;
+var reportPath=io.joinpath(directory,"skill-feedback.json");
+report.reportPath=reportPath;
+JSON.save(reportPath,report,true);
+assert(ok,report.error);
+return report;

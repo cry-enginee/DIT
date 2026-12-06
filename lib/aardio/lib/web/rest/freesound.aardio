@@ -1,0 +1,393 @@
+//freesound Freesound 音效检索与 MP3 预览
+import string.uuid;
+import web.rest.jsonLiteClient;
+
+namespace web.rest;
+
+var apiBase = "https://freesound.org/apiv2";
+var defaultFields = "id,name,url,tags,username,license,description,duration,type,samplerate,channels,bitrate,previews,created,pack,num_downloads,avg_rating,num_ratings,gen_ai_preference";
+var previewFields = "id,name,url,username,license,previews,duration";
+var defaultLicenses = ["CC0","CC-BY"];
+var filterNames = {CC0="Creative Commons 0";["CC-BY"]="Attribution";["CC-BY-NC"]="Attribution NonCommercial"};
+var licenseAliases = {
+    cc0="CC0"; ["creative commons 0"]="CC0";
+    ["cc-by"]="CC-BY"; ["cc by"]="CC-BY"; attribution="CC-BY";
+    ["cc-by-nc"]="CC-BY-NC"; ["cc by-nc"]="CC-BY-NC"; ["attribution noncommercial"]="CC-BY-NC"
+};
+
+var hasText = lambda(value) type(value)==="string" && #..string.trim(value)>0;
+var validId = function(id){
+    if(type(id)==="number") id=tostring(id);
+    if(type(id)==="string") return ..string.match(id,"^[1-9][0-9]*$");
+};
+
+// Solr 使用许可证名称，API 的 license 字段通常是 Creative Commons URL。
+var readLicense = function(value){
+    if(!hasText(value)) return;
+    var url = ..string.lower(..string.trim(value));
+    if(..string.match(url,"^https?\://creativecommons\.org/publicdomain/zero/1\.0/?$")) return "CC0","1.0";
+    var kind,version = ..string.match(url,"^https?\://creativecommons\.org/licenses/([^/]+)/(\d+\.\d+)/?$");
+    if(kind==="by") return "CC-BY",version;
+    if(kind==="by-nc") return "CC-BY-NC",version;
+    if(licenseAliases[url]==="CC0") return "CC0","1.0";
+    return licenseAliases[url];
+};
+
+var allowedLicenses = function(client,options){
+    var values = options[["licenses"]];
+    if(values===null) values=client.defaultLicenses;
+    if(values===null) values=defaultLicenses;
+    if(values===false) return false;
+    if(!..table.isArrayLike(values) || !#values) return null,"licenses 必须为非空许可证数组或 false";
+    var list,seen = [],{};
+    for(i=1;#values){
+        var kind = readLicense(values[i]);
+        if(!kind) return null,"无法识别的 Freesound 许可证：" ++ tostring(values[i]);
+        if(!seen[kind]){
+            seen[kind]=true;
+            ..table.push(list,kind);
+        }
+    }
+    return list;
+};
+
+var newClient = function(config){
+    // 只传递传输配置，下载会话不会继承 API Key、Authorization 或其他请求头。
+    var client = ..web.rest.jsonLiteClient({
+        userAgent=config[["userAgent"]] : "aardio-freesound/0.1.0";
+        proxy=config[["proxy"]]; proxyBypass=config[["proxyBypass"]]; httpFlags=config[["httpFlags"]]
+    });
+    
+    client.ignoreCertErrors(false);
+    return client;
+};
+
+var getResource = function(client,path,params){
+    var data,err,code = client.get(apiBase ++ path,params);
+    if(!data) return null,err,code;
+    if(type(data)!=="table") return null,"Freesound 未返回预期的 JSON 对象",client.lastStatusCode;
+    return data;
+};
+
+var csv = function(value){
+    if(!..table.isArrayLike(value)) return value;
+    var parts=[];
+    for(i=1;#value) ..table.push(parts,(tostring(value[i])));
+    return ..string.join(parts,",");
+};
+
+var soundParams = function(client,options){
+    var p = ..table.assign({},options);
+    p.fields=csv(p.fields : client.defaultFields : defaultFields);
+    p.licenses=null;
+    return p;
+};
+
+var searchResource = function(client,query,p,licenses){
+    if(query!==null && type(query)!=="string") return null,"query 必须为字符串";
+    if(p.filter!==null && type(p.filter)!=="string") return null,"filter 必须为字符串";
+    var filter=..string.trim(p.filter : "");
+    if(licenses!==false){
+        var names=[];
+        for i,kind in licenses ..table.push(names,'"' ++ filterNames[kind] ++ '"');
+        var rule="license:(" ++ ..string.join(names," OR ") ++ ")";
+        filter=#filter ? ("(" ++ filter ++ ") AND " ++ rule) : rule;
+    }
+    p.filter=#filter ? filter : null;
+    p.query=query : "";
+    p.similar_to=csv(p.similar_to);
+    if(type(p.group_by_pack)==="boolean") p.group_by_pack=p.group_by_pack ? "1" : "0";
+    return getResource(client,"/search/",p);
+};
+
+var soundResource = function(client,id,suffix,params){
+    id=validId(id);
+    if(!id) return null,"声音 ID 必须为正整数";
+    return getResource(client,"/sounds/" ++ id ++ "/" ++ suffix,params);
+};
+
+var userResource = function(client,username,suffix,params){
+    if(!hasText(username) || username==="." || username==="..") return null,"无效的 Freesound 用户名";
+    return getResource(client,"/users/" ++ ..inet.url.encode(username) ++ "/" ++ suffix,params);
+};
+
+var packResource = function(client,id,suffix,params){
+    id=validId(id);
+    if(!id) return null,"音效包 ID 必须为正整数";
+    return getResource(client,"/packs/" ++ id ++ "/" ++ suffix,params);
+};
+
+var soundPage = function(sound){
+    if(hasText(sound.url)) return sound.url;
+    var id=validId(sound.id);
+    if(id) return "https://freesound.org/s/" ++ id ++ "/";
+};
+
+var canCredit = lambda(sound) hasText(sound.name) && hasText(sound.username) && hasText(sound.license) && soundPage(sound);
+
+var creditInfo = function(sound){
+    if(type(sound)!=="table" || !canCredit(sound)) return null,"归因需要声音名称、作者、许可证及页面 URL 或 ID";
+    var sourceUrl=soundPage(sound);
+    var kind,version=readLicense(sound.license);
+    var label=sound.license;
+    var licenseUrl=..string.match(sound.license,"^https?\://") ? sound.license : null;
+    if(kind){
+        label=..string.replaceLiteral(kind,"CC-","CC ");
+        if(version) label=label ++ " " ++ version;
+        if(!licenseUrl && kind==="CC0") licenseUrl="https://creativecommons.org/publicdomain/zero/1.0/";
+    }
+    var text='"' ++ sound.name ++ '" by ' ++ sound.username ++ " (Freesound)" ++ '\r\n' ++ sourceUrl ++ '\r\n' ++ label;
+    if(licenseUrl && licenseUrl!==label) text=text ++ " — " ++ licenseUrl;
+    return {text=text;sourceUrl=sourceUrl;licenseId=kind;licenseUrl=licenseUrl};
+};
+
+var resolvePreview = function(client,input,needCredit=false){
+    if(type(input)!=="table") return client.sound(input,{fields=previewFields});
+    if(type(input.previews)==="table" && (!needCredit || canCredit(input))) return input;
+    if(validId(input.id)) return client.sound(input.id,{fields=previewFields});
+    return input;
+};
+
+var validQuality = lambda(value) value==="hq-mp3" || value==="lq-mp3";
+var selectPreview = function(sound,quality,fallback=false){
+    var url = sound[["previews"]][["preview-" ++ quality]];
+    if(!hasText(url) && quality==="hq-mp3" && fallback){
+        quality="lq-mp3";
+        url=sound[["previews"]][["preview-lq-mp3"]];
+    }
+    if(!hasText(url)) return null,"未提供 " ++ quality ++ " 音频预览";
+    if(!..string.match(..string.lower(url),"^https\://cdn\.freesound\.org/previews/[\w/\.\-]+\.mp3$"))
+        return null,"MP3 预览地址不是 Freesound 官方 HTTPS CDN 地址";
+    return url,quality;
+};
+
+var savePreview = function(config,url,path,overwrite){
+    // 同目录临时文件：失败不留下半成品，也不覆盖已有文件。
+    var temp = ..io.joinpath(..io.splitpath(path).dir,".freesound-" ++ ..string.uuid("%x") ++ ".part");
+    var cdn = newClient(config);
+    cdn.responseHeaders={["Content-Length"]=""};
+    var saved,err,code=cdn.download(temp,url);
+    var status,mime=cdn.lastStatusCode,cdn.lastResponseContentType;
+    var expected=tonumber(cdn.responseHeaders["Content-Length"]);
+    cdn.close();
+    if(!saved){
+        ..io.remove(temp);
+        return null,err,code;
+    }
+
+    var size=(tonumber((..io.getSize(temp))));
+    var media=..string.splitLiteral(mime : "",";",2)[1];
+    var head=..io.file.read(temp,3);
+    var isMp3=#head===3 && (head==="ID3" || (head[1]===255 && (head[2] & 0xE0)===0xE0));
+    if(status!==200 || ..string.lower(..string.trim(media : ""))!=="audio/mpeg" || !size || !isMp3
+        || (expected!==null && expected!==size)){
+        ..io.remove(temp);
+        return null,"CDN 未返回完整的 MP3 文件",status;
+    }
+
+    var flags=0;
+    if(overwrite) flags=1; // MOVEFILE_REPLACE_EXISTING
+    if(!..io.move(temp,path,flags)){
+        var sysErr=..lasterr();
+        ..io.remove(temp);
+        return null,"无法保存 MP3 文件：" ++ sysErr;
+    }
+    return {path=path;size=size;contentType=mime};
+};
+
+class freesound {
+    ctor(config){
+        if(type(config)==="string") config={key=config};
+        this=newClient(config);
+        this.defaultUrlTemplate=apiBase;
+        this.defaultHttpMethod="GET";
+        this.defaultFields=config[["defaultFields"]];
+        this.defaultLicenses=config[["defaultLicenses"]];
+        if(this.defaultLicenses===null){
+            this.defaultLicenses = ..string.getenv("FREESOUND_DEFAULT_LICENSES");
+        }
+
+        if(type.isString(this.defaultLicenses)){
+            var text=..string.trim(this.defaultLicenses);
+            if(!#text) this.defaultLicenses=null; 
+            else {
+                if(..string.match(text,"^%\[\]$"))  this.defaultLicenses = ..JSON.tryParse(text);
+                else this.defaultLicenses =  [text];
+            }
+        }
+
+        var key=config[["key"]];
+        if(type.isString(key) && !#..string.trim(key)) key=null;
+        
+        if(!key) key = ..string.getenv("FREESOUND_API_KEY");
+        if(!key){
+        	if(_AARDIO_AUTOS_INVOKED){
+        		global.import("autos");//这样写避免发布到 EXE，仅在 IDE 可用
+        		if(..autos){
+        			key = ..autos.getenv("FREESOUND_API_KEY","请输入 Freesound 密钥（<a href='https://freesound.org/apiv2/apply/'>免费获取</a>）") 
+        			if(!key) return null,"用户取消并关闭了输入 Freesound API key 的对话框";
+        		} 
+        	}
+        }
+        
+        if(key!==null){
+            if(type(key)!=="string") error("key 必须为字符串",2);
+            
+            key=..string.trim(key);
+            if(#key){
+                assert(..string.match(key,"^[A-Za-z0-9_\-]+$"),"key 不是有效的 Freesound Token 格式");
+                this.setAuthToken(key,"Token");
+            }
+        }
+        else{
+        	return null,"请指定 API key"
+        }
+        
+        this.parseResponseError=function(response){
+            var obj=..JSON.tryParse(response);
+            var detail=obj[["detail"]];
+            return type(detail)==="string" ? detail : response;
+        };
+    };
+    search = function(query,options){
+        var licenses,err=allowedLicenses(this,options);
+        if(licenses===null) return null,err;
+        return searchResource(this,query,soundParams(this,options),licenses);
+    };
+    sound = function(soundId,options){
+        return soundResource(this,soundId,"",soundParams(this,options));
+    };
+    analysis = function(soundId){
+        return soundResource(this,soundId,"analysis/");
+    };
+    similar = function(soundId,options){
+        var id=validId(soundId);
+        if(!id) return null,"声音 ID 必须为正整数";
+        var licenses,err=allowedLicenses(this,options);
+        if(licenses===null) return null,err;
+        var p=soundParams(this,options);
+        // /similar/ 忽略 filter；经由 search 才能保证许可证及分页计数正确。
+        if(licenses===false && p.filter===null) return soundResource(this,id,"similar/",p);
+        p.similar_to=id;
+        return searchResource(this,null,p,licenses);
+    };
+    comments = function(soundId,options){
+        return soundResource(this,soundId,"comments/",options);
+    };
+    user = lambda(username) userResource(this,username,"");
+    userSounds = function(username,options){
+        return userResource(this,username,"sounds/",soundParams(this,options));
+    };
+    userPacks = lambda(username,options) userResource(this,username,"packs/",options);
+    pack = lambda(packId) packResource(this,packId,"");
+    packSounds = function(packId,options){
+        return packResource(this,packId,"sounds/",soundParams(this,options));
+    };
+    previewUrl = function(soundOrId,quality="hq-mp3"){
+        if(!validQuality(quality)) return null,"quality 必须为 hq-mp3 或 lq-mp3";
+        var sound,err,code=resolvePreview(this,soundOrId);
+        if(!sound) return null,err,code;
+        var url,qualityOrError=selectPreview(sound,quality);
+        if(!url) return null,qualityOrError;
+        return url;
+    };
+    attribution = function(sound){
+        var credit,err=creditInfo(sound);
+        if(!credit) return null,err;
+        return credit.text;
+    };
+    downloadMp3 = function(soundOrId,savePath,options){
+        if(type(savePath)!=="string" || !..string.match(..string.lower(savePath),"\.mp3$"))
+            return null,"savePath 必须为 .mp3 文件路径";
+        var path=..io.fullpath(savePath);
+        if(!path) return null,"无效的 MP3 文件路径";
+        var overwrite=options[["overwrite"]]===true;
+        if(..io.isDir(path) || (!overwrite && ..io.exists(path))) return null,"目标路径已存在：" ++ path;
+        var quality=options[["quality"]] : "hq-mp3";
+        if(!validQuality(quality)) return null,"quality 必须为 hq-mp3 或 lq-mp3";
+        var licenses,err=allowedLicenses(this,options);
+        if(licenses===null) return null,err;
+        var sound,err,code=resolvePreview(this,soundOrId,true);
+        if(!sound) return null,err,code;
+        if(licenses!==false){
+            var kind=readLicense(sound.license);
+            if(!kind || !..table.find(licenses,kind))
+                return null,"声音许可证不在允许列表中：" ++ (sound.license : "未知");
+        }
+        var credit,err=creditInfo(sound);
+        if(!credit) return null,err;
+        var url,chosen=selectPreview(sound,quality,options[["fallback"]]===true);
+        if(!url) return null,chosen;
+        var saved,err,code=savePreview(this.config,url,path,overwrite);
+        if(!saved) return null,err,code;
+        saved.url=url;
+        saved.quality=chosen;
+        saved.sound=sound;
+        saved.license=sound.license;
+        saved.licenseId=credit.licenseId;
+        saved.licenseUrl=credit.licenseUrl;
+        saved.sourceUrl=credit.sourceUrl;
+        saved.attribution=credit.text;
+        return saved;
+    };
+}
+
+namespace freesound {
+    version="0.1.1";
+}
+
+//@guide [Freesound 使用指南](doc://library/web/rest/freesound/index.md)
+
+/*****intellisense()
+web.rest.freesound = Freesound API v2 只读客户端，可检索及下载 MP3 预览，不需要 OAuth2。\n继承自 web.rest.jsonLiteClient 。
+web.rest.freesound(.(apiKeyOrConfig) = 指定 Freesound API Key，或配置表 {key;userAgent;proxy;proxyBypass;httpFlags;defaultLicenses;defaultFields}。\ndefaultLicenses 可指定字符串数组，也可以用 JSON 格式的字符串指定 JSON 数组。\n如果未指定 defaultLicenses 则默认使用环境变量 FREESOUND_DEFAULT_LICENSES 的值。\n如果未指定下 key 则默认使用环境变量 FREESOUND_API_KEY 的值。\nAutos 环境会自动调用 autos.getenv 设置环境变量 FREESOUND_API_KEY。\n如果未指定 key 助获取默认 API key 失败则返回 null,错误信息，\n否则返回构造的对象。
+web.rest.freesound() = !web_restFreesound.
+web.rest.freesound.version = 库版本号
+end intellisense*****/
+
+/*****intellisense(web.rest.freesound)
+search(.(query,options) = 搜索音效。options 可指定 filter、sort、page、page_size、fields、similar_to、similarity_space、group_by_pack、weights、licenses。\n默认仅 CC0 和 CC-BY；返回 {count;next;previous;results} 或 null,错误,错误码。
+sound(.(soundId,options) = 读取指定音效的元数据；可用 options.fields 指定逗号分隔的字段名或字段数组。
+analysis(.(soundId) = 读取音频分析描述符及相似度向量。
+similar(.(soundId,options) = 查找相似声音。默认仅 CC0 和 CC-BY；支持 filter、fields、page、page_size、similarity_space、licenses。
+comments(.(soundId,options) = 读取声音的评论列表；options 可指定 page 和 page_size。
+user(.(username) = 读取用户资料。
+userSounds(.(username,options) = 读取用户上传的音效列表；options 可指定 page、page_size 和 fields。
+userPacks(.(username,options) = 读取用户的音效包列表；options 可指定 page 和 page_size。
+pack(.(packId) = 读取音效包资料。
+packSounds(.(packId,options) = 读取音效包内的声音列表；options 可指定 page、page_size 和 fields。
+previewUrl(.(soundOrId,quality) = 取得 Freesound CDN MP3 预览地址；quality 默认为 hq-mp3，另支持 lq-mp3。
+downloadMp3(.(soundOrId,savePath,options?) = 下载 MP3 预览至指定文件。默认只下载高质量 MP3、仅接受 CC0/CC-BY、且不覆盖已有文件。\noptions 可选 {quality;fallback;licenses;overwrite}。\n成功返回 {path;url;quality;size;sound;license;licenseId;licenseUrl;sourceUrl;attribution}。
+attribution(.(sound) = 生成包含声音标题、作者、来源页面和实际许可证的纯文本归因。
+api(.() = 获取 Freesound API 资源入口。\n例如 client.api().sounds["80408/"].get()。原始资源调用不自动添加许可证过滤。
+api() = !web_rest_api.
+? = 其他 web.rest.jsonLiteClient 成员。
+setTimeouts(.(连接超时,请求超时,接收超时) = 设置 API 请求的超时，单位毫秒。默认 15000,300000,300000；minimax 默认为 15000,600000,600000。\n图片下载使用独立 downloadHttp 客户端，其默认超时为 15000,60000,60000。\nconfig.timeoutMs 单独限制魔搭任务轮询等待，不是包含提交与下载的总超时，也不会中断正在执行的 HTTP 请求。\nMiniMax 不支持幂等，超时也可能已计费；本库不重试失败请求。
+extraParameters = REST 客户端默认附加参数表。\ngenerate 合并此表、config.extraParameters、opts.extraParameters，后者优先；普通显式选项和 n 的协议映射再覆盖相应字段。\nGoogle 的 generationConfig / imageConfig 分层合并，数组整体替换。generate 强制非流式。
+extraUrlParameters  = 指定附加到所有请求 URL 的默认参数。\n该值可以是一个表或字符串。\n表参数使用 inet.url.stringifyParameters 转换为字符串。\n表中的值如果是函数则每次请求都调用该函数取值
+lastResponseObject() = 获取最后一次 API 请求返回并解析的对象。\n魔搭异步请求时为最后一次任务查询结果；独立图片下载不会覆盖此结果。
+lastResponse() = 获取最后一次服务器返回的数据，流式调用时此函数返回值无意义。\n如果控制台已打开或在开发环境中导入 console 库则在控制台输出数据\n下载文件时该值为空
+lastResponseString() =  获取最后一次服务器返回的原始数据，流式调用时此函数返回值无意义。\n请求失败，或者下载文件时此属性值为空
+lastResponseError() =  返回服务器最后一次返回的错误响应，并转换为错误对象。\n与调用 API 时转换响应数据一样，支持相同的服务器响应格式 。\n如果错误来自本地（lastStatusCode 属性为 null）则此函数返回 null 。\n如果最后一次发生请求成功，则此函数返回 null 。\n\n如果在参数 @1 中指定返回字段，且错误对象包含该字段则使用直接下标获取并返回字段值。\n获取字段失败返回 null 而非抛出异常
+lastStatusCode = 最近一次元数据查询的 HTTP 状态码。\n100 ~ 101 为信息提示\n200 ~ 206 表示请求成功\n300 ~ 305 表示重定向\n400 ~ 415 表求客户端请求出错\n500 ~ 505 表示服务端错误
+lastStatusMessage() = 获取最近返回的HTTP状态码文本描述\n第二个返回值为状态码
+lastRequestUrl = 获取最后一次请求的 URL。\n允许的 beforeRequestHeaders 事件中修改此属性以改变请求地址。
+referer = 引用页地址。\n如果此属性指定了一个值，则每次请求都会使用该引用页。\n如果不指定，每次请求都会自动设置上次请求的网址为引用页。\n这个属性不像 inet.http 对象的 referer 属性那样每次请求结束都会清空。
+ok() = 最后一次请求是否成功。\n服务器应答并且状态码为 2XX 该函数返回真
+setHeaders( = 设置所有请求默认添加的 HTTP 头
+setHeaders(.(headers) = 参数 @headers 必须指定一个表中,\n用该表中的键值对更新 defaultHeaders 属性中的键值。\n如果 addHeaders 的原属性值不是一个表，则先清空该属性
+defaultHeaders = 替换所有请求默认添加的 HTTP 头。\n请求结束时不会清空此属性。\n该值可以是一个字符串，也可以是键值对组成的 table 对象
+extraHeaders = 设置每次请求都附加的 HTTP 请求头，可在构造参数表中指定初始值。\n此属性值可以是 web.joinHeaders 函数支持的字符串、表（数组、键值对）
+get(.(网址,参数表) = 使用该 GET 方法提交请求，获取资源。\n请求参数将会自动转换为URL附加参数，\n请求参数可以指定表或字符串,如果是表请求前会转换为字符串。\n成功返回数据；失败返回空值，错误信息，错误代码
+post(.(网址,参数表) = 使用该 POST 方法提交请求，新增或修改资源。\n请求参数可以指定表或字符串，如果是表请求前会转换为字符串。\n成功返回数据；失败返回空值，错误信息，错误代码
+close() = 关闭对象释放资源。\n对象回收时也会自动调用此方法。
+_http = inet.http 客户端，用于执行 http 请求\n!inet_http.
+end intellisense*****/
+
+/**details(说明)
+
+在 Autos 环境内调用 `web.rest.freesound()`且找不到环境变量 FREESOUND_API_KEY 时，
+会自动执行调用 autos.getenv 接受用户输入的 API key 并自动设置环境变量 FREESOUND_API_KEY。，
+如果没有找指 key 参数且获取默认 key 失败（例如用户直接关闭了输入对话框）则  `web.rest.freesound()` 返回 null, 错误信息。
+
+end details**/

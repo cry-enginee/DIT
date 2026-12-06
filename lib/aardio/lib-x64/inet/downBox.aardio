@@ -1,0 +1,211 @@
+import inet.httpFile;
+import fsys;
+import win;
+
+namespace inet;
+
+class downBox{
+	ctor(parentForm,title,closeTimeout){
+		this.parent = parentForm;
+		this.text = title;
+		this.closeTimeout = closeTimeout;
+
+		this.complete = false;
+		this.continueModal = true;
+		this.savePath = null;
+		this.statusCode = null;
+		this.contentLength = null;
+		this.modified = null;
+		this.resumePath = null;
+		this.lastErrorMessage = null;
+		this.lastErrorCode = null;
+		this.dialogResult = null;
+
+		this.endProc = null;
+		this.headers = null;
+		this.referer = null;
+		this.userAgent = null;
+		this.cookies = null;
+		this.bufferSize = null;
+
+		/* 进度条/标签: **保留接口形状**, 回调一律 no-op (无窗口 ⇒ 无控件) */
+		this.progress = {
+			hide = true;
+			progressPos = 0;
+			iconText = "";
+			setProgressRange = function(a,b){ return null; };
+			stepProgress = function(){ return null; };
+			startProgress = function(){ return null; };
+			stopProgress = function(){ return null; };
+		};
+		this.labInfo = { text = ""; };
+		this.labProgress = { text = ""; };
+	};
+	/* 官方版: 模态窗口关闭 (本版 = no-op) */
+	endModal = function(result){
+		return null;
+	};
+	onError = function(err,errCode){
+		this.lastErrorMessage = err;
+		this.lastErrorCode = errCode;
+		this.labProgress.text = err;
+		this.progress.iconText = "";
+		return false,err,errCode;
+	};
+	onComplete = function(info){
+		this.labInfo.text = info;
+		this.progress.iconText = "";
+		return null;
+	};
+	onStatusChange = function(txt){
+		this.labProgress.text = txt;
+		return null;
+	};
+	onReceiveBegin = function(contentLength,progresRange){
+		this.progress.setProgressRange(0,progresRange);
+		this.progress.progressPos = 0;
+		this.progress.hide = false;
+		return null;
+	};
+	onReceive = function(totalDownSize,progressPos,sizePs){
+		this.progress.progressPos = progressPos;
+		return null;
+	};
+	/* 官方 test(): 检测是否已下载最新文件 (无窗口版保持同一调用面) */
+	test = function(url,path,resumeFilePath,... ){
+		if( type(url) != type.string ) return null;
+		if( type(path) != type.string ) return null;
+
+		..fsys.createParentDir(path);
+		var remoteFile = ..inet.httpFile(url,path,resumeFilePath,... );
+		var ok = remoteFile.test();
+		this.statusCode = remoteFile.statusCode;
+		this.contentLength = remoteFile.contentLength;
+		this.modified = remoteFile.modified;
+		return ok;
+	};
+	removeResumeFile = function(){
+		if(this.resumePath){
+			..io.remove(this.resumePath);
+			this.resumePath = null;
+		}
+	};
+	/* [W4-37B] 文件名推导 (官方口径: URL 的 path 末段; 无 path ⇒ "index.html")
+	 *   ① 官方 inet.url.getFileName (path 末段) —— **最多重试 3 次**:
+	 *      我们运行时**首次**解析某个 WinINet 符号会失败 ⇒ 官方 getFileName 的
+	 *      首次调用可能返回 "" ⇒ 这里重试, 顺带把符号解析「热起来」
+	 *      (随后的官方 beginRequest 才不会再失败)。
+	 *      [观察] 偶发实测: 某次跑里 getFileName 与 beginRequest 同时失败
+	 *      (err=请求失败 + 落盘名退化成 index.html) ⇒ 重试后恢复。
+	 *   ② 确定性兜底: 直接从 URL 字符串取 path 末段 (不依赖 WinINet 解析)
+	 *   ③ 再兜底: "index.html" */
+	deriveFileName = function(url){
+		var fileName = "";
+		var u = ..inet.url;
+		if(u){
+			for(i=1;4){
+				var g = u.getFileName(url);
+				if(g){ fileName = g; break; }
+			}
+		}
+		if( !#fileName ){
+			var p = ..string.match(url,"\://[^/?#]+([^?#]+)");
+			if(p){
+				var m = ..string.match(p,"([^/?#\\]+)$");
+				if(m) fileName = m;
+			}
+		}
+		if( !#fileName ) fileName = "index.html";
+		return ..fsys.path.validName(fileName);
+	};
+	download = function(url,path,resumeFilePath,userAgent,proxy,proxyBypass,flags){
+		if( type(url) != type.string && type(url) != type.function ) error("参数@1错误",2);
+		if( type(path) != type.string ) error("参数@2错误",2);
+		this.complete = false;
+		this.savePath = null;
+
+		var box = this;
+		try{
+			/* [W4-37B] 官方支持传入「动态返回 url 的线程函数」 */
+			if( type(url) == type.function ){
+				this.onStatusChange("正在获取下载地址");
+				this.progress.setProgressRange(0,100);
+				this.progress.startProgress();
+				url = url(this,path,resumeFilePath,userAgent,proxy,proxyBypass,flags);
+				this.progress.stopProgress();
+				if(!url) return this.onError("获取下载网址失败");
+				if(!this.continueModal) return false,this.lastErrorMessage,this.lastErrorCode;
+			}
+
+			if(!path) return this.onError("存储路径不能为空");
+
+			/* 存储目录先建好 (官方 zlib/httpFile.aardio 也是先 ..fsys.createDir) */
+			..fsys.createParentDir(path);
+
+			var remoteFile = ..inet.httpFile(url,path,resumeFilePath,this.userAgent,proxy,proxyBypass,flags);
+			if( !remoteFile ){
+				return this.onError("存储路径错误");
+			}
+			remoteFile.bufferSize = this.bufferSize;
+			if( this.cookies ){
+				remoteFile.session.disableCookies();
+				remoteFile.session.defaultHeaders = {cookie = this.cookies };
+			}
+
+			/* [W4-37B] 超时上限写死: 连接 60s / 发送 30s / 接收 30s
+			 * (不无限重试、不挂死; 设置失败不影响下载本身) */
+			try{
+				remoteFile.session.setTimeouts(60000,30000,30000);
+			}
+			catch(e){ }
+
+			/* [W4-37B] 文件名显式推导 ⇒ 落盘路径 = saveDir\文件名 */
+			remoteFile.filename = this.deriveFileName(url);
+
+			var totalDownSize = 0;
+			remoteFile.onReceiveBegin = function(statusCode,contentLength,fileSize){
+				box.onReceiveBegin((contentLength||0) + (fileSize||0),1000);
+				return null;
+			};
+			/* [W4-37B] **不**设置 remoteFile.onReceive:
+			 * 官方 httpFile 的 onReceive 分支用 `this.file.writeBuffer(...)`;
+			 * [W4-44 更新] 我们的运行时**已实现** writeBuffer ⇒ 该分支现在可用;
+			 * 本版仍不设, 是为了保持「进度条不随接收实时更新」的既有取舍,
+			 * **不是**因为缺 writeBuffer (旧注释已过时, 见文件头 §4)。
+			 * 不设 ⇒ 走 else 分支 `this.file.write(str)` */
+
+			var ret,err,fileSize = remoteFile.download(this.headers,this.referer);
+			this.statusCode = remoteFile.statusCode;
+			this.contentLength = remoteFile.contentLength;
+			this.modified = remoteFile.modified;
+			this.resumePath = remoteFile.resumePath;
+
+			if( ret ){
+				this.onStatusChange("文件大小: " + fileSize);
+				if(err) this.onComplete("已完成,无须重新下载:" + path);
+				else this.onComplete("下载完毕:" + path);
+
+				this.complete = remoteFile.complete;
+				this.savePath = remoteFile.path;
+				this.progress.progressPos = 100;
+				this.dialogResult = remoteFile.path;
+
+				/* 官方版在子线程里调用 endProc, 调用方 (官方 zlib/httpFile.aardio)
+				 * 依赖 endProc 同步完成解压 ⇒ 本版同步调用, 语义一致。 */
+				if( this.endProc ){
+					this.endProc(remoteFile.path,fileSize,err);
+				}
+			}
+			else {
+				this.onError( err : "未知错误/下载未完成", fileSize || this.statusCode );
+			}
+			remoteFile.close();
+		}
+		catch(e){
+			this.onError( tostring(e), 0 );
+		}
+
+		if( this.complete ) return this.savePath;
+		return false,this.lastErrorMessage,this.lastErrorCode;
+	};
+};

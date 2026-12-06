@@ -1,0 +1,774 @@
+import com;
+import com.doc;
+import fsys;
+
+
+namespace autos.skills.word;
+
+version = "0.3.0";
+minAutos = "4.13";
+
+progIds = ["Word.Application","wps.Application"];
+
+fileFormats = {
+	doc = 0;
+	dot = 1;
+	txt = 2;
+	rtf = 6;
+	html = 8;
+	xml = 11;
+	wps = 12;
+	docx = 12;
+	docm = 13;
+	dotx = 14;
+	dotm = 15;
+	pdf = 17;
+	xps = 18;
+}
+
+
+$CR = ..string.pack(13);
+$LF = ..string.pack(10);
+$CRLF = ..string.pack(13,10);
+$TAB = ..string.pack(9);
+$BELL = 7;
+
+
+$lowerExt = function(path){
+	var ext = ..io.splitpath(path).ext;
+	if(!ext) return "";
+	if(ext[1] == '.'#) ext = ..string.slice(ext,2);
+	return ..string.lower(ext);
+}
+
+$normalizePath = function(path,mustExist=false,createParent=false,defaultExt=""){
+	if(!path) return null,"参数 path 不能为空";
+	var fullpath = ..io.fullpath(path);
+	var pathInfo = ..io.splitpath(fullpath);
+	if(defaultExt && !pathInfo.ext){
+		if(defaultExt[1] != '.'#) defaultExt = "." ++ defaultExt;
+		fullpath ++= defaultExt;
+		pathInfo = ..io.splitpath(fullpath);
+	}
+	if(mustExist && !..io.exists(fullpath)){
+		return null,"文件不存在：" + fullpath;
+	}
+	if(createParent && pathInfo.dir){
+		..io.createDir(pathInfo.dir);
+	}
+	return fullpath;
+}
+
+$safe = function(fn,fallback){
+	var ret;
+	try{
+		ret = fn();
+	}
+	catch(e){
+		return fallback;
+	}
+	return ret === null ? fallback : ret;
+}
+
+$safeCall = function(fn,errPrefix){
+	var results = [];
+	try{
+		results = [fn()];
+	}
+	catch(e){
+		return null,(errPrefix ? errPrefix + "：" : "") + tostring(e);
+	}
+	return ..table.unpack(results);
+}
+
+$getSaveFormat = function(path,format){
+	var fmt;
+	if(format === null || format == "") fmt = $lowerExt(path);
+	else fmt = ..string.lower(tostring(format));
+	if(fmt && fmt[1] == '.'#) fmt = ..string.slice(fmt,2);
+	if(!fmt) fmt = "docx";
+	var numeric = tonumber(fmt);
+	if(numeric !== null) return numeric,fmt;
+	var fileType = fileFormats[fmt];
+	if(fileType === null) return null,"不支持的保存格式：" + fmt;
+	return fileType,fmt;
+}
+
+$appendLimited = function(list,item,maxCount){
+	if(maxCount && #list >= maxCount) return false;
+	..table.push(list,item);
+	return true;
+}
+
+$limitText = function(text,maxBytes){
+	if(maxBytes && type(text) == "string" && #text > maxBytes){
+		return ..string.left(text,maxBytes);
+	}
+	return text;
+}
+
+$cleanText = function(text,options){
+	options = options : {};
+	if(type(text) != "string") return text;
+	while(#text){
+		var b = text[#text];
+		if(b == $BELL || b == 13 || b == 10) text = ..string.slice(text,1,#text-1);
+		else break;
+	}
+	if(options.trim !== false) text = ..string.trim(text);
+	return text;
+}
+
+cleanCellText = function(text,options){
+	return $cleanText(text,options);
+}
+
+cleanWordText = function(text,options){
+	options = options : {};
+	if(type(text) != "string") return text;
+	text = ..string.replace(text,$CRLF,$LF);
+	text = ..string.replace(text,$CR,$LF);
+	if(options.crlf !== false) text = ..string.replace(text,$LF,$CRLF);
+	return $cleanText(text,options);
+}
+
+$trimIfNeeded = function(value,options){
+	if(type(value) == "string" && options.trim !== false) value = ..string.trim(value);
+	if(options.emptyStringAsNull && value == "") return null;
+	return value;
+}
+
+$isEmptyCell = function(value,options){
+	if(value === null) return true;
+	if(type(value) == "string"){
+		if(value == "") return true;
+		if(options.trim !== false && ..string.trim(value) == "") return true;
+	}
+	return false;
+}
+
+$normalizeFields = function(fields,columnCount,options){
+	options = options : {};
+	columnCount = tonumber(columnCount) || (#fields);
+	var result = [];
+	var source = [];
+	var used = {};
+	var prefix = options.headerPrefix || options.fieldPrefix || "Column";
+	for(i=1;columnCount;1){
+		var original = fields ? fields[i] : null;
+		var name = original;
+		if(name === null || name == "") name = prefix ++ tostring(i);
+		else name = tostring(name);
+		if(options.trimFieldNames !== false) name = ..string.trim(name);
+		if(name == "") name = prefix ++ tostring(i);
+		if(options.lowercaseFields) name = ..string.lower(name);
+		var finalName = name;
+		if(options.dedupeFields !== false){
+			var count = used[finalName] || 0;
+			if(count){
+				var base = finalName;
+				while(true){
+					count++;
+					finalName = base ++ "_" ++ tostring(count);
+					if(!used[finalName]) break;
+				}
+				used[base] = count;
+			}
+			used[finalName] = 1;
+		}
+		result[i] = finalName;
+		source[i] = original;
+	}
+	return result,source;
+}
+
+rowsToTable = function(sourceRows,options){
+	options = options : {};
+	var result = [];
+	if(type(sourceRows) != "table"){
+		result.fields = [];
+		return result;
+	}
+	var startIndex = tonumber(options.startIndex) || 1;
+	var maxRows = tonumber(options.maxRows) || tonumber(options.rows) || (#sourceRows - startIndex + 1);
+	if(maxRows < 0) maxRows = 0;
+	var endIndex = startIndex + maxRows - 1;
+	if(endIndex > #sourceRows) endIndex = #sourceRows;
+	var maxColumns = tonumber(options.maxColumns) || tonumber(options.columns) || 0;
+	if(!maxColumns){
+		for(r=startIndex;endIndex;1){
+			var row = sourceRows[r];
+			if(type(row) == "table" && #row > maxColumns) maxColumns = #row;
+		}
+	}
+	var header = options.header !== false;
+	var fields = options.fields;
+	var sourceFields;
+	var dataStart = startIndex;
+	if(header){
+		if(!fields || !#fields){
+			fields,sourceFields = $normalizeFields(sourceRows[startIndex] || [],maxColumns,options);
+		}
+		else {
+			fields,sourceFields = $normalizeFields(fields,maxColumns,options);
+		}
+		dataStart = startIndex + 1;
+	}
+	else {
+		if(fields && #fields) fields,sourceFields = $normalizeFields(fields,maxColumns,options);
+	}
+	result.fields = fields || [];
+	result.sourceFields = sourceFields;
+	result.info = {
+		rows = maxRows;
+		columns = maxColumns;
+		header = header;
+		startIndex = startIndex;
+		dataStartIndex = dataStart;
+	};
+	var stopAtBlank = !!options.stopAtBlankRow;
+	var baseRow = tonumber(options.baseRow) || 0;
+	for(r=dataStart;endIndex;1){
+		var row = sourceRows[r] || [];
+		var values = [];
+		var empty = true;
+		for(c=1;maxColumns;1){
+			var value = type(row) == "table" ? row[c] : null;
+			value = $trimIfNeeded(value,options);
+			if(!$isEmptyCell(value,options)) empty = false;
+			values[c] = value;
+		}
+		if(empty && stopAtBlank) break;
+		if(empty && !(options.keepEmptyRows || options.includeEmptyRows)) continue;
+		if(header || (fields && #fields)){
+			var item = {};
+			for(c=1;maxColumns;1){
+				item[fields[c] || ("Column" ++ tostring(c))] = values[c];
+			}
+			if(options.includeRowNumber) item._row = baseRow + r;
+			..table.push(result,item);
+		}
+		else {
+			if(options.includeRowNumber) values._row = baseRow + r;
+			..table.push(result,values);
+		}
+	}
+	return result;
+}
+
+getApp = function(startIfMissing=true,visible,alerts){
+	var word,err;
+	if(startIfMissing) word,err = ..com.doc();
+	else word,err = ..com.doc(false);
+	if(!word) return null,err || "无法连接 Word/WPS";
+	if(visible !== null) word.Visible = !!visible;
+	if(alerts !== null) word.alerts = !!alerts;
+	return word;
+}
+
+isRunning = function(){
+	var word = getApp(false);
+	return !!word;
+}
+
+getAppInfo = function(word){
+	if(!word){
+		var err;
+		word,err = getApp(false);
+		if(!word) return null,err;
+	}
+	return {
+		name = $safe(function(){ return word.Application.Name; },null);
+		version = $safe(function(){ return word.Application.Version; },null);
+		caption = $safe(function(){ return word.Caption; },null);
+		visible = $safe(function(){ return word.Visible; },null);
+		documentCount = $safe(function(){ return word.Documents.Count; },0);
+		isWps = $safe(function(){ return word.Wps(); },false);
+	};
+}
+
+createDocument = function(options){
+	options = options : {};
+	var word = options.word || options.app;
+	if(!word){
+		var err;
+		word,err = getApp(true,options.visible,options.alerts);
+		if(!word) return null,err;
+	}
+	return $safeCall(function(){
+		var doc = word.Documents.Add();
+		return doc,word;
+	},"新建 Word 文档失败");
+}
+
+openDocument = function(path,options){
+	options = options : {};
+	var fullpath,err = $normalizePath(path,true,false);
+	if(!fullpath) return null,err;
+	var word = options.word || options.app;
+	if(!word){
+		word,err = getApp(true,options.visible,options.alerts);
+		if(!word) return null,err;
+	}
+	return $safeCall(function(){
+		var readOnly = options.readOnly !== false;
+		var doc;
+		try{
+			doc = word.Documents.Open(fullpath,,readOnly ? 1 : 0,0);
+		}
+		catch(e){
+			doc = word.Open(fullpath);
+		}
+		return doc,word;
+	},"打开 Word 文档失败");
+}
+
+getActiveDocument = function(word){
+	if(!word){
+		var err;
+		word,err = getApp(false);
+		if(!word) return null,err;
+	}
+	return $safeCall(function(){ return word.ActiveDocument,word; },"获取活动 Word 文档失败");
+}
+
+$getDocProperty = function(doc,name){
+	return $safe(function(){
+		var p = doc.BuiltinDocumentProperties(name);
+		return p.Value !== null ? p.Value : p.value;
+	},null);
+}
+
+getDocumentInfo = function(doc,word){
+	if(!doc){
+		var err;
+		doc,word,err = getActiveDocument(word);
+		if(!doc) return null,word || err;
+	}
+	return {
+		name = $safe(function(){ return doc.Name; },null);
+		fullName = $safe(function(){ return doc.FullName; },null);
+		path = $safe(function(){ return doc.Path; },null);
+		saved = $safe(function(){ return doc.Saved; },null);
+		readOnly = $safe(function(){ return doc.ReadOnly; },null);
+		title = $getDocProperty(doc,"Title");
+		subject = $getDocProperty(doc,"Subject");
+		author = $getDocProperty(doc,"Author");
+		keywords = $getDocProperty(doc,"Keywords");
+		comments = $getDocProperty(doc,"Comments");
+		lastAuthor = $getDocProperty(doc,"Last Author");
+		created = $getDocProperty(doc,"Creation Date");
+		modified = $getDocProperty(doc,"Last Save Time");
+		pageCount = $getDocProperty(doc,"Number of Pages");
+		wordCount = $safe(function(){ return doc.Words.Count; },$getDocProperty(doc,"Number of Words"));
+		paragraphCount = $safe(function(){ return doc.Paragraphs.Count; },null);
+		tableCount = $safe(function(){ return doc.Tables.Count; },null);
+		application = word ? $safe(function(){ return word.Application.Name; },null) : null;
+		isWps = word ? $safe(function(){ return word.Wps(); },false) : false;
+	};
+}
+
+readText = function(doc,options){
+	options = options : {};
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		var text = doc.Content.Text;
+		text = cleanWordText(text,options);
+		return $limitText(text,options.maxTextBytes);
+	},"读取 Word 文本失败");
+}
+
+readParagraphs = function(doc,options){
+	options = options : {};
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		var result = [];
+		var count = doc.Paragraphs.Count;
+		var maxCount = tonumber(options.maxParagraphs) || count;
+		if(maxCount > count) maxCount = count;
+		for(i=1;maxCount;1){
+			var p = doc.Paragraphs(i);
+			var text = cleanWordText(p.Range.Text,options);
+			if(text == "" && !options.keepEmptyParagraphs) continue;
+			..table.push(result,{
+				index = i;
+				text = text;
+				style = $safe(function(){ return p.Style.NameLocal; },$safe(function(){ return tostring(p.Style); },null));
+				outlineLevel = $safe(function(){ return p.OutlineLevel; },null);
+				source = "body";
+			});
+		}
+		return result;
+	},"读取 Word 段落失败");
+}
+
+readTables = function(doc,options){
+	options = options : {};
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		var result = [];
+		var count = doc.Tables.Count;
+		var maxTables = tonumber(options.maxTables) || count;
+		if(maxTables > count) maxTables = count;
+		for(i=1;maxTables;1){
+			var tbl = doc.Tables(i);
+			var rowCount = $safe(function(){ return tbl.Rows.Count; },0);
+			var columnCount = $safe(function(){ return tbl.Columns.Count; },0);
+			var maxRows = tonumber(options.maxRows) || rowCount;
+			var maxColumns = tonumber(options.maxColumns) || columnCount;
+			if(maxRows > rowCount) maxRows = rowCount;
+			if(maxColumns > columnCount) maxColumns = columnCount;
+			var rows = [];
+			for(r=1;maxRows;1){
+				var row = [];
+				for(c=1;maxColumns;1){
+					row[c] = $safe(function(){ return cleanCellText(tbl.Cell(r,c).Range.Text,options); },null);
+				}
+				..table.push(rows,row);
+			}
+			var item = {index=i;rows=rows;rowCount=#rows;columnCount=maxColumns;source="body"};
+			if(options.firstRowAsHeader || options.asObjects){
+				var tableOptions = ..table.assign({},options);
+				tableOptions.header = options.firstRowAsHeader !== false;
+				item.table = rowsToTable(rows,tableOptions);
+				item.fields = item.table.fields;
+			}
+			..table.push(result,item);
+		}
+		return result;
+	},"读取 Word 表格失败");
+}
+
+writeText = function(doc,text,options){
+	options = options : {};
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){ doc.Content.Text = text || ""; return true; },"写入 Word 文本失败");
+}
+
+appendText = function(doc,text,options){
+	options = options : {};
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		var range = doc.Content;
+		range.Collapse(0);
+		range.InsertAfter(text || "");
+		return true;
+	},"追加 Word 文本失败");
+}
+
+findReplace = function(doc,findText,replaceText,options){
+	options = options : {};
+	if(!findText) return null,"参数 findText 不能为空";
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		var finder = doc.Content.Find;
+		$safe(function(){ finder.ClearFormatting(); return true; });
+		$safe(function(){ finder.Replacement.ClearFormatting(); return true; });
+		var replaceMode = options.replaceOne ? 1 : 2;
+		return finder.Execute(findText,false,!!options.matchCase,!!options.matchWholeWord,false,false,true,1,false,replaceText || "",replaceMode);
+	},"Word 查找替换失败");
+}
+
+saveAs = function(doc,path,format,overwrite=true){
+	if(!doc){
+		var err,word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	var fullpath,err = $normalizePath(path,false,true);
+	if(!fullpath) return null,err;
+	if(!overwrite && ..io.exists(fullpath)) return null,"文件已存在：" + fullpath;
+	var fileType,fmt = $getSaveFormat(fullpath,format);
+	if(fileType === null) return null,fmt;
+	return $safeCall(function(){
+		try{
+			doc.SaveAs2(fullpath,fileType);
+		}
+		catch(e){
+			doc.SaveAs(fullpath,fileType);
+		}
+		return fullpath;
+	},"保存 Word 文档失败");
+}
+
+exportAsPdf = function(doc,path,overwrite=true){
+	var fullpath,err = $normalizePath(path,false,true,".pdf");
+	if(!fullpath) return null,err;
+	if(!overwrite && ..io.exists(fullpath)) return null,"文件已存在：" + fullpath;
+	if(!doc){
+		var word;
+		doc,word,err = getActiveDocument();
+		if(!doc) return null,word || err;
+	}
+	return $safeCall(function(){
+		try{
+			doc.ExportAsFixedFormat(fullpath,17);
+		}
+		catch(e){
+			doc.SaveAs(fullpath,17);
+		}
+		return fullpath;
+	},"导出 PDF 失败");
+}
+
+closeDocument = function(doc,saveChanges=false){
+	if(!doc) return null,"参数 doc 不能为空";
+	return $safeCall(function(){ doc.Close(saveChanges ? -1 : 0); return true; },"关闭 Word 文档失败");
+}
+
+quitApp = function(word){
+	if(!word){
+		var err;
+		word,err = getApp(false);
+		if(!word) return null,err;
+	}
+	return $safeCall(function(){ word.Quit(); ..collectgarbage("collect"); return true; },"退出 Word/WPS 失败");
+}
+
+runMacro = function(word,macroName,...){
+	var args = [...];
+	if(type(word) == "string"){
+		var actualMacroName = word;
+		word = null;
+		var actualArgs = [];
+		if(macroName !== null) ..table.push(actualArgs,macroName);
+		..table.append(actualArgs,args);
+		args = actualArgs;
+		macroName = actualMacroName;
+	}
+	if(!word){
+		var err;
+		word,err = getApp(false);
+		if(!word) return null,err;
+	}
+	if(!macroName) return null,"参数 macroName 不能为空";
+	return $safeCall(function(){ return word.Run(macroName, ..table.unpack(args)); },"运行 Word 宏失败");
+}
+
+isOpenXmlDocument = function(path){
+	var ext = $lowerExt(path);
+	return ext == "docx" || ext == "docm" || ext == "dotx" || ext == "dotm";
+}
+
+// OpenXML 仅在调用以下入口时加载；Office/WPS COM 实现与分流策略保持独立。
+$docxOptions = function(options){
+    if(options===null) options={};
+    if(type(options)!="table") return null,"options 必须是表";
+    var opts=..table.assign({},options);
+    opts.keepEmptyParagraphs=!!options.keepEmptyParagraphs;
+    opts.trim=options.trim!==false;
+    // 旧技能入口的 0 表示未指定；原生入口的 0 表示不取。兼容层仅转换选项，不解析文档。
+    for i,key in ["maxParagraphs","maxTables","maxRows","maxColumns","maxTextBytes","maxMedia"] {
+        if(opts[key]!==null){
+            var n=tonumber(opts[key]);
+            if(n===null) return null,key+" 必须是数值";
+            if(n==0) opts[key]=null;
+            elseif(n<0) opts[key]=0;
+            else opts[key]=n;
+        }
+    }
+    return opts;
+}
+
+$adaptDocxTables = function(items,options){
+    options=options : {};
+    for i,item in items {
+        item.path=item.partName;
+        for r,row in item.rows {
+            for c,text in row row[c]=cleanCellText(text,options);
+        }
+        if(options.firstRowAsHeader || options.asObjects){
+            var tableOptions=..table.assign({},options);
+            tableOptions.header=options.firstRowAsHeader!==false;
+            item.table=rowsToTable(item.rows,tableOptions);
+            item.fields=item.table.fields;
+        }
+    }
+    return items;
+}
+
+$adaptDocxMedia = function(items,exported=false){
+    for i,item in items {
+        item.formattedSize=..math.size64(item.size).format();
+        if(!exported){item.path=item.partName;item.isDir=false;}
+    }
+    return items;
+}
+
+listDocxEntries = function(path,pattern,options){
+    import fsys.openXml.docx;
+    var entries,err=..fsys.openXml.docx.listEntries(path,pattern,options);
+    if(!entries) return null,err;
+    for i,item in entries {
+        item.path=item.name;
+        item.formattedSize=..math.size64(item.size).format();
+    }
+    return entries;
+}
+
+readDocxParagraphs = function(path,options){
+    var opts,err=$docxOptions(options);
+    if(!opts) return null,err;
+    import fsys.openXml.docx;
+    return ..fsys.openXml.docx.readParagraphs(path,opts);
+}
+
+readDocxTables = function(path,options){
+    var opts,err=$docxOptions(options);
+    if(!opts) return null,err;
+    import fsys.openXml.docx;
+    var items,err,warnings=..fsys.openXml.docx.readTables(path,opts);
+    if(!items) return null,err;
+    return $adaptDocxTables(items,options),null,warnings;
+}
+
+extractTextFromDocx = function(path,options){
+    var opts,err=$docxOptions(options);
+    if(!opts) return null,err;
+    opts.includeText=true;opts.includeParagraphs=true;
+    opts.includeTables=false;opts.includeProperties=false;opts.includeMedia=false;
+    import fsys.openXml.docx;
+    var data,err=..fsys.openXml.docx.read(path,opts);
+    if(!data) return null,err;
+    data.method="zip";
+    return data;
+}
+
+getDocxCoreProperties = function(path,options){
+    import fsys.openXml.docx;
+    var info,err=..fsys.openXml.docx.getProperties(path,options);
+    if(!info) return null,err;
+    info.method="zip";
+    return info;
+}
+
+listDocxMedia = function(path,options){
+    import fsys.openXml.docx;
+    var items,err=..fsys.openXml.docx.listMedia(path,options);
+    if(!items) return null,err;
+    return $adaptDocxMedia(items);
+}
+
+extractDocxMedia = function(path,outputDir,options){
+    var opts,err=$docxOptions(options);
+    if(!opts) return null,err;
+    opts.overwrite=opts.overwrite!==false; // 保留旧接口默认覆盖及 overwrite=0 的既有语义。
+    import fsys.openXml.docx;
+    var data,err,partial=..fsys.openXml.docx.extractMedia(path,outputDir,opts);
+    var detail=data : partial;
+    if(detail){$adaptDocxMedia(detail.files,true);$adaptDocxMedia(detail.skipped,true);}
+    if(!data) return null,err,detail;
+    return data.files,null,data;
+}
+
+// 原生 OpenXML 生成与受控编辑按需加载；COM 入口保持独立。
+writeDocx = function(path,document,options){
+    import fsys.openXml.docx.builder;
+    return ..fsys.openXml.docx.builder.write(path,document,options);
+}
+
+editDocx = function(path,options){
+    import fsys.openXml.docx.editor;
+    return ..fsys.openXml.docx.editor.open(path,options);
+}
+
+readDocumentByZip = function(path,options){
+    var opts,err=$docxOptions(options);
+    if(!opts) return null,err;
+    import fsys.openXml.docx;
+    var data,err=..fsys.openXml.docx.read(path,opts);
+    if(!data) return null,err;
+    data.method="zip";
+    if(opts.includeProperties!==false) data.info.method="zip";
+    $adaptDocxTables(data.tables,options);
+    $adaptDocxMedia(data.media);
+    return data;
+}
+
+readDocumentByCom = function(path,options){
+	options = options : {};
+	var fullpath,err = $normalizePath(path,true,false);
+	if(!fullpath) return null,err;
+	var doc,word;
+	doc,word,err = openDocument(fullpath,options);
+	if(!doc) return null,word || err;
+	var result = {path=fullpath;method="com";warnings=[]};
+	result.info = options.includeProperties === false ? {} : getDocumentInfo(doc,word);
+	if(options.includeText !== false) result.text = readText(doc,options) || "";
+	result.paragraphs = options.includeParagraphs === false ? [] : (readParagraphs(doc,options) || []);
+	result.tables = options.includeTables === false ? [] : (readTables(doc,options) || []);
+	result.media = [];
+	if(options.closeAfterRead !== false) closeDocument(doc,false);
+	if(options.quitAfterRead !== false && word) quitApp(word);
+	return result;
+}
+
+readDocument = function(path,options){
+	options = options : {};
+	var fullpath,err = $normalizePath(path,true,false);
+	if(!fullpath) return null,err;
+	var method = options.method || "auto";
+	if(method == "zip") return readDocumentByZip(fullpath,options);
+	if(method == "com") return readDocumentByCom(fullpath,options);
+	if(options.preferZip && isOpenXmlDocument(fullpath)){
+		var zipResult,zipErr = readDocumentByZip(fullpath,options);
+		if(zipResult) return zipResult;
+	}
+	var comResult,comErr = readDocumentByCom(fullpath,options);
+	if(comResult) return comResult;
+	if(isOpenXmlDocument(fullpath)){
+		var zipResult2,zipErr2 = readDocumentByZip(fullpath,options);
+		if(zipResult2) return zipResult2;
+		return null,zipErr2 || comErr;
+	}
+	return null,comErr || "无法读取 Word 文档：" + fullpath;
+}
+
+readWord = readDocument;
+
+/*****intellisense()
+autos.skills.word = Word 文档自动化技能包：Office/WPS COM 实现保持独立；\nOpenXML 读取、结构化生成与受控编辑统一委托 fsys.openXml.docx，按调用时加载。
+end intellisense*****/
+
+/*****intellisense(autos.skills.word)
+version = 技能包版本
+minAutos = 技能包支持的最小 AA(aardio autos) 版本
+getApp(.(startIfMissing,visible,alerts) = 获取或创建 com.doc 对象，返回值可继续使用 Word/WPS COM 与 VBA 对象模型。
+openDocument(.(path,options) = 打开 Word 文档并返回 Document COM 对象与 com.doc 包装对象。
+readDocument(.(path,options) = 一站式读取 Word 文档，默认优先 COM，失败后对 docx 使用 ZIP/Open XML 降级。
+readWord(.(path,options) = readDocument 的别名；COM/ZIP 分流策略保持原样。
+writeDocx(.(path,document,options) = 原生结构化生成，转发 fsys.openXml.docx.builder.write；成功返回完整路径,null,report，默认不覆盖。
+editDocx(.(path,options) = 打开原生 DOCX 受控编辑会话，转发 fsys.openXml.docx.editor.open；不启动 Office/WPS，返回会话，需 close。
+readDocumentByZip(.(path,options) = 委托 fsys.openXml.docx.read；保留 method="zip"、info/paragraphs/tables/media 等字段。\n不启动 Office；新增 warnings/truncated 与原生明细，损坏包返回 null,err 而非空成功。\n兼容旧 keepEmptyParagraphs=false、表格 trim=true、内容限额 0 表示未指定。
+readDocxParagraphs(.(path,options) = 委托原生 DOCX 段落读取；返回数组，成功第三返回值为 warnings。
+readDocxTables(.(path,options) = 委托原生 DOCX 表格读取，保留 path/source/rows/rowCount/columnCount。\nfirstRowAsHeader/asObjects 仍由既有 rowsToTable 适配，成功第三返回值为 warnings。
+extractTextFromDocx(.(path,options) = 委托原生 DOCX 文本读取；保留 path,method,paragraphCount,paragraphs,text。\n字节截取不切断 UTF-8 字符，额外返回 warnings/truncated。
+getDocxCoreProperties(.(path,options) = 按真实包关系读取核心与扩展属性，保留 path,method="zip"；错误不再吞掉。
+listDocxEntries(.(path,pattern,options) = 委托原生 ZIP 清单；保留 path,isDir,size,formattedSize，含真实目录项。
+listDocxMedia(.(path,options) = 委托原生媒体清单；保留包内 path,name,ext,size,formattedSize，不含目录项。
+extractDocxMedia(.(path,outputDir,options) = 委托原生安全媒体导出；旧入口仍默认覆盖（overwrite=false 才跳过）。\n返回已导出文件数组，第三返回值为 outputDir/files/skipped/truncated 明细；失败 null,err,partial。\nmaxMedia 限制成功导出数，跳过不计数；逐文件提交，不是整批事务。
+end intellisense*****/

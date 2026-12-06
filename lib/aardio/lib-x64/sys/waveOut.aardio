@@ -1,0 +1,147 @@
+//waveOut 波形音频输出
+import raw.struct;
+namespace sys;
+
+var dll=..raw.loadDll("winmm.dll");
+var api={
+    open=dll.api("waveOutOpen","int(ptr &handle,INT deviceId,struct format,ptr callback,ptr instance,INT flags)");
+    prepare=dll.api("waveOutPrepareHeader","int(ptr handle,ptr header,INT size)");
+    write=dll.api("waveOutWrite","int(ptr handle,ptr header,INT size)");
+    unprepare=dll.api("waveOutUnprepareHeader","int(ptr handle,ptr header,INT size)");
+    reset=dll.api("waveOutReset","int(ptr handle)");
+    close=dll.api("waveOutClose","int(ptr handle)");
+    position=dll.api("waveOutGetPosition","int(ptr handle,struct &position,INT size)");
+    errorText=dll.api("waveOutGetErrorTextW","int(INT code,ustring &text,INT chars)");
+};
+var errorText=function(code,action){
+    var ret,text=api.errorText(code,..string.repeat(256,'\0'u),256);
+    return action ++ "失败（MMRESULT " ++ code ++ "）：" ++ ..string.trim(text,'\0');
+}
+var headerSize=..raw.sizeof({ptr data;INT length;INT recorded;ptr user;INT flags;INT loops;ptr next;ptr reserved});
+
+class waveOut{
+    ctor(options){
+        if(type(options)!=="table") return null,"参数必须是包含 sampleRate、channels 的表";
+        var rate,channels,volume=options.sampleRate,options.channels,options.volume;
+        if(volume===null) volume=1;
+        if(type(rate)!=="number" || !(rate>=1000 && rate<=384000 && rate==..math.floor(rate)))
+            return null,"sampleRate 必须是 1000 到 384000 之间的整数（Hz）";
+        if(channels!==1 && channels!==2) return null,"channels 必须是 1 或 2";
+        if(options.bitsPerSample!==null && options.bitsPerSample!==16) return null,"仅支持 16 位 PCM";
+        if(type(volume)!=="number" || !(volume>=0 && volume<=1)) return null,"volume 必须是 0 到 1";
+        this.format={codec="pcm";sampleRate=rate;channels=channels;bitsPerSample=16};
+        this.volume=volume;
+        this.totalBytes=0;this.completedBytes=0;this.playedSeconds=0;
+        this.$frameBytes=channels*2;
+        this.$bytesPerSecond=rate*channels*2;
+        this.$blocks=[];this.$head=1;
+        var ret,handle=api.open(null,0xFFFFFFFF/*WAVE_MAPPER*/,{
+            WORD tag=1;WORD channels=channels;
+            INT rate=rate;INT bytesPerSec=this.$bytesPerSecond;
+            WORD block=this.$frameBytes;WORD bits=16;WORD extra=0;_struct_aligned=1
+        },null,null,0/*CALLBACK_NULL: no audio-driver callback into aardio*/);
+        if(ret) return null,errorText(ret,"waveOutOpen");
+        this.handle=handle;
+        ..table.gc(this,"close");
+    };
+    write=function(pcm){
+        if(!this.handle) return null,"声卡输出已关闭";
+        if(!type.isString(pcm)) return null,"PCM 数据必须是字符串或 buffer";
+        if(!#pcm) return true;
+        if(#pcm%this.$frameBytes) return null,"PCM 字节长度未按采样帧对齐";
+        var volume=this.volume;
+        if(type(volume)!=="number" || !(volume>=0 && volume<=1)) return null,"volume 必须是 0 到 1";
+        // Always a private copy: the device reads it asynchronously, the caller may reuse its buffer.
+        var data;
+        if(volume==1) data=..raw.buffer(pcm);
+        elseif(volume==0) data=..raw.buffer(#pcm);
+        else{
+            // Signed 16-bit samples (int16 is explicit; lowercase word is also signed, WORD is not).
+            var samples=..raw.convert(pcm,{int16 data[]=[length:#pcm/2]});
+            for(i=1;#samples.data) samples.data[i]=..math.floor(samples.data[i]*volume);
+            data=..raw.buffer(samples);
+        }
+        var header=..raw.struct({
+            ptr data=..raw.toPointer(data);INT length=#data;INT recorded;
+            ptr user;INT flags;INT loops;ptr next;ptr reserved;
+        });
+        var ret=api.prepare(this.handle,header,headerSize);
+        if(ret) return null,errorText(ret,"waveOutPrepareHeader");
+        // Keep both native memory blocks referenced until the device is closed.
+        ..table.push(this.$blocks,{data=data;header=header});
+        var ret=api.write(this.handle,header,headerSize);
+        if(ret){
+            api.unprepare(this.handle,header,headerSize);
+            ..table.pop(this.$blocks);
+            return null,errorText(ret,"waveOutWrite");
+        }
+        this.totalBytes+=#data;
+        return true;
+    };
+    poll=function(){
+        if(!this.handle) return true;
+        while(this.$head<=#this.$blocks){
+            var item=this.$blocks[this.$head];
+            if(!(item.header.flags&1/*WHDR_DONE*/)) break;
+            this.completedBytes+=#item.data;this.$head++;
+        }
+        var ret,pos=api.position(this.handle,{INT typ=4/*TIME_BYTES*/;INT value;INT reserved},12);
+        if(ret) return null,errorText(ret,"waveOutGetPosition");
+        var seconds;
+        select(pos.typ){
+            case 4 {seconds=pos.value/this.$bytesPerSecond;}
+            case 2 {seconds=pos.value/this.format.sampleRate;}
+            case 1 {seconds=pos.value/1000;}
+        }
+        var total=this.totalBytes/this.$bytesPerSecond;
+        if(seconds!==null) this.playedSeconds=..math.max(this.playedSeconds,..math.min(seconds,total));
+        if(this.completedBytes==this.totalBytes) this.playedSeconds=total;
+        return true;
+    };
+    wait=function(timeoutMs){
+        var started=..time.tick();
+        while(this.handle){
+            var ok,err=this.poll();
+            if(!ok) return null,err;
+            if(this.completedBytes==this.totalBytes) return true;
+            if(timeoutMs!==null && ..time.tick()-started>=timeoutMs) return null,"等待播放超时（未停止播放）";
+            ..thread.delay(10);
+        }
+        return null,"声卡输出已关闭";
+    };
+    close=function(){
+        if(!this.handle) return true;
+        var ret=api.reset(this.handle);
+        if(ret) return null,errorText(ret,"waveOutReset");
+        for(i=1;#this.$blocks){
+            var hdr=this.$blocks[i].header;
+            if(hdr.flags&2/*WHDR_PREPARED*/){
+                var ret=api.unprepare(this.handle,hdr,headerSize);
+                if(ret) return null,errorText(ret,"waveOutUnprepareHeader");
+            }
+        }
+        var ret=api.close(this.handle);
+        if(ret) return null,errorText(ret,"waveOutClose");
+        // Only now may the PCM and WAVEHDR memory be released.
+        this.handle=null;this.$blocks=[];this.$head=1;
+        return true;
+    };
+}
+
+//@guide [波形音频输出](doc://library/sys/waveOut/)
+/*****intellisense()
+sys.waveOut = 把 16 位 PCM 送往系统默认播放设备（Windows waveOut）。\n只接收 PCM，不解码；WAV 文件需先解析出格式和音频数据，MP3 可先用 sys.mediaFoundation.mp3Decoder 解码。\n设备异步播放，PCM 一直保留到 close。所有方法在创建对象的线程调用。\n[使用指南](doc://library/sys/waveOut/)
+sys.waveOut(options) = 打开默认播放设备，失败返回 null,错误信息。\noptions 必须指定 sampleRate（Hz）与 channels（1 或 2）；\n可选 volume=1（0..1，软件音量，不改系统音量），bitsPerSample 只能是 16。\n可直接传入 sys.mediaFoundation.mp3Decoder 的 format 字段。\n!sysWaveOut.
+end intellisense*****/
+/*****intellisense(!sysWaveOut)
+write(pcm) = 追加 16 位交错 PCM（字符串或 buffer），成功返回 true，失败返回 null,err。\n长度必须是 channels*2 的整数倍。数据会复制，返回后可以复用或修改原 buffer。\n设备异步播放，write 立即返回。
+poll() = 刷新 completedBytes 与 playedSeconds，成功返回 true，失败返回 null,err。\n不调用也会正常播放，只是这两个属性不更新。
+wait(timeoutMs) = 等待已写入的数据全部播放完，期间处理窗口消息。成功返回 true，失败返回 null,err。\n省略 timeoutMs 则一直等待；超时只结束等待，不停止播放。
+close() = 立即停止播放并释放设备与全部 PCM，可重复调用。成功返回 true。\n失败返回 null,err 并保留仍被设备引用的内存，可再次调用 close。
+format = 输出格式：codec="pcm",sampleRate,channels,bitsPerSample=16
+volume = 软件音量 0..1，修改后只影响之后写入的数据
+totalBytes = 已提交给设备的 PCM 字节数
+completedBytes = 设备已播放完的 PCM 字节数，poll 时更新。\n等于 totalBytes 表示已写入的数据全部播完
+playedSeconds = 设备报告的播放位置（秒），poll 时更新；不是扬声器声学测量
+handle = waveOut 设备句柄，close 后为 null
+end intellisense*****/

@@ -1,0 +1,141 @@
+import process.popen;
+import process.job.limitKill;
+import fsys.file;
+import string.uuid;
+
+namespace autos.mcp;
+
+// Owned stdio connection. No shell, no retry, no background process before construction.
+class stdio {
+    ctor(config){
+        var job,err,code = ..process.job.limitKill();
+        if(!job) return null,err,code;
+        var p,err,code = job.popen(config.command,config.args : [],{
+            workDir=config.cwd;
+            environment=config.env;
+        });
+        if(!p){
+            job.dispose();
+            return null,err,code;
+        }
+        p.textMode(false,false);
+        p.codepage=65001;
+        this.pipe=p;
+        this.job=job;
+        this.pid=p.process.id;
+        this.buffer="";
+        this.stderr="";
+        this.maxBytes=config.maxMessageBytes : 16777216;
+        this.maxLogBytes=16384;
+        this.closed=false;
+
+        ..table.gc(this,"close");
+    };
+    poll = function(){
+        if(this.closed) return null,"MCP 管道已关闭","closed";
+        var p=this.pipe;
+        // Read raw bytes only; decoding before a complete line would corrupt split UTF-8.
+        var count={INT n};
+        var ok=::Kernel32.PeekNamedPipe(p.errPipeRead,null,0,null,count,null);
+        if(ok && count.n){
+            var chunk=..fsys.file(p.errPipeRead).read(..math.min(count.n,65536));
+            this.stderr=..string.right(..string.concat(this.stderr,chunk),this.maxLogBytes);
+        }
+        count.n=0;
+        ok=::Kernel32.PeekNamedPipe(p.outPipeRead,null,0,null,count,null);
+        if(!ok) return null,"MCP 标准输出管道已断开","closed";
+        if(count.n){
+            var chunk=..fsys.file(p.outPipeRead).read(..math.min(count.n,65536));
+            this.buffer++=chunk : "";
+            if(#this.buffer>this.maxBytes) return null,"MCP 消息超出大小限制","limit";
+        }
+        elseif(!p.stillActive()) return null,"MCP 服务进程已退出","closed";
+        return true;
+    };
+    takeLine = function(){
+        var pos=..string.indexOf(this.buffer,'\n');
+        if(!pos) return;
+        var line=..string.left(this.buffer,pos-1);
+        this.buffer=..string.slice(this.buffer,pos+1);
+        if(line[#line]===13) line=..string.left(line,#line-1);
+        return line;
+    };
+    send = function(text,deadline,stop){
+        if(this.closed) return null,"MCP 管道已关闭","closed",{delivery="not_sent"};
+        if(#text>this.maxBytes) return null,"MCP 请求超出大小限制","limit",{delivery="not_sent"};
+        if(stop && stop()) return null,"发送前已取消","cancelled",{delivery="not_sent"};
+        if(..time.tick()>=deadline) return null,"发送前已超时","timeout",{delivery="not_sent"};
+        var key="autos.mcp.write." ++ ..string.uuid();
+        // fsys.file duplicates the handle when crossing threads. Only this short writer owns the duplicate.
+        var h=..thread.create(function(file,text,key){
+            import fsys.file;
+            var written={INT n};
+            var ok=::Kernel32.WriteFile(file.hfile,text,#text,written,null);
+            var result={ok=!!ok && written.n==#text;bytes=written.n};
+            file.close();
+            ..thread.set(key,result);
+            return 0;
+        },..fsys.file(this.pipe.inPipeWrite),text,key);
+        if(!h) return null,"无法创建 MCP 写入线程","write",{delivery="not_sent"};
+        var reason,kind;
+        while(::Kernel32.WaitForSingleObject(h,0)==258){
+            if(stop && stop()){reason="已停止等待 MCP 响应";kind="cancelled";break;}
+            if(..time.tick()>=deadline){reason="MCP 请求超时";kind="timeout";break;}
+            var ok,err,k=this.poll();
+            if(!ok){reason=err;kind=k;break;}
+            ..thread.delay(5);
+        }
+        if(reason){
+            // CancelSynchronousIo can race with entry into WriteFile, so retry briefly until the thread exits.
+            var endAt=..time.tick()+500;
+            while(::Kernel32.WaitForSingleObject(h,0)==258 && ..time.tick()<endAt){
+                ::Kernel32.CancelSynchronousIo(h);
+                ..thread.delay(5);
+            }
+            if(::Kernel32.WaitForSingleObject(h,0)==258){
+                this.job.terminate(1);
+                ::Kernel32.CancelSynchronousIo(h);
+                ::Kernel32.WaitForSingleObject(h,500);
+            }
+        }
+        var result=..thread.get(key);
+        ..thread.set(key,null);
+        ..raw.closeHandle(h);
+        if(reason) return null,reason,kind;
+        if(!result[["ok"]]) return null,"MCP 管道写入失败；部分数据可能已经送达","write";
+        return true;
+    };
+    close = function(){
+        if(this.closed && !this.job.handle) return true;
+        this.closed=true;
+        var p=this.pipe;
+        p.writeClose();
+        var endAt=..time.tick()+250;
+        // Drain while waiting for EOF shutdown; never read(-1), which could wait for a descendant forever.
+        while(p.stillActive() && ..time.tick()<endAt){
+            for i,h in [p.outPipeRead,p.errPipeRead]{
+                var n={INT v};
+                if(::Kernel32.PeekNamedPipe(h,null,0,null,n,null) && n.v){
+                    ..fsys.file(h).read(..math.min(n.v,65536));
+                }
+            }
+            ..thread.delay(5);
+        }
+        // This private job includes only the MCP server and its descendants, never Blender.
+        var ok,err,code=this.job.dispose(2000,0);
+        if(!ok) return null,err,code; // Retain ownership so close can retry.
+        p.close();
+        this.buffer="";
+        return true;
+    };
+}
+
+/*****intellisense()
+autos.mcp.stdio(.(config) = 内部 stdio 传输，使用 process.popen + 有界字节分帧 + 可取消写入。通常使用 autos.mcp.connect。
+autos.mcp.stdio() = !autosMcpStdio.
+end intellisense*****/
+/*****intellisense(!autosMcpStdio)
+close() = 关闭stdin，有界等待后经私有job.dispose确认active=0并关闭。\n清理失败返回null,错误信息,错误码，保留Job/管道可重试；不手动关闭Job句柄。
+poll() = 非阻塞排空 stdout/stderr；无订阅或常驻线程。
+stderr = 最近 16 KB stderr，仅用于主动诊断，可能包含服务日志敏感信息。
+end intellisense*****/

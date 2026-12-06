@@ -1,0 +1,1228 @@
+
+import av.audio.dsp;
+
+namespace av.audio;
+
+sampleRate = 48000;
+
+var dsp = ..av.audio.dsp;
+
+dbToAmp = function(db){
+	return 10 ** (db / 20);
+}
+
+ampToDb = function(a){
+	if(a > 1e-10) return 20 * ..math.log10(a);
+	return -200;
+}
+
+var noteBase = {C=0;D=2;E=4;F=5;G=7;A=9;B=11};
+
+//音名转 MIDI 音高（C4 = 60），数值原样返回
+midi = function(note){
+	if(type(note) == "number") return note;
+	var l,acc,oct = ..string.match(note,"^\s*([A-Ga-g])([#b]?)(-?\d+)\s*$");
+	if(!l) error("无效的音名：" ++ tostring(note),2);
+	var n = noteBase[..string.upper(l)];
+	if(acc == "#") n = n + 1;
+	elseif(acc == "b") n = n - 1;
+	return (tonumber(oct) + 1) * 12 + n;
+}
+
+//MIDI 音高转频率
+mtof = function(m){
+	return 440 * 2 ** ((m - 69) / 12);
+}
+
+//音名或频率转频率（Hz）
+freq = function(note){
+	if(type(note) == "number") return note;
+	return mtof(midi(note));
+}
+
+//ADSR 包络曲线；指定总时长 dur 时在 dur-r 处开始释放
+adsr = function(a,d,s,r,dur){
+	//0 是合法值（瞬时起音/无衰减/无释放），不能用 `v : d`
+	if(a === null) a = 0.005;
+	if(d === null) d = 0.1;
+	if(r === null) r = 0.2;
+	if(s === null) s = 0.7;
+	if(dur === null) return {{0,0};{a,1};{a + d,s,-4}};
+	var hold = ..math.max(a + d,dur - r);
+	return {{0,0};{a,1};{a + d,s,-4};{hold,s};{hold + r,0,-4}};
+}
+
+//打击型包络：起音 a 秒，衰减 d 秒到 0，曲率 c 默认 -4
+perc = function(a,d,c){
+	if(a === null) a = 0.002;
+	if(d === null) d = 0.3;
+	if(c === null) c = -4;
+	return {{0,0};{a,1};{a + d,0,c}};
+}
+
+//正弦 LFO（返回曲线函数）：center + depth·sin(2π·rate·t + phase)
+lfo = function(rate,depth,center,phase){
+	if(depth === null) depth = 0.5;
+	if(center === null) center = 1;
+	phase = phase : 0;
+	return function(t){
+		return center + depth * ..math.sin(2 * ..math.pi * (rate * t + phase));
+	}
+}
+
+var shapeCodes = {lin=0;linear=0;exp=1;hold=2;step=2;sine=3;smooth=3};
+
+//曲线点表打包为 C 结构（每点 t,v,shape,curv），map 用于转换值（如音名转频率）
+var packCurve = function(points,map){
+	var arr = {};
+	for(i=1;#points){
+		var p = points[i];
+		var sh = p[3];
+		var code,cv = 0,0;
+		if(type(sh) == "number") cv = sh;
+		elseif(sh !== null){
+			code = shapeCodes[sh];
+			if(code === null) error("未知的曲线形状：" ++ tostring(sh),3);
+		}
+		var v = p[2];
+		if(map) v = map(v);
+		arr[#arr + 1] = p[1];
+		arr[#arr + 1] = v;
+		arr[#arr + 1] = code;
+		arr[#arr + 1] = cv;
+	}
+	return ..raw.buffer({double v[] = arr}),#points;
+}
+
+var ctlStep = 32;
+
+//把参数渲染为 n 个采样的控制缓冲区（float32）；数值参数返回 null（由调用方当常数使用）
+//t0 为第一个采样对应的曲线时间，map 用于转换值
+control = function(v,n,sr,t0,map){
+	t0 = t0 : 0;
+	var tv = type(v);
+	if(tv == "table"){
+		if(!#v) error("曲线至少需要一个点",2);
+		var pts,np = packCurve(v,map);
+		var buf = ..raw.buffer(n * 4 + 4);
+		dsp.curve(buf,n,pts,np,sr,t0);
+		return buf;
+	}
+	if(tv == "function"){
+		var m = ..math.floor(n / ctlStep) + 2;
+		var arr = {};
+		for(i=1;m){
+			var x = v(t0 + (i - 1) * ctlStep / sr);
+			if(map) x = map(x);
+			arr[i] = x;
+		}
+		var ctl = ..raw.buffer({float v[] = arr});
+		var buf = ..raw.buffer(n * 4 + 4);
+		dsp.interp(buf,n,ctl,m,ctlStep);
+		return buf;
+	}
+	if(tv != "number" && tv != "string") error("参数必须是数值、曲线点表或函数",2);
+}
+
+//确定性哈希，返回 [0,1)
+var hash01 = function(a,b,c){
+	var h = ((a * 7919 + b * 104729 + c * 1299709) % 2147483647) + 1;
+	for(i=1;3) h = (h * 48271) % 2147483647;
+	return h / 2147483647;
+}
+random01 = hash01;
+
+//4 倍过采样真峰值插值系数：3 个分数相位（¼,½,¾）× 16 抽头，Blackman-Harris 窗 sinc
+var tpTaps = 16;
+var tpCoef = (function(){
+	var arr = {};
+	var h = tpTaps / 2;
+	var pi = ..math.pi;
+	for(p=1;3){
+		var frac = p / 4;
+		var row = {};
+		var s = 0;
+		for(k=0;tpTaps - 1){
+			var d = (k - h + 1) - frac;
+			var sinc = 1;
+			if(d != 0) sinc = ..math.sin(pi * d) / (pi * d);
+			var w = (d + h) / (2 * h);
+			var win = 0.35875 - 0.48829 * ..math.cos(2 * pi * w) + 0.14128 * ..math.cos(4 * pi * w) - 0.01168 * ..math.cos(6 * pi * w);
+			row[k + 1] = sinc * win;
+			s = s + row[k + 1];
+		}
+		for(k=1;tpTaps) arr[#arr + 1] = row[k] / s;
+	}
+	return ..raw.buffer({double v[] = arr});
+})();
+
+//BS.1770 K 加权滤波器系数（按采样率由模拟原型推导，48kHz 时与标准系数一致）
+var kCache = {};
+kweighting = function(sr){
+	var c = kCache[sr];
+	if(c) return c;
+	var pi = ..math.pi;
+	var G,f0,Q = 3.999843853973347,1681.974450955533,0.7071752369554196;
+	var K = ..math.tan(pi * f0 / sr);
+	var Vh = 10 ** (G / 20);
+	var Vb = Vh ** 0.4996667741545416;
+	var a0 = 1 + K / Q + K * K;
+	var s1 = {(Vh + Vb * K / Q + K * K) / a0;2 * (K * K - Vh) / a0;(Vh - Vb * K / Q + K * K) / a0;2 * (K * K - 1) / a0;(1 - K / Q + K * K) / a0};
+	f0,Q = 38.13547087602444,0.5003270373238773;
+	K = ..math.tan(pi * f0 / sr);
+	var d = 1 + K / Q + K * K;
+	var s2 = {1;-2;1;2 * (K * K - 1) / d;(1 - K / Q + K * K) / d};
+	c = {s1;s2};
+	kCache[sr] = c;
+	return c;
+}
+
+var lk = function(z){
+	if(z > 1e-20) return -0.691 + 10 * ..math.log10(z);
+	return -200;
+}
+
+class clip{
+	ctor(duration,channels,sr,frames){
+		this.sampleRate = sr : ..av.audio.sampleRate;
+		this.channels = channels : 1;
+		if(this.channels != 1 && this.channels != 2) error("声道数只能是 1 或 2",2);
+		if(frames === null) frames = ..math.round((duration : 0) * this.sampleRate);
+		if(frames < 0) frames = 0;
+		this.frames = frames;
+		this.buf = {};
+		for(c=1;this.channels) this.buf[c] = ..raw.buffer(frames * 4 + 4);
+		this.anchor = 0;
+	};
+	@_meta;
+}
+
+namespace clip{
+	
+	var raw = ..raw;
+	var math = ..math;
+	var waveCodes = {sine=0;tri=1;triangle=1;saw=2;square=3;pulse=3};
+	var noiseCodes = {white=0;pink=1;brown=2};
+	var shapeTypes = {tanh=0;clip=1;fold=2;tube=3};
+	
+	var ptr = function(c,ch,off){
+		return raw.toPointer(c.buf[ch],(off : 0) * 4);
+	}
+	
+	//处理区域 opt.start、opt.dur（秒），返回 起始帧,帧数
+	var range = function(c,opt){
+		var sr = c.sampleRate;
+		var s = 0;
+		var n = c.frames;
+		if(opt){
+			if(opt.start) s = math.round(opt.start * sr);
+			if(opt.dur !== null) n = math.round(opt.dur * sr);
+			else n = c.frames - s;
+		}
+		if(s < 0){ n = n + s; s = 0; }
+		if(s + n > c.frames) n = c.frames - s;
+		if(n < 0) n = 0;
+		return s,n;
+	}
+	
+	var numOr = function(v,def){
+		if(v === null) return def;
+		return v;
+	}
+	
+	//把 src 从第 srcOff 帧起的 n 帧按增益 g、声像叠加到 dst 的第 start 帧
+	var mixFrames = function(dst,src,start,srcOff,n,g,pan,pbuf){
+		if(dst.channels == 2){
+			if(src.channels == 1){
+				dsp.panMix(ptr(dst,1,start),ptr(dst,2,start),ptr(src,1,srcOff),n,pan : 0,pbuf,g);
+			}
+			else {
+				var gl,gr = g,g;
+				if(pan && pan > 0) gl = g * (1 - math.min(1,pan));
+				elseif(pan && pan < 0) gr = g * (1 + math.max(-1,pan));
+				dsp.mix(ptr(dst,1,start),ptr(src,1,srcOff),n,gl);
+				dsp.mix(ptr(dst,2,start),ptr(src,2,srcOff),n,gr);
+			}
+		}
+		else {
+			if(src.channels == 1){
+				dsp.mix(ptr(dst,1,start),ptr(src,1,srcOff),n,g);
+			}
+			else {
+				dsp.mix(ptr(dst,1,start),ptr(src,1,srcOff),n,g * 0.5);
+				dsp.mix(ptr(dst,1,start),ptr(src,2,srcOff),n,g * 0.5);
+			}
+		}
+	}
+	
+	var methods = {
+		
+		//---- 发声（叠加到已有内容） ----
+		
+		//振荡器：wave 为 "sine","tri","saw","square"
+		osc = function(wave,freq,opt){
+			opt = opt : {};
+			var w = waveCodes[wave];
+			if(w === null) error("未知的波形：" ++ tostring(wave),2);
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var sr = owner.sampleRate;
+			var fbuf = ..av.audio.control(freq,n,sr,0,..av.audio.freq);
+			var f0 = 0;
+			if(!fbuf) f0 = ..av.audio.freq(freq);
+			var a = numOr(opt.amp,1);
+			var abuf = ..av.audio.control(a,n,sr);
+			if(abuf) a = 1;
+			var voices = opt.unison : 1;
+			var spread = numOr(opt.spread,12);
+			var detune = opt.detune : 0;
+			var pw = opt.pw : 0.5;
+			var seed = numOr(opt.seed,1);
+			var g = a / math.sqrt(voices);
+			for(ch=1;owner.channels){
+				var p = ptr(owner,ch,off);
+				for(v=1;voices){
+					var cents = detune;
+					var phase = opt.phase : 0;
+					if(voices > 1){
+						cents = cents + spread * (2 * (v - 1) / (voices - 1) - 1);
+						phase = hash01(seed,ch,v);
+					}
+					dsp.osc(p,n,w,f0,fbuf,2 ** (cents / 1200),phase,pw,g,abuf,sr);
+				}
+			}
+			return owner;
+		};
+		
+		//噪声：color 为 "white","pink","brown"；立体声片段默认左右不相关（opt.mono=true 则相同）
+		noise = function(color,opt){
+			opt = opt : {};
+			var code = noiseCodes[color : "white"];
+			if(code === null) error("未知的噪声类型：" ++ tostring(color),2);
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var a = numOr(opt.amp,1);
+			var abuf = ..av.audio.control(a,n,owner.sampleRate);
+			if(abuf) a = 1;
+			var seed = numOr(opt.seed,1);
+			for(ch=1;owner.channels){
+				var s = seed;
+				if(ch == 2 && !opt.mono) s = seed + 7919;
+				dsp.noise(ptr(owner,ch,off),n,code,s,a,abuf);
+			}
+			return owner;
+		};
+		
+		//双算子 FM：opt.ratio 调制器频率比，opt.index 调制指数（可自动化），opt.feedback
+		fm = function(freq,opt){
+			opt = opt : {};
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var sr = owner.sampleRate;
+			var fbuf = ..av.audio.control(freq,n,sr,0,..av.audio.freq);
+			var f0 = 0;
+			if(!fbuf) f0 = ..av.audio.freq(freq);
+			var idx = numOr(opt.index,2);
+			var ibuf = ..av.audio.control(idx,n,sr);
+			if(ibuf) idx = 0;
+			var a = numOr(opt.amp,1);
+			var abuf = ..av.audio.control(a,n,sr);
+			if(abuf) a = 1;
+			for(ch=1;owner.channels){
+				dsp.fm(ptr(owner,ch,off),n,f0,fbuf,numOr(opt.ratio,1),idx,ibuf,opt.feedback : 0,a,abuf,sr);
+			}
+			return owner;
+		};
+		
+		//拨弦（Karplus-Strong）：opt.decay 衰减到 -60dB 的秒数，opt.bright 0~1
+		pluck = function(freq,opt){
+			opt = opt : {};
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var seed = numOr(opt.seed,1);
+			for(ch=1;owner.channels){
+				var s = seed;
+				if(ch == 2 && !opt.mono) s = seed + 101;
+				dsp.pluck(ptr(owner,ch,off),n,..av.audio.freq(freq),opt.decay : 1.5,numOr(opt.bright,0.5),s,numOr(opt.amp,1),owner.sampleRate);
+			}
+			return owner;
+		};
+		
+		//模态合成（钟、木琴）：partials 为 {{频率倍数,幅度,衰减秒数},...}，opt.decay 为衰减倍率
+		modal = function(freq,partials,opt){
+			opt = opt : {};
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var f = ..av.audio.freq(freq);
+			var dm = opt.decay : 1;
+			var arr = {};
+			for(i=1;#partials){
+				var p = partials[i];
+				arr[#arr + 1] = f * p[1];
+				arr[#arr + 1] = numOr(p[2],1);
+				arr[#arr + 1] = numOr(p[3],1) * dm;
+			}
+			var mb = raw.buffer({double v[] = arr});
+			for(ch=1;owner.channels){
+				dsp.modal(ptr(owner,ch,off),n,mb,#partials,numOr(opt.amp,1),owner.sampleRate);
+			}
+			return owner;
+		};
+		
+		//随机脉冲：density 为每秒平均个数
+		dust = function(density,opt){
+			opt = opt : {};
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var seed = numOr(opt.seed,1);
+			for(ch=1;owner.channels){
+				var s = seed;
+				if(ch == 2 && !opt.mono) s = seed + 31;
+				dsp.dust(ptr(owner,ch,off),n,density,s,numOr(opt.amp,1),owner.sampleRate);
+			}
+			return owner;
+		};
+		
+		//---- 增益与包络 ----
+		
+		//乘以系数或包络曲线
+		amp = function(v,opt){
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var b = ..av.audio.control(v,n,owner.sampleRate);
+			for(ch=1;owner.channels){
+				if(b) dsp.mul(ptr(owner,ch,off),b,n);
+				else dsp.scale(ptr(owner,ch,off),n,v);
+			}
+			return owner;
+		};
+		
+		//增益（dB，可自动化）
+		gain = function(db,opt){
+			if(type(db) == "number") return owner.amp(..av.audio.dbToAmp(db),opt);
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var b = ..av.audio.control(db,n,owner.sampleRate,0,..av.audio.dbToAmp);
+			for(ch=1;owner.channels) dsp.mul(ptr(owner,ch,off),b,n);
+			return owner;
+		};
+		
+		//淡入淡出（秒，S 形曲线）
+		fade = function(fin,fout){
+			var sr = owner.sampleRate;
+			if(fin && fin > 0){
+				var n = math.min(owner.frames,math.round(fin * sr));
+				if(n > 0){
+					var b = ..av.audio.control({{0,0};{fin,1,"sine"}},n,sr);
+					for(ch=1;owner.channels) dsp.mul(ptr(owner,ch,0),b,n);
+				}
+			}
+			if(fout && fout > 0){
+				var n = math.min(owner.frames,math.round(fout * sr));
+				if(n > 0){
+					var b = ..av.audio.control({{0,1};{fout,0,"sine"}},n,sr);
+					for(ch=1;owner.channels) dsp.mul(ptr(owner,ch,owner.frames - n),b,n);
+				}
+			}
+			return owner;
+		};
+		
+		//归一化：mode 为 "peak"（默认，目标 dBFS）、"lufs"（整合响度）、"momentary"（最大瞬时响度）
+		normalize = function(target,mode){
+			mode = mode : "peak";
+			var cur;
+			if(mode == "peak"){
+				if(target === null) target = -1;
+				cur = owner.peak();
+			}
+			else {
+				if(target === null) target = -16;
+				var I,M = owner.loudness();
+				cur = M;
+				if(mode == "lufs") cur = I;
+			}
+			if(cur > -150) owner.gain(target - cur);
+			return owner;
+		};
+		
+		//---- 滤波器（截止频率可自动化） ----
+		filter = function(mode,freq,q,gainDb,opt){
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			var sr = owner.sampleRate;
+			var fbuf = ..av.audio.control(freq,n,sr,0,..av.audio.freq);
+			var f0 = 1000;
+			if(!fbuf) f0 = ..av.audio.freq(freq);
+			for(ch=1;owner.channels) dsp.svf(ptr(owner,ch,off),n,mode,f0,fbuf,q,gainDb : 0,sr);
+			return owner;
+		};
+		lp = function(freq,q,opt){ return owner.filter(0,freq,q : 0.7071,0,opt); };
+		hp = function(freq,q,opt){ return owner.filter(1,freq,q : 0.7071,0,opt); };
+		bp = function(freq,q,opt){ return owner.filter(2,freq,q : 1,0,opt); };
+		notch = function(freq,q,opt){ return owner.filter(3,freq,q : 1,0,opt); };
+		eq = function(freq,db,q,opt){ return owner.filter(4,freq,q : 1,db,opt); };
+		lowShelf = function(freq,db,opt){ return owner.filter(6,freq,0.7071,db,opt); };
+		highShelf = function(freq,db,opt){ return owner.filter(7,freq,0.7071,db,opt); };
+		
+		//---- 失真 ----
+		
+		//饱和失真：typ 为 "tanh"（默认）、"clip"、"fold"、"tube"；mix 干湿比
+		drive = function(amount,typ,mix,opt){
+			var t = shapeTypes[typ : "tanh"];
+			if(t === null) error("未知的失真类型：" ++ tostring(typ),2);
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			for(ch=1;owner.channels) dsp.shape(ptr(owner,ch,off),n,t,amount : 2,numOr(mix,1));
+			return owner;
+		};
+		
+		//降位深/降采样
+		crush = function(bits,hold,opt){
+			var off,n = range(owner,opt);
+			if(n <= 0) return owner;
+			for(ch=1;owner.channels) dsp.crush(ptr(owner,ch,off),n,bits : 8,hold : 1);
+			return owner;
+		};
+		
+		//---- 声像 ----
+		
+		//声像 -1（左）~1（右）：单声道转为立体声（恒定功率，居中时两声道与原来相同，可自动化）；
+		//立体声片段为平衡调节（只衰减另一侧）
+		pan = function(pos){
+			pos = pos : 0;
+			var n = owner.frames;
+			if(owner.channels == 1){
+				var L = raw.buffer(n * 4 + 4);
+				var R = raw.buffer(n * 4 + 4);
+				var pbuf = ..av.audio.control(pos,n,owner.sampleRate);
+				var pc = 0;
+				if(!pbuf) pc = pos;
+				dsp.panMix(L,R,owner.buf[1],n,pc,pbuf,1);
+				owner.buf = {L;R};
+				owner.channels = 2;
+			}
+			else {
+				if(type(pos) != "number") error("立体声片段的声像只支持数值",2);
+				if(pos > 0) dsp.scale(owner.buf[1],n,1 - math.min(1,pos));
+				elseif(pos < 0) dsp.scale(owner.buf[2],n,1 + math.max(-1,pos));
+			}
+			return owner;
+		};
+		
+		//单声道转立体声（两声道相同）
+		stereo = function(){
+			if(owner.channels == 1) owner.pan(0);
+			return owner;
+		};
+		
+		//立体声转单声道（左右平均）
+		mono = function(){
+			if(owner.channels == 2){
+				dsp.mix(owner.buf[1],owner.buf[2],owner.frames,1);
+				dsp.scale(owner.buf[1],owner.frames,0.5);
+				owner.buf = {owner.buf[1]};
+				owner.channels = 1;
+			}
+			return owner;
+		};
+		
+		//立体声宽度：0 单声道，1 不变，>1 更宽
+		width = function(w){
+			if(owner.channels == 2) dsp.width(owner.buf[1],owner.buf[2],owner.frames,w);
+			return owner;
+		};
+		
+		//---- 空间效果（会延长片段以容纳尾音） ----
+		
+		//反馈延迟：opt.feedback、opt.mix、opt.damp、opt.pingpong（默认 true）、opt.tail
+		delay = function(time,opt){
+			opt = opt : {};
+			var sr = owner.sampleRate;
+			var fb = numOr(opt.feedback,0.35);
+			var wet = numOr(opt.mix,0.35);
+			var damp = numOr(opt.damp,0.3);
+			var pingpong = opt.pingpong;
+			if(pingpong === null) pingpong = true;
+			var tail = opt.tail;
+			if(tail === null){
+				tail = time;
+				if(fb > 0.001) tail = math.min(8,time * (-3 / math.log10(math.min(fb,0.99))));
+			}
+			if(pingpong) owner.stereo();
+			owner.extend(tail);
+			var R = null;
+			var pp = 0;
+			if(owner.channels == 2){
+				R = owner.buf[2];
+				if(pingpong) pp = 1;
+			}
+			dsp.delay(owner.buf[1],R,owner.frames,math.max(1,math.round(time * sr)),fb,wet,damp,pp);
+			return owner;
+		};
+		
+		//混响（湿声叠加到原声）：opt.mix 湿声量、room 0~1、damp 0~1、width、predelay（秒）、
+		//lowcut/highcut（湿声低切/高切 Hz）、tail（秒，默认按 room 估算）
+		reverb = function(opt){
+			opt = opt : {};
+			var sr = owner.sampleRate;
+			var mix = numOr(opt.mix,0.25);
+			var room = numOr(opt.room,0.75);
+			var damp = numOr(opt.damp,0.5);
+			var pre = numOr(opt.predelay,0.012);
+			var fb = 0.28 * room + 0.7;
+			var tail = opt.tail;
+			if(tail === null) tail = math.min(8,0.1 + 0.1 / -math.log10(math.min(fb,0.995)));
+			owner.stereo();
+			owner.extend(tail + pre);
+			var wet = owner.copy();
+			dsp.freeverb(wet.buf[1],wet.buf[2],wet.frames,room,damp,1,0,numOr(opt.width,1),sr);
+			var lc = numOr(opt.lowcut,150);
+			var hc = numOr(opt.highcut,10000);
+			if(lc > 0) wet.hp(lc);
+			if(hc > 0) wet.lp(hc);
+			var s = math.round(pre * sr);
+			if(s < owner.frames) mixFrames(owner,wet,s,0,owner.frames - s,mix,0);
+			return owner;
+		};
+		
+		//合唱（转为立体声）：opt.rate Hz、depth ms、base ms、mix
+		chorus = function(opt){
+			opt = opt : {};
+			owner.stereo();
+			dsp.chorus(owner.buf[1],owner.buf[2],owner.frames,numOr(opt.rate,0.8),numOr(opt.depth,3),numOr(opt.base,12),numOr(opt.mix,0.5),owner.sampleRate);
+			return owner;
+		};
+		
+		//---- 动态 ----
+		
+		//压缩：opt.threshold dB、ratio、knee dB、attack/release 秒、makeup dB、sidechain（另一个 clip，用于闪避）；
+		//最大增益衰减（dB）存入 owner.gainReduction
+		compress = function(opt){
+			opt = opt : {};
+			var n = owner.frames;
+			var sL,sR;
+			var sc = opt.sidechain;
+			if(sc){
+				if(sc.sampleRate != owner.sampleRate) error("侧链采样率不一致",2);
+				if(sc.frames < n) sc = sc.copy().resize(n);
+				sL = sc.buf[1];
+				if(sc.channels == 2) sR = sc.buf[2];
+			}
+			var R = null;
+			if(owner.channels == 2) R = owner.buf[2];
+			owner.gainReduction = dsp.compress(owner.buf[1],R,n,sL,sR,numOr(opt.threshold,-18),numOr(opt.ratio,3),numOr(opt.knee,6),numOr(opt.attack,0.01),numOr(opt.release,0.15),opt.makeup : 0,owner.sampleRate);
+			return owner;
+		};
+		
+		//限幅：opt.ceiling 峰值上限 dB（默认 -1）、truePeak（默认 true，按 4 倍过采样峰值检测）、
+		//lookahead 秒（默认 0.003）、release 秒（默认 0.08）；最大增益衰减（dB）存入 owner.gainReduction
+		limit = function(opt){
+			opt = opt : {};
+			var n = owner.frames;
+			var sr = owner.sampleRate;
+			var ceiling = ..av.audio.dbToAmp(numOr(opt.ceiling,-1));
+			var R = null;
+			if(owner.channels == 2) R = owner.buf[2];
+			var det = null;
+			if(opt.truePeak !== false){
+				det = raw.buffer(n * 4 + 4);
+				dsp.tpEnv(owner.buf[1],R,n,det,tpCoef,tpTaps,ceiling * 0.5);
+			}
+			var la = math.max(1,math.round(numOr(opt.lookahead,0.003) * sr));
+			var g = dsp.limit(owner.buf[1],R,n,det,ceiling,la,numOr(opt.release,0.08),sr);
+			owner.gainReduction = -..av.audio.ampToDb(g);
+			return owner;
+		};
+		
+		//---- 编辑 ----
+		
+		//把 src 叠加到本片段：src.anchor（秒）对齐到时间 at；opt.gain dB、opt.pan（数值或曲线）；超出范围的部分被截断
+		mix = function(src,at,opt){
+			opt = opt : {};
+			if(src.sampleRate != owner.sampleRate) error("采样率不一致：" ++ src.sampleRate ++ " / " ++ owner.sampleRate,2);
+			var sr = owner.sampleRate;
+			var start = math.round(((at : 0) - src.anchor) * sr);
+			var srcOff = 0;
+			var n = src.frames;
+			if(start < 0){ srcOff = -start; n = n - srcOff; start = 0; }
+			if(start + n > owner.frames) n = owner.frames - start;
+			if(n <= 0) return owner;
+			var g = ..av.audio.dbToAmp(opt.gain : 0);
+			var pan = opt.pan;
+			var pbuf;
+			if(type(pan) == "table" || type(pan) == "function"){
+				if(src.channels == 2 || owner.channels == 1) error("声像曲线只用于单声道片段混入立体声",2);
+				pbuf = ..av.audio.control(pan,n,sr,srcOff / sr);
+				pan = 0;
+			}
+			mixFrames(owner,src,start,srcOff,n,g,pan,pbuf);
+			return owner;
+		};
+		
+		//改变长度（帧数），新增部分为静音
+		resize = function(frames){
+			frames = math.max(0,math.round(frames));
+			if(frames == owner.frames) return owner;
+			var m = math.min(frames,owner.frames);
+			for(ch=1;owner.channels){
+				var nb = raw.buffer(frames * 4 + 4);
+				if(m > 0) dsp.copy(nb,owner.buf[ch],m);
+				owner.buf[ch] = nb;
+			}
+			owner.frames = frames;
+			return owner;
+		};
+		
+		//在末尾追加静音（秒）
+		extend = function(sec){
+			return owner.resize(owner.frames + math.round(sec * owner.sampleRate));
+		};
+		
+		//前后补静音（秒），anchor 随内容后移
+		pad = function(before,after){
+			var sr = owner.sampleRate;
+			var b = math.max(0,math.round((before : 0) * sr));
+			var total = owner.frames + b + math.max(0,math.round((after : 0) * sr));
+			for(ch=1;owner.channels){
+				var nb = raw.buffer(total * 4 + 4);
+				if(owner.frames > 0) dsp.copy(raw.toPointer(nb,b * 4),owner.buf[ch],owner.frames);
+				owner.buf[ch] = nb;
+			}
+			owner.frames = total;
+			owner.anchor = owner.anchor + b / sr;
+			return owner;
+		};
+		
+		//去掉首尾低于阈值（dBFS，默认 -70）的部分，anchor 随之调整
+		trim = function(thresholdDb){
+			var lim = ..av.audio.dbToAmp(thresholdDb : -70);
+			var first,last = owner.frames,-1;
+			for(ch=1;owner.channels){
+				var f = dsp.firstOver(owner.buf[ch],owner.frames,lim);
+				if(f >= 0 && f < first) first = f;
+				var l = dsp.lastOver(owner.buf[ch],owner.frames,lim);
+				if(l > last) last = l;
+			}
+			if(last < 0) return owner.resize(0);
+			var c = owner.slice(first / owner.sampleRate,(last + 1) / owner.sampleRate);
+			owner.buf = c.buf;
+			owner.frames = c.frames;
+			owner.anchor = math.max(0,owner.anchor - first / owner.sampleRate);
+			return owner;
+		};
+		
+		//复制
+		copy = function(){
+			var c = ..av.audio.clip(0,owner.channels,owner.sampleRate,owner.frames);
+			for(ch=1;owner.channels){
+				if(owner.frames > 0) dsp.copy(c.buf[ch],owner.buf[ch],owner.frames);
+			}
+			c.anchor = owner.anchor;
+			return c;
+		};
+		
+		//截取 [t0,t1) 秒，返回新片段
+		slice = function(t0,t1){
+			var sr = owner.sampleRate;
+			var s = math.max(0,math.round((t0 : 0) * sr));
+			var e = owner.frames;
+			if(t1 !== null) e = math.min(owner.frames,math.round(t1 * sr));
+			var n = math.max(0,e - s);
+			var c = ..av.audio.clip(0,owner.channels,sr,n);
+			for(ch=1;owner.channels){
+				if(n > 0) dsp.copy(c.buf[ch],ptr(owner,ch,s),n);
+			}
+			return c;
+		};
+		
+		//倒放（anchor 映射到倒放后的位置）
+		reverse = function(){
+			for(ch=1;owner.channels) dsp.reverse(owner.buf[ch],owner.frames);
+			owner.anchor = math.max(0,owner.frames / owner.sampleRate - owner.anchor);
+			return owner;
+		};
+		
+		//清除为静音
+		clear = function(){
+			for(ch=1;owner.channels) dsp.fill(owner.buf[ch],owner.frames,0);
+			return owner;
+		};
+		
+		//---- 输出 ----
+		
+		//转为 int16 交错 PCM（buffer）：从第 first 帧起 count 帧；opt.channels 输出声道数（默认与片段相同）；
+		//opt.dither=true 加 TPDF 抖动（种子固定）。超出范围的部分补静音
+		pcm16 = function(first,count,opt){
+			opt = opt : {};
+			first = first : 0;
+			if(count === null) count = owner.frames - first;
+			var ch = opt.channels : owner.channels;
+			if(count <= 0) return "";
+			var out = raw.buffer(count * ch * 2);
+			var s = math.max(0,first);
+			var e = math.min(owner.frames,first + count);
+			if(e > s){
+				var R = null;
+				if(owner.channels == 2) R = ptr(owner,2,s);
+				var dither = 0;
+				if(opt.dither) dither = 1;
+				dsp.toPcm16(ptr(owner,1,s),R,e - s,raw.toPointer(out,(s - first) * ch * 2),ch,dither,s + 1);
+			}
+			return out;
+		};
+		
+		//保存 WAV：opt.bits 为 16（默认）或 32（float），成功返回完整路径
+		saveWav = function(path,opt){
+			opt = opt : {};
+			var bits = opt.bits : 16;
+			var ch = owner.channels;
+			var n = owner.frames;
+			var data;
+			if(bits == 32){
+				if(n > 0){
+					data = raw.buffer(n * ch * 4);
+					var R = null;
+					if(ch == 2) R = owner.buf[2];
+					dsp.toF32(owner.buf[1],R,n,data,ch);
+				}
+			}
+			elseif(bits == 16){
+				data = owner.pcm16(0,n,{dither=opt.dither});
+			}
+			else error("只支持 16 位整数或 32 位浮点",2);
+			var bytes = n * ch * bits / 8;
+			var hdr = {
+				BYTE riff[4] = "RIFF"; INT size = 36 + bytes; BYTE wave[4] = "WAVE";
+				BYTE fmt[4] = "fmt "; INT fmtSize = 16; WORD format = bits == 32 ? 3 : 1; WORD channels = ch;
+				INT sampleRate = owner.sampleRate; INT byteRate = owner.sampleRate * ch * bits / 8;
+				WORD blockAlign = ch * bits / 8; WORD bits = bits;
+				BYTE data[4] = "data"; INT dataSize = bytes;
+			}
+			path = ..io.fullpath(path);
+			..io.createDir(..io.splitpath(path).dir);
+			var f,err = ..io.file(path,"w+b");
+			if(!f) return null,err;
+			f.write(hdr);
+			if(bytes > 0) f.write(data);
+			f.close();
+			return path;
+		};
+		
+		//---- 分析 ----
+		
+		//采样峰值 dBFS
+		peak = function(){
+			var pk = 0;
+			for(ch=1;owner.channels) pk = math.max(pk,dsp.peak(owner.buf[ch],owner.frames));
+			return ..av.audio.ampToDb(pk);
+		};
+		
+		//真峰值 dBTP（4 倍过采样）
+		truePeak = function(){
+			var n = owner.frames;
+			if(n <= 0) return -200;
+			var env = raw.buffer(n * 4 + 4);
+			var R = null;
+			if(owner.channels == 2) R = owner.buf[2];
+			//只在局部峰值不低于全局采样峰值一半（-6dB）处插值：实际信号的采样间过冲远小于 6dB
+			var pk = 0;
+			for(ch=1;owner.channels) pk = math.max(pk,dsp.peak(owner.buf[ch],n));
+			dsp.tpEnv(owner.buf[1],R,n,env,tpCoef,tpTaps,pk * 0.5);
+			return ..av.audio.ampToDb(dsp.peak(env,n));
+		};
+		
+		//RMS dBFS
+		rms = function(){
+			var n = owner.frames;
+			if(n <= 0) return -200;
+			var s = 0;
+			for(ch=1;owner.channels) s = s + dsp.sumsq(owner.buf[ch],n);
+			return ..av.audio.ampToDb(math.sqrt(s / (n * owner.channels)));
+		};
+		
+		//ITU-R BS.1770-4 响度：返回 整合响度 LUFS, 最大瞬时响度（400ms）, 最大短期响度（3s）。
+		//单声道片段按居中放置（两声道相同）计算；不足 400ms 时整段作为一个块
+		loudness = function(){
+			var sr = owner.sampleRate;
+			var n = owner.frames;
+			if(n <= 0) return -200,-200,-200;
+			var hop = math.round(sr * 0.1);
+			var nh = math.floor(n / hop);
+			var kc = ..av.audio.kweighting(sr);
+			var chw = 1;
+			if(owner.channels == 1) chw = 2;
+			var hz = {};
+			for(j=1;nh) hz[j] = 0;
+			var total = 0;
+			for(ch=1;owner.channels){
+				var tmp = raw.buffer(n * 4 + 4);
+				dsp.copy(tmp,owner.buf[ch],n);
+				var s1,s2 = kc[1],kc[2];
+				dsp.biquad(tmp,n,s1[1],s1[2],s1[3],s1[4],s1[5]);
+				dsp.biquad(tmp,n,s2[1],s2[2],s2[3],s2[4],s2[5]);
+				total = total + dsp.sumsq(tmp,n);
+				if(nh > 0){
+					var out = raw.buffer(nh * 8);
+					dsp.hopSumsq(tmp,n,hop,out,nh);
+					var v = raw.convert(out,{double v[] = {length = nh}}).v;
+					for(j=1;nh) hz[j] = hz[j] + v[j];
+				}
+			}
+			if(nh < 4){
+				var l = lk(total * chw / n);
+				return l,l,l;
+			}
+			var blocks = {};
+			var mMax = -200;
+			for(j=1;nh - 3){
+				var z = (hz[j] + hz[j + 1] + hz[j + 2] + hz[j + 3]) * chw / (4 * hop);
+				blocks[j] = z;
+				var l = lk(z);
+				if(l > mMax) mMax = l;
+			}
+			var sum,cnt = 0,0;
+			for(j=1;#blocks){
+				if(lk(blocks[j]) > -70){ sum = sum + blocks[j]; cnt++; }
+			}
+			var integrated = -200;
+			if(cnt){
+				var rel = lk(sum / cnt) - 10;
+				var s2,c2 = 0,0;
+				for(j=1;#blocks){
+					var l = lk(blocks[j]);
+					if(l > -70 && l > rel){ s2 = s2 + blocks[j]; c2++; }
+				}
+				if(c2) integrated = lk(s2 / c2);
+			}
+			var sMax = -200;
+			if(nh >= 30){
+				var acc = 0;
+				for(j=1;nh){
+					acc = acc + hz[j];
+					if(j > 30) acc = acc - hz[j - 30];
+					if(j >= 30){
+						var l = lk(acc * chw / (30 * hop));
+						if(l > sMax) sMax = l;
+					}
+				}
+			}
+			else {
+				var acc = 0;
+				for(j=1;nh) acc = acc + hz[j];
+				sMax = lk(acc * chw / (nh * hop));
+			}
+			return integrated,mMax,sMax;
+		};
+		
+		//分频段能量占比（%）：low <200Hz、mid 200~2k、high 2k~8k、air >8k，另返回频谱重心估计 centroid（Hz）
+		bands = function(){
+			var n = owner.frames;
+			var sr = owner.sampleRate;
+			var e = {low=0;mid=0;high=0;air=0};
+			if(n <= 0) return e;
+			var m = raw.buffer(n * 4 + 4);
+			dsp.copy(m,owner.buf[1],n);
+			if(owner.channels == 2){ dsp.mix(m,owner.buf[2],n,1); dsp.scale(m,n,0.5); }
+			var band = function(lo,hi){
+				var t = raw.buffer(n * 4 + 4);
+				dsp.copy(t,m,n);
+				if(lo){ dsp.svf(t,n,1,lo,null,0.7071,0,sr); dsp.svf(t,n,1,lo,null,0.7071,0,sr); }
+				if(hi){ dsp.svf(t,n,0,hi,null,0.7071,0,sr); dsp.svf(t,n,0,hi,null,0.7071,0,sr); }
+				return dsp.sumsq(t,n);
+			}
+			e.low = band(null,200);
+			e.mid = band(200,2000);
+			e.high = band(2000,8000);
+			e.air = band(8000,null);
+			var total = e.low + e.mid + e.high + e.air;
+			var r = {};
+			if(total <= 0) return {low=0;mid=0;high=0;air=0;centroid=0};
+			for(k,v in e) r[k] = math.round(v / total * 1000) / 10;
+			//以各频段几何中心频率加权的粗略重心
+			r.centroid = math.round((e.low * 100 + e.mid * 632 + e.high * 4000 + e.air * 12000) / total);
+			return r;
+		};
+		
+		//起音检测（用于校验音画同步）：返回起音时间数组（秒）。
+		//opt.rise 能量较前 50ms 最小值的上升量 dB（默认 15）、floor 绝对门限 dBFS（默认 -50）、gap 最小间隔秒（默认 0.08）
+		onsets = function(opt){
+			opt = opt : {};
+			var sr = owner.sampleRate;
+			var n = owner.frames;
+			var result = {};
+			var hop = math.round(sr * 0.0025);
+			var nh = math.floor(n / hop);
+			if(nh < 3) return result;
+			var m = raw.buffer(n * 4 + 4);
+			dsp.copy(m,owner.buf[1],n);
+			if(owner.channels == 2){ dsp.mix(m,owner.buf[2],n,1); dsp.scale(m,n,0.5); }
+			//高通去掉低频（低频正弦在短窗口内能量起伏大，会被误判为起音）
+			var hpf = numOr(opt.highpass,300);
+			dsp.svf(m,n,1,hpf,null,0.7071,0,sr);
+			dsp.svf(m,n,1,hpf,null,0.7071,0,sr);
+			var out = raw.buffer(nh * 8);
+			dsp.hopSumsq(m,n,hop,out,nh);
+			var h = raw.convert(out,{double v[] = {length = nh}}).v;
+			//5ms 窗口能量（dB）
+			var e = {};
+			for(j=1;nh){
+				var s = h[j];
+				if(j > 1) s = s + h[j - 1];
+				e[j] = ..av.audio.ampToDb(math.sqrt(s / (2 * hop)));
+			}
+			var rise = numOr(opt.rise,15);
+			var riseMax = numOr(opt.riseOverMax,6);
+			var floor = numOr(opt.floor,-50);
+			var gap = math.round(numOr(opt.gap,0.08) * sr / hop);
+			var look = 20;
+			var last = -1e9;
+			for(j=3;nh){
+				if(e[j] > floor && j - last >= gap){
+					var mn,mx = e[j - 2],e[j - 2];
+					for(k=math.max(1,j - look);j - 2){
+						if(e[k] < mn) mn = e[k];
+						if(e[k] > mx) mx = e[k];
+					}
+					if(e[j] - mn >= rise && e[j] - mx >= riseMax){
+						//精确到采样：在附近找局部峰值，取首个超过峰值 25% 的采样
+						var s0 = math.max(0,(j - 3) * hop);
+						var s1 = math.min(n,(j + 4) * hop);
+						var p = raw.toPointer(m,s0 * 4);
+						var pk = dsp.peak(p,s1 - s0);
+						var f = dsp.firstOver(p,s1 - s0,pk * 0.25);
+						if(f < 0) f = 0;
+						..table.push(result,(s0 + f) / sr);
+						last = j;
+					}
+				}
+			}
+			return result;
+		};
+		
+		//综合指标：peak/truePeak/rms（dB）、lufs/momentaryMax/shortTermMax、dc、clipped（满幅采样数）、
+		//start/end（首尾超过 -60dBFS 的时间）、duration、channels
+		analyze = function(){
+			var n = owner.frames;
+			var sr = owner.sampleRate;
+			var r = {duration = n / sr;channels = owner.channels;sampleRate = sr};
+			r.peak = owner.peak();
+			r.truePeak = owner.truePeak();
+			r.rms = owner.rms();
+			r.lufs,r.momentaryMax,r.shortTermMax = owner.loudness();
+			var dc,clipped = 0,0;
+			var first,last = n,-1;
+			var lim = ..av.audio.dbToAmp(-60);
+			for(ch=1;owner.channels){
+				if(n > 0) dc = math.max(dc,math.abs(dsp.sum(owner.buf[ch],n) / n));
+				clipped = clipped + dsp.countOver(owner.buf[ch],n,32767 / 32768);
+				var f = dsp.firstOver(owner.buf[ch],n,lim);
+				if(f >= 0 && f < first) first = f;
+				var l = dsp.lastOver(owner.buf[ch],n,lim);
+				if(l > last) last = l;
+			}
+			r.dc = dc;
+			r.clipped = clipped;
+			if(last >= 0){
+				r.start = first / sr;
+				r.end = (last + 1) / sr;
+			}
+			for(k,v in r){
+				if(type(v) == "number" && k != "dc" && k != "clipped" && k != "channels" && k != "sampleRate"){
+					r[k] = math.round(v * 1000) / 1000;
+				}
+			}
+			return r;
+		};
+	}
+	
+	_meta = {
+		_get = function(k){
+			if(k === "duration") return owner.frames / owner.sampleRate;
+			return methods[k];
+		};
+	}
+}
+
+//解析 WAV（PCM 8/16/24/32 位、float32，多声道只取前两个声道）。
+//采样率不是 sr 或格式不支持时返回 null,原因,true，交给系统解码器
+var parseWav = function(data,sr){
+	var pos = 13;
+	var fmt,dataOff,dataSize;
+	while(pos + 7 <= #data){
+		var id = ..string.slice(data,pos,pos + 3);
+		var size = ..raw.convert(data,{INT v},pos + 3).v;
+		if(id == "fmt "){
+			fmt = ..raw.convert(data,{WORD format;WORD channels;INT sampleRate;INT byteRate;WORD blockAlign;WORD bits},pos + 7);
+			if(fmt.format == 0xFFFE && size >= 26) fmt.format = ..raw.convert(data,{WORD v},pos + 7 + 24).v;
+		}
+		elseif(id == "data"){
+			dataOff = pos + 7;
+			dataSize = ..math.min(size,#data - dataOff);
+			break;
+		}
+		pos = pos + 8 + size + (size % 2);
+	}
+	if(!fmt || !dataOff) return null,"WAV 文件缺少 fmt 或 data 块";
+	var code;
+	if(fmt.format == 1){
+		code = ({[8]=5;[16]=1;[24]=2;[32]=3})[fmt.bits];
+	}
+	elseif(fmt.format == 3 && fmt.bits == 32){
+		code = 4;
+	}
+	if(!code) return null,"不支持的 WAV 格式：format=" ++ fmt.format ++ " bits=" ++ fmt.bits,true;
+	if(fmt.sampleRate != sr) return null,"采样率 " ++ fmt.sampleRate,true;
+	var fileCh = fmt.channels;
+	var frames = ..math.floor(dataSize / (fmt.bits / 8 * fileCh));
+	var c = ..av.audio.clip(0,fileCh > 1 ? 2 : 1,fmt.sampleRate,frames);
+	if(frames > 0){
+		var R = null;
+		if(c.channels == 2) R = c.buf[2];
+		dsp.fromPcm(..raw.toPointer(data,dataOff),frames,fileCh,code,c.buf[1],R);
+	}
+	return c;
+}
+
+//其他格式交给系统 Media Foundation：解码并重采样到 sr，多声道混缩为立体声
+var decodeFile = function(path,sr,seconds){
+	import sys.mediaFoundation.reader;
+	var rd,err = ..sys.mediaFoundation.reader(path,{sampleRate = sr});
+	if(!rd) return null,err;
+	if(!rd.info.audio){
+		rd.close();
+		return null,"文件里没有音频：" ++ path;
+	}
+	var pcm,t0 = rd.readAudio(seconds);
+	var a = rd.info.audio;
+	rd.close();
+	if(!pcm) return null,t0 : ("没有解码出音频：" ++ path);
+	if(a.sampleRate != sr) return null,"系统解码器无法输出 " ++ sr ++ "Hz";
+	return ..av.audio.fromPcm16(pcm,a.channels,sr);
+}
+
+//读取音频文件为 av.audio.clip，采样率总是 av.audio.sampleRate，1 或 2 声道。
+//同采样率的 PCM/float WAV 直接解析（逐采样不变）；其他采样率的 WAV 与 MP3、M4A/AAC、WMA、MP4/MOV 音轨等
+//交给系统 Media Foundation 解码并重采样（多声道混缩为立体声）。seconds 可选：只读开头若干秒。失败返回 null,错误信息
+load = function(path,seconds){
+	if(type(path) != "string" || !#path) return null,"请指定音频文件路径";
+	if(seconds !== null && !(type(seconds) == "number" && seconds > 0)) return null,"seconds 应为正数";
+	var full = ..io.exists(path);
+	if(!full) return null,"找不到文件：" ++ path;
+	var sr = ..av.audio.sampleRate;
+	var head = ..io.file.read(full,12);
+	if(head && #head == 12 && ..string.left(head,4) == "RIFF" && ..string.slice(head,9,12) == "WAVE"){
+		var data = ..string.load(full);
+		if(!data) return null,"无法读取文件：" ++ path;
+		var c,err,other = parseWav(data,sr);
+		if(c){
+			if(seconds && c.duration > seconds) c = c.slice(0,seconds);
+			return c;
+		}
+		if(!other) return null,err;
+	}
+	var c,err = decodeFile(full,sr,seconds);
+	if(c && seconds && c.duration > seconds) c = c.slice(0,seconds);
+	return c,err;
+}
+
+//int16 交错 PCM（buffer 或字符串，如 sys.mediaFoundation.reader 的 readAudio 结果）转为 av.audio.clip
+fromPcm16 = function(pcm,channels,sr){
+	channels = channels : 2;
+	var frames = ..math.floor(#pcm / (2 * channels));
+	var ch = 1;
+	if(channels > 1) ch = 2;
+	var c = ..av.audio.clip(0,ch,sr,frames);
+	if(frames > 0){
+		var R = null;
+		if(ch == 2) R = c.buf[2];
+		dsp.fromPcm(pcm,frames,channels,1,c.buf[1],R);
+	}
+	return c;
+}
+
+/**details(说明)
+av.audio - 音频合成、效果、混音与响度分析
+
+音频以 av.audio.clip 表示：float32 平面 PCM（1 或 2 声道），默认 48000Hz。
+所有时间参数单位为秒；频率参数可写 Hz 数值或音名（"A4"、"C#5"）；
+可自动化的参数可写数值、曲线点表 {{时间,值[,形状]},...} 或函数 function(t){}。
+曲线形状（写在段末点上）：省略为线性，"exp" 指数（适合频率），"hold" 阶跃，"sine" S 形，
+数值为曲率（负数先快后慢，适合衰减；正数先慢后快，适合渐强）。
+DSP 内核见 av.audio.dsp（C 函数，预编译 DLL 内存加载）。随机性全部来自 seed，同样的参数总是得到同样的声音。
+end details**/
+
+/**intellisense()
+av.audio = 音频合成、效果、混音与响度分析（float32 平面 PCM，DSP 内核为预编译 C DLL）
+av.audio.sampleRate = 默认采样率，48000
+av.audio.clip(.(duration,channels,sampleRate) = 创建静音片段：duration 秒，channels 为 1（默认）或 2，sampleRate 默认 av.audio.sampleRate
+av.audio.clip() = !avAudioClip.
+av.audio.load(.(path,seconds) = 读取音频文件为 av.audio.clip：WAV、MP3、M4A/AAC、WMA、MP4/MOV 音轨等。\n采样率总是 av.audio.sampleRate（其他采样率由系统重采样），1 或 2 声道（多声道混缩为立体声）。\n可选参数 seconds 只读取开头若干秒。失败返回 null,错误信息
+av.audio.load() = !avAudioClip.
+av.audio.dbToAmp(.(db) = dB 转线性增益
+av.audio.ampToDb(.(amp) = 线性增益转 dB，0 返回 -200
+av.audio.midi(.(note) = 音名转 MIDI 音高，例如 "C4" 返回 60
+av.audio.mtof(.(midi) = MIDI 音高转频率
+av.audio.freq(.(note) = 音名（如 "A4"、"C#5"、"Bb3"）或频率转频率 Hz
+av.audio.adsr(.(a,d,s,r,dur) = ADSR 包络曲线点表（秒）；指定总时长 dur 时在 dur-r 处开始释放
+av.audio.perc(.(attack,decay,curve) = 打击型包络曲线点表：起音 attack 秒到 1，再用 decay 秒衰减到 0，曲率默认 -4
+av.audio.lfo(.(rate,depth,center,phase) = 返回正弦 LFO 曲线函数：center + depth·sin(2π·rate·t)
+av.audio.control(.(value,n,sampleRate,t0,map) = 把数值、曲线点表或函数渲染为 float32 控制缓冲区，数值返回 null
+av.audio.kweighting(.(sampleRate) = BS.1770 K 加权滤波器系数 {{b0,b1,b2,a1,a2},{...}}
+av.audio.random01(.(a,b,c) = 确定性哈希，返回 [0,1) 的数
+end intellisense**/
+
+/**intellisense(!avAudioClip)
+sampleRate = 采样率
+channels = 声道数（1 或 2）
+frames = 采样帧数
+duration = 时长（秒）
+anchor = 锚点（秒）：混入时对齐到指定时间的位置，如冲击点、上升音效的结束点
+buf = 各声道 float32 缓冲区数组
+gainReduction = 最近一次 compress/limit 的最大增益衰减（dB）
+osc(.(wave,freq,opt) = 叠加振荡器：wave 为 "sine","tri","saw","square"；freq 可写音名或曲线；\nopt: amp（可自动化）,pw 占空比,detune 音分,unison 齐奏声部数,spread 音分,seed,phase,start,dur
+noise(.(color,opt) = 叠加噪声：color 为 "white","pink","brown"；opt: amp,seed,mono,start,dur
+fm(.(freq,opt) = 叠加双算子 FM：opt: ratio,index（可自动化）,feedback,amp,start,dur
+pluck(.(freq,opt) = 叠加拨弦（Karplus-Strong）：opt: decay 秒,bright 0~1,amp,seed,start,dur
+modal(.(freq,partials,opt) = 叠加模态合成：partials 为 {{倍频,幅度,衰减秒},...}；opt: decay 倍率,amp,start,dur
+dust(.(density,opt) = 叠加随机脉冲（每秒 density 个）
+amp(.(value,opt) = 乘以系数或包络曲线
+gain(.(db,opt) = 增益 dB（可自动化）
+fade(.(fadeIn,fadeOut) = 淡入淡出（秒）
+normalize(.(target,mode) = 归一化：mode 为 "peak"（默认 -1dBFS）、"lufs" 或 "momentary"（默认 -16）
+lp(.(freq,q,opt) = 低通滤波（12dB/倍频，freq 可自动化）
+hp(.(freq,q,opt) = 高通滤波
+bp(.(freq,q,opt) = 带通滤波（峰值 0dB）
+notch(.(freq,q,opt) = 陷波
+eq(.(freq,db,q,opt) = 峰值均衡
+lowShelf(.(freq,db,opt) = 低架均衡
+highShelf(.(freq,db,opt) = 高架均衡
+drive(.(amount,type,mix,opt) = 饱和失真：type 为 "tanh"、"clip"、"fold"、"tube"
+crush(.(bits,hold,opt) = 降位深/降采样
+pan(.(pos) = 声像 -1~1（单声道转立体声，可自动化）
+stereo() = 单声道转立体声
+mono() = 立体声转单声道
+width(.(w) = 立体声宽度
+delay(.(time,opt) = 反馈延迟：opt: feedback,mix,damp,pingpong,tail
+reverb(.(opt) = 混响：opt: mix,room,damp,width,predelay,lowcut,highcut,tail
+chorus(.(opt) = 合唱：opt: rate,depth,base,mix
+compress(.(opt) = 压缩：opt: threshold,ratio,knee,attack,release,makeup,sidechain
+limit(.(opt) = 限幅：opt: ceiling dB（默认 -1）,truePeak（默认 true）,lookahead,release
+mix(.(src,at,opt) = 叠加另一个片段：src.anchor 对齐到 at 秒；opt: gain dB,pan
+resize(.(frames) = 改变长度（帧）
+extend(.(seconds) = 末尾追加静音
+pad(.(before,after) = 前后补静音（秒）
+trim(.(thresholdDb) = 去掉首尾静音
+copy() = 复制\n!avAudioClip.
+slice(.(t0,t1) = 截取 [t0,t1) 秒，返回新片段\n!avAudioClip.
+reverse() = 倒放
+clear() = 清除为静音
+pcm16(.(first,count,opt) = 转 int16 交错 PCM buffer：从第 first 帧起 count 帧；opt: channels,dither
+saveWav(.(path,opt) = 保存 WAV：opt.bits 16（默认）或 32（float）
+peak() = 采样峰值 dBFS
+truePeak() = 真峰值 dBTP
+rms() = RMS dBFS
+loudness() = BS.1770 响度：返回 整合 LUFS,最大瞬时,最大短期
+bands() = 分频段能量占比 {low,mid,high,air,centroid}
+onsets(.(opt) = 起音时间数组（秒）：opt: rise,floor,gap,highpass
+analyze() = 综合指标：peak,truePeak,rms,lufs,momentaryMax,shortTermMax,dc,clipped,start,end
+end intellisense**/

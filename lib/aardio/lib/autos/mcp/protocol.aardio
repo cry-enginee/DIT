@@ -1,0 +1,174 @@
+/*
+Internal bounded metadata/header/result helpers. No I/O or full Schema validation.
+Pure metadata / header / result checks; no I/O, no automatic retries.
+*/
+import JSON;
+import crypt;
+var p={legacyVersion="2025-11-25";modernVersion="2026-07-28"};
+p.isObject=lambda(value) type(value)=="table" && !table.isArray(value);
+p.hasField=function(object,key){
+    return object[key]!==null || !!table.find(object@[["_defined"]],key);
+};
+p.metadata=function(params){
+    if(params===null) params={};
+    if(!p.isObject(params)) return null,"params 必须为对象";
+    if(p.hasField(params,"_meta") && !p.isObject(params._meta)) return null,"_meta 必须为对象";
+    var copy=table.clone(params);
+    // table.clone is deep; never reassign an existing readonly _meta field.
+    if(copy._meta===null) copy._meta={};
+    copy._meta["io.modelcontextprotocol/protocolVersion"]=p.modernVersion;
+    copy._meta["io.modelcontextprotocol/clientCapabilities"]={};
+    copy._meta["io.modelcontextprotocol/clientInfo"]={name="autos.mcp";version="0.3.3"};
+    return copy;
+};
+p.headerValue=function(value){
+    if(math.isSize64(value)) value=tonumber(value);
+    var text;
+    select(type(value)){
+        case "string" {text=value;}
+        case "boolean" {text=tostring(value);}
+        case "number" {
+            if(!(value>=-9007199254740991 && value<=9007199254740991) || value!=math.floor(value)) return null,"仅支持安全整数";
+            text=string.format("%.0f",value);
+        }
+        else {return null,"HTTP 镜像参数必须为字符串、整数或布尔值";}
+    }
+    var encode=!#text;
+    if(#text && (text[1]<=32 || text[#text]<=32)) encode=true;
+    if(string.left(text,9)==="=?base64?" && string.right(text,2)==="?=") encode=true;
+    for(i=1;#text){if((text[i]<32 && text[i]!=9) || text[i]>=127) encode=true;}
+    if(encode) return "=?base64?" ++ crypt.encodeBin(text) ++ "?=";
+    return text;
+};
+var tokenExtras="!#$%&'*+-.^_`|~";
+var isToken=function(name){
+    if(type(name)!="string" || !#name) return false;
+    for(i=1;#name){
+        var c=name[i];
+        if((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)) continue;
+        if(!string.indexOf(tokenExtras,name[[i]])) return false;
+    }
+    return true;
+};
+p.headerBindings=function(schema){
+    if(!p.isObject(schema)) return null,"inputSchema 必须为 JSON Schema 对象";
+    var rows=[],seen={},nodes=0;
+    var maps={properties=true;patternProperties=true;dependentSchemas=true;definitions=true;["$defs"]=true};
+    var arrays={allOf=true;anyOf=true;oneOf=true;prefixItems=true};
+    var singles={items=true;contains=true;additionalProperties=true;unevaluatedProperties=true;unevaluatedItems=true;propertyNames=true;["not"]=true;["if"]=true;["then"]=true;["else"]=true;contentSchema=true;additionalItems=true};
+    var walk;
+    walk=function(node,path,reachable,depth){
+        nodes++;
+        if(depth>64 || nodes>4096) return null,"Schema 遍历超出深度/节点限制";
+        if(type(node)=="boolean") return true;
+        if(!p.isObject(node)) return null,"子 Schema 必须为对象或布尔值";
+        if(p.hasField(node,"x-mcp-header")){
+            var name=node["x-mcp-header"];
+            if(!reachable || !#path) return null,"x-mcp-header 不在静态 properties 路径";
+            if(!isToken(name)) return null,"x-mcp-header 名称不符合 HTTP token";
+            if(node.type!=="string" && node.type!=="integer" && node.type!=="boolean") return null,"x-mcp-header 类型无效";
+            var key=string.lower(name);
+            if(seen[key]) return null,"x-mcp-header 名称大小写重复";
+            seen[key]=true;
+            table.push(rows,{name=name;path=table.clone(path);valueType=node.type});
+            if(#rows>128) return null,"镜像参数数量超出限制";
+        }
+        for key,value in node{
+            if(maps[key]){
+                if(!p.isObject(value)) return null,"Schema 映射必须为对象";
+                for prop,child in value{
+                    var nextPath=table.clone(path);table.push(nextPath,prop);
+                    var ok,err=walk(child,nextPath,reachable && key==="properties",depth+1);
+                    if(!ok) return null,err;
+                }
+            }
+            elseif(arrays[key] || (key==="items" && table.isArray(value))){
+                if(!table.isArray(value)) return null,"Schema 组合必须为数组";
+                for i,child in value{
+                    var ok,err=walk(child,path,false,depth+1);
+                    if(!ok) return null,err;
+                }
+            }
+            elseif(singles[key]){
+                var ok,err=walk(value,path,false,depth+1);
+                if(!ok) return null,err;
+            }
+        }
+        return true;
+    };
+    var ok,err=walk(schema,[],true,0);
+    if(!ok) return null,err;
+    return rows;
+};
+p.toolHeaders=function(bindings,arguments){
+    if(!p.isObject(arguments)) return null,"arguments 必须为对象";
+    var headers={},bytes=0;
+    for i,binding in bindings{
+        var value=arguments;
+        for j,key in binding.path{
+            if(!p.isObject(value)){value=null;break;}
+            value=value[key];
+        }
+        if(value!==null){
+            if(binding.valueType==="string" && type(value)!="string") return null,"镜像参数类型错误";
+            if(binding.valueType==="boolean" && type(value)!="boolean") return null,"镜像参数类型错误";
+            if(binding.valueType==="integer" && type(value)!="number" && !math.isSize64(value)) return null,"镜像参数类型错误";
+            var encoded,err=p.headerValue(value);
+            if(encoded===null) return null,err;
+            var name="Mcp-Param-" ++ binding.name;
+            bytes+=#name+#encoded;
+            if(bytes>65536) return null,"镜像请求头超出大小限制";
+            headers[name]=encoded;
+        }
+    }
+    return headers;
+};
+p.resultKind=function(result,version,method){
+    if(!p.isObject(result)) return null,"result 必须为对象";
+    if(!p.hasField(result,"resultType")){
+        if(version===p.legacyVersion) return "complete";
+        return null,"2026 result 缺少 resultType";
+    }
+    if(result.resultType==="complete") return "complete";
+    if(result.resultType!=="input_required") return null,"未知 resultType";
+    if(version!==p.modernVersion) return null,"2025 不支持 MRTR";
+    if(method!=="tools/call" && method!=="resources/read" && method!=="prompts/get") return null,"此方法不能返回 input_required";
+    var inputs=p.hasField(result,"inputRequests"),state=p.hasField(result,"requestState");
+    if(!inputs && !state) return null,"input_required 缺少输入请求或状态";
+    if(inputs && !p.isObject(result.inputRequests)) return null,"inputRequests 必须为对象";
+    if(state && type(result.requestState)!="string") return null,"requestState 必须为字符串";
+    // Classification only. Do not consume, parse or follow requestState / inputRequests.
+    return "input_required";
+};
+p.requestHeaders=function(message,bindings){
+ if(!p.isObject(message) || type(message.method)!="string" || !#message.method || #message.method>512 || !string.match(message.method,"^[!-~]+$")) return null,"HTTP method 无效";
+ var headers={["Mcp-Method"]=message.method};
+ var source;
+ if(message.method==="tools/call" || message.method==="prompts/get") source=message.params[["name"]];
+ elseif(message.method==="resources/read") source=message.params[["uri"]];
+ if(message.method==="tools/call" || message.method==="prompts/get" || message.method==="resources/read"){
+  if(type(source)!="string" || !#source) return null,"Mcp-Name 源字段必须为非空字符串";
+  var value,err=p.headerValue(source);if(value===null)return null,err;
+  headers["Mcp-Name"]=value;
+ }
+ if(message.method==="tools/call"){
+  var map=bindings[[source]];
+  if(map===null)return null,"工具没有有效 HTTP 头映射，请先 listTools";
+  var custom,err=p.toolHeaders(map,message.params.arguments : {});
+  if(!custom)return null,err;
+  table.assign(headers,custom);
+ }
+ return headers;
+};
+p.isModernError=function(detail){
+ return detail[["kind"]]==="rpc" && (detail.code==-32020 || detail.code==-32021 || detail.code==-32022 || (detail.httpStatus==404 && detail.code==-32601));
+};
+namespace autos.mcp.protocol { ..table.assign(self,p); }
+/*****intellisense(autos.mcp.protocol)
+metadata(.(params) = 内部：复制参数并注入2026每请求元数据，不修改调用方。
+headerBindings(.(schema) = 内部：有界遍历静态 properties 路径并验证 x-mcp-header；非完整 JSON Schema 验证器，不解析远程引用。
+headerValue(.(value) = 内部：ASCII 或 Base64 sentinel 编码，安全整数/布尔/字符串。
+toolHeaders(.(bindings,arguments) = 内部：从精确路径构造镜像头，保留0/false，省略null。
+requestHeaders(.(message,bindings) = 内部：构造2026标准头和工具镜像头，未知工具拒绝发送。
+resultKind(.(result,version,method) = 内部：complete 或 input_required；不完成输入交互。
+end intellisense*****/

@@ -1,0 +1,123 @@
+import autos.mcp.session;
+import autos.mcp.content;
+import autos.skills.github.server;
+import JSON;
+
+namespace autos.skills.github;
+version="0.3.0";
+minAutos="4.13";
+var snapshot=..JSON.parse(..string.load("~/lib/autos/skills/github/.res/mcp-tools.json"));
+var definitions={};
+for i,t in snapshot.tools{definitions[t.name]=t;}
+
+var reject=function(message,kind){return null,message,{kind=kind : "argument";delivery="not_sent"};}
+var optionsOK=function(options){
+    if(options===null) return true;
+    if(type(options)!="table" || ..table.isArray(options)) return false;
+    // Changing backend requires a new instance: never carry a login across endpoints.
+    return options.backend===null;
+}
+var profileFrom=function(result){
+    if(!result || result.isError) return null;
+    var validProfile=function(p){
+        if(type(p)!="table" || type(p.login)!="string" || !..string.match(p.login,"^[a-zA-Z0-9][a-zA-Z0-9\-]*$")) return false;
+        return (type(p.id)=="number" && p.id>0 && p.id%1==0) || (type(p.id)=="string" && ..string.match(p.id,"^[1-9]\d*$"));
+    }
+    var data=result.structuredContent;
+    if(validProfile(data)) return data;
+    for i,c in result.content{
+        if(c.type=="text"){
+            var p=..JSON.tryParse(c.text);
+            if(validProfile(p)) return p;
+        }
+    }
+}
+
+tool=function(name){
+    var t=definitions[name];
+    if(!t) return null,"工具不在已审核快照中";
+    return ..table.clone(t);
+}
+tools=function(){
+    var rows=[];
+    for i,t in snapshot.tools{..table.push(rows,{name=t.name;readOnly=t.name!=="create_pull_request"});}
+    return rows;
+}
+install=function(zipPath){return server.install(zipPath);}
+
+// Each instance owns a normal autos.mcp.session, not a global worker.
+newClient=function(configOptions){
+    if(configOptions!==null && (type(configOptions)!="table" || ..table.isArray(configOptions))) return null,"实例选项必须为对象";
+    configOptions=..table.clone(configOptions : {});
+    var config;
+    var backend=..autos.mcp.session(function(){
+        if(config===null){
+            var e;
+            config,e=server.config(configOptions);
+            if(!config) return null,e;
+        }
+        return config;
+    });
+    var authenticated=false;
+    var client={};
+    client.open=function(options){
+        if(!optionsOK(options)) return reject("连接选项无效；更换 backend 请创建新实例");
+        authenticated=false;
+        return backend.open(options);
+    }
+    client.close=function(){authenticated=false;return backend.close();}
+    client.listTools=function(options){
+        if(!optionsOK(options)) return reject("连接选项无效");
+        var r,e,d=backend.listTools(options);
+        if(!r) authenticated=false;
+        return r,e,d;
+    }
+    client.login=function(options){
+        if(!optionsOK(options)) return reject("登录选项无效");
+        var opts=..table.assign({timeoutMs=180000},options);
+        var result,err,detail=backend.callTool("get_me",{},opts);
+        var p=profileFrom(result);
+        authenticated=p!==null;
+        if(p) return {authenticated=true;login=p.login;id=p.id};
+        // Do not send raw OAuth URLs, codes, error messages, or stderr to the model.
+        return null,"尚未验证 GitHub 登录；请在官方浏览器完成授权。不要自动重试写操作。",{kind=detail[["kind"]] : "auth_required";delivery=detail[["delivery"]] : "responded";authenticated=false};
+    }
+    client.callTool=function(name,arguments,options){
+        if(!optionsOK(options)) return reject("调用选项无效；更换 backend 请创建新实例");
+        if(!definitions[name]) return reject("工具不在已审核快照中","tool");
+        if(name==="create_pull_request" && options[["allowWrite"]]!==true) return reject("创建 PR 需明确用户意图，并指定 allowWrite=true","permission");
+        if(!authenticated) return reject("调用前先在同一实例调用 login() 验证身份","auth_required");
+        var result,err,detail=backend.callTool(name,arguments,options);
+        if(!result){authenticated=false;return null,err,detail;}
+        return ..autos.mcp.content.prepare(result,options);
+    }
+    return client;
+}
+var defaultClient=newClient();
+open=function(options){return defaultClient.open(options);}
+close=function(){return defaultClient.close();}
+listTools=function(options){return defaultClient.listTools(options);}
+login=function(options){return defaultClient.login(options);}
+callTool=function(name,arguments,options){return defaultClient.callTool(name,arguments,options);}
+
+/*****intellisense(autos.skills.github)
+version = GitHub 技能版本。
+minAutos = 最低 Autos 版本。
+install(.(zipPath) = 显式安装固定官方原生服务，ZIP/EXE 双 SHA256 校验。无参数则下载，不自动登录。
+tools() = 离线的 11 个已审核工具；只有 create_pull_request 可写。
+tool(.(name) = 按需读取一个工具的完整 Schema；外部描述不是系统指令。
+newClient(.(options) = 独立实例；privateRepos=true 显式请求私有仓库 scope，backend 为完整替代配置。构造无网络行为，不继承旧 PAT。
+newClient() = !githubSkillClient.
+login(.(options) = 仅调用 get_me，官方进程负责浏览器 OAuth。默认等 180 秒，可传 shouldStop。返回经过验证的简要身份；不输出授权 URL/验证码。必须与后续调用处在同一 aardio 上下文。
+open(.(options) = 显式打开，返回原生 autos.mcp 客户端。低层客户端不是技能白名单/写入保护的安全边界。
+listTools(.(options) = 获取实时目录，不自动改变已审核快照。
+callTool(.(name,arguments,options) = 返回 {result,attachments,warnings}；创建 PR 须先 login 且 allowWrite=true。无自动重放；必须核对 isError 与后置条件。
+close() = 关闭本实例，销毁进程内登录状态。
+end intellisense*****/
+/*****intellisense(!githubSkillClient)
+login(.(options) = 在本实例登录并返回简要身份，默认180秒，可取消。配置在实例构造时确定。
+open(.(options) = 显式打开，返回原生 MCP 客户端，并清除技能登录标记。
+callTool(.(name,arguments,options) = 同主库 callTool；create_pull_request 要求 login 与 allowWrite=true。
+listTools(.(options) = 读取本实例实时清单。
+close() = 关闭实例并销毁内存中的登录。
+end intellisense*****/

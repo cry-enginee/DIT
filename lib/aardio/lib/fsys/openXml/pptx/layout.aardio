@@ -1,0 +1,457 @@
+//layout 共用解析层
+/*
+PPTX 生成与预检共用的纯解析层：把调用者输入的表解析为规范化模型。
+不生成 XML、不测量文字、不加载 ZIP/MSXML/Office；只做取值、校验与归一化。
+生成器与预检必须共用本层，否则“检查通过”与“实际生成”会漂移。
+*/
+namespace fsys.openXml.pptx.layout;
+
+var value = function(obj,key,def){ var v=obj[[key]]; if(v===null) return def; return v; }
+
+// 生成与预检共用的失败口。
+// 统一用 error(msg,0) 抛出纯消息：不带库文件名与行号，调用方只需在
+// 页/形状边界补一次定位前缀，用户就不会看到库内部路径。
+fail = function(msg){ error(tostring(msg),0); }
+
+checked = function(v,min,max,label){
+    if(type(v)!="number" || v!=v || v<min || v>max) fail("无效的生成参数：" ++ label);
+    return v;
+}
+integer = function(v,min,max,label){
+    checked(v,min,max,label);
+    if(v%1) fail(label ++ " 必须是整数");
+    return v;
+}
+emu = function(v){ return ..math.floor(checked(v,-169000,169000,"坐标/尺寸")*12700+0.5); }
+point = function(v,min,max,label){ return ..math.floor(checked(v,min,max,label)*12700+0.5); }
+
+color = function(s){
+    if(type(s)!="string") fail("颜色必须是 RRGGBB 或 #RRGGBB 字符串，不接受 COLORREF 数值");
+    if(s[1]==35) s=..string.sub(s,2);
+    if(!..string.match(s,"^[0-9A-Fa-f]{6}$")) fail("无效的 RRGGBB 颜色：" ++ s);
+    return ..string.upper(s);
+}
+
+// 四边边距/内边距：数值或四边表，单位 point，转 EMU。
+margins = function(input,def,min,max){
+    if(input===null) input=def;
+    if(min===null) min=0;
+    if(max===null) max=1584;
+    var result={};
+    for i,key in ["left","right","top","bottom"] {
+        var n=input; if(type(input)=="table") n=value(input,key,def);
+        result[key]=emu(checked(n,min,max,"margin." ++ key));
+    }
+    return result;
+}
+
+// 表格列宽/行高：数量必须与列/行数一致，合计必须等于表格宽/高。
+segments = function(input,count,total,label){
+    if(input!==null && (!..table.isArrayLike(input) || #input!=count)) fail(label ++ " 数量必须与行/列数一致");
+    var result=[],used=0,sum=0;
+    for(i=1,count){
+        var size;
+        if(input===null) size=..math.floor(total/count);
+        else {var n=checked(input[i],0.001,10000,label);sum+=n;size=emu(n);}
+        if(i==count) size=total-used;
+        if(size<1) fail(label ++ " 过小或超过表格尺寸");
+        ..table.push(result,size);used+=size;
+    }
+    if(input!==null && ..math.abs(sum-total/12700)>0.01) fail(label ++ " 合计必须等于表格宽/高（容差 0.01 point）");
+    return result;
+}
+
+// 矩形合并拓扑；生成、编辑与测量共享。每个物理网格槽指向其左上角逻辑格。
+// 不读取文本，不丢弃被覆盖格的数据；调用方自行校验内容策略。
+tableMerges = function(rowCount,columnCount,merges){
+    integer(rowCount,1,100000,"rowCount");integer(columnCount,1,100000,"columnCount");
+    if(rowCount*columnCount>100000) fail("单个表格超过 100000 格");
+    if(merges===null) merges=[];
+    if(!..table.isArrayLike(merges)) fail("merges 必须是矩形范围数组");
+    var cells=[],ranges=[];
+    for(i=1,rowCount) ..table.push(cells,[]);
+    for(i=1,#merges){
+        var m=merges[i];if(type(m)!="table") fail("合并范围必须是表，不能留空");
+        var row=integer(m.row,1,rowCount,"merge.row"),col=integer(m.column,1,columnCount,"merge.column");
+        var rs=integer(value(m,"rowSpan",1),1,rowCount-row+1,"merge.rowSpan"),cs=integer(value(m,"colSpan",1),1,columnCount-col+1,"merge.colSpan");
+        if(rs*cs==1) fail("合并范围至少包含两个单元格");
+        var range={row=row;column=col;rowSpan=rs;colSpan=cs};
+        for(r=row,row+rs-1) for(c=col,col+cs-1){
+            if(cells[r][c]) fail("合并范围重叠");
+            cells[r][c]=range;
+        }
+        ..table.push(ranges,range);
+    }
+    for(r=1,rowCount) for(c=1,columnCount) if(!cells[r][c]) cells[r][c]={row=r;column=c;rowSpan=1;colSpan=1};
+    return {cells=cells;ranges=ranges;rowCount=rowCount;columnCount=columnCount};
+}
+
+simpleText = function(v){
+    if(v===null) return "";
+    if(type(v)=="string" || type(v)=="number" || type(v)=="boolean") return tostring(v);
+    fail("文字/表格值必须是字符串、数值、布尔值或 null");
+}
+
+// 字体族：字面(RRGGBB 字符串或 null)、语言标签、三种 script 的字体名。
+// 只指定 fontName 时三种 script 都用它；需要中英文分设字体时用 fontNameEa/fontNameLatin。
+var fontFace = function(scope,key){
+    var face = value(scope,key,null);
+    if(face===null) face = value(scope,"fontName",null);
+    if(face!==null && (type(face)!="string" || !#face)) fail(key ++ "/fontName 必须是非空字符串");
+    return face;
+}
+
+// 点击链接：只描述目标，不解析/下载/执行；外部目标仅允许 http/https/mailto。
+hyperlink = function(input){
+    if(input===null || input===false) return null;
+    if(type(input)=="string") input={url=input};
+    if(type(input)!="table") fail("hyperlink 必须是 URL 字符串或 {url/slide/action,tooltip}");
+    var count=0;
+    for i,k in ["url","slide","action"] {if(input[k]!==null) count++;}
+    if(count!=1) fail("hyperlink 必须且只能指定 url、slide、action 中的一项");
+    var result={tooltip=input.tooltip};
+    if(result.tooltip!==null && type(result.tooltip)!="string") fail("hyperlink.tooltip 必须是字符串");
+    if(input.url!==null){
+        var url=input.url;
+        if(type(url)!="string" || !#url || #url>8192 || ..string.indexOf(url,"\")) fail("hyperlink.url 无效");
+        for(i=1,#url) {if(url[i]<=32 || url[i]==127) fail("hyperlink.url 中的空白/控制字符请使用百分号编码");}
+        var scheme=..string.lower(..string.match(url,"^([A-Za-z]+)\:") : "");
+        if(scheme=="http" || scheme=="https"){
+            if(!..string.match(url,"^[A-Za-z]+\://[^/\?#]+")) fail("HTTP 超链接必须包含主机名");
+        }
+        elseif(scheme=="mailto") {if(#url<=7) fail("mailto 超链接缺少地址");}
+        else fail("外部超链接仅支持 http/https/mailto，不支持文件、脚本或程序动作");
+        result.url=url;
+    }
+    elseif(input.slide!==null) result.slide=integer(input.slide,1,1000,"hyperlink.slide");
+    else {
+        var actions={next="nextslide";previous="previousslide";first="firstslide";last="lastslide";back="lastslideviewed";end="endshow"};
+        if(type(input.action)!="string" || !actions[input.action]) fail("hyperlink.action 必须是 next/previous/first/last/back/end");
+        result.action=actions[input.action];
+    }
+    return result;
+}
+
+var numberingTypes={arabicPeriod=true;arabicPlain=true;arabicParenR=true;arabicParenBoth=true;alphaLcPeriod=true;alphaUcPeriod=true;alphaLcParenR=true;alphaUcParenR=true;romanLcPeriod=true;romanUcPeriod=true;romanLcParenR=true;romanUcParenR=true};
+numbering = function(input){
+    if(input===null || input===false) return null;
+    if(input===true) input={type="arabicPeriod"};
+    elseif(type(input)=="string") input={type=input};
+    if(type(input)!="table") fail("numbering 必须是 true、编号类型字符串或 {type,startAt}");
+    var typ=value(input,"type","arabicPeriod");
+    if(type(typ)!="string" || !numberingTypes[typ]) fail("不支持的 numbering.type");
+    var start=input.startAt;if(start!==null) integer(start,1,32767,"numbering.startAt");
+    return {type=typ;startAt=start};
+}
+
+// 简单外阴影；不做内阴影、透视或缩放阴影。参数均为 point/角度/RRGGBB。
+shadow = function(input){
+    if(input===null || input===false) return null;
+    if(input===true) input={};
+    if(type(input)!="table") fail("shadow 必须是 true/false 或样式表");
+    return {blur=checked(value(input,"blur",4),0,100,"shadow.blur");
+        distance=checked(value(input,"distance",3),0,1000,"shadow.distance");
+        angle=checked(value(input,"angle",45),-36000,36000,"shadow.angle")%360;
+        opacity=checked(value(input,"opacity",0.2),0,1,"shadow.opacity");
+        color=color(value(input,"color","000000"))};
+}
+cornerRadius = function(s,width,height){
+    if(s.cornerRadius===null) return null;
+    if(value(s,"geometry","rect")!="roundRect" || (value(s,"kind","text")!="shape" && value(s,"kind","text")!="text")) fail("cornerRadius 仅用于 text/shape 的 roundRect 几何");
+    return checked(s.cornerRadius,0,..math.min(width,height)/2,"cornerRadius");
+}
+
+var LANG_DEFAULT = "zh-CN";
+
+// 文本解析：把形状/表格单元格解析为段落与运行模型。
+// 返回 { paragraphs = [...]; text = 拼接纯文本 }；每段含 runs（已解析字号/字体/颜色/粗斜体）。
+// 该模型同时供 XML 生成、文字测量与溢出预检使用，三处结论必须来自这里。
+text = function(shape,defaults,tagName){
+    if(tagName===null) tagName="p:txBody";
+    var fontSize = value(shape,"fontSize",value(defaults,"fontSize",24));
+    var fontName = value(shape,"fontName",value(defaults,"fontName","Microsoft YaHei"));
+    var fontColor = value(shape,"color",value(defaults,"color","000000"));
+    var lang = value(shape,"lang",value(defaults,"lang",LANG_DEFAULT));
+    if(type(lang)!="string" || !..string.match(lang,"^[A-Za-z]{2,8}<\-[A-Za-z0-9]+>*$")) fail("lang 必须是 BCP47 语言标签");
+
+    var resolve = function(run,paragraph){
+        var size = value(run,"fontSize",value(paragraph,"fontSize",fontSize));
+        var col = value(run,"color",value(paragraph,"color",fontColor));
+        var bold = value(run,"bold",value(paragraph,"bold",value(shape,"bold",false)));
+        var italic = value(run,"italic",value(paragraph,"italic",value(shape,"italic",false)));
+        var underline=value(run,"underline",value(paragraph,"underline",value(shape,"underline",null)));
+        if(underline!==null && type(underline)!="boolean") fail("underline 必须是布尔值");
+        // 字体族逐级继承：运行 > 段落 > 形状 > 生成选项；只指定 fontName 时三种文种都用它。
+        // 某一级显式指定 fontName 会覆盖更外层的分文种字体，避免“局部改了字体却仍显示外层中文字体”。
+        var pick = function(key){
+            for i,scope in [run,paragraph,shape,defaults] {
+                var v=value(scope,key,null);
+                if(v!==null) return v;
+                if(value(scope,"fontName",null)!==null) return null;
+            }
+        }
+        var scope = {fontName=value(run,"fontName",value(paragraph,"fontName",fontName));
+            fontNameLatin=pick("fontNameLatin");
+            fontNameEa=pick("fontNameEa");
+            fontNameCs=pick("fontNameCs");}
+        return {
+            size=checked(size,1,4000,"fontSize");
+            color=color(col);
+            bold=bold ? true : false;
+            italic=italic ? true : false;
+            underline=underline;
+            latin=fontFace(scope,"fontNameLatin");
+            ea=fontFace(scope,"fontNameEa");
+            cs=fontFace(scope,"fontNameCs");
+        }
+    }
+
+    var paragraphs=shape.paragraphs;
+    if(paragraphs===null){
+        var str=..string.crlf(simpleText(shape.text),'\n');
+        var lines=[str];
+        if(..string.indexOf(str,'\n')) lines=..string.split(str,'\n');
+        paragraphs=[];
+        for(i=1,#lines) ..table.push(paragraphs,{text=lines[i]});
+    }
+    if(!..table.isArrayLike(paragraphs)) fail("paragraphs 必须是段落数组");
+    if(!#paragraphs) paragraphs=[{text=""}];
+
+    var aligns={left="l";center="ctr";right="r";justify="just"};
+    var anchors={top="t";center="ctr";bottom="b"};
+    var result=[],plain=[],numberingState={};
+    for(i=1,#paragraphs){
+        var p=paragraphs[i];
+        if(type(p)=="string") p={text=p};
+        if(type(p)!="table") fail("段落必须是字符串或表");
+        var align=aligns[value(p,"align",value(shape,"align","left"))];
+        if(!align) fail("文本对齐无效");
+        var level=integer(value(p,"level",0),0,8,"level");
+        var bullet=false;
+        if(p.bullet){
+            bullet="•";
+            if(type(p.bullet)=="string") bullet=p.bullet;
+            if(..string.len(bullet)!=1) fail("bullet 字符必须恰好为一个 Unicode 字符");
+        }
+        var numbered=numbering(p.numbering);
+        if(bullet && numbered) fail("bullet 与 numbering 不能同时启用");
+        if(numbered){
+            // startAt 是序列的起始基数，不是本段显示的数值。后续段必须沿用同一基数；
+            // 若首段为 3 而后段省略成默认 1，PowerPoint 会重新从 1 编号。
+            var prior=numberingState[level];
+            if(numbered.startAt===null){
+                numbered.startAt=1;
+                if(prior && prior.type==numbered.type) numbered.startAt=prior.startAt;
+            }
+            numberingState[level]=numbered;
+            for(lv=level+1,8) numberingState[lv]=null;
+        }
+        else numberingState={};
+        var marginLeft=0,hanging=0;
+        if(bullet){marginLeft=22+level*18;hanging=15;}
+        if(numbered){
+            var size=checked(value(p,"fontSize",fontSize),1,4000,"fontSize");
+            marginLeft=..math.max(36,size*2)+level*18;hanging=..math.max(28,size*1.5);
+        }
+        marginLeft=checked(value(p,"marginLeft",marginLeft),0,1584,"marginLeft");
+        hanging=checked(value(p,"hanging",hanging),0,marginLeft,"hanging");
+        var spacing=value(p,"lineSpacing",value(shape,"lineSpacing",null));
+        if(spacing!==null) checked(spacing,1,1000,"lineSpacing");
+        var spaceBefore=value(p,"spaceBefore",value(shape,"spaceBefore",null));
+        var spaceAfter=value(p,"spaceAfter",value(shape,"spaceAfter",null));
+        if(spaceBefore!==null) checked(spaceBefore,0,1584,"spaceBefore");
+        if(spaceAfter!==null) checked(spaceAfter,0,1584,"spaceAfter");
+
+        var runs=p.runs;
+        if(runs===null) runs=[{text=simpleText(p.text)}];
+        if(!..table.isArrayLike(runs)) fail("runs 必须是数组");
+        var resolvedRuns=[],paragraphText=[];
+        for(j=1,#runs){
+            var r=runs[j];
+            if(type(r)=="string") r={text=r};
+            if(type(r)!="table") fail("文本运行必须是字符串或表");
+            var raw=simpleText(r.text);
+            var field=r.field;
+            if(field!==null){
+                if(field!="slideNumber") fail("当前 field 仅支持 slideNumber");
+                if(r.text!==null) fail("页码 field 与 text 不能同时指定");
+                raw=tostring(value(shape,"$slideNumber",value(defaults,"firstSlideNumber",1)));
+            }
+            var link=hyperlink(r.hyperlink);
+            if(..string.indexOf(raw,'\r') || ..string.indexOf(raw,'\n')) fail("runs 内请使用段落或软换行，不要包含 CR/LF");
+            var fragments=[raw];
+            if(..string.indexOf(raw,'\v')) fragments=..string.split(raw,'\v');
+            if(!#fragments) fragments=[""];
+            var style=resolve(r,p);
+            for(k=1,#fragments){
+                if(k>1) ..table.push(resolvedRuns,{softBreak=true});
+                ..table.push(resolvedRuns,{text=fragments[k];style=style;field=field;hyperlink=link});
+            }
+            ..table.push(paragraphText,(..string.replace(raw,'\v','\r\n')));
+        }
+        ..table.push(plain,..string.join(paragraphText,""));
+        ..table.push(result,{
+            align=align; level=level; bullet=bullet; numbering=numbered;
+            lineSpacing=spacing; spaceBefore=spaceBefore; spaceAfter=spaceAfter;
+            runs=resolvedRuns;
+            // 项目符号段落：左缩进 marL（point），首行悬挂 15pt 放项目符号。
+            // 生成 XML（marL/indent）与文字测量（可用宽度扣除 marL）必须使用同一数值。
+            marginLeft=marginLeft;
+            hanging=hanging;
+        });
+    }
+    var anchor=anchors[value(shape,"valign","top")];
+    if(!anchor) fail("valign 必须是 top/center/bottom");
+    var margin=margins(shape.margin,4);
+    return {paragraphs=result; text=..string.join(plain,'\r\n'); anchor=anchor; margin=margin;
+        fontSize=fontSize; fontName=fontName; lang=lang; defaults=defaults};
+}
+
+// 形状几何：含线条端点形式与翻转。
+// kind=line 时可用 x2,y2 指定终点，边界框与 flipH/flipV 由两点计算，
+// 生成斜线不必再手工换算旋转角。
+geometry = function(s,kind){
+    var x=value(s,"x",0),y=value(s,"y",0);
+    var left=checked(x,-169000,169000,"坐标/尺寸"),top=checked(y,-169000,169000,"坐标/尺寸");
+    var width=value(s,"width",null),height=value(s,"height",null);
+    var flipH=value(s,"flipH",false) ? true : false;
+    var flipV=value(s,"flipV",false) ? true : false;
+    if(kind=="line" && (value(s,"x2",null)!==null || value(s,"y2",null)!==null)){
+        var x2=checked(value(s,"x2",x),-169000,169000,"坐标/尺寸"),y2=checked(value(s,"y2",y),-169000,169000,"坐标/尺寸");
+        if(x2<left){flipH=!flipH; var t=left;left=x2;x2=t;}
+        if(y2<top){flipV=!flipV; var t=top;top=y2;y2=t;}
+        width=x2-left; height=y2-top;
+        if(width<0.001) width=0.001;
+        if(height<0.001) height=0.001;
+    }
+    if(width===null || height===null){
+        if(width===null && height===null){width=200;height=100;}
+        elseif(width===null) width=height;
+        else height=width;
+    }
+    checked(width,0.001,10000,"shape.width");checked(height,0.001,10000,"shape.height");
+    return {left=left;top=top;width=width;height=height;flipH=flipH;flipV=flipV};
+}
+
+// 基础版式共用几何：生成幻灯片、版式部件和预检都从这里取值。
+standard = function(name,options){
+    if(name===null) name="blank";
+    if(name!=="blank" && name!=="title" && name!=="titleContent" && name!=="twoContent" && name!=="sectionHeader" && name!=="titleOnly") fail("layout 必须是 blank/title/titleContent/twoContent/sectionHeader/titleOnly");
+    var w=value(options,"width",960),h=value(options,"height",540);
+    checked(w,72,4032,"width");checked(h,72,4032,"height");
+    if(name=="blank") return [];
+    var heading=value(options,"headingFontName",value(options,"fontName","Microsoft YaHei"));
+    var title={kind="text";placeholder="title";x=w*0.06;y=h*0.06;width=w*0.88;height=h*0.18;fontSize=40;fontName=heading;bold=true;};
+    if(name=="title"){
+        title.y=h*0.22;title.height=h*0.24;title.align="center";title.valign="center";
+        return [title,{kind="text";placeholder="subtitle";x=w*0.1;y=h*0.51;width=w*0.8;height=h*0.2;fontSize=24;align="center";}];
+    }
+    if(name=="titleOnly") return [title];
+    if(name=="sectionHeader"){
+        title.y=h*0.35;title.height=h*0.19;title.fontSize=44;title.valign="center";
+        return [title,{kind="text";placeholder="subtitle";x=w*0.06;y=h*0.57;width=w*0.88;height=h*0.17;fontSize=24;}];
+    }
+    var body={kind="text";placeholder="body";x=w*0.06;y=h*0.28;width=w*0.88;height=h*0.62;};
+    if(name=="titleContent") return [title,body];
+    body.width=w*0.42;
+    var right=..table.assign({},body,{x=w*0.52;placeholder={type="body";index=2}});
+    return [title,body,right];
+}
+
+slideShapes = function(slide,options,location,pageIndex){
+    var name=value(slide,"layout","blank"),templates=standard(name,options);
+    var shapes=value(slide,"shapes",[]),result=[];
+    if(!..table.isArrayLike(shapes) || #shapes>10000) fail("shapes 必须是数组，每页不超过 10000 个");
+    var first=integer(value(options,"firstSlideNumber",1),0,2147482647,"firstSlideNumber");
+    if(pageIndex===null) pageIndex=1;
+    integer(pageIndex,1,1000,"pageIndex");
+    var number=first+pageIndex-1;
+    var footer=value(slide,"slideNumber",value(options,"slideNumber",false));
+    if(footer!==false){
+        if(footer===true) footer={};
+        if(type(footer)!="table") fail("slideNumber 必须是 true/false 或页码样式表");
+        var w=value(options,"width",960),h=value(options,"height",540);
+        var f=..table.assign({name="SlideNumber";x=w*0.72;y=h*0.925;width=w*0.22;height=h*0.05;
+            fontSize=12;color="666666";align="right";margin=0},footer);
+        if(f.text!==null || f.paragraphs!==null || f.placeholder!==null || (f.kind!==null && f.kind!="text")) fail("slideNumber 内容固定为页码字段；自定义文字请用 prefix/suffix");
+        f.kind="text";
+        f.paragraphs=[{runs=[{text=simpleText(f.prefix)},{field="slideNumber"},{text=simpleText(f.suffix)}]}];
+        shapes=..table.slice(shapes);..table.push(shapes,f);
+        if(#shapes>10000) fail("自动页码添加后超过每页 10000 个形状");
+    }
+    var used={};
+    for(i=1,#shapes){
+        if(location){location.part=null;location.shape="#" ++ i;}
+        var input=shapes[i];if(type(input)!="table") fail("形状必须是表，数组不能留空位置");
+        if(location && type(input.name)=="string" && #input.name) location.shape=input.name;
+        var s=..table.assign({},input);
+        s.placeholderType=null;s.placeholderIndex=null;
+        if(s.placeholder!==null){
+            var typ=s.placeholder,index;
+            if(type(typ)=="table"){index=typ.index;typ=typ.type;}
+            if(typ!="title" && typ!="subtitle" && typ!="body") fail("placeholder 必须是 title/subtitle/body 或 {type,index}");
+            if(value(s,"kind","text")!="text") fail("placeholder 仅用于 kind=text");
+            if(index===null){index=1;if(typ=="title") index=0;}
+            integer(index,0,2,"placeholder.index");
+            if((typ=="title" && index!=0) || (typ!="title" && index==0) || (typ=="subtitle" && index!=1)) fail("标题占位符 index=0，副标题 index=1，正文 index=1/2");
+            var key=typ ++ ":" ++ index;
+            if(used[index]) fail("同页占位符索引重复：" ++ key);
+            used[index]=true;
+            var defaults;
+            var candidates=templates;
+            if(name=="blank"){
+                candidates=standard("titleContent",options);
+                ..table.push(candidates,standard("title",options)[2]);
+                ..table.push(candidates,standard("twoContent",options)[3]);
+            }
+            for j,t in candidates {
+                var tt=t.placeholder,ti=1;if(type(tt)=="table"){ti=tt.index;tt=tt.type;}elseif(tt=="title") ti=0;
+                if(tt==typ && ti==index){defaults=t;break;}
+            }
+            if(!defaults) fail("layout=" ++ name ++ " 不包含占位符 " ++ key);
+            s=..table.assign({},defaults,s);
+            var xmlType=typ;
+            if(typ=="subtitle") xmlType="subTitle";
+            elseif(typ=="title" && name=="title") xmlType="ctrTitle";
+            s.placeholderType=xmlType;s.placeholderIndex=index;
+        }
+        s.$slideNumber=number;
+        ..table.push(result,s);
+    }
+    if(location) location.shape=null;
+    return result;
+}
+
+// 保留真实 a:p 序号，略过空白段，软换行不拆段；供 builder 与动画共用。
+textTargets = function(model){
+    var indices=[];
+    for i,p in model.paragraphs {
+        var nonempty=false;
+        for j,r in p.runs { if(r.text!==null && #..string.trim(r.text)){nonempty=true;break;} }
+        if(nonempty) ..table.push(indices,i);
+    }
+    return {paragraphCount=#model.paragraphs;paragraphIndices=indices};
+}
+
+/*****intellisense()
+fsys.openXml.pptx.layout = PPTX 生成与预检共用的纯解析层；不生成 XML、不测量文字、不加载 Office。
+把调用者输入的形状/表格/文字表解析为规范化模型，使生成结果与 builder.check 预检结论来自同一套规则。
+fsys.openXml.pptx.layout.standard(name,options) = 返回 blank/title/titleContent/twoContent/sectionHeader/titleOnly 的默认占位符描述数组；point 坐标，不创建用户幻灯片。
+fsys.openXml.pptx.layout.slideShapes(slide,options,location,pageIndex) = 复制 shapes，补全占位符、自动页码及当前页字段缓存；不修改输入。\nlocation 为内部错误定位对象可省略；pageIndex 默认1。builder/check 都传实际页序。
+fsys.openXml.pptx.layout.hyperlink(input) = 解析点击链接；返回 url/slide/action 之一及 tooltip，null/false 返回 null。不访问链接。
+fsys.openXml.pptx.layout.numbering(input) = 解析 true、类型字符串或 {type,startAt}；仅校验，连续段落的起始基数在 text 内统一解析。
+fsys.openXml.pptx.layout.shadow(input) = 解析 true/false 或 {blur,distance,angle,color,opacity}；null/false 返回 null。
+fsys.openXml.pptx.layout.cornerRadius(shape,width,height) = 返回 roundRect 的自定义半径(point)或null，范围0到短边一半。
+fsys.openXml.pptx.layout.textTargets(model) = 返回 paragraphCount/paragraphIndices；非空段序号从1开始，软换行不拆段，供动画使用。
+fsys.openXml.pptx.layout.text(shape,defaults,tagName) = 解析文字模型，返回 paragraphs,text,anchor,margin,fontSize,fontName,lang。
+每段含 align,level,bullet,numbering,lineSpacing,spaceBefore,spaceAfter,runs,hanging,marginLeft；运行含 text,style,field,hyperlink。
+style 含 size,color,bold,italic,underline,latin,ea,cs（已解析的字体族）。项目符号/行距/段距与生成使用同一数值。
+fsys.openXml.pptx.layout.geometry(shape,kind) = 解析位置与尺寸，返回 left,top,width,height,flipH,flipV（point）。
+kind=line 且给出 x2/y2 时按两点计算边界框与自动翻转，便于直接画斜线。
+fsys.openXml.pptx.layout.margins(input,def,min,max) = 四边边距解析为 EMU；数值或四边表。
+fsys.openXml.pptx.layout.segments(input,count,total,label) = 表格列宽/行高分段解析为 EMU 数组；合计须等于总宽/高。
+fsys.openXml.pptx.layout.tableMerges(rowCount,columnCount,merges) = 校验矩形合并范围 {row,column,rowSpan,colSpan}；返回 ranges,cells,rowCount,columnCount。cells 每个物理槽指向左上角逻辑格；只做拓扑，不处理文字。
+fsys.openXml.pptx.layout.checked(v,min,max,label) = 数值范围校验，越界抛出带 label 的消息。
+fsys.openXml.pptx.layout.emu/point/color/simpleText = 单位与颜色/文本归一化工具；失败抛纯消息（不含库文件与行号）。
+本层只做解析与校验，不做排版、不渲染、不访问文件；不是通用 PPT 对象模型。
+end intellisense*****/

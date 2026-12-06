@@ -1,0 +1,20 @@
+(lambda (dll / previous loaded restored message)
+    (vl-load-com)
+    (setq previous (vl-catch-all-apply 'getvar '("SECURELOAD")))
+    (if (and (numberp previous) (/= previous 0))
+        (vl-catch-all-apply 'setvar (list "SECURELOAD" 0)))
+    (setq loaded (vl-catch-all-apply '(lambda () (command "_.NETLOAD" dll)) nil))
+    (if (and (numberp previous) (/= previous 0)
+             (not (equal previous (vl-catch-all-apply 'getvar '("SECURELOAD")))))
+        (progn
+            (setq restored (vl-catch-all-apply 'setvar (list "SECURELOAD" previous)))
+            (if (not (equal previous (vl-catch-all-apply 'getvar '("SECURELOAD"))))
+                (setq message (strcat "com.cad.NetLoad: restore failed (original="
+                    (itoa previous) "). "
+                    (if (vl-catch-all-error-p restored)
+                        (vl-catch-all-error-message restored) "Readback differs."))))))
+    (if (vl-catch-all-error-p loaded)
+        (setq message (strcat (vl-catch-all-error-message loaded)
+            (if message (strcat " | " message) ""))))
+    (if message (princ (strcat "\n" message)))
+    message)

@@ -1,0 +1,316 @@
+﻿//treeview 外部树视图
+
+import win;
+import process;
+import win.ui.ctrl.treeview;
+
+namespace winex.ctrl;
+
+class treeview{
+    ctor(hwnd){
+        if(!..win.isWindow(hwnd) || ..win.getClass(hwnd)!="SysTreeView32")
+            return null,"请指定有效的 SysTreeView32 控件句柄";
+
+        var threadId,processId = ..win.getThreadProcessId(hwnd);
+        // 只申请查询、读写及分配内存的权限，不申请 PROCESS_ALL_ACCESS。
+        var prcs = ..process(processId,0x438);
+        if(!prcs) return null,..lasterr();
+        // x86 SendMessage 会截断 x64 HTREEITEM，不能把它当作普通 HWND 使用。
+        if(prcs.isX64()){
+            prcs.free();
+            return null,"暂不支持 64 位进程的树控件（HTREEITEM 不能截断为 32 位）";
+        }
+
+        this = ..win.ui.ctrl.treeview();
+        this.hwnd = hwnd;
+        this.process = prcs;
+        this.threadId = threadId;
+        this._customItemData = {};
+    };
+    getItem = function(item){
+        if(type(item)!="table") item = {hItem=item;mask=1};
+        item = copyItem(item);
+        if(!item.hItem) item.hItem = this.getSelection();
+        if(!item.hItem) return null,"未指定节点，且没有选中节点";
+        if(!item.mask) item.mask = 1/*_TVIF_TEXT*/;
+        if(item.mask & ~0x7F) return null,"仅支持 TVITEMW 的基本 mask 字段";
+        if((item.mask & 8) && item.stateMask===null) item.stateMask=0xFFFF;
+
+        var textPtr;
+        if(item.mask & 1/*_TVIF_TEXT*/){
+            if(!item.cchTextMax) item.cchTextMax = 260;
+            if(item.cchTextMax<1 || item.cchTextMax>32768)
+                return null,"文本缓冲区长度应在 1 到 32768 个 UTF-16 单元之间";
+            textPtr = this.process.malloc(item.cchTextMax*2,4/*_PAGE_READWRITE*/);
+            if(!textPtr) return null,"无法分配目标进程文本缓冲区";
+            item.textPtr = textPtr;
+        }
+
+        var ret = this.process.sendMessage(this.hwnd,0x113E/*_TVM_GETITEMW*/,0,item);
+        var bytes;
+        if(ret && textPtr) bytes = this.process.readString(textPtr,item.cchTextMax*2);
+        if(textPtr) this.process.mfree(textPtr);
+        item.textPtr = null; // 不向调用方返回已经释放的远程地址。
+        if(!ret) return null,"读取树节点失败";
+        if(textPtr){
+            if(bytes===null) return null,"读取目标进程文本缓冲区失败";
+            item.text = ..string.fromUtf16(bytes,,-1);
+        }
+        return item;
+    };
+    getItemText = function(hItem,len){
+        var capacity = len : 260;
+        do{
+            var item,err = this.getItem(hItem=hItem;mask=1;cchTextMax=capacity);
+            if(!item) return null,err;
+            // 显式给定长度时保留 Win32 的截断语义，否则自动扩容。
+            if(len!==null || #..string.toUtf16(item.text)/2 < capacity-1 || capacity>=32768)
+                return item.text;
+            capacity = ..math.min(capacity*2,32768);
+        }while(true);
+    };
+    setItem = function(item){
+        if(type(item)!="table") return null,"请指定 TVITEM 或节点属性表";
+        item = copyItem(item);
+        if(!item.hItem) item.hItem = this.getSelection();
+        if(!item.hItem) return null,"未指定节点，且没有选中节点";
+        var textPtr,err = prepareItem(this.process,item);
+        if(err) return null,err;
+        var ret = this.process.sendMessage(this.hwnd,0x113F/*_TVM_SETITEMW*/,0,item);
+        if(textPtr) this.process.mfree(textPtr);
+        return !!ret;
+    };
+    setItemText = function(hItem,text){
+        if(text===null && type(hItem)=="string") hItem,text = null,hItem;
+        if(text===null) return null,"请指定节点文本（空文本使用空字符串）";
+        return this.setItem(hItem=hItem;text=text);
+    };
+    setItemState = function(hItem,state,mask=0xF000){
+        return this.setItem(hItem=hItem;mask=8;state=state;stateMask=mask);
+    };
+    getItemState = function(hItem,mask=0xF000){
+        hItem = hItem : this.getSelection();
+        if(!hItem) return 0;
+        // 部分 ComCtl32 版本返回完整 state，调用方仍应只得到请求的状态位。
+        return ::User32.SendMessageW(this.hwnd,0x1127/*_TVM_GETITEMSTATE*/,hItem,mask) & mask;
+    };
+    getChecked = function(hItem){
+        return (this.getItemState(hItem : this.getSelection(),0xF000) >> 12) >= 2;
+    };
+    getItemRect = function(hItem,textOnly=false){
+        hItem = hItem : this.getSelection();
+        if(!hItem) return;
+        var rc = ::RECT(tonumber(hItem));
+        if(this.process.sendMessage(this.hwnd,0x1104/*_TVM_GETITEMRECT*/,tonumber(textOnly),rc))
+            return rc;
+    };
+    hitTest = function(x,y,screen=false){
+        if(x===null || y===null){
+            x,y = ..win.getMessagePos();
+            screen = true;
+        }
+        if(screen) x,y = ..win.toClient(this.hwnd,x,y);
+        var info = TVHITTESTINFO32();
+        info.pt.x=x; info.pt.y=y;
+        // 返回值不转换为本地指针；从结构体中读取目标进程写入的节点句柄。
+        this.process.sendMessage(this.hwnd,0x1111/*_TVM_HITTEST*/,0,info);
+        return info.hItem,info.flags;
+    };
+    insertItem = function(item,parent,after){
+        var source = item;
+        if(type(item)=="string") item = {text=item};
+        elseif(type(item)!="table") return null,"请指定文本或节点属性表";
+        elseif(..table.isArrayLike(item) && !(item.text || item.tagName)){
+            for(i=1;#item){
+                var h,err = this.insertItem(item[i],parent,after);
+                if(err) return null,err;
+            }
+            return parent;
+        }
+        if(item.tagName){
+            if(item.tagName[1]=='?'# || item.tagName[1]=='!'#) return;
+        }
+        var native = copyItem(item);
+        native.text = item.text : item.label : item.title : item.name : item.tagName;
+        if(native.text===null) return null,"节点缺少 text 字段";
+        var textPtr,err = prepareItem(this.process,native);
+        if(err) return null,err;
+        var inst = {
+            pointer hParent = parent : _TVI_ROOT;
+            pointer hInsertAfter = after : _TVI_LAST;
+            struct item = native;
+        };
+        var ret = this.process.sendMessage(this.hwnd,0x1132/*_TVM_INSERTITEMW*/,0,inst);
+        if(textPtr) this.process.mfree(textPtr);
+        var hItem = topointer(ret);
+        if(!hItem) return null,"插入树节点失败";
+        if(type(source)=="table"){
+            if(!source._struct) this._customItemData[hItem] = source;
+            var children = source.children : source;
+            for(i=1;#children){
+                if(!(source.tagName && children[i][["text"]])){
+                    var h,err = this.insertItem(children[i],hItem);
+                    if(err) return null,err;
+                }
+            }
+        }
+        return hItem;
+    };
+    getItemPath = function(hItem,len){
+        hItem = hItem : this.getSelection();
+        if(!hItem) return;
+        var parts = [];
+        while(hItem){
+            var text,err = this.getItemText(hItem,len);
+            if(text===null) return null,err;
+            ..table.unshift(parts,text);
+            hItem = this.getParentItem(hItem);
+        }
+        return ..string.join(parts,"\");
+    };
+    findPath = function(hParent,path){
+        if(path===null) hParent,path = null,hParent;
+        if(type(path)!="string") return null,"请指定节点路径字符串";
+        return this.find(hParent,..table.unpack(..string.splitLiteral(path,"\")));
+    };
+    each = function(hRoot){
+        var hNext = this.getChildItem(hRoot : _TVI_ROOT);
+        return function(){
+            var hItem = hNext;
+            if(hItem) hNext = this.getNextSibling(hItem);
+            return hItem;
+        };
+    };
+    expandAll = function(hItem){
+        // 先展开父节点，兼容展开通知中才创建子节点的控件。
+        if(hItem && hItem!=_TVI_ROOT) this.expand(hItem);
+        for hChild in this.each(hItem) this.expandAll(hChild);
+    };
+    expandPartial = function(hItem){
+        return this.expand(hItem,2/*_TVE_EXPAND*/ | 0x4000/*_TVE_EXPANDPARTIAL*/);
+    };
+    free = function(){
+        this.process.free(); // 只释放进程控制句柄，不关闭外部控件或程序。
+    };
+}
+
+namespace treeview{
+    class TVITEM32{
+        INT mask=0;
+        pointer hItem;
+        INT state;
+        INT stateMask;
+        INT textPtr;
+        int cchTextMax;
+        int iImage;
+        int iSelectedImage;
+        int cChildren;
+        int lParam;
+    }
+    class TVHITTESTINFO32{
+        struct pt = ::POINT();
+        INT flags;
+        pointer hItem;
+    }
+    copyItem = function(source){
+        var item = TVITEM32();
+        // 不复制 _struct，防止传入本地 TVITEM 时覆盖远程结构布局。
+        for i,name in ["mask","hItem","state","stateMask","cchTextMax","iImage","iSelectedImage","cChildren","lParam","text"]{
+            item[name] = source[name];
+        }
+        if(item.mask===null) item.mask=0;
+        return item;
+    }
+    prepareItem = function(prcs,item){
+        if(item.mask & ~0x7F) return null,"仅支持 TVITEMW 的基本 mask 字段";
+        if(item.text!==null && !(type.isString(item.text)))
+            return null,"text 应指定字符串或 UTF-16 buffer，不接受本地文本指针";
+        ..win.ui.ctrl.treeview.tvItemUpdateMask(item);
+        if((item.mask & 8) && item.stateMask===null) item.stateMask=0xFFFF;
+        if(!(item.mask & 1)) return;
+        if(item.text===null) return null,"TVIF_TEXT 需要指定 text 字段";
+        var bytes = item.textPtr;
+        var ptr = prcs.malloc(#bytes+2,4/*_PAGE_READWRITE*/);
+        if(!ptr) return null,"无法分配目标进程文本缓冲区";
+        var p,written = prcs.writeString(ptr,bytes,#bytes+2);
+        if(written!=#bytes+2){
+            prcs.mfree(ptr);
+            return null,"写入目标进程文本缓冲区失败";
+        }
+        item.textPtr=ptr;
+        item.cchTextMax=#bytes/2+1;
+        return ptr;
+    }
+}
+
+//@guide [使用指南](doc://library/winex/ctrl/treeview/)
+
+/******details(使用说明)
+
+绑定外部进程的标准 SysTreeView32 控件，复用 win.ui.ctrl.treeview 的节点导航、
+遍历、查找、选中、展开、折叠等方法。文本使用 Unicode，结构体和文本缓冲区均在目标进程中分配。
+
+- 当前支持 32 位目标进程（包括 64 位 Windows 上的 32 位程序）。64 位目标会明确返回 null,err，避免截断 HTREEITEM。
+- 构造失败返回 null,err。目标程序权限高于调用方时，需要以相同权限运行调用方。
+- 节点句柄是 pointer，窗口句柄 hwnd 是数值。不要将目标进程中的地址作为本地指针解引用。
+- getItem/setItem 支持 TVITEMW 的基本字段，不支持 TVITEMEX。
+- getItemData/setItemData 是调用方本地的关联数据。外部节点的原生 lParam 请通过 getItem/setItem 的 mask=4 访问；不要解引用该地址。
+- 不支持外部窗口的 onnotify/onSelChanged 等事件，不应调用通知结构解析方法或设置本地 imageList。
+- free() 仅释放本对象持有的进程资源。不要用 close() 释放绑定，它会关闭目标控件。
+- each/enum 仅遍历已经存在的节点，不自动展开。find 多级查找会展开途中节点，expandAll 会主动展开整棵子树，目标程序可能因此加载大量数据。
+
+end details******/
+
+/*****intellisense()
+winex.ctrl.treeview = 用于控制外部进程的标准树形控件\n当前支持32位目标进程，不支持外部窗口事件
+winex.ctrl.treeview(.(外部进程树控件句柄) = 绑定 SysTreeView32 控件\n失败返回 null,err
+winex.ctrl.treeview() = !winexTreeview.
+!winexTreeview.hwnd = 外部树控件窗口句柄（数值）
+!winexTreeview.count = 当前已存在的节点总数
+!winexTreeview.visibleCount = 控件客户区可容纳的可见行数
+!winexTreeview.getFirst() = 返回第一个根节点，节点句柄为pointer
+!winexTreeview.getRoot() = 返回_TVI_ROOT伪句柄，不是真实节点
+!winexTreeview.getSelection() = 返回当前选中节点
+!winexTreeview.getNextItem(.(节点句柄,TVGN选项) = 按TVGN选项返回相关节点，默认后一个兄弟节点
+!winexTreeview.getChildItem(.(节点句柄) = 返回第一个子节点
+!winexTreeview.getParentItem(.(节点句柄) = 返回父节点
+!winexTreeview.getNextSibling(.(节点句柄) = 返回后一个兄弟节点
+!winexTreeview.getPrevSibling(.(节点句柄) = 返回前一个兄弟节点
+!winexTreeview.getFirstVisible() = 返回第一个可见节点
+!winexTreeview.getNextVisible(.(节点句柄) = 返回后一个可见节点
+!winexTreeview.getPrevVisible(.(节点句柄) = 返回前一个可见节点
+!winexTreeview.getChildren(.(父节点句柄) = 返回直接子节点句柄数组，省略父节点表示根层
+!winexTreeview.each(.(父节点句柄) = 返回直接子节点迭代器：for hItem in tv.each(parent){}，省略父节点表示根层
+!winexTreeview.enum(.(回调函数,父节点句柄) = 深度遍历已有子节点；回调(hItem,parent)返回false停止
+!winexTreeview.enumParent(.(回调函数,节点句柄) = 向上遍历祖先；回调(parent,child)返回false停止
+!winexTreeview.find(.(父节点,子项文本,->->->) = 按精确文本逐级查找，父节点参数可省略；会展开途中的父节点
+!winexTreeview.findPath(.(父节点,路径字符串) = 按反斜杠分隔的路径逐级查找，父节点参数可省略
+!winexTreeview.getItemPath(.(节点句柄) = 返回从根到指定节点的文本路径；省略节点使用选中项
+!winexTreeview.setSelected(.(节点句柄) = 选中节点；省略节点清除选中
+!winexTreeview.ensureVisible(.(节点句柄) = 展开祖先并滚动到指定节点
+!winexTreeview.expand(.(节点句柄) = 展开节点，省略节点使用选中项
+!winexTreeview.collapse(.(节点句柄) = 折叠节点，省略节点使用选中项
+!winexTreeview.toggle(.(节点句柄) = 切换展开或折叠状态
+!winexTreeview.expandAll(.(节点句柄) = 先展开父节点再递归展开所有子节点；省略节点展开整棵树，可能加载大量数据
+!winexTreeview.isExpanded(.(节点句柄) = 返回是否已展开
+!winexTreeview.isExpandedOnce(.(节点句柄) = 返回是否曾经展开
+!winexTreeview.getChecked(.(节点句柄) = 返回复选框勾选状态，无状态图像时为false
+!winexTreeview.setChecked(.(节点句柄,是否勾选) = 设置复选框状态，默认勾选
+!winexTreeview.checkAll(.(节点句柄,是否勾选) = 设置子树复选框并更新祖先状态
+!winexTreeview.insertItem(.(文本或节点表或数组,父节点,前一兄弟节点) = 插入Unicode节点，支持children子树；成功返回新节点句柄
+!winexTreeview.delItem(.(节点句柄) = 删除节点及其子树；此操作会改变目标程序数据
+!winexTreeview.clear(.(节点句柄) = 清空指定节点的子节点；省略参数删除全部节点
+!winexTreeview.getItemData(.(节点句柄) = 获取调用方本地关联数据，并非目标节点原生lParam
+!winexTreeview.setItemData(.(节点句柄,数据) = 保存调用方本地关联数据，不向目标进程传递aardio对象
+!winexTreeview.getItemRect(.(节点句柄,仅文本区域) = 返回控件客户区设备像素矩形，失败返回null\n!rect.
+!winexTreeview.process = 目标进程控制对象\n!process.
+!winexTreeview.threadId = 目标控件线程ID
+!winexTreeview.free() = 释放进程控制句柄与临时资源，不关闭目标程序或控件
+!winexTreeview.getItem(.(节点句柄或TVITEM属性表) = 读取外部节点的基本TVITEMW字段\n默认读取文本，mask=0x7F可读取全部基本字段；返回包含text等字段的结构体
+!winexTreeview.setItem(.(TVITEM属性表) = 修改外部节点，自动推断mask；成功返回true
+!winexTreeview.getItemText(.(节点句柄,缓冲区长度) = 读取Unicode节点文本，省略节点使用选中项\n省略长度时自动扩容至最多32768个UTF-16单元；指定长度时允许截断
+!winexTreeview.setItemText(.(节点句柄,文本) = 设置节点文本；也可仅传文本修改当前选中节点
+!winexTreeview.getItemState(.(节点句柄,状态掩码) = 获取节点状态，默认掩码为0xF000
+!winexTreeview.setItemState(.(节点句柄,状态,状态掩码) = 修改节点状态，默认掩码为0xF000
+!winexTreeview.hitTest(.(x,y,是否屏幕坐标) = 返回节点句柄和TVHT标志；坐标使用设备像素，允许0坐标
+end intellisense*****/

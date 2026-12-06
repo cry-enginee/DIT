@@ -1,0 +1,940 @@
+﻿//peFile EXE / DLL
+import fsys.file;
+
+namespace raw;
+
+class peFile{
+	ctor( path ){ {
+		if( !..io.exists(path) ){
+			return null,"请输入有效的文件路径"
+		}
+		
+		var file = ..fsys.file(path,"rb");
+		if(!file){ return null,"文件路径错误"}
+		this.path = path;
+		
+		if( (file.read(2) != '\x4d\x5a' ) || (file.seek("set",60)!=60 ) ){
+			file.close();
+			return null,"文件不是PE格式"
+		} 
+		
+		file.seek("set",60);
+		this.headerAddress = file.read({INT lfanew})[["lfanew"]];
+		if(!this.headerAddress){ file.close(); return null,"PE格式错误" }
+		
+		file.seek("set",this.headerAddress)
+		this.imageHeader = file.read({
+			BYTE signature[4];
+			WORD machine;
+			WORD numberOfSections;  
+			INT timeDateStamp;
+			INT f4;
+			INT f5;
+			WORD sizeOfOptionalHeader;
+			WORD characteristics;
+		}) 
+		
+		if(!this.imageHeader || this.imageHeader.signature!='PE\0\0'){
+			file.close();
+			return null,"PE格式错误" 
+		}
+		this.imageHeader.timeDate = ..time(this.imageHeader.timeDateStamp,"!%Y-%m-%d %H:%M:%S");
+		this.machine = machineNames[this.imageHeader.machine] : ..string.format("0x%X",this.imageHeader.machine);
+		this.isDll = (this.imageHeader.characteristics & 0x2000/*_IMAGE_FILE_DLL*/) != 0;
+		
+		var optionalHeader = file.read({WORD magic;BYTE majorLinkerVersion;BYTE minorLinkerVersion})
+		if(!optionalHeader){ file.close(); return null,"PE格式错误" }
+		this.majorLinkerVersion = optionalHeader.majorLinkerVersion;
+		this.minorLinkerVersion = optionalHeader.minorLinkerVersion;
+		
+		this.optionalMagic = ({ [0x10B] = "PE32";[0x20B]="PE64";[0x107]="ROM"})[optionalHeader.magic] 
+		this.isPe32 = optionalHeader.magic == 0x10B;
+		this.sizeNtHeader = 24 + this.imageHeader.sizeOfOptionalHeader;
+		
+		var optionalBase = this.headerAddress + 24;
+		file.seek("set",optionalBase + (this.isPe32 ? 28 : 24));
+		if(this.isPe32){
+			this.imageBase = file.read({INT value})[["value"]];
+		}
+		else {
+			var base64 = file.read({INT low;INT high});
+			this.imageBase = base64 ? (base64.low + base64.high * 0x100000000) : 0;
+		}
+		file.seek("set",optionalBase + (this.isPe32 ? 92 : 108));
+		this.numberOfRvaAndSizes = file.read({INT value})[["value"]];
+		if(this.numberOfRvaAndSizes === null) this.numberOfRvaAndSizes = 16;
+		this.dataDirectoryOffset = optionalBase + (this.isPe32 ? 96 : 112);
+		
+		file.seek("set",this.headerAddress + 0x5C);
+		this.subsystem = file.read({WORD subsystem})[["subsystem"]]
+		
+		this.sections = {};
+		for(i=1;this.imageHeader.numberOfSections){
+			file.seek("set",this.headerAddress + this.sizeNtHeader + (i-1)*40 );
+			
+			var sec = file.read({
+				BYTE name[8];
+				INT virtualSize;
+				INT virtualAddress;
+				INT sizeOfRawData;
+				INT pointerToRawData;
+				INT pointerToRelocations;
+				INT pointerToLinenumbers;
+				WORD numberOfRelocations;
+				WORD numberOfLinenumbers;
+				INT characteristics;
+			});
+			
+			if(!sec){ file.close(); return null,"PE格式错误"; }
+			..table.push(this.sections,sec); 
+		}
+		
+		this.file = file; 
+		..table.gc(this,"close");
+	} }; 
+	close = function(){
+		if(this.file){
+			this.file.close();
+			this.file = null;
+		}
+	};
+	read = function(...){
+		return this.file.read(...)
+	};
+	seek = function(...){
+		return this.file.seek(...)
+	};
+	rvaToOffset = function(rva) { 
+		if(rva === null) return;
+		for i,section in ..table.eachIndex(this.sections){ 
+			var size = ..math.max(section.virtualSize,section.sizeOfRawData);
+			if( rva >= section.virtualAddress && rva < section.virtualAddress + size ){
+				return rva - section.virtualAddress + section.pointerToRawData;
+			}      
+		} 
+		//PE 头区域（第一个节之前）按 1:1 映射
+		if( #this.sections && rva < this.sections[1].virtualAddress ) return rva;
+	}; 
+	getDataDirectory = function(index){
+		if(index >= this.numberOfRvaAndSizes) return;
+		var file = this.file;
+		file.seek("set",this.dataDirectoryOffset + index*8);
+		var header = file.read({ INT address; INT size; });
+		if(!header || !header.address) return;
+		return header;
+	};
+	isImported = function(name){
+		var data = this.getImportDirectory();
+		if(!data) return false;
+		for i,module in ..table.eachIndex(data){
+			if(..string.cmp(module.name,name)===0){
+				return true; 
+			}
+		}
+	};
+	getImportDirectory = function(){
+		var file = this.file;
+		var header = this.getDataDirectory(1);
+		if(!header) return;
+		
+		var index = 1;
+		var offsetFirst = this.rvaToOffset(header.address);
+		if(offsetFirst === null) return null,"PE格式错误";
+		file.seek( "set",offsetFirst );
+		
+		var push = ..table.push;
+		var thunkData = this.isPe32 ? {INT ordinal} : {INT ordinal;INT high};
+		var thunkDataSize = ..raw.sizeof(thunkData);
+			
+		var result = {}
+		while( var importDescriptor = file.read({
+			INT originalFirstThunk;
+			INT timeDateStamp;
+			INT forwarderChain;
+			INT name;
+			INT runtimeFirstThunk;
+		}) ){
+			if(!importDescriptor.name ) break;
+			
+			var firstThunk = importDescriptor.originalFirstThunk : importDescriptor.runtimeFirstThunk;
+			if(!firstThunk) break;
+
+			var dllInfo = { functions = {} };
+			var nameOffset = this.rvaToOffset(importDescriptor.name);
+			if(nameOffset === null) break;
+			file.seek("set",nameOffset) 
+			dllInfo.name = file.readTo('\0')  
+		
+			var i = 1;
+			var firstOffset = this.rvaToOffset(firstThunk) 
+			if(firstOffset === null) break;
+			file.seek( "set",firstOffset)
+			
+			while(var thunk = file.read(thunkData)) {
+				var ordinal = thunk.ordinal;
+				var byOrdinal;
+				if(this.isPe32){
+					if(!ordinal) break;
+					byOrdinal = ordinal >= 0x80000000;
+				}
+				else {
+					if(!ordinal && !thunk.high) break;
+					byOrdinal = thunk.high >= 0x80000000; //PE32+ 的序号标志在高 32 位
+				}
+				
+				if( !byOrdinal ){ 
+					var hintOffset = this.rvaToOffset(ordinal);
+					if(hintOffset === null) break;
+					file.seek( "set",hintOffset )
+					var hint = file.read({WORD value;})
+			
+					var funcName = file.readTo('\0'); 
+					if(#funcName)push(dllInfo.functions,{hint=hint.value,name=funcName})	
+				}
+				else{ 
+					push(dllInfo.functions,{hint=ordinal % 0x80000000}) 
+				}
+	
+				file.seek( "set",firstOffset + i*thunkDataSize )
+				i++;
+			}               
+			
+			push(result,dllInfo);
+			file.seek( "set",offsetFirst + 20*index)
+			index++   
+		}
+		
+		return result;
+	};
+	getDelayImportDirectory = function(){
+		var file = this.file;
+		var header = this.getDataDirectory(13);
+		if(!header) return;
+		
+		var offset = this.rvaToOffset(header.address);
+		if(offset === null) return;
+		
+		var result = {};
+		for(i=0;255){ //防止损坏文件死循环
+			file.seek("set",offset + i*32);
+			var descriptor = file.read({
+				INT attributes;
+				INT name;
+				INT moduleHandle;
+				INT importAddressTable;
+				INT importNameTable;
+				INT boundImportAddressTable;
+				INT unloadInformationTable;
+				INT timeDateStamp;
+			});
+			if(!descriptor || !descriptor.name) break;
+			
+			var nameRva = descriptor.name;
+			if(!(descriptor.attributes & 1)) nameRva = nameRva - this.imageBase; //旧式延迟加载表存的是 VA
+			var nameOffset = this.rvaToOffset(nameRva);
+			if(nameOffset === null) break;
+			file.seek("set",nameOffset);
+			..table.push(result,{ name = file.readTo('\0') });
+		}
+		return result;
+	};
+	getExportDirectory = function(){
+		var file = this.file;
+		var header = this.getDataDirectory(0);
+		if(!header) return;
+		
+		var offset = this.rvaToOffset(header.address);
+		if(offset === null) return null,"PE格式错误";
+		file.seek("set",offset)
+		var exportDirectory = file.read({
+			INT characteristics;
+			INT timeDateStamp;
+			WORD majorVersion;
+			WORD minorVersion;
+			INT name;
+			INT base;
+			INT numberOfFunctions;
+			INT numberOfNames;
+			INT addressOfFunctions;
+			INT addressOfNames;
+			INT addressOfNameOrdinals;
+		} ) 
+		if(!exportDirectory) return null,"PE格式错误";
+		
+		var result = { 
+			module = ""; 
+			names = {}; 
+			numberOfFunctions = exportDirectory.numberOfFunctions; 
+			timeDate = ..time(exportDirectory.timeDateStamp) 
+		}  
+		var nameOffset = exportDirectory.name ? this.rvaToOffset(exportDirectory.name);
+		if(nameOffset){
+			file.seek("set",nameOffset);
+			result.module = file.readTo('\0');
+		}
+		if(!exportDirectory.numberOfFunctions){return result;}
+		
+		offset = this.rvaToOffset(exportDirectory.addressOfFunctions);
+		if(offset === null) return result;
+		file.seek("set", offset ) 
+		result.addressOfFunctions = file.read({INT rvas[] = {length = exportDirectory.numberOfFunctions} })[["rvas"]]
+		if(!exportDirectory.numberOfNames) return result;
+		
+		offset = this.rvaToOffset(exportDirectory.addressOfNameOrdinals);
+		if(offset === null) return result;
+		file.seek("set", offset )
+		result.nameOrdinals = file.read({word ordinals[] = {length = exportDirectory.numberOfNames} })[["ordinals"]]
+		
+		offset = this.rvaToOffset(exportDirectory.addressOfNames);
+		if(offset === null) return result;
+		file.seek("set", offset ) 
+		result.addressOfNames = file.read({INT rvas[] = {length = exportDirectory.numberOfNames} })[["rvas"]]
+		if(!result.addressOfNames) return result;
+		
+		var push = ..table.push;
+		for i,rva in ..table.eachIndex(result.addressOfNames){ 
+			var offset = this.rvaToOffset(rva); 
+			if(offset === null){ push(result.names,""); continue; }
+			file.seek("set",offset)
+			push(result.names,file.readTo('\0'))
+		}
+		
+		result.base = exportDirectory.base
+		return result;
+	};
+	getExportEntries = function(){
+		var items = { fields = {"ordinal";"address";"name"} }
+		var data = this.getExportDirectory();
+		if(!data) return;
+		
+		for i,name in ..table.eachIndex(data.names){
+			var ord = data.nameOrdinals[i];
+			..table.push(items,{
+				ordinal = ord+data.base;
+				address = data.addressOfFunctions[ord+1];
+				name = name
+			})
+		}
+		
+		return items;
+	};
+	getExportNames = function(){
+		var data = this.getExportDirectory();
+		if(!data || !data.names) return;
+		return ..table.clone(data.names);
+	};
+	verifyExports = function(required){
+		// 检查 DLL 是否包含 required 中的所有导出函数名，返回 {ok,missing,exports}
+		var names = this.getExportNames();
+		if(!names) names = {};
+		var has = {};
+		for(i=1;#names){ has[names[i]] = true; }
+		var missing = {};
+		for(i=1;#required){
+			if(!has[required[i]]) ..table.push(missing,required[i]);
+		}
+		return {
+			ok = (#missing == 0);
+			missing = missing;
+			exports = names;
+		}
+	};
+	exportDeclaration = function(){
+		var names = this.getExportEntries();
+		if(!names) return;
+		
+		var defaultCalling;
+		var cdecl,fastcall,stdcall = 0,0,0;
+		for i,v in ..table.eachIndex(names){ 
+			var func,calling,proto = ..string.match(v.name,"^\?(\w+)[\@\w]+?\@\@(<YA>|<YG>|<YI>)(.+?)[\@X]Z$") 
+			if(calling=="YA"){cdecl++;}
+			elseif(calling=="YI"){fastcall++;}
+			elseif(calling=="YG"){stdcall++}
+		}
+		
+		if(stdcall>cdecl && stdcall>fastcall){
+			defaultCalling = "stdcall"
+		}
+		elseif(cdecl>fastcall){
+			defaultCalling = "cdecl"
+		}
+		elseif(stdcall) {
+			defaultCalling = "stdcall"
+		}
+		else {
+			return;
+		}
+		
+		var declaration = { 
+		'/*
+\r\n以下自动生成的 aardio 代码用于声明使用 C++ 修饰名的 API 函数，
+\r\n注意 C++ 同一类型可能实际上指向的内存数据结构或用途并不相同，例如 C++ 里的 double *  
+\r\n在 aardio 中根据参数用途可声明为 double&（引用）、struct(数组)、pointer(指针)等。
+\r\n*/';
+		`var dll = ..raw.loadDll("`+this.path+`",,"`+defaultCalling+`")`
+		}
+		for i,v in ..table.eachIndex(names){ 
+			var func,calling,proto = ..string.match(v.name,"^\?(\w+)[\@\w]*?\@\@(<YA>|<YG>|<YI>)(.+?)[\@X]Z$");
+			if(!func) continue; 
+
+			var types = getDecoratedTypes(proto); 
+			if(!#types){ 
+				continue;
+			}
+			
+			if(calling=="YA"){
+				calling = "cdecl"
+			}
+			elseif(calling=="YI"){
+				calling = "fastcall"
+			}
+			elseif(calling=="YG"){
+				calling = "stdcall"
+			}
+			
+			if(declaration[func]===null){
+				declaration[func] = 0;
+			}
+			else {
+				declaration[func] = declaration[func] + 1;
+				func = func ++ 	declaration[func]
+			}
+				
+			var retType = ..table.shift(types);
+			if(retType=="void") retType = "";
+			if(defaultCalling==calling){
+				..table.push(declaration,..string.format(`%s = dll.api("%s","%s(%s)")`,func,v.name,retType,..string.join(types,",") ) )
+			}
+			else {
+				..table.push(declaration,..string.format(`%s = dll.api("%s","%s(%s)","%s")`,func,v.name,retType,..string.join(types,","),calling ) )
+			}
+		}
+		
+		return ..string.join(declaration,'\r\n');	
+	};
+	getClrHeader = function(){
+		var file = this.file;
+		var header = this.getDataDirectory(14);
+		if(!header || !header.size) return; 
+		
+		var offset = this.rvaToOffset(header.address);
+		if(offset === null) return;
+		file.seek("set",offset)
+		return file.read({
+			INT cb;
+			WORD major; 
+			WORD minor;
+			struct metaData = {INT addr;INT size}
+  			INT flags;  
+  			INT entryPoint
+  		})  
+	};
+	getSectionByName = function(name){
+		return ..table.find(this.sections,lambda(v) v.name==name);
+	};
+	summary = function(){
+		var push = ..table.push;
+		var info = {
+			path = this.path;
+			machine = this.machine;
+			bits = this.isPe32 ? 32 : 64;
+			isDll = this.isDll;
+			subsystem = subsystemNames[this.subsystem] : this.subsystem;
+			linker = ..string.format("%d.%d",this.majorLinkerVersion,this.minorLinkerVersion);
+			timeDate = tostring(this.imageHeader.timeDate);
+			exportCount = 0;
+			exports = {};
+			dependencies = {};
+			delayDependencies = {};
+			missingDependencies = {};
+			notes = {};
+		};
+		
+		var exportDirectory = this.getExportDirectory();
+		if(exportDirectory){
+			info.exportCount = exportDirectory.numberOfFunctions;
+			info.exports = exportDirectory.names;
+		}
+		
+		var imports = this.getImportDirectory();
+		for(i=1;#imports){ push(info.dependencies,imports[i].name); }
+		var delayImports = this.getDelayImportDirectory();
+		for(i=1;#delayImports){ push(info.delayDependencies,delayImports[i].name); }
+		
+		var dir = ..io.splitpath(..io.fullpath(this.path)).dir;
+		for(i=1;#info.dependencies){
+			if(!findDll(info.dependencies[i],dir)) push(info.missingDependencies,info.dependencies[i]);
+		}
+		
+		var clr = this.getClrHeader();
+		if(clr){
+			var flags = clr.flags;
+			var ilOnly = (flags & 0x1/*_COMIMAGE_FLAGS_ILONLY*/) != 0;
+			var require32 = (flags & 0x2/*_COMIMAGE_FLAGS_32BITREQUIRED*/) != 0;
+			var prefer32 = (flags & 0x20000/*_COMIMAGE_FLAGS_32BITPREFERRED*/) != 0;
+			var platform;
+			if(!this.isPe32) platform = (this.machine == "arm64") ? "ARM64" : "x64";
+			elseif(require32 && prefer32) platform = "AnyCPU(32-bit preferred)";
+			elseif(require32) platform = "x86";
+			else platform = "AnyCPU";
+			info.dotNet = {
+				ilOnly = ilOnly;
+				platform = platform;
+				runtime = readMetadataVersion(this,clr);
+				flags = flags;
+			};
+		}
+		
+		info.isComServer = false;
+		var mangled = 0;
+		for(i=1;#info.exports){
+			var name = info.exports[i];
+			if(name == "DllGetClassObject") info.isComServer = true;
+			if(name[1] == '?'#) mangled++;
+		}
+		
+		info.toolchain = guessToolchain(this);
+		if(this.machine == "x86" && #info.exports){
+			info.calling,info.callingCounts = callingFromExportNames(info.exports);
+		}
+		
+		var pureDotNet = info.dotNet && info.dotNet.ilOnly;
+		info.loadable = (this.machine == "x86") && this.isDll && (!pureDotNet) && (#info.missingDependencies == 0);
+		
+		if(!this.isDll) push(info.notes,"这是 EXE（或驱动）而不是 DLL");
+		if(this.machine != "x86") push(info.notes,..string.format("%s 模块：32 位 aardio 进程不能用 raw.loadDll 直接加载，可改用子进程（process.popen / process.rpc）等跨进程方式调用",this.machine));
+		if(pureDotNet) push(info.notes,"纯 .NET 程序集（IL only，" ++ info.dotNet.platform ++ "）：请用 dotNet 库加载（import dotNet; dotNet.load(path)），不能用 raw.loadDll");
+		elseif(info.dotNet) push(info.notes,"混合模式 .NET 程序集（含原生代码，" ++ info.dotNet.platform ++ "）");
+		if(info.isComServer || ..string.endsWith(this.path,".ocx",true)){
+			import com.typeAttrs;
+			info.comTypeLib = ..com.typeAttrs.summary(this.path);
+		}
+		if(info.isComServer){
+			push(info.notes,"COM 组件（导出 DllGetClassObject）：优先用 com.lite(path) 免注册调用（如 createObject / createEmbedEx），或注册后用 com.CreateObject");
+			var firstCo = info.comTypeLib[["coclasses"]][[1]];
+			if(firstCo){
+				push(info.notes,..string.format("内嵌 TypeLib (%s)：首个 CoClass 为 %s %s",info.comTypeLib.name : "",firstCo.name : "",firstCo.GUID : ""));
+			}
+		}
+		
+		var debugDeps, vc14Deps = {}, false;
+		for(i=1;#info.dependencies){
+			var dep = ..string.lower(info.dependencies[i]);
+			if(..string.match(dep,"^(<vcruntime>|<msvcp>|<ucrtbase>|<mfc>|<vcomp>)\d*u?d\.dll$")){
+				push(debugDeps,info.dependencies[i]);
+			}
+			elseif(..string.match(dep,"^(<vcruntime140>|<msvcp140>|<mfc140>)\w*\.dll$")){
+				vc14Deps = true;
+			}
+		}
+		if(#debugDeps){
+			info.debugRuntimes = debugDeps;
+			push(info.notes,"导入了 Debug 版 VC/MFC 运行库（" ++ ..string.join(debugDeps,", ") ++ "）：不可直接分发到无 VS 环境的机器，发布请改用 Release 配置编译");
+		}
+		elseif(vc14Deps){
+			push(info.notes,"依赖 VC++ 14.x 动态运行库（/MD）：部署时可调用 sys.vc14.require() 自动检测与按需安装运行库");
+		}
+		if(#info.missingDependencies) push(info.notes,"缺少依赖 DLL：" ++ ..string.join(info.missingDependencies,", ") ++ "（raw.loadDll 会报 126 找不到指定的模块）");
+		if(mangled) push(info.notes,..string.format("%d 个 C++ 修饰名导出，可用 exportDeclaration() 自动生成 aardio 声明",mangled));
+		if(info.exportCount > #info.exports) push(info.notes,..string.format("%d 个函数仅按序号导出（没有名字），dll.api 需用序号",info.exportCount - #info.exports));
+		if(this.machine == "x86" && #info.exports){
+			var counts = info.callingCounts;
+			if(info.calling == "stdcall") push(info.notes,"导出名带修饰（如 _name@N），为 stdcall（aardio 默认约定）；dll.api 必须用导出表里带修饰的原名，aardio 不会自动补全");
+			elseif(info.calling == "cdecl") push(info.notes,`C++ 修饰名显示 cdecl：raw.loadDll(path,,"cdecl")`);
+			elseif(info.calling == "fastcall") push(info.notes,"导出名修饰显示 fastcall");
+			elseif(info.calling == "mixed") push(info.notes,..string.format(`%d 个导出名带修饰（_name@N 为 stdcall，dll.api 必须用这个带修饰的原名），%d 个无修饰（通常为 cdecl，逐个用 dll.api(name,proto,"cdecl") 声明）`,counts.stdcall + counts.fastcall + counts.cdecl,counts.plain));
+			else push(info.notes,`导出名无修饰，文件本身无法区分 cdecl/stdcall；C 语言 DLL（MinGW/tcc/MSVC 默认）通常是 cdecl → raw.loadDll(path,,"cdecl")，WINAPI/__stdcall 导出请查头文件`);
+		}
+		return info;
+	};
+	verify = function(required,options){
+		if(type(required) == "string") required = {required};
+		if(!options) options = {};
+		var push = ..table.push;
+		var info = this.summary();
+		var errors = {};
+		
+		var machine = options.machine;
+		if(machine === null) machine = "x86";
+		if(machine && machine != "any" && info.machine != machine){
+			push(errors,..string.format("架构不符：文件是 %s，需要 %s",info.machine,machine));
+		}
+		if(!info.isDll && !options.allowExe) push(errors,"不是 DLL 文件");
+		if(info.dotNet && info.dotNet.ilOnly && !options.allowDotNet) push(errors,"纯 .NET 程序集，raw.loadDll 不能加载，请改用 dotNet 库");
+		if(options.checkDependencies !== false && #info.missingDependencies){
+			push(errors,"缺少依赖 DLL：" ++ ..string.join(info.missingDependencies,", "));
+		}
+		
+		var has = {};
+		for(i=1;#info.exports){ has[info.exports[i]] = true; }
+		var missing = {};
+		for(i=1;#required){ if(!has[required[i]]) push(missing,required[i]); }
+		if(#missing) push(errors,"缺少导出函数：" ++ ..string.join(missing,", "));
+		
+		var result = {
+			ok = false;
+			errors = errors;
+			missing = missing;
+			missingDependencies = info.missingDependencies;
+			exports = info.exports;
+			info = info;
+		};
+		
+		if(options.load && info.machine == "x86"){
+			var h = ::Kernel32.LoadLibraryExW(..io.fullpath(this.path),0,8/*_LOAD_WITH_ALTERED_SEARCH_PATH*/);
+			if(!h){
+				var msg,code = ..lasterr();
+				push(errors,..string.format("LoadLibrary 失败(%d)：%s",code,..string.match(msg,"^[^\r\n]+") : msg));
+			}
+			else {
+				result.loaded = true;
+				var runtimeMissing = {};
+				for(i=1;#required){
+					if(!::Kernel32.GetProcAddress(h,required[i])) push(runtimeMissing,required[i]);
+				}
+				::Kernel32.FreeLibrary(h);
+				if(#runtimeMissing){
+					result.runtimeMissing = runtimeMissing;
+					push(errors,"GetProcAddress 找不到：" ++ ..string.join(runtimeMissing,", "));
+				}
+			}
+		}
+		
+		result.ok = (#errors == 0);
+		result.error = #errors ? ..string.join(errors,'\n') : null;
+		return result;
+	};
+}
+
+namespace peFile{
+	
+	machineNames = { [0x14C]="x86";[0x8664]="x64";[0xAA64]="arm64";[0x1C0]="arm";[0x1C4]="arm";[0x200]="ia64" };
+	subsystemNames = { [1]="native";[2]="GUI";[3]="CUI";[9]="WindowsCE";[16]="bootApplication" };
+	
+	findDll = function(name,dir){
+		if(!name) return;
+		if(..string.startsWith(name,"api-ms-",true) || ..string.startsWith(name,"ext-ms-",true)) return "apiset";
+		if(dir){
+			var path = ..io.exists(..io.joinpath(dir,name));
+			if(path) return path;
+		}
+		var h = ::Kernel32.LoadLibraryExW(name,0,2/*_LOAD_LIBRARY_AS_DATAFILE*/);
+		if(!h) return;
+		var buf = {WORD path[0x104]};
+		::Kernel32.GetModuleFileNameW(h,buf,0x104);
+		::Kernel32.FreeLibrary(h);
+		return #buf.path ? buf.path : true;
+	}
+	
+	callingFromExportNames = function(names){
+		//按 x86 导出名修饰统计调用约定：_name@N / name@N → stdcall，@name@N → fastcall，C++ 修饰名按 YA/YG/YI，其余计入 plain
+		var counts = {stdcall=0;cdecl=0;fastcall=0;plain=0};
+		for(i=1;#names){
+			var name = names[i];
+			if(name[1] == '?'#){
+				var c = ..string.match(name,"\@\@(<YA>|<YG>|<YI>)");
+				if(c=="YG") counts.stdcall++;
+				elseif(c=="YA") counts.cdecl++;
+				elseif(c=="YI") counts.fastcall++;
+				else counts.plain++;
+			}
+			elseif(..string.match(name,"^\@\w+\@\d+$")) counts.fastcall++;
+			elseif(..string.match(name,"^_?\w+\@\d+$")) counts.stdcall++;
+			else counts.plain++;
+		}
+		var best,bestCount = null,0;
+		for k,v in counts { if(k != "plain" && v > bestCount){ best = k; bestCount = v; } }
+		if(!best) return null,counts;
+		if(counts.plain) return "mixed",counts;
+		return best,counts;
+	}
+	
+	guessToolchain = function(pe){
+		var major,minor = pe.majorLinkerVersion,pe.minorLinkerVersion;
+		var sections = {};
+		for(i=1;#pe.sections){ sections[..string.str(pe.sections[i].name)] = true; }
+		var msvcrt = pe.isImported("msvcrt.dll");
+		
+		if(pe.getClrHeader()) return ".NET";
+		if(sections[".itext"]) return "Delphi";
+		if(sections[".symtab"]) return "Go";
+		if(sections[".eh_frame"] || sections[".eh_fram"] || sections[".ctors"] || sections[".dtors"]) return "MinGW/GCC";
+		if(major == 14) return ..string.format("MSVC 14.%d",minor);
+		if(major >= 7 && major <= 12) return ..string.format("MSVC %d.%d",major,minor);
+		if(major == 6){
+			if(msvcrt && !sections[".rdata"] && !sections[".idata"]) return "tcc(likely)";
+			return "MSVC 6.0";
+		}
+		if(msvcrt) return "MinGW/GCC(likely)";
+		return ..string.format("unknown(linker %d.%d)",major,minor);
+	}
+	
+	readMetadataVersion = function(pe,clr){
+		var md = clr.metaData;
+		if(!md || !md.addr) return;
+		var offset = pe.rvaToOffset(md.addr);
+		if(offset === null) return;
+		pe.file.seek("set",offset);
+		var root = pe.file.read({INT signature;WORD major;WORD minor;INT reserved;INT length});
+		if(!root || root.signature != 0x424A5342/*BSJB*/ || root.length <= 0 || root.length > 255) return;
+		var version = pe.file.read(root.length);
+		return version ? ..string.str(version);
+	}
+	
+	inspect = function(path){
+		if(!path) return null,"请指定 PE 文件或目录路径";
+		import fsys;
+		if(..fsys.isDir(path)){
+			var list = {};
+			..fsys.enum(path,"*.dll|*.exe|*.ocx|*.pyd|*.node|*.sys",
+				function(dirname,filename,fullpath){
+					if(!filename) return;
+					var pe = ..raw.peFile(fullpath);
+					if(pe){
+						..table.push(list,pe.summary());
+						pe.close();
+					}
+				}
+			);
+			return list;
+		}
+		var pe,err = ..raw.peFile(path);
+		if(!pe) return null,err;
+		var info = pe.summary();
+		pe.close();
+		return info;
+	}
+	
+	decoratedCharToTypes={ 
+		['C'#]="byte"; 
+		['D'#]="byte"; 
+		['E'#]="BYTE";
+		['F'#]="word";
+		['G'#]="WORD";
+		['H'#]="int";
+		['I'#]="INT";
+		['J'#]="long";
+		['K'#]="LONG";
+		['N'#]="double";
+		['M'#]="float"; 
+		['W'#]="INT";
+		['X'#]="void";
+	}
+	
+	getDecoratedTypes = function(types){
+		var i=1;
+		
+		var nextType;
+		nextType = function(){
+			var c = types[i]; 
+			i++;
+		 	
+			if(c>='0'# && c<='9'# ){ 
+				return types[[i-1]] ; 
+			}
+			
+			if(c=='_'#){
+				c = types[i];
+				i++;
+				
+				if(c=='W'#){return "WORD","wchar_t"} 
+				if(c=='N'#){return "bool"}
+					
+				return decoratedCharToTypes[c];
+			}
+			
+			if(decoratedCharToTypes[c]){
+				return decoratedCharToTypes[c]
+			}
+			
+			if(c=='U'#){
+				var e = ..string.indexOf(types,"@@",i); 
+				if(e){i = e+2;}
+				elseif(types[i+1]=='@'#) {i = i+ 2;}
+				else {return;}
+				
+				return "struct"
+			}
+			
+			if(c=='P'#){
+				c = types[i];
+				i++;
+				
+				//函数指针
+				if(c>='0'# && c<='9'# ){ 
+					var j = ..string.indexOf(types,"@Z",i); 
+					if(j){ 
+						i = j+2;
+						return "pointer"	
+					} 
+				}
+				
+				//指针
+				if(c=='A'#){
+					
+					if(..string.slice(types,i,i+8)=="UHWND__@@"){
+						i=i+9;
+						return "addr"; 
+					}
+					
+					if(..string.slice(types,i,i+7)=="UHDC__@@"){
+						i=i+8;
+						return "pointer"; 
+					}
+					
+					var t,raw = nextType();
+					if(!t){ return }
+					
+					if(raw=="wchar_t"){
+						return "ustring&";
+					}
+					
+					if(t=="byte"){
+						return "string&";
+					}
+					
+					if(t=="void"){
+						return "pointer";
+					} 
+					
+					if(t=="struct"||t=="BYTE"||t=="word"||t=="WORD"||t=="int"||t=="INT"||t=="long"||t=="LONG"||t=="double"||t=="float"||t=="bool"){
+						return t+"&";
+					}
+					
+					if(t=="string"||t=="ustring"){
+						return "pointer&";
+					}
+					
+					return "pointer";
+				} 
+				
+				//const 指针
+				if(c=='B'#){                                     
+					var t,c = nextType();
+					if(!t){ return }
+					
+					if(t=="byte"){
+						return "string";
+					}
+					
+					if(t=="WORD"){
+						return "ustring";
+					}
+					
+					if(t=="struct"){
+						return "struct";
+					}
+					
+					return "pointer";
+				}
+			}
+		}
+		
+		var ntype = {}
+		var result = {};
+		while(i<=#types){
+			var j = i;
+			var t =  nextType();
+				
+			if(!t){
+				return;
+			}
+ 	
+			if(#result>=1 && i>j+1){ 
+				if(ntype[#ntype]!=t){
+					..table.push(ntype,t)
+				}
+			}
+			
+			if(tonumber(t)!==null){ 
+				t = ntype[t+1]
+				if(!t){ return; } 
+			}
+			
+			..table.push(result,t); 
+		}
+		
+		return result;
+	}
+	
+	setTime = function(path,value){
+		var file = ..fsys.file(path,"r+b");
+		if(!file) return null,"打开文件失败！"
+		
+		if( (file.read(2) != '\x4d\x5a' ) || (file.seek("set",60)!=60 ) ){
+			file.close();
+			return null,"文件不是 PE 格式"
+		} 
+		
+		var r,e;
+		var headerAddress = file.read({INT lfanew})[["lfanew"]];
+		if(  headerAddress ? file.seek("set",headerAddress+8) ){
+			r,e = file.write({ 
+				INT timeDateStamp = tonumber(..time(value).utc()) 
+			} );
+		}
+		
+		file.close();  
+		return r,e;
+	}
+	
+	getTime = function(path){
+		var file = ..raw.peFile(path);
+		if(!file) return;
+		
+		var r = file.imageHeader.timeDate;
+		file.close();
+		return r;
+	}
+	verifyFile = function(path,required,options){
+		var pe,err = ..raw.peFile(path);
+		if(!pe) return null,err;
+		var result = pe.verify(required,options);
+		pe.close();
+		return result;
+	}
+}
+
+pefile = peFile; //@Deprecated
+
+/**intellisense()
+raw.peFile = 用于分析 PE 文件。\n用法请参考「 aardio 工具 » 探测器 » DLL 查看工具 」
+raw.peFile(.(path) = 参数指定 PE 文件路径。
+raw.peFile() = !rawPeFile.
+!rawPeFile.getExportDirectory() = 返回导出表信息,失败或无导出表返回 null。\n用法请查看函数源码
+!rawPeFile.getImportDirectory() = 返回导入表信息,\n用法请查看函数源码
+!rawPeFile.getClrHeader() = 获取 .Net 程序的 CLR 头信息\n如果不是 .Net 程序返回 null
+!rawPeFile.getExportEntries() = 返回一个包含所有导出函数名信息的对象数组。\n每个数组成员包含 "ordinal";"address";"name" 三个字段\n返回对象的 fields 属性是一个列名数组,\n返回对象可以作为 listview 控件的 setTable 函数参数使用\n\n失败或无导出表返回 null。
+!rawPeFile.getExportNames() = 返回一个包含所有导出函数名的字符串数组。\n失败或无导出表返回 null。
+!rawPeFile.getDelayImportDirectory() = 返回延迟加载（delay-load）导入表信息，\n每个数组成员包含 name 字段（DLL 名）。\n无延迟加载表返回 null。
+!rawPeFile.getDataDirectory(__/*索引*/) = 读取 PE 数据目录，参数指定 0 起的目录索引（0 导出表，1 导入表，13 延迟加载表，14 CLR 头）。\n返回 {address=RVA;size=大小}，不存在返回 null。
+!rawPeFile.verifyExports(.(required) = 仅验证 DLL 是否包含 required 数组中的全部导出函数名。\n参数 @required 指定必须存在的导出函数名字符串数组。\n返回表：ok=是否全部存在，missing=缺少的函数名数组，exports=完整导出函数名数组\n完整验证请用 verify 函数。
+!rawPeFile.summary() = 返回 PE 文件摘要表，字段：\npath,machine("x86"/"x64"/"arm64"…),bits,isDll,subsystem,linker,timeDate,toolchain,\nexports（导出函数名数组）,exportCount,dependencies（导入 DLL 名）,delayDependencies,missingDependencies（按系统搜索规则找不到的依赖）,\ndotNet（.NET 程序集信息：ilOnly,platform,runtime）,isComServer,calling（x86 导出名修饰推断的调用约定，无修饰为 null，混合为 "mixed"）,\nloadable（当前 32 位进程能否 raw.loadDll）,notes（给人看的提示数组）。\n静态函数 raw.peFile.inspect(path) 可一步完成打开、summary、关闭。
+!rawPeFile.verify(.(required,options) = 全自动验证 DLL 能否在 aardio 中使用，一次列出所有问题。\n参数 @required 可选指定必须存在的导出函数名数组（或单个函数名）。\n参数 @options 可选指定表：\n- machine 要求的架构，默认 "x86"，指定 "any" 不检查\n- allowDotNet 允许纯 .NET 程序集，默认 false\n- allowExe 允许 EXE，默认 false\n- checkDependencies 检查依赖 DLL 是否都能找到，默认 true\n- load 为 true 则真实调用 LoadLibrary 加载一次（会执行 DllMain）并用 GetProcAddress 核对 required\n返回表：ok=是否全部通过，errors=问题描述数组，error=问题合并文本或 null，\nmissing=缺少的导出函数名，missingDependencies=缺少的依赖 DLL，exports=导出函数名数组，info=summary() 摘要，\nloaded=真实加载是否成功（仅 load=true 时）。
+!rawPeFile.isPe32 = 是否 PE32 文件。\nprocess.isExe 也可以用于检测 32 位或 64 位执行文件
+!rawPeFile.machine = 目标架构名称，"x86"、"x64"、"arm64"、"arm"、"ia64" 之一，未知则为十六进制字符串。\n32 位 aardio 进程只能 raw.loadDll 加载 "x86" 模块。
+!rawPeFile.isDll = 是否 DLL（文件头 characteristics 含 IMAGE_FILE_DLL）
+!rawPeFile.imageBase = 首选加载基址（数值）
+!rawPeFile.subsystem = 子系统数值，2 为 GUI，3 为 CUI
+!rawPeFile.rvaToOffset(__/*RVA*/) = 将 RVA 转换为文件偏移，无法映射返回 null
+!rawPeFile.isImported("__") = 检测是否导入了指定的 DLL,名称忽略大小写
+!rawPeFile.read(__/*字节数*/) = 读取指定长度的字节\n不支持多参数
+!rawPeFile.read({int number}) = 读取结构体\n不支持多参数
+!rawPeFile.seek("set",__) = 移动至相对开始处的指定偏移量
+!rawPeFile.exportDeclaration() = 导出 aardio 格式的导出函数声明，\n仅支持使用C++修饰名导出的 API 函数,\n导出的 aardio 代码仅供参考。
+!rawPeFile.majorLinkerVersion = 链接器主版本号
+!rawPeFile.minorLinkerVersion = 链接器副版本号
+!rawPeFile.imageHeader.timeDateStamp = PE 文件创建时间戳，数值
+!rawPeFile.imageHeader.timeDate = PE 文件创建时间，time 对象\n!time.
+!rawPeFile.path = 文件路径
+!rawPeFile.sections = PE 节信息数组。
+!rawPeFile.getSectionByName(__) = 返回参数 @1 指定名称的 PE 节信息。
+!rawPeFile.close() = 关闭文件，对象被回收时也会自动调用此函数。
+raw.peFile.getTime(__/*path*/) = 返回使用 PE 时间戳作为参数创建的 time 对象。\n参数 @path 指定文件路径。
+raw.peFile.setTime(.(path,tm) = 设置 PE 时间戳。\n参数 @path 指定文件路径。\n参数 @tm 可以是数值或 time 对象。
+raw.peFile.inspect(__/*路径*/) = 一句探查 PE 文件：打开、summary()、关闭，返回摘要表（字段见 summary）。\n参数为目录时递归扫描其中的 *.dll|*.exe|*.ocx|*.pyd|*.node|*.sys 并返回摘要数组（每项含 path）。\n打开失败返回 null,错误信息。\n下载或编译出 DLL 后先用它看：machine 是否 x86、是否 .NET、缺哪些依赖、导出了什么、调用约定线索（notes 字段有现成的提示）。
+raw.peFile.verifyFile(.(path,required,options) = 一句全自动验证 DLL：打开、verify(required,options)、关闭。\n参数 @path 指定文件路径，@required 可选指定必须存在的导出函数名数组，@options 见 verify 函数。\n返回 verify 的结果表 {ok,errors,error,missing,missingDependencies,exports,info}，打开失败返回 null,错误信息。\n典型用法：tcc 编译 DLL 后 var r = raw.peFile.verifyFile(path,{"fn1","fn2"},{load=true}); if(!r.ok) error(r.error)
+raw.peFile.findDll(.(name,dir) = 按系统加载 DLL 的查找规则（先查 @dir 目录，再按 LoadLibrary 搜索顺序）查找依赖 DLL，\n返回完整路径；api-ms-*/ext-ms-* 返回 "apiset"；找不到返回 null
+end intellisense**/
+
+//@guide [💻 范例：DLL 查看工具](doc://examples/File/PE/DLLView.aardio)

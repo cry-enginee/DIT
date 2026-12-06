@@ -1,0 +1,174 @@
+import com.cad;
+import gdip;
+import string.uuid;
+
+namespace com.cad.preview;
+
+// 当前活动文档/布局的当前视图；默认不缩放。options.zoom 可临时缩放到句柄范围或全图，导出后精确恢复原视图。
+var exportOnce;
+export = function(doc,handles,options){
+    if(!doc) return null,"请显式传入目标 Document";
+    if(!..table.isArrayLike(handles) || !#handles) return null,`handles 必须是非空纯数组，例如 ["1A","1B"]`;  
+    for(i=1,#handles,1){ var handle = handles[i];
+    	if(type(handle)!="string" || !..string.match(handle,"^[\da-fA-F]+$")) {
+            return null,"数组成员（实体句柄）必须是非空十六进制字符串";
+        }
+    }
+    if(type(options)=="string") options={path=options};
+    if(options===null) options={};
+    if(type(options)!="table") return null,"options 必须是表或 PNG 路径字符串";
+    var zoom=options.zoom;
+    if(zoom!==null && zoom!="handles" && zoom!="extents") return null,`zoom 只能省略或指定 "handles"、"extents"`;
+    var outputPath=options.path;
+    if(outputPath===null) outputPath=..io.tmpname("com-cad-",".png");
+    if(type(outputPath)!="string" || !#outputPath) return null,"PNG 输出路径不能为空";
+    outputPath=..io.fullpath(outputPath);
+    var pathInfo=..io.splitpath(outputPath);
+    if(!..string.endsWith(outputPath,".png",true)) return null,"预览输出必须使用 .png 后缀";
+    if(..io.exists(outputPath)) return null,"预览目标已存在，不覆盖：" ++ outputPath;
+
+    var ok,result=exportOnce(doc,handles,zoom,outputPath,pathInfo);
+    if(!ok) return null,tostring(result);
+    return result;
+};
+
+exportOnce = function(doc,handles,zoom,outputPath,pathInfo){
+    var selection,bmp,bmpPath,pngTemp,selectionName,savedView,app;
+    var viewChanged=false;
+    // 只重试单个明确被拒绝的 COM 调用；不整体重跑导出，更不能用改变后的视图作为新快照。
+    var cadCall=function(fn){
+        var ok,value=..com.cad.callRetry(fn,2000);
+        if(!ok) error(value);
+        return value;
+    };
+    var ok,result=call(function(){
+        app=doc.Application;
+        if(!app.Visible || ::User32.IsIconic(app.HWND) || ::User32.IsIconic(doc.HWND)) {
+            error("CAD 窗口不可见或已最小化；取得授权后还原并重生成，不导出可能过时的画面");
+        }
+        if(!..com.cad.isQuiescent(app)) error("CAD 当前忙碌；先检查原任务，不重发写操作");
+        if(app.ActiveDocument.HWND!=doc.HWND || app.ActiveDocument.Name!==doc.Name) {
+            error("目标不是活动文档；请明确授权激活目标文档后再预览");
+        }
+        var metadata={document=doc.Name;fullName=doc.FullName;documentHwnd=doc.HWND;
+            appHwnd=app.HWND;layout=doc.ActiveLayout.Name;backend="ActiveX.Export/BMP";zoom=zoom};
+        var entities=[],seen={};
+        for(i=1,#handles,1){ var handle = handles[i]; 
+            var key=..string.upper(handle);
+            if(!seen[key]){
+                ..table.push(entities,doc.HandleToObject(handle));
+                seen[key]=true;
+            }
+        }
+        if(zoom){
+            if(doc.GetVariable("PERSPECTIVE")) error("透视视图不支持临时缩放；请省略 zoom 使用当前视图");
+            var viewport=doc.GetVariable("CVPORT");
+            var tilemode=doc.GetVariable("TILEMODE");
+            if(tilemode==0 && viewport>1 && doc.ActivePViewport.DisplayLocked) {
+                error("布局视口已锁定；请省略 zoom，不自动解锁");
+            }
+            var utility=doc.Utility;
+            savedView={center=doc.GetVariable("VIEWCTR");size=doc.GetVariable("VIEWSIZE");
+                viewport=viewport;layout=metadata.layout;hwnd=metadata.documentHwnd};
+            // VIEWCTR 是 UCS 坐标；ZoomCenter 接收 WCS。不能直接把视图中心当世界点。
+            savedView.worldCenter=utility.TranslateCoordinates(savedView.center,1/*acUCS*/,0/*acWorld*/,false);
+            if(zoom=="extents"){
+                viewChanged=true;
+                cadCall(function(){app.ZoomExtents();});
+            }
+            else {
+                var space=doc.ModelSpace;
+                if(tilemode==0 && viewport==1) space=doc.PaperSpace;
+                var spaceId=space.ObjectID;
+                // 仿射基只计算一次；用 WCS 包围盒中心/半长投影，避免逐角跨 COM 往返。
+                var origin=utility.TranslateCoordinates([0,0,0],0,2/*acDisplayDCS*/,false);
+                var axisX=utility.TranslateCoordinates([1,0,0],0,2,true);
+                var axisY=utility.TranslateCoordinates([0,1,0],0,2,true);
+                var axisZ=utility.TranslateCoordinates([0,0,1],0,2,true);
+                var minX,minY,maxX,maxY;
+                for i,entity in entities {
+                    if(entity.OwnerID!=spaceId) error("zoom=handles 仅接受当前模型/布局空间的顶层实体");
+                    var lower,upper=entity.GetBoundingBox();
+                    var cx=(lower[1]+upper[1])/2,cy=(lower[2]+upper[2])/2,cz=(lower[3]+upper[3])/2;
+                    var hx=(upper[1]-lower[1])/2,hy=(upper[2]-lower[2])/2,hz=(upper[3]-lower[3])/2;
+                    var x=origin[1]+axisX[1]*cx+axisY[1]*cy+axisZ[1]*cz;
+                    var y=origin[2]+axisX[2]*cx+axisY[2]*cy+axisZ[2]*cz;
+                    var dx=..math.abs(axisX[1])*hx+..math.abs(axisY[1])*hy+..math.abs(axisZ[1])*hz;
+                    var dy=..math.abs(axisX[2])*hx+..math.abs(axisY[2])*hy+..math.abs(axisZ[2])*hz;
+                    if(minX===null){
+                        minX=x-dx;minY=y-dy;maxX=x+dx;maxY=y+dy;
+                    }
+                    else {
+                        minX=..math.min(minX,x-dx);minY=..math.min(minY,y-dy);
+                        maxX=..math.max(maxX,x+dx);maxY=..math.max(maxY,y+dy);
+                    }
+                }
+                var pad=..math.max(maxX-minX,maxY-minY)*0.1;
+                if(pad<=0) pad=..math.max(savedView.size*0.05,0.000001);
+                var lower=utility.TranslateCoordinates([minX-pad,minY-pad,0],2,0,false);
+                var upper=utility.TranslateCoordinates([maxX+pad,maxY+pad,0],2,0,false);
+                viewChanged=true;
+                cadCall(function(){app.ZoomWindow(lower,upper);});
+            }
+        }
+        selectionName="com-cad-" ++ ..string.uuid();
+        selection=cadCall(function(){return doc.SelectionSets.Add(selectionName);});
+        cadCall(function(){selection.AddItems(entities);});
+        var count=selection.Count;
+        if(!count) error("选择集为空，拒绝交互式导出");
+        cadCall(function(){doc.Regen(1/*acAllViewports*/);});
+        bmpPath=..io.tmpname("com-cad-",".bmp");
+        var bmpInfo=..io.splitpath(bmpPath);
+        cadCall(function(){doc.Export(..io.joinpath(bmpInfo.dir,bmpInfo.name),"BMP",selection);});
+        if(!..io.exists(bmpPath)) error("CAD 未生成 BMP 文件");
+        bmp=..gdip.bitmap(bmpPath);
+        if(bmp.width<=0 || bmp.height<=0) error("CAD 导出图像无有效尺寸");
+        pngTemp=..io.tmpname("com-cad-",".png");
+        if(!bmp.save(pngTemp)) error("PNG 转换失败");
+        if(!..io.createDir(pathInfo.dir)) error("无法创建 PNG 输出目录");
+        if(!..io.copy(pngTemp,outputPath,true)) error("PNG 写入失败或目标已存在：" ++ outputPath);
+        metadata.path=outputPath;metadata.width=bmp.width;metadata.height=bmp.height;metadata.selectionCount=count;
+        return metadata;
+    });
+
+    var warnings=[];
+    if(viewChanged){
+        var restored,restoreError=..com.cad.callRetry(function(){
+            if(app.ActiveDocument.HWND!=savedView.hwnd || doc.ActiveLayout.Name!==savedView.layout
+                || doc.GetVariable("CVPORT")!=savedView.viewport) error("活动文档/布局/视口已变化，未在其他视图执行恢复");
+            app.ZoomCenter(savedView.worldCenter,savedView.size);
+        },2000);
+        if(restored){
+            var verified,view=..com.cad.callRetry(function(){
+                return {center=doc.GetVariable("VIEWCTR");size=doc.GetVariable("VIEWSIZE")};
+            },2000);
+            var tolerance=..math.max(0.0000001,..math.abs(savedView.size)*0.000000001,
+                ..math.abs(savedView.center[1])*0.0000000000001,..math.abs(savedView.center[2])*0.0000000000001);
+            restored=verified && ..math.abs(view.size-savedView.size)<=tolerance
+                && ..math.abs(view.center[1]-savedView.center[1])<=tolerance
+                && ..math.abs(view.center[2]-savedView.center[2])<=tolerance;
+            if(!restored) restoreError=verified ? "原中心/高度回读超出浮点容差" : view;
+        }
+        if(ok) result.viewRestored=!!restored;
+        if(!restored) ..table.push(warnings,"原视图恢复失败：" ++ tostring(restoreError));
+    }
+    if(bmp) bmp.delete();
+    if(bmpPath) ..io.remove(bmpPath);
+    if(pngTemp) ..io.remove(pngTemp);
+    if(selection){
+        // Export 后原 COM 代理可能失效；按名称重新取得选择集再删除容器（不删除实体）。
+        var cleaned,cleanupError=..com.cad.callRetry(function(){doc.SelectionSets.Item(selectionName).Delete();},2000);
+        if(!cleaned) ..table.push(warnings,"选择集清理失败（未删除实体）：" ++ selectionName ++ "；" ++ tostring(cleanupError));
+    }
+    if(#warnings){
+        var warning=..string.join(warnings,"；");
+        if(ok) result.cleanupWarning=warning;
+        else result=tostring(result) ++ "；" ++ warning;
+    }
+    return ok,result;
+};
+
+/*****intellisense()
+com.cad.preview = CAD 原生BMP导出与PNG转换；通常使用 cad.Preview。
+com.cad.preview.export(.(doc,handles,options) = 活动/可见/非最小化/空闲文档，非空句柄数组。options为{path;zoom}或路径。zoom可省略或handles/extents。\n临时缩放后恢复并回读原视图；不覆盖输出，不整体重试；检查viewRestored及cleanupWarning。返回image,err。
+end intellisense*****/

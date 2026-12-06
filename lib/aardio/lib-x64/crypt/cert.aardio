@@ -1,0 +1,667 @@
+﻿//cert 证书
+import crypt;
+import crypt.rsa;
+import string.uuid;
+import util.metaProperty;
+
+namespace crypt;
+
+class cert {
+	
+	// 构造函数：从证书数据或句柄加载
+	ctor( certData, len ){
+		
+		this.pCertContext = null;
+		
+		if( type(certData) == type.pointer ){
+			this.pCertContext = CertDuplicateCertificateContext(certData);
+		}
+		elseif( type(certData) == type.string || type(certData) == type.buffer ){
+			
+			// 尝试检测是否为文件路径
+			if( #certData < 260 && ..io.exists(certData) ){
+				certData = ..string.load(certData);
+			}
+			
+			// 1. PEM 格式检测优化
+			if( ..string.find(certData,"-----BEGIN") ){
+				var bin = ..crypt.decodeBin(certData);
+				if(bin) certData = bin;
+			}
+			
+			this.pCertContext = CertCreateCertificateContext(
+				0x10001/*X509_ASN_ENCODING|PKCS_7_ASN_ENCODING*/, 
+				certData, 
+				len || #certData
+			);
+		}
+		
+		if(!this.pCertContext) return null, ..lasterr(,"加载证书失败");
+		
+		..table.gc(this, "release");
+	};
+	
+	// 释放资源
+	release = function(){
+		if(this.pCertContext){
+			CertFreeCertificateContext(this.pCertContext);
+			this.pCertContext = null;
+		}
+		if(this.hStore){
+			CertCloseStore(this.hStore, 0);
+			this.hStore = null; 
+		}
+		if(this.$csp){
+			this.$csp.delete(); 
+			this.$csp = null;
+		}
+	};
+	
+	// 导出为 PFX
+	exportPfx = function(password,savePath){
+		if(!this.pCertContext) return null, "证书对象无效";
+		
+		var hStore = this.hStore;
+		var needClose = false;
+		
+		if(!hStore){
+			hStore = CertOpenStore(2/*CERT_STORE_PROV_MEMORY*/, 0, 0, 0, null);
+			CertAddCertificateContextToStore(hStore, this.pCertContext, 1/*ADD_NEW*/, null);
+			needClose = true;
+		}
+
+		var pfxBlob = {INT cbData; pointer pbData};
+		
+		password = ..string.toUtf16(password);
+		
+		// 检查是否包含私钥并获取大小
+		if(!PFXExportCertStoreEx(hStore, pfxBlob, password, null, 4|1/*EXPORT_PRIVATE_KEYS | REPORT_NO_PRIVATE_KEY*/)){
+			if(needClose) CertCloseStore(hStore, 0);
+			return null, ..lasterr(,"计算 PFX 大小失败(确认证书是否包含私钥)");
+		}
+
+		pfxBlob.pbData = ..raw.buffer(pfxBlob.cbData);
+		var ok = PFXExportCertStoreEx(hStore, pfxBlob, password, null, 4|1);
+		
+		if(needClose) CertCloseStore(hStore, 0);
+		
+		if(!ok) return null, ..lasterr(,"导出 PFX 失败");
+		
+		if(savePath){
+			..string.save(savePath, pfxBlob.pbData);
+			return ..io.fullpath(savePath), password;
+		}
+		return pfxBlob.pbData, password;
+	};
+	
+	// 导出为 DER 格式
+	exportDer = function(){
+		if(!this.pCertContext) return null;
+		var info = ..raw.convert(this.pCertContext, {
+			INT dwCertEncodingType;
+			pointer pbCertEncoded;
+			INT cbCertEncoded;
+		});
+		return ..raw.tostring(info.pbCertEncoded, 1, info.cbCertEncoded);
+	};
+	
+	// 导出为 PEM 格式
+	exportPem = function(){
+		var der = this.exportDer();
+		if(der) return ..crypt.pem(der, "CERTIFICATE");
+	};
+ 
+	// 验证证书链
+	verify = function(){
+    	if(!this.pCertContext) return false, "证书无效";
+    	
+    	// CERT_CHAIN_PARA 结构体 - 必须动态计算 cbSize
+    	var chainPara = {
+        	INT cbSize;
+        	struct RequestedUsage = {
+            	INT dwType = 0;
+            	struct Usage = {
+                	INT cUsageIdentifier = 0;
+                	pointer rgpszUsageIdentifier;
+            	};
+        	};
+    	};
+    	chainPara.cbSize = ..raw.sizeof(chainPara);
+    	
+    	// 获取证书链
+    	var ok, pChainContext = CertGetCertificateChain(
+        	null,               // hChainEngine
+        	this.pCertContext,  // pCertContext
+        	null,               // pTime
+        	this.hStore,        // hAdditionalStore
+        	chainPara,          // pChainPara
+        	0,                  // dwFlags
+        	null,               // pvReserved
+        	null                // ppChainContext 输出参数
+    	);
+    	
+    	if(!ok || !pChainContext) return false, ..lasterr(,"构建证书链失败");
+    	
+    	// CERT_CHAIN_POLICY_PARA - 动态计算大小
+    	var policyPara = {
+        	INT cbSize;
+        	INT dwFlags = 0;
+        	pointer pvExtraPolicyPara;
+    	};
+    	policyPara.cbSize = ..raw.sizeof(policyPara);
+    	
+    	// CERT_CHAIN_POLICY_STATUS - 动态计算大小
+    	var policyStatus = {
+        	INT cbSize;
+        	INT dwError = 0;
+        	INT lChainIndex;
+        	INT lElementIndex;
+        	pointer pvExtraPolicyStatus;
+    	};
+    	policyStatus.cbSize = ..raw.sizeof(policyStatus);
+    	
+    	var valid = CertVerifyCertificateChainPolicy(
+        	topointer(1)/*CERT_CHAIN_POLICY_BASE*/, 
+        	pChainContext, 
+        	policyPara, 
+        	policyStatus
+    	);
+    	
+    	CertFreeCertificateChain(pChainContext);
+    	
+    	if(valid && policyStatus.dwError == 0) return true;
+    	return false, "证书链验证失败: 错误代码 " + policyStatus.dwError;
+	};
+	
+	@_metaProperty;
+}
+
+namespace cert {
+	
+	// ==================== API 声明 ====================
+	::Crypt32 := ..raw.loadDll("Crypt32.dll");
+	
+	CertOpenStore = ::Crypt32.api("CertOpenStore", "pointer(int,int,int,int,ustring)");
+	CertCloseStore = ::Crypt32.api("CertCloseStore", "bool(pointer,int)");
+	CertCreateCertificateContext = ::Crypt32.api("CertCreateCertificateContext", "pointer(int,pointer,int)");
+	CertDuplicateCertificateContext = ::Crypt32.api("CertDuplicateCertificateContext", "pointer(pointer)");
+	CertFreeCertificateContext = ::Crypt32.api("CertFreeCertificateContext", "bool(pointer)");
+	CertAddEncodedCertificateToStore = ::Crypt32.api("CertAddEncodedCertificateToStore", "bool(pointer,int,pointer,int,int,pointer&)");
+	CertAddCertificateContextToStore = ::Crypt32.api("CertAddCertificateContextToStore", "bool(pointer,pointer,int,pointer)");
+	CertSetCertificateContextProperty = ::Crypt32.api("CertSetCertificateContextProperty", "bool(pointer,int,int,struct)");
+	CertGetCertificateContextProperty = ::Crypt32.api("CertGetCertificateContextProperty", "bool(pointer,int,pointer,struct&)");
+	CertEnumCertificatesInStore = ::Crypt32.api("CertEnumCertificatesInStore", "pointer(pointer,pointer)");
+	CertGetNameStringW = ::Crypt32.api("CertGetNameStringW", "int(pointer,int,int,pointer,pointer,int)");
+	CertStrToNameW = ::Crypt32.api("CertStrToNameW", "bool(int,ustring,int,pointer,pointer,struct&,int)");
+	PFXImportCertStore = ::Crypt32.api("PFXImportCertStore", "pointer(struct,ustring,int)");
+	PFXExportCertStoreEx = ::Crypt32.api("PFXExportCertStoreEx", "bool(pointer,struct&,ustring,pointer,int)");
+	
+	CertCreateSelfSignCertificate = ::Crypt32.api("CertCreateSelfSignCertificate", 
+		"pointer(pointer,struct,int,struct,struct,struct,struct,pointer)");
+		
+	CertGetCertificateChain = ::Crypt32.api("CertGetCertificateChain", "bool(pointer,pointer,pointer,pointer,struct,int,pointer,pointer&)");
+	CertFreeCertificateChain = ::Crypt32.api("CertFreeCertificateChain", "void(pointer)");
+	CertVerifyCertificateChainPolicy = ::Crypt32.api("CertVerifyCertificateChainPolicy","bool(ptr,pointer,struct,struct&)");
+	CertFindCertificateInStore = ::Crypt32.api("CertFindCertificateInStore","pointer(pointer,int,int,int,pointer,pointer)");
+
+	// ==================== 元属性 ====================
+	_metaProperty = ..util.metaProperty(
+	
+		subject = {
+			_get = function(){
+				var len = CertGetNameStringW(owner.pCertContext, 4/*SIMPLE_DISPLAY*/, 0, null, null, 0);
+				if(len > 1){
+					var buf = ..raw.buffer(len * 2);
+					CertGetNameStringW(owner.pCertContext, 4, 0, null, buf, len);
+					return ..string.fromUnicode(buf);
+				}
+			};
+		};
+		
+		issuer = {
+			_get = function(){
+				var len = CertGetNameStringW(owner.pCertContext, 4, 1/*ISSUER_FLAG*/, null, null, 0);
+				if(len > 1){
+					var buf = ..raw.buffer(len * 2);
+					CertGetNameStringW(owner.pCertContext, 4, 1, null, buf, len);
+					return ..string.fromUnicode(buf);
+				}
+			};
+		};
+		
+		serialNumber = {
+			_get = function(){
+				var info = ..raw.convert(owner.pCertContext, {
+					INT dwCertEncodingType;
+					pointer pbCertEncoded;
+					INT cbCertEncoded;
+					pointer pCertInfo;
+				});
+				
+				var certInfo = ..raw.convert(info.pCertInfo, {
+					INT dwVersion;
+					struct SerialNumber = {INT cbData; pointer pbData};
+				});
+				
+				if(certInfo.SerialNumber.cbData > 0){
+					var s = ..raw.tostring(certInfo.SerialNumber.pbData, 1, certInfo.SerialNumber.cbData);
+					return ..string.hex(..string.reverse(s), "");
+				}
+			};
+		};
+		
+		validFrom = {
+			_get = function(){
+				var info = ..raw.convert(owner.pCertContext, {
+					INT a; pointer b; INT c; pointer pCertInfo;
+				});
+				var certInfo = ..raw.convert(info.pCertInfo, {
+					INT dwVersion;
+					struct SerialNumber = {INT cb; pointer pb};
+					struct SignatureAlgorithm = {pointer pszObjId; struct Parameters = {INT cb; pointer pb}};
+					struct Issuer = {INT cb; pointer pb};
+					struct NotBefore = {INT dwLowDateTime; INT dwHighDateTime};
+				});
+				
+				var tm = ..time();
+				tm.fromFileTime(certInfo.NotBefore);
+				return tm;
+			};
+		};
+		
+		validTo = {
+			_get = function(){
+				var info = ..raw.convert(owner.pCertContext, {
+					INT a; pointer b; INT c; pointer pCertInfo;
+				});
+				var certInfo = ..raw.convert(info.pCertInfo, {
+					INT dwVersion;
+					struct SerialNumber = {INT cb; pointer pb};
+					struct SignatureAlgorithm = {pointer pszObjId; struct Parameters = {INT cb; pointer pb}};
+					struct Issuer = {INT cb; pointer pb};
+					struct NotBefore = {INT dwLowDateTime; INT dwHighDateTime};
+					struct NotAfter = {INT dwLowDateTime; INT dwHighDateTime};
+				});
+				
+				var tm = ..time();
+				tm.fromFileTime(certInfo.NotAfter);
+				return tm;
+			};
+		};
+		
+		// 2. 新增元属性
+		isValid = {
+			_get = function(){
+				var tm = ..time();
+				return tm >= owner.validFrom && tm <= owner.validTo;
+			}
+		};
+		
+		hasPrivateKey = {
+			_get = function(){
+				var cbData = {INT value = 0};
+				// CERT_KEY_PROV_INFO_PROP_ID = 2
+				return !!CertGetCertificateContextProperty(owner.pCertContext, 2, null, cbData);
+			}
+		};
+		
+		algorithm = {
+			_get = function(){
+				var info = ..raw.convert(owner.pCertContext, {INT a;pointer b;INT c;pointer pCertInfo;});
+				var certInfo = ..raw.convert(info.pCertInfo, {
+					INT dwVersion;
+					struct SerialNumber = {INT cb;pointer pb};
+					struct SignatureAlgorithm = {pointer pszObjId; struct Parameters = {INT cb; pointer pb}};
+				});
+				if(certInfo.SignatureAlgorithm.pszObjId){
+					return ..raw.str(certInfo.SignatureAlgorithm.pszObjId);
+				}
+			};
+		};
+		
+		thumbprint = {
+			_get = function(){
+				var cbHash = {INT value = 20};
+				var pbHash = ..raw.buffer(20);
+				if(CertGetCertificateContextProperty(
+					owner.pCertContext, 3/*CERT_SHA1_HASH_PROP_ID*/, pbHash, cbHash)){
+					return ..string.hex(pbHash, "");
+				}
+			};
+		};
+	);
+	
+	// ==================== 工厂方法 ====================
+	
+	// 从 PFX 加载
+	loadPfx = function(pfxData, password){
+		if(type(pfxData) == type.string && #pfxData < 260 && ..io.exists(pfxData)){
+			pfxData = ..string.load(pfxData);
+		}
+		if(!#pfxData) return null, "无效的数据";
+		
+		var blob = {INT cbData = #pfxData; pointer pbData = pfxData};
+		var hStore = PFXImportCertStore(blob, password, 1/*CRYPT_EXPORTABLE*/);
+		if(!hStore) return null, ..lasterr(,"解析 PFX 失败");
+		
+		var pCertContext = CertEnumCertificatesInStore(hStore, null);
+		if(!pCertContext) {
+			CertCloseStore(hStore, 0);
+			return null, "PFX 中未包含证书";
+		}
+		
+		var obj = ..crypt.cert(pCertContext);
+		obj.hStore = hStore;
+		CertFreeCertificateContext(pCertContext); 
+		
+		return obj;
+	};
+	
+	// 从 PEM 格式的私钥和证书创建
+	fromPem = function(keyPem, certPem){
+    	
+    	var certDerList = {};
+    	for part in ..string.gmatch(certPem, "(-+BEGIN[^\-]+CERTIFICATE-.+?-+END[^\-]+CERTIFICATE-+)") { 
+        	var bin = ..crypt.decodeBin(part);
+        	if(bin) ..table.push(certDerList, bin);
+    	}
+    	
+    	if(!#certDerList && certPem) {
+        	var bin = ..crypt.decodeBin(certPem);
+        	if(bin) ..table.push(certDerList, bin);
+    	}
+    	
+    	if(!#certDerList) return null, "无效的证书数据";
+	
+    	var hStore = CertOpenStore(2/*CERT_STORE_PROV_MEMORY*/, 0, 0, 0, null);
+    	if(!hStore) return null, "创建证书存储失败";
+    	
+    	// 修正：正确保存第一个证书（叶子证书）
+    	var pLeafCert = null;
+    	for(i, certDer in certDerList) {  
+        	var ok, pCert = CertAddEncodedCertificateToStore(
+            	hStore, 1/*X509_ASN_ENCODING*/, certDer, #certDer, 
+            	3/*CERT_STORE_ADD_REPLACE_EXISTING*/, null
+        	);
+        	
+        	if(ok && pCert){ 
+            	if(!pLeafCert){
+                	// 保留第一个证书（通常是叶子证书）
+                	pLeafCert = pCert;
+            	} else {
+                	// 中间证书和根证书已添加到 Store，释放上下文
+                	CertFreeCertificateContext(pCert);
+            	}
+        	}
+    	}
+	
+    	if(!pLeafCert){
+        	CertCloseStore(hStore, 0);
+        	return null, "未找到有效证书";
+    	}
+	
+    	var containerName = "AARDIO_CERT_" + ..string.replace(..string.uuid(), "-", "");
+    	var csp = ..crypt.rsa(,, containerName, 8/*CRYPT_NEWKEYSET*/);  
+    	if(!csp){
+        	CertFreeCertificateContext(pLeafCert);
+        	CertCloseStore(hStore, 0);
+        	return null, ..lasterr(,"创建密钥容器失败");
+    	}
+	
+    	var keyType = csp.importPemKey(keyPem);
+    	
+    	if(!keyType){
+        	var err = ..lasterr();
+        	csp.delete();
+        	CertFreeCertificateContext(pLeafCert);
+        	CertCloseStore(hStore, 0);
+        	return null, "导入私钥失败: " + err;
+    	}
+	
+    	var keySpec = csp.getKeySpec();
+	
+    	var provInfo = {
+        	ustring pwszContainerName = containerName; 
+        	ustring pwszProvName = csp._provider;
+        	INT dwProvType = csp._provType;
+        	INT dwFlags = 0;
+        	INT cProvParam = 0;
+        	pointer rgProvParam = null;
+        	INT dwKeySpec = keySpec;
+    	}
+    	
+    	if(!CertSetCertificateContextProperty(pLeafCert, 2/*CERT_KEY_PROV_INFO_PROP_ID*/, 0, provInfo)){
+        	var err = ..lasterr();
+        	csp.delete();
+        	CertFreeCertificateContext(pLeafCert);
+        	CertCloseStore(hStore, 0);
+        	return null, "关联私钥失败: " + err;
+    	}
+	
+    	var obj = ..crypt.cert(pLeafCert);
+    	obj.hStore = hStore;
+    	obj.$csp = csp;
+    	
+    	CertFreeCertificateContext(pLeafCert);
+    	
+    	return obj;
+	};
+	
+	var CERT_EXTENSION = class {
+		string pszObjId;
+		int fCritical;
+		struct Value = { INT cbData; pointer pbData };
+	}
+	
+	var CERT_EXTENSIONS = class {
+		INT cExtension;
+		struct rgExtension; // 动态结构，下面会手动分配
+	}
+	
+	createSelfSignedFileIf = function(path,...){
+		if(..io.exists(path)) return true;
+		return createSelfSignedFile(path,...)
+	}
+	
+	createSelfSignedFile = function(path,password,...){
+		var crt,err = createSelfSigned(...);
+		if(!crt) return false,err;
+		return crt.exportPfx(password,path);
+	}
+	
+	// 创建自签名证书
+	// extensions 参数格式：{ { oid="...", val="二进制数据", critical=true }, ... }
+	createSelfSigned = function(subjectName, validYears=10, extensions){
+		if(!subjectName) subjectName = "CN=localhost";
+		if(!..string.startsWith(subjectName, "CN=", true)){
+			subjectName = "CN=" + subjectName;
+		}
+		
+		var containerName = "AARDIO_CERT_" + ..string.replace(..string.uuid(), "-", "");
+		var csp = ..crypt.rsa(,, containerName, 8/*CRYPT_NEWKEYSET*/);
+		if(!csp) return null, ..lasterr(,"创建CSP失败");
+		
+		if(!csp.genKey(1/*AT_KEYEXCHANGE*/, 1/*EXPORTABLE*/, 2048)){
+			csp.delete();
+			return null, ..lasterr(,"生成密钥失败");
+		}
+		
+		var cbSubject = {INT value = 0};
+		if(!CertStrToNameW(0x10001, subjectName, 3/*X500_NAME_STR*/, null, null, cbSubject, 0)){
+			csp.delete();
+			return null, ..lasterr(,"解析主题名称失败");
+		}
+		
+		var pbSubject = ..raw.buffer(cbSubject.value);
+		CertStrToNameW(0x10001, subjectName, 3, null, pbSubject, cbSubject, 0);
+		
+		var subjectBlob = {
+			INT cbData = cbSubject.value;
+			pointer pbData = pbSubject;
+		};
+		
+		var keyProvInfo = {
+			ustring pwszContainerName = containerName;
+			ustring pwszProvName = csp._provider;
+			INT dwProvType = csp._provType;
+			INT dwFlags = 0;
+			INT cProvParam = 0;
+			pointer rgProvParam;
+			INT dwKeySpec = 1/*AT_KEYEXCHANGE*/;
+		};
+		
+		var asnNull = ..raw.buffer('\x05\x00');
+		var sigAlgo = {
+			string pszObjId = "1.2.840.113549.1.1.11"; // SHA256RSA
+			struct Parameters = {
+				INT cbData = 2;
+				pointer pbData = asnNull;
+			};
+		};
+		
+		var stStart = ..time();
+		var stEnd = ..time();
+		stEnd.addYears(validYears);
+		
+		var pCertExtensions = null;
+		var rawExtensions; // 保持引用防止被GC
+		
+		if(extensions && #extensions){
+			var count = #extensions;
+			// 分配连续内存存储 CERT_EXTENSION 数组
+			var structSize = ..raw.sizeof(CERT_EXTENSION());
+			rawExtensions = ..raw.buffer(structSize * count);
+			
+			for(i=1; count){
+				var extData = extensions[i];
+				var extStruct = {
+					string pszObjId = extData.oid;
+					int fCritical = extData.critical ? 1 : 0;
+					struct Value = { 
+						INT cbData = #extData.val; 
+						pointer pbData = extData.val 
+					};
+				};
+				..raw.convert(extStruct, rawExtensions, (i-1)*structSize);
+			}
+			
+			var certExts = {
+				INT cExtension = count;
+				pointer rgExtension = rawExtensions;
+			};
+			
+			// 转换为指针供 API 使用
+			pCertExtensions = ..raw.buffer(..raw.sizeof(certExts));
+			..raw.convert(certExts, pCertExtensions);
+		}
+		// -------------------------
+		
+		var pCertContext = CertCreateSelfSignCertificate(
+			null, subjectBlob, 0, keyProvInfo, sigAlgo, stStart, stEnd, pCertExtensions
+		);
+		
+		if(!pCertContext){
+			csp.delete();
+			return null, ..lasterr(,"创建证书失败");
+		}
+		
+		var obj = ..crypt.cert(pCertContext);
+		obj.$csp = csp;
+		
+		CertFreeCertificateContext(pCertContext);
+		
+		return obj;
+	};
+
+	// 便捷方法：创建自签名并直接导出 PFX
+	createPfx = function(savePath, password, subjectName, validYears){
+		var crt, err = createSelfSigned(subjectName, validYears);
+		if(!crt) return null, err;
+		
+		var result, pwd = crt.exportPfx(password, savePath);
+		crt.release();
+		return result, pwd;
+	};
+	
+	// 4. 从系统存储查找证书
+	find = function(storeName, findValue, findType){
+		if(!storeName) storeName = "MY"; // 默认为当前用户个人证书
+		if(findType===null){
+			if(#findValue == 40 && !..string.find(findValue,"\s")){
+				findType = "thumbprint"; // 自动识别指纹
+			} else {
+				findType = "subject";
+			}
+		}
+
+		var hStore = CertOpenStore(
+			10/*CERT_STORE_PROV_SYSTEM*/, 0, 0,
+			0x10000/*CERT_SYSTEM_STORE_CURRENT_USER*/, 
+			storeName
+		);
+		if(!hStore) return null, ..lasterr(,"打开证书存储失败");
+		
+		var dwFindType;
+		var pvFindPara;
+		var hashBlob;
+		
+		if(findType == "thumbprint"){
+			var hash = ..crypt.decodeBin(findValue,, 4/*CRYPT_STRING_HEX*/);
+			if(!hash) {
+				CertCloseStore(hStore, 0);
+				return null, "无效的指纹格式";
+			}
+			hashBlob = {INT cbData = #hash; pointer pbData = hash};
+			dwFindType = 0x10000/*CERT_FIND_SHA1_HASH*/;
+			pvFindPara = hashBlob;
+		}
+		else {
+			// 按主题包含字符串查找
+			dwFindType = 0x80007/*CERT_FIND_SUBJECT_STR*/; 
+			pvFindPara = ..string.toUtf16(findValue);
+		}
+		
+		var pCert = CertFindCertificateInStore(hStore, 0x10001, 0, dwFindType, pvFindPara, null);
+		if(!pCert){
+			CertCloseStore(hStore, 0);
+			return null; 
+		}
+		
+		// 复制上下文，独立于 Store 的枚举生命周期
+		var obj = ..crypt.cert(pCert);
+		
+		// 保留 hStore 以便后续操作（如构建链）
+		obj.hStore = hStore; 
+		
+		CertFreeCertificateContext(pCert);
+		
+		return obj;
+	};
+}
+
+/**intellisense()
+crypt.cert = X.509 证书操作类。\n支持加载、创建、导出各种格式证书。
+crypt.cert(.(证书数据) = 从 CER/CRT/DER/PEM 格式数据加载证书。\n参数也可以是 PCCERT_CONTEXT 句柄。\n!cryptCert.
+crypt.cert.loadPfx(.(pfx数据或路径,密码) = 从 PFX 文件或数据加载证书（含私钥）。\n!cryptCert.
+crypt.cert.fromPem(.(私钥PEM,证书PEM) = 从 PEM 格式的私钥和证书创建证书对象。\n@私钥PEM: 支持 PKCS#1 或 PKCS#8 格式。\n@证书PEM: 支持包含证书链，通常会自动识别第一个证书为叶子证书。\n返回包含私钥的证书对象，可用 exportPfx 导出。\n!cryptCert.
+crypt.cert.createSelfSigned(.(主题名称,有效期年数,扩展) = 创建自签名证书。\n@主题名称: 如 "CN=localhost" 或 "localhost"。\n@有效期年数: 默认 10 年。\n@扩展: 可选指用一个数组指定 OID 和原始 DER 数据。\n\n成功返回 crypt.cert 对象。\n!cryptCert.
+crypt.cert.createSelfSignedFile(.(文件路径,密码,主题名称,有效期年数,扩展) = 创建自签名证书。\n@文件路径: 指定输出的 pfx 文件路径。\n@密码: 可选参数。\n@主题名称: 如 "CN=localhost" 或 "localhost"。\n@有效期年数: 默认 10 年。\n@扩展: 可选指用一个数组指定 OID 和原始 DER 数据。\n\n成功返回 true，失败返回 false,错误信息
+crypt.cert.createSelfSignedFileIf(.(文件路径,密码,主题名称,有效期年数,扩展) = 创建自签名证书。\n如果指定的证书文件已存在则直接返回true。\n@文件路径: 指定输出的 pfx 文件路径。\n@密码: 可选参数。\n@主题名称: 如 "CN=localhost" 或 "localhost"。\n@有效期年数: 默认 10 年。\n@扩展: 可选指用一个数组指定 OID 和原始 DER 数据。\n\n成功返回 true，失败返回 false,错误信息
+crypt.cert.createPfx(.(保存路径,密码,主题名称,有效期年数) = 创建自签名证书并保存为 PFX。\n返回完整路径和密码。
+crypt.cert.find(.(存储名, 查找值,查找类型) = 从系统证书存储查找证书。\n@存储名: 默认为 "MY" (个人证书)，可选 "ROOT", "CA" 等。\n@查找值: 指纹(Hex字符串)或主题包含的文本。\n@查找类型: 可省略。可选 "thumbprint" 或 "subject"。\n!cryptCert.
+!cryptCert.subject = 证书主题名称
+!cryptCert.issuer = 颁发者名称
+!cryptCert.validFrom = 生效时间\n!time.
+!cryptCert.validTo = 过期时间\n!time.
+!cryptCert.isValid = 证书当前是否在有效期内（布尔值）
+!cryptCert.hasPrivateKey = 是否包含私钥信息（布尔值）
+!cryptCert.algorithm = 签名算法 OID
+!cryptCert.serialNumber = 序列号（十六进制字符串）
+!cryptCert.thumbprint = 证书指纹（SHA1 十六进制）
+!cryptCert.pCertContext = PCCERT_CONTEXT 句柄
+!cryptCert.exportPfx(.(密码, 保存路径) = 导出为 PFX 格式。\n@保存路径: 可选，不指定则返回二进制数据。\n注意：仅当证书包含私钥时有效。
+!cryptCert.exportDer() = 导出为 DER 格式（纯证书）
+!cryptCert.exportPem() = 导出为 PEM 格式（纯证书）
+!cryptCert.verify() = 验证证书链可信度。\n成功返回 true，失败返回 false, 错误信息。
+!cryptCert.release() = 释放证书资源
+end intellisense**/

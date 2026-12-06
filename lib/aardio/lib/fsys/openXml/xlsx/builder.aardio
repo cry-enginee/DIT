@@ -1,0 +1,480 @@
+//builder 生成器
+//普通 XLSX 数据生成；不加载 reader、MSXML、Office 或 PPT 模块。
+
+import fsys.openXml.writer;
+import fsys.openXml.xlsx.address;
+namespace fsys.openXml.xlsx.builder;
+var writer=..fsys.openXml.writer,address=..fsys.openXml.xlsx.address;
+var push=..table.push,join=..string.join;
+var head=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`;
+var sns="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+var rns="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var pns="http://schemas.openxmlformats.org/package/2006/relationships";
+var mime="application/vnd.openxmlformats-officedocument.spreadsheetml.";
+var fail=function(s){error(s,0);};
+var get=function(o,k,d){var v=o[[k]];if(v===null)return d;return v;};
+var integer=function(n,lo,hi,label){
+ if(type(n)!="number" || n!=n || (n-n)!=0 || n%1 || n<lo || n>hi)fail(label++" 必须是范围内的整数");return n;
+};
+var fields=function(o,names){
+ if(type(o)!="table")fail("参数必须是表");
+ for k,v in o if(type(k)!="string" || !..string.indexOf(";"++names++";",";"++k++";"))fail("不支持的字段："++tostring(k));
+};
+// # 和 table.len 不总是等于最远稀疏索引；显式 length 才能保存尾部空位。
+var arrayLength=function(a,cap,label){
+ if(type(a)!="table" || ..time.is(a))fail(label++" 必须是数组");
+ var mt=a@,declared=a.length,n=0;
+ if(mt[["length"]]!==null){
+  if(declared!==null && declared!==mt.length)fail(label++" 的两个 length 不一致");declared=mt.length;
+ }
+ if(declared!==null)integer(declared,0,cap,label++".length");
+ for k,v in a {
+  if(k==="length")continue;
+  integer(k,1,cap,label++" 索引");n=..math.max(n,k);
+ }
+ if(declared!==null){if(n>declared)fail(label++" 索引超过 length");n=declared;}
+ return n;
+};
+var esc=function(s){var out,e=writer.escape(s);if(out===null)fail(e);return out;};
+var utf16Length=function(s,cap,label){
+ if(type(s)!="string" || #s>cap*4)fail(label++" 文本类型或长度无效");
+ var n=0;if(#s)n=::Kernel32.MultiByteToWideChar(65001,8,s,#s,null,0);
+ if((#s && !n) || n>cap)fail(label++" 必须是有效 UTF-8 且不超过 "++cap++" 个UTF-16单位");
+ return n;
+};
+var textXml=function(s){
+ utf16Length(s,32767,"单元格");
+ // 先保护原始 _xHHHH_，再做 XML 转义；不得反过来解码用户文本。
+ // 仅消费下划线，预测后六字节；保护共享下划线的重叠形式 _x0041_x0042_。
+ s=..string.replace(s,"_<[xX][0-9A-Fa-f]{4}_>?=","_x005F_");
+ // MSXML6 会把数字实体 CR 归一化，SpreadsheetML 原生转义可逐字保留 CR。
+ return (..string.replaceLiteral(esc(s),"&#13;","_x000D_"));
+};
+var num=function(v){
+ if(type(v)!="number" || v!=v || (v-v)!=0)fail("单元格必须为有限数值");
+ var a=..math.abs(v);
+ if(a>0 && a<2.2250738585072014e-308)fail("数值低于 Excel 普通双精度范围，请改用文本");
+ if(a>=1e15 && v%1==0)fail("16位及以上整数请按文本传入，避免 Excel 精度丢失");
+ return ..string.format("%.17g",v);
+};
+var leap=lambda(y) y%4==0 && (y%100!=0 || y%400==0);
+var daysBefore=function(y){y--;return 365*y+..math.floor(y/4)-..math.floor(y/100)+..math.floor(y/400);};
+var monthDays=[31,28,31,30,31,30,31,31,30,31,30,31];
+var ordinal=function(y,m,d){
+ var n=daysBefore(y)+d-1;for(i=1,m-1)n+=monthDays[i];if(m>2 && leap(y))n++;return n;
+};
+// 完全按日历字段运算，避免 Unix time 范围、时区及1900虚构闰日混入转换。
+var dateSerial=function(v,kind,date1904){
+ var y,m,d,h,mi,se,ms;
+ if(..time.is(v)){
+  y,m,d,h,mi,se,ms=v.year,v.month,v.day,v.hour,v.minute,v.second,v.milliseconds;
+ }
+ else {
+  if(type(v)!="string" || #v>23)fail("日期必须是 time 或严格的无时区 ISO 文本");
+  var yy,mm,dd=..string.match(v,"^(\d{4})-(\d{2})-(\d{2})$");
+  h,mi,se,ms=0,0,0,0;
+  if(!yy){
+   var hh,mn,ss,frac;
+   yy,mm,dd,hh,mn,ss,frac=..string.match(v,"^(\d{4})-(\d{2})-(\d{2})T(\d{2})\:(\d{2})\:(\d{2})(<\.\d{1,3}>?)$");
+   if(!yy)fail("日期不是 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS[.fff]（不接收时区）");
+   h,mi,se=tonumber(hh),tonumber(mn),tonumber(ss);if(#frac)ms=..math.round(tonumber("0"++frac)*1000);
+  }
+  y,m,d=tonumber(yy),tonumber(mm),tonumber(dd);
+ }
+ integer(y,1899,9999,"year");integer(m,1,12,"month");
+ var maxDay=monthDays[m];if(m==2 && leap(y))maxDay++;
+ integer(d,1,maxDay,"day");integer(h,0,23,"hour");integer(mi,0,59,"minute");integer(se,0,59,"second");integer(ms,0,999,"milliseconds");
+ if(kind=="date" && (h || mi || se || ms))fail("kind=date 不能丢弃非零时间，请使用 datetime");
+ var day=ordinal(y,m,d),serial;
+ if(date1904)serial=day-ordinal(1904,1,1);
+ else {serial=day-ordinal(1899,12,31);if(day>=ordinal(1900,3,1))serial++;}
+ if(serial<0)fail("日期早于当前工作簿日期基准");
+ return serial+(h*3600000+mi*60000+se*1000+ms)/86400000;
+};
+var errorValues={"#NULL!":true;"#DIV/0!":true;"#VALUE!":true;"#REF!":true;"#NAME?":true;"#NUM!":true;"#N/A":true};
+var scalar=function(v,kind,cached,date1904){
+ if(kind!==null && kind!="date" && kind!="datetime" && kind!="error")fail("kind/cachedKind 仅支持 date/datetime/error");
+ if(kind===null && ..time.is(v))kind="datetime";
+ if(kind=="date" || kind=="datetime"){
+  var serial=dateSerial(v,kind,date1904),formatCode;
+  if(kind=="datetime")formatCode="yyyy-mm-dd hh:mm:ss.000";
+  else formatCode="yyyy-mm-dd";
+  return "",`<v>`++num(serial)++`</v>`,formatCode;
+ }
+ if(kind=="error"){
+  if(type(v)!="string" || !errorValues[v])fail("只支持七种传统 Excel 错误码");
+  return ` t="e"`,`<v>`++esc(v)++`</v>`,null;
+ }
+ var typ=type(v);
+ if(typ=="string"){
+  var text=textXml(v);
+  if(cached)return ` t="str"`,`<v>`++text++`</v>`,null;
+  return ` t="inlineStr"`,`<is><t xml:space="preserve">`++text++`</t></is>`,null;
+ }
+ if(typ=="number")return "",`<v>`++num(v)++`</v>`,null;
+ if(typ=="boolean")return ` t="b"`,`<v>`++(v ? "1" : "0")++`</v>`,null;
+ fail("值必须是字符串、数值、布尔值或 time 对象");
+};
+var formulaXml=function(f){
+ utf16Length(f,8193,"formula");f=..string.trim(f);
+ if(f[[1]]==="=")f=..string.trim(..string.sub(f,2));
+ if(!#f || f[[1]]==="=")fail("formula 不能为空或重复等号");
+ utf16Length(f,8192,"formula");return `<f>`++esc(f)++`</f>`;
+};
+var renderCell=function(input,explicit,report,styleContext){
+ var c=input;
+ if(!explicit && (type(c)!="table" || ..time.is(c)))c={value=c};
+ if(explicit)fields(c,"ref;value;kind;formula;cached;cachedKind;style");
+ else fields(c,"value;kind;formula;cached;cachedKind;style");
+ var cellAttr="",body="",formatCode=null;
+ if(c.formula!==null){
+  if(c.value!==null || c.kind!==null)fail("formula 与 value/kind 互斥");
+  body=formulaXml(c.formula);report.formulaCount++;
+  if(c.cached!==null){
+   var text,cachedFormat;cellAttr,text,cachedFormat=scalar(c.cached,c.cachedKind,true,report.date1904);body++=text;formatCode=cachedFormat;report.cachedFormulaCount++;
+  }
+  else {if(c.cachedKind!==null)fail("无 cached 不能指定 cachedKind");report.missingFormulaCacheCount++;}
+ }
+ else {
+  if(c.cached!==null || c.cachedKind!==null)fail("无 formula 不能指定 cached/cachedKind");
+  if(c.value===null){if(c.kind!==null)fail("无 value 不能指定 kind");return null;}
+  cellAttr,body,formatCode=scalar(c.value,c.kind,false,report.date1904);
+ }
+ var styleIndex=styleContext.resolve(c.style,formatCode),styleAttr="";
+ if(styleIndex>0)styleAttr=` s="`++styleIndex++`"`;
+ report.cellCount++;if(formatCode!==null)report.dateCellCount++;
+ return cellAttr++styleAttr++`>`++body++`</c>`;
+};
+var styleColor=function(v,label){
+ if(v===null)return null;
+ if(type(v)=="number"){
+  if(v!=v || (v-v)!=0 || v<0 || v>4294967295)fail(label++" 颜色必须是 0xRRGGBB 或 0xAARRGGBB");
+  if(v<=0xFFFFFF)return "FF"++..string.upper(..string.format("%06X",v));
+  return ..string.upper(..string.format("%08X",v));
+ }
+ if(type(v)!="string")fail(label++" 颜色必须是十六进制字符串或数值");
+ var s=..string.upper(v);if(#s==6)s="FF"++s;
+ if(!..string.match(s,"^[0-9A-F]{8}$"))fail(label++" 颜色必须是 6 或 8 位十六进制值");
+ return s;
+};
+var styleBool=function(v,label){if(v!==null && type(v)!="boolean")fail(label++" 必须是布尔值");return v;};
+var styleFont=function(v,label){
+ if(v===null)v={};
+ if(type(v)!="table")fail(label++" 必须是表");
+ fields(v,"name;size;bold;italic;strike;underline;color;family");
+ var r={name="Calibri";size=11;bold=false;italic=false;strike=false;underline=null;color="FF000000";family=2};
+ if(v.name!==null){utf16Length(v.name,255,label++".name");r.name=v.name;}
+ if(v.size!==null){if(type(v.size)!="number" || v.size!=v.size || (v.size-v.size)!=0 || v.size<=0 || v.size>409)fail(label++".size 无效");r.size=v.size;}
+ for i,k in ["bold","italic","strike"] if(v[k]!==null)r[k]=styleBool(v[k],label++"."++k);
+ if(v.underline!==null){
+  if(type(v.underline)=="boolean")r.underline=v.underline ? "single" : null;
+  elseif(type(v.underline)=="string"){
+   var u=..string.lower(v.underline);if(!({single=true;double=true;singleaccounting=true;doubleaccounting=true})[u])fail(label++".underline 无效");r.underline=u;
+  }
+  else fail(label++".underline 无效");
+ }
+ if(v.color!==null)r.color=styleColor(v.color,label++".color");
+ if(v.family!==null){integer(v.family,0,14,label++".family");r.family=v.family;}
+ return r;
+};
+var styleFill=function(v,label){
+ var r={patternType="none";color=null};
+ if(v===null)return r;
+ if(type(v)=="string" || type(v)=="number"){r.patternType="solid";r.color=styleColor(v,label++".color");return r;}
+ if(type(v)!="table")fail(label++" 必须是颜色或表");
+ fields(v,"color;patternType");
+ if(v.patternType!==null){if(type(v.patternType)!="string")fail(label++".patternType 无效");r.patternType=..string.lower(v.patternType);if(r.patternType!="none" && r.patternType!="solid")fail(label++".patternType 只支持 none/solid");}
+ if(v.color!==null)r.color=styleColor(v.color,label++".color");
+ if(r.patternType=="solid" && r.color===null)fail(label++".color 不能为空");
+ if(r.patternType=="none" && r.color!==null)fail(label++".color 不能用于 none 填充");
+ return r;
+};
+var styleSide=function(v,label){
+ var r={style=null;color=null};if(v===null)return r;
+ if(type(v)=="string")v={style=v};
+ if(type(v)!="table")fail(label++" 必须是边框表或样式字符串");
+ fields(v,"style;color");
+ if(v.style!==null){if(type(v.style)!="string")fail(label++".style 无效");var s=..string.lower(v.style);if(!({thin=true;medium=true;thick=true;double=true;dotted=true;dashed=true;hair=true;mediumdashed=true;dashdot=true;mediumdashdot=true;dashdotdot=true;mediumdashdotdot=true;slantdashdot=true})[s])fail(label++".style 不支持："++s);r.style=s;}
+ if(v.color!==null)r.color=styleColor(v.color,label++".color");
+ if(r.color!==null && r.style===null)fail(label++" 有颜色时必须指定 style");
+ return r;
+};
+var styleBorder=function(v,label){
+ var empty={style=null;color=null};if(v===null)return {left=empty;right=empty;top=empty;bottom=empty};
+ if(type(v)!="table")fail(label++" 必须是表");
+ fields(v,"left;right;top;bottom;style;color");
+ var base={style=v.style;color=v.color},r={};
+ for i,side in ["left","right","top","bottom"]{
+  var item=v[side];if(item===null && (base.style!==null || base.color!==null))item=base;
+  r[side]=styleSide(item,label++"."++side);
+ }
+ return r;
+};
+var styleAlignment=function(v,label){
+ var r={horizontal=null;vertical=null;textRotation=null;wrapText=null;shrinkToFit=null;indent=null;readingOrder=null};if(v===null)return r;
+ if(type(v)!="table")fail(label++" 必须是表");
+ fields(v,"horizontal;vertical;textRotation;wrapText;shrinkToFit;indent;readingOrder");
+ var hs={general=true;left=true;center=true;right=true;fill=true;justify=true;centercontinuous=true;distributed=true},vs={top=true;center=true;bottom=true;justify=true;distributed=true};
+ if(v.horizontal!==null){if(type(v.horizontal)!="string")fail(label++".horizontal 无效");var h=..string.lower(v.horizontal);if(!hs[h])fail(label++".horizontal 不支持："++h);r.horizontal=h;}
+ if(v.vertical!==null){if(type(v.vertical)!="string")fail(label++".vertical 无效");var q=..string.lower(v.vertical);if(!vs[q])fail(label++".vertical 不支持："++q);r.vertical=q;}
+ if(v.textRotation!==null)r.textRotation=integer(v.textRotation,0,180,label++".textRotation");
+ if(v.wrapText!==null)r.wrapText=styleBool(v.wrapText,label++".wrapText");
+ if(v.shrinkToFit!==null)r.shrinkToFit=styleBool(v.shrinkToFit,label++".shrinkToFit");
+ if(v.indent!==null)r.indent=integer(v.indent,0,250,label++".indent");
+ if(v.readingOrder!==null)r.readingOrder=integer(v.readingOrder,0,2,label++".readingOrder");
+ return r;
+};
+var styleSpec=function(v,label){
+ if(v===null)v={};if(type(v)!="table")fail(label++" 必须是表");
+ fields(v,"numberFormat;font;fill;border;alignment");
+ var r={hasNumberFormat=false;numberFormat=null;font=styleFont(v.font,label++".font");fill=styleFill(v.fill,label++".fill");border=styleBorder(v.border,label++".border");alignment=styleAlignment(v.alignment,label++".alignment")};
+ if(v.numberFormat!==null){
+  if(type(v.numberFormat)!="string" && type(v.numberFormat)!="number")fail(label++".numberFormat 无效");
+  if(type(v.numberFormat)=="number")integer(v.numberFormat,0,163,label++".numberFormat");
+  else {var code=v.numberFormat;utf16Length(code,255,label++".numberFormat");if(!#code)fail(label++".numberFormat 不能为空");}
+  r.hasNumberFormat=true;r.numberFormat=v.numberFormat;
+ }
+ return r;
+};
+var styleCopy=function(v){return {hasNumberFormat=v.hasNumberFormat;numberFormat=v.numberFormat;font=v.font;fill=v.fill;border=v.border;alignment=v.alignment};};
+var styleSideKey=function(v){return (v.style : "")++":"++(v.color : "");};
+var createStyleContext=function(document){
+ var ctx={fonts=[];fills=[];borders=[];numFmts=[];cellStyleXfs=[];cellXfs=[];cellStyles=[];named={}};
+ var fontMap={},fillMap={},borderMap={},numFmtMap={},cellXfMap={};
+ var builtin={general=0;["0"]=1;["0.00"]=2;["#,##0"]=3;["#,##0.00"]=4;["0%"]=9;["0.00%"]=10;["0.00e+00"]=11;["# ?/?"]=12;["# ??/??"]=13;["mm-dd-yy"]=14;["d-mmm-yy"]=15;["d-mmm"]=16;["mmm-yy"]=17;["h:mm am/pm"]=18;["h:mm:ss am/pm"]=19;["h:mm"]=20;["h:mm:ss"]=21;["m/d/yy h:mm"]=22;["mm:ss"]=45;["[h]:mm:ss"]=46;["mmss.0"]=47;["@"]=49};
+ var fontKey=function(f){return f.name++"|"++num(f.size)++"|"++(f.bold?"1":"0")++(f.italic?"1":"0")++(f.strike?"1":"0")++"|"++(f.underline : "")++"|"++(f.color : "")++"|"++tostring(f.family);};
+ var fillKey=function(f){return f.patternType++"|"++(f.color : "");};
+ var borderKey=function(b){return styleSideKey(b.left)++";"++styleSideKey(b.right)++";"++styleSideKey(b.top)++";"++styleSideKey(b.bottom);};
+ var alignmentKey=function(a){return (a.horizontal : "")++"|"++(a.vertical : "")++"|"++tostring(a.textRotation)++"|"++tostring(a.wrapText)++"|"++tostring(a.shrinkToFit)++"|"++tostring(a.indent)++"|"++tostring(a.readingOrder);};
+ var addNumFmt=function(v){
+  if(v===null)return 0;if(type(v)=="number")return v;
+  var key=..string.lower(v),id=builtin[key];if(id!==null)return id;
+  id=numFmtMap[key];if(id!==null)return id;
+  id=164+#ctx.numFmts;push(ctx.numFmts,{id=id;code=v});numFmtMap[key]=id;return id;
+ };
+ var addFont=function(f){var key=fontKey(f),id=fontMap[key];if(id!==null)return id;push(ctx.fonts,f);id=#ctx.fonts-1;fontMap[key]=id;return id;};
+ var addFill=function(f){var key=fillKey(f),id=fillMap[key];if(id!==null)return id;push(ctx.fills,f);id=#ctx.fills-1;fillMap[key]=id;return id;};
+ var addBorder=function(b){var key=borderKey(b),id=borderMap[key];if(id!==null)return id;push(ctx.borders,b);id=#ctx.borders-1;borderMap[key]=id;return id;};
+ var addXf=function(spec,intrinsic){
+  var nf=spec.hasNumberFormat ? addNumFmt(spec.numberFormat) : addNumFmt(intrinsic),fi=addFont(spec.font),fill=addFill(spec.fill),bi=addBorder(spec.border),ak=alignmentKey(spec.alignment),key=tostring(nf)++"|"++tostring(fi)++"|"++tostring(fill)++"|"++tostring(bi)++"|"++ak;
+  var id=cellXfMap[key];if(id!==null)return id;
+  push(ctx.cellXfs,{numFmtId=nf;fontId=fi;fillId=fill;borderId=bi;alignment=spec.alignment;xfId=0});id=#ctx.cellXfs-1;cellXfMap[key]=id;return id;
+ };
+ var addBaseXf=function(spec){var nf=spec.hasNumberFormat ? addNumFmt(spec.numberFormat) : 0;return {numFmtId=nf;fontId=addFont(spec.font);fillId=addFill(spec.fill);borderId=addBorder(spec.border);alignment=spec.alignment};};
+ var normal=styleSpec(null,"Normal");push(ctx.cellStyleXfs,addBaseXf(normal));push(ctx.cellStyles,{name="Normal";xfId=0;builtinId=0});addXf(normal,null);push(ctx.fills,{patternType="gray125";color=null});fillMap["gray125|"]=1;
+ var dateStyle=styleSpec({numberFormat="yyyy-mm-dd"},"date"),datetimeStyle=styleSpec({numberFormat="yyyy-mm-dd hh:mm:ss.000"},"datetime");addXf(dateStyle,null);addXf(datetimeStyle,null);
+ var styles=document.styles,n=0;if(styles!==null)n=arrayLength(styles,1000,"styles");
+ var names={normal=true};
+ for i=1,n{
+  var s=styles[i];if(type(s)!="table")fail("styles["++i++"] 必须是表");fields(s,"name;numberFormat;font;fill;border;alignment");
+  if(type(s.name)!="string" || !#s.name)fail("styles["++i++"].name 不能为空");utf16Length(s.name,255,"styles["++i++"].name");var nk=..string.lower(s.name);if(names[nk])fail("样式名称重复："++s.name);names[nk]=true;
+  var body={numberFormat=s.numberFormat;font=s.font;fill=s.fill;border=s.border;alignment=s.alignment},spec=styleSpec(body,"styles["++i++"]"),base=addBaseXf(spec);push(ctx.cellStyleXfs,base);var baseId=#ctx.cellStyleXfs-1,xf=addXf(spec,null);push(ctx.cellStyles,{name=s.name;xfId=baseId});ctx.named[nk]={spec=spec;xf=xf};
+ }
+ ctx.resolve=function(name,intrinsic){
+  if(name!==null && type(name)!="string")fail("单元格 style 必须是样式名称字符串");
+  if(name!==null && !#name)fail("单元格 style 不能为空");
+  var spec=normal;if(name!==null){var item=ctx.named[..string.lower(name)];if(item===null)fail("未定义的样式："++name);spec=item.spec;}
+  if(intrinsic!==null && !spec.hasNumberFormat){spec=styleCopy(spec);spec.hasNumberFormat=true;spec.numberFormat=intrinsic;}
+  if(name===null && intrinsic===null)return 0;
+  return addXf(spec,null);
+ };
+ return ctx;
+};
+var renderStyleXml=function(ctx){
+ var out=head++`<styleSheet xmlns="`++sns++`">`;
+ if(#ctx.numFmts){out++=`<numFmts count="`++#ctx.numFmts++`">`;for i,f in ctx.numFmts out++=`<numFmt numFmtId="`++f.id++`" formatCode="`++esc(f.code)++`"/>`;out++=`</numFmts>`;}
+ out++=`<fonts count="`++#ctx.fonts++`">`;for i,f in ctx.fonts{out++=`<font>`;if(f.bold)out++=`<b/>`;if(f.italic)out++=`<i/>`;if(f.strike)out++=`<strike/>`;if(f.underline!==null)out++=`<u val="`++f.underline++`"/>`;out++=`<sz val="`++num(f.size)++`"/>`;if(f.color!==null)out++=`<color rgb="`++f.color++`"/>`;out++=`<name val="`++esc(f.name)++`"/>`;if(f.family!==null)out++=`<family val="`++tostring(f.family)++`"/>`;out++=`</font>`;}out++=`</fonts>`;
+ out++=`<fills count="`++#ctx.fills++`">`;for i,f in ctx.fills{out++=`<fill><patternFill patternType="`++f.patternType++`">`;if(f.color!==null)out++=`<fgColor rgb="`++f.color++`"/><bgColor indexed="64"/>`;out++=`</patternFill></fill>`;}out++=`</fills>`;
+ out++=`<borders count="`++#ctx.borders++`">`;for i,b in ctx.borders{out++=`<border>`;for j,side in ["left","right","top","bottom"]{var q=b[side];if(q.style===null)out++=`<`++side++`/>`;else {out++=`<`++side++` style="`++q.style++`">`;if(q.color!==null)out++=`<color rgb="`++q.color++`"/>`;out++=`</`++side++`>`;}}out++=`<diagonal/></border>`;}out++=`</borders>`;
+ var xf=function(item,cell){var x=`<xf numFmtId="`++item.numFmtId++`" fontId="`++item.fontId++`" fillId="`++item.fillId++`" borderId="`++item.borderId++`"`;if(cell)x++=` xfId="`++(item.xfId : 0)++`"`;if(item.numFmtId) x++=` applyNumberFormat="1"`;var a=item.alignment,ax="";if(a.horizontal!==null)ax++=` horizontal="`++a.horizontal++`"`;if(a.vertical!==null)ax++=` vertical="`++a.vertical++`"`;if(a.textRotation!==null)ax++=` textRotation="`++a.textRotation++`"`;if(a.wrapText!==null)ax++=` wrapText="`++(a.wrapText?"1":"0")++`"`;if(a.shrinkToFit!==null)ax++=` shrinkToFit="`++(a.shrinkToFit?"1":"0")++`"`;if(a.indent!==null)ax++=` indent="`++a.indent++`"`;if(a.readingOrder!==null)ax++=` readingOrder="`++a.readingOrder++`"`;if(#ax)x++=` applyAlignment="1"><alignment`++ax++`/></xf>`;else x++=`/>`;return x;};
+ out++=`<cellStyleXfs count="`++#ctx.cellStyleXfs++`">`;for i,item in ctx.cellStyleXfs out++=xf(item,false);out++=`</cellStyleXfs><cellXfs count="`++#ctx.cellXfs++`">`;for i,item in ctx.cellXfs out++=xf(item,true);out++=`</cellXfs><cellStyles count="`++#ctx.cellStyles++`">`;for i,s in ctx.cellStyles{out++=`<cellStyle name="`++esc(s.name)++`" xfId="`++s.xfId++`"`;if(s.builtinId!==null)out++=` builtinId="`++s.builtinId++`"`;out++=`/>`;}out++=`</cellStyles><dxfs count="0"/><tableStyles count="0"/>`;
+ out++=`</styleSheet>`;
+ return out;
+};
+var optionsFor=function(options){
+ if(options===null)options={};
+ fields(options,"overwrite;creator;title;maxSheets;maxCells;maxInputSlots;maxEntries;maxPartBytes;maxWriteBytes;level;protectPaths");
+ var opt={overwrite=false;creator="aardio";title="";maxSheets=100;maxCells=100000;maxInputSlots=1000000;maxEntries=10000;maxPartBytes=16777216;maxWriteBytes=134217728;level=6};
+ ..table.assign(opt,options);
+ if(type(opt.overwrite)!="boolean")fail("overwrite 必须为布尔值");
+ for k,cap in {maxSheets=1000;maxCells=1000000;maxInputSlots=10000000}integer(opt[k],0,cap,k);
+ for k,cap in {maxEntries=100000;maxPartBytes=134217728;maxWriteBytes=1073741824}integer(opt[k],1,cap,k);
+ integer(opt.level,0,9,"level");utf16Length(opt.creator,32767,"creator");utf16Length(opt.title,32767,"title");esc(opt.creator);esc(opt.title);
+ if(opt.protectPaths!==null){
+  var n=arrayLength(opt.protectPaths,100000,"protectPaths"),paths=[];
+  for(i=1,n){var p=opt.protectPaths[i];if(type(p)!="string" || !#p)fail("protectPaths 必须为连续非空路径数组");push(paths,p);}
+  opt.protectPaths=paths;
+ }
+ return opt;
+};
+var styleXml=head++`<styleSheet xmlns="`++sns++`"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss.000"/></numFmts><fonts count="1"><font><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+var sheetColumns=function(v,label){
+ if(v===null)return [];
+ var n=arrayLength(v,10000,label),out=[];
+ for i=1,n{
+  var d=v[i];if(type(d)!="table")fail(label++"["++i++"] 必须是表");fields(d,"min;max;width;hidden");
+  if(d.min===null)fail(label++"["++i++"].min 不能为空");var mn=integer(d.min,1,16384,label++"["++i++"].min"),mx=d.max : mn;mx=integer(mx,mn,16384,label++"["++i++"].max");
+  if(d.width===null && d.hidden===null)fail(label++"["++i++"] 至少指定 width 或 hidden");
+  var w=d.width;if(w!==null && (type(w)!="number" || w!=w || (w-w)!=0 || w<0 || w>255))fail(label++"["++i++"].width 无效");
+  var hidden=d.hidden : false;if(type(hidden)!="boolean")fail(label++"["++i++"].hidden 必须是布尔值");push(out,{min=mn;max=mx;width=w;hidden=hidden});
+ }
+ for i,a in out for j=i+1,#out if(a.min<=out[j].max && out[j].min<=a.max)fail(label++" 存在重叠列范围");
+ return out;
+};
+var sheetRows=function(v,label){
+ if(v===null)return [];
+ var n=arrayLength(v,10000,label),out=[];
+ for i=1,n{
+  var d=v[i];if(type(d)!="table")fail(label++"["++i++"] 必须是表");fields(d,"row;height;hidden");
+  if(d.row===null)fail(label++"["++i++"].row 不能为空");var r=integer(d.row,1,1048576,label++"["++i++"].row");
+  if(d.height===null && d.hidden===null)fail(label++"["++i++"] 至少指定 height 或 hidden");
+  var h=d.height;if(h!==null && (type(h)!="number" || h!=h || (h-h)!=0 || h<0 || h>409))fail(label++"["++i++"].height 无效");
+  var hidden=d.hidden : false;if(type(hidden)!="boolean")fail(label++"["++i++"].hidden 必须是布尔值");push(out,{row=r;height=h;hidden=hidden});
+ }
+ var seen={};for i,d in out{if(seen[d.row])fail(label++" 行号重复");seen[d.row]=true;}
+ return out;
+};
+var sheetMerges=function(v,cells,label){
+ if(v===null)return [];
+ var n=arrayLength(v,10000,label),out=[];
+ for i=1,n{
+  var ref=v[i];if(type(ref)!="string")fail(label++"["++i++"] 必须是 A1 矩形字符串");var rc,e=address.parse(ref);if(!rc)fail(label++"["++i++"]："++e);
+  if(rc.rowCount<2 && rc.columnCount<2)fail(label++"["++i++"] 不能是单格");
+  for j,old in out if(rc.startRow<=old.endRow && old.startRow<=rc.endRow && rc.startColumn<=old.endColumn && old.startColumn<=rc.endColumn)fail(label++" 存在重叠合并区域");
+  for j,c in cells if(c.row>=rc.startRow && c.row<=rc.endRow && c.column>=rc.startColumn && c.column<=rc.endColumn && (c.row!=rc.startRow || c.column!=rc.startColumn))fail(label++" 非主单元格不能写入："++rc.ref);
+  push(out,rc);
+ }
+ return out;
+};
+var sheetFreeze=function(v,label){
+ if(v===null)return null;if(type(v)!="table")fail(label++" 必须是表");fields(v,"rows;columns");
+ var nr=v.rows : 0,nc=v.columns : 0;nr=integer(nr,0,1048576,label++".rows");nc=integer(nc,0,16384,label++".columns");if(!nr && !nc)return null;return {rows=nr;columns=nc};
+};
+var sheetAutoFilter=function(v,merges,label){
+ if(v===null)return null;
+ if(type(v)!="string" || !#v)fail(label++" 必须是非空 A1 矩形字符串");
+ var rc,e=address.parse(v);if(!rc)fail(label++"："++e);
+ for i,old in merges if(rc.startRow<=old.endRow && old.startRow<=rc.endRow && rc.startColumn<=old.endColumn && old.startColumn<=rc.endColumn)fail(label++" 不能与合并区域重叠："++old.ref);
+ return rc;
+};
+var relationships=lambda(body) head++`<Relationships xmlns="`++pns++`">`++body++`</Relationships>`;
+var createParts=function(document,options,location){
+ fields(document,"sheets;date1904;styles");var opt=optionsFor(options),date1904=get(document,"date1904",false),styleContext=createStyleContext(document);
+ if(type(date1904)!="boolean")fail("date1904 必须是布尔值");
+ var count=arrayLength(document.sheets,opt.maxSheets,"sheets");if(!count)fail("至少需要一个工作表");
+ var report={sheetCount=count;cellCount=0;inputSlots=0;dateCellCount=0;formulaCount=0;cachedFormulaCount=0;missingFormulaCacheCount=0;date1904=date1904;recalcRequested=false;warnings=[];sheets=[]};
+ var parts=[],totalBytes=0,types=[],sheetTags=[],rels=[],names={@{_readonly=false}};
+ var checkBytes=function(size){if(size>opt.maxPartBytes || totalBytes+size>opt.maxWriteBytes)fail("生成数据超过 maxPartBytes/maxWriteBytes");};
+ var add=function(name,data,contentType){
+  if(#parts>=opt.maxEntries)fail("部件数超过 maxEntries");checkBytes(#data);totalBytes+=#data;
+  push(parts,{name=name;data=data;level=opt.level});
+  if(contentType)push(types,`<Override PartName="/`++name++`" ContentType="`++contentType++`"/>`);
+ };
+ var slots=function(n){report.inputSlots+=n;if(report.inputSlots>opt.maxInputSlots)fail("输入槽位超过 maxInputSlots");};
+ for(si=1,count){
+  location.text="工作表 #"++si;
+  var s=document.sheets[si];fields(s,"name;data;cells;columns;rows;merges;freeze;autoFilter");
+  var name=get(s,"name","Sheet"++si);if(!utf16Length(name,31,"name"))fail("工作表名不能为空");esc(name);
+  for i,ch in [..string.pack(92),"/","?","*","[","]",":"]if(..string.indexOf(name,ch))fail("工作表名称含禁止字符");
+  for(i=1,#name)if(name[i]<32)fail("工作表名称含控制字符");
+  if(name[[1]]==="'" || ..string.right(name,1)==="'")fail("工作表名不能以单引号开始或结束");
+  var key=..string.lower(name);if(key=="history")fail("History 是保留的工作表名");if(names[key])fail("工作表名称重复");names[key]=true;
+  if((s.data!==null)==(s.cells!==null))fail("data/cells 必须二选一");
+  var cells=[],seen={},cellBytes=0,minRow=1048577,minCol=16385,maxRow=0,maxCol=0;
+  var columns=sheetColumns(s.columns,"工作表 #"++si++" columns"),rowProps=sheetRows(s.rows,"工作表 #"++si++" rows"),freeze=sheetFreeze(s.freeze,"工作表 #"++si++" freeze");
+  var append=function(r,c,input,explicit){
+   var ref=address.columnName(c)++r;location.text="工作表 #"++si++" ("++name++") "++ref;
+   if(seen[ref])fail("重复单元格");seen[ref]=true;
+   var tail=renderCell(input,explicit,report,styleContext);if(tail===null)return;
+   if(report.cellCount>opt.maxCells)fail("已写入单元格超过 maxCells");
+   var xml=`<c r="`++ref++`"`++tail;cellBytes+=#xml;checkBytes(cellBytes);
+   push(cells,{row=r;column=c;xml=xml});minRow=..math.min(minRow,r);minCol=..math.min(minCol,c);maxRow=..math.max(maxRow,r);maxCol=..math.max(maxCol,c);
+  };
+  if(s.cells!==null){
+   var n=arrayLength(s.cells,opt.maxInputSlots,"cells");slots(n);
+   for(i=1,n){
+    var c=s.cells[i];if(type(c)!="table")fail("cells 描述数组不能留空");
+    var rc,e=address.parse(c.ref);if(!rc)fail(e);
+    if(rc.rowCount!=1 || rc.columnCount!=1)fail("ref 必须是单格");
+    append(rc.startRow,rc.startColumn,c,true);
+   }
+  }
+  else {
+   var nr=arrayLength(s.data,1048576,"data");
+   for(r=1,nr){
+    var row=s.data[r];if(row===null){slots(1);continue;}
+    var nc=arrayLength(row,16384,"data 行");slots(..math.max(1,nc));
+    for(c=1,nc){if(row[c]!==null)append(r,c,row[c],false);}
+   }
+  }
+  ..table.sort(cells,lambda(next) owner.row<next.row || (owner.row==next.row && owner.column<next.column));
+  var merges=sheetMerges(s.merges,cells,"工作表 #"++si++" merges");
+  var autoFilter=sheetAutoFilter(s.autoFilter,merges,"工作表 #"++si++" autoFilter");
+  for i,m in merges{minRow=..math.min(minRow,m.startRow);minCol=..math.min(minCol,m.startColumn);maxRow=..math.max(maxRow,m.endRow);maxCol=..math.max(maxCol,m.endColumn);}
+  var dimension="A1";if(#cells || #merges)dimension=address.format(minRow,minCol,maxRow,maxCol);
+  var chunks=[],sheetBytes=0;
+  var put=function(xml){sheetBytes+=#xml;checkBytes(sheetBytes);push(chunks,xml);};
+  var view=`<sheetViews><sheetView workbookViewId="0">`;
+  if(freeze){
+   var xSplit=freeze.columns,ySplit=freeze.rows,topLeft=address.columnName(xSplit+1)++(ySplit+1),paneAttrs="";
+   if(xSplit)paneAttrs++=` xSplit="`++xSplit++`"`;
+   if(ySplit)paneAttrs++=` ySplit="`++ySplit++`"`;
+   paneAttrs++=` topLeftCell="`++topLeft++`" activePane="`++(xSplit && ySplit ? "bottomRight" : (xSplit ? "topRight" : "bottomLeft"))++`" state="frozen"`;
+   view++=`<pane`++paneAttrs++`/>`;
+  }
+  view++=`</sheetView></sheetViews>`;
+  put(head++`<worksheet xmlns="`++sns++`"><dimension ref="`++dimension++`"/>`++view++`<sheetFormatPr defaultRowHeight="15"/>`);
+  if(#columns){var colXml=`<cols>`;for i,col in columns{colXml++=`<col min="`++col.min++`" max="`++col.max++`"`;if(col.width!==null)colXml++=` width="`++num(col.width)++`" customWidth="1"`;if(col.hidden)colXml++=` hidden="1"`;colXml++=`/>`;}colXml++=`</cols>`;put(colXml);}
+  put(`<sheetData>`);
+  var rowsByNumber={},rowNumbers=[],rowOptions={};
+  var addRow=function(r){if(rowsByNumber[r]===null){rowsByNumber[r]=[];push(rowNumbers,r);}};
+  for i,c in cells{addRow(c.row);push(rowsByNumber[c.row],c);}
+  for i,p in rowProps{addRow(p.row);rowOptions[p.row]=p;}
+  ..table.sort(rowNumbers,lambda(next) owner<next);
+  for i,r in rowNumbers{
+   var p=rowOptions[r],rowAttrs=` r="`++r++`"`;
+   if(p!==null){if(p.height!==null)rowAttrs++=` ht="`++num(p.height)++`" customHeight="1"`;if(p.hidden)rowAttrs++=` hidden="1"`;}
+   put(`<row`++rowAttrs++`>`);for j,c in rowsByNumber[r] put(c.xml);put(`</row>`);
+  }
+  put(`</sheetData>`);
+  if(autoFilter)put(`<autoFilter ref="`++autoFilter.ref++`"/>`);
+  if(#merges){put(`<mergeCells count="`++#merges++`">`);for i,m in merges put(`<mergeCell ref="`++m.ref++`"/>`);put(`</mergeCells>`);}
+  put(`</worksheet>`);
+  add("xl/worksheets/sheet"++si++".xml",join(chunks),mime++"worksheet+xml");
+  push(report.sheets,{name=name;index=si;dimension=dimension;cellCount=#cells;mergeCount=#merges;columnRuleCount=#columns;rowRuleCount=#rowProps;frozen=freeze!==null;autoFilterRef=autoFilter && autoFilter.ref});
+  push(sheetTags,`<sheet name="`++textXml(name)++`" sheetId="`++si++`" r:id="rId`++si++`"/>`);
+  push(rels,`<Relationship Id="rId`++si++`" Type="`++rns++`/worksheet" Target="worksheets/sheet`++si++`.xml"/>`);
+ }
+ location.text="工作簿部件";
+ add("xl/styles.xml",renderStyleXml(styleContext),mime++"styles+xml");
+ push(rels,`<Relationship Id="rId`++(count+1)++`" Type="`++rns++`/styles" Target="styles.xml"/>`);
+ add("xl/_rels/workbook.xml.rels",relationships(join(rels)));
+ var calc="";
+ if(report.formulaCount){
+  report.recalcRequested=true;calc=`<calcPr calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>`;
+  push(report.warnings,{code="formula-cache";message="原生不计算公式；缓存来自调用者，可能缺失或过期。重算标记只是请求。"});
+ }
+ add("xl/workbook.xml",head++`<workbook xmlns="`++sns++`" xmlns:r="`++rns++`"><workbookPr date1904="`++(date1904 ? "1" : "0")++`"/><bookViews><workbookView/></bookViews><sheets>`++join(sheetTags)++`</sheets>`++calc++`</workbook>`,mime++"sheet.main+xml");
+ add("docProps/core.xml",head++`<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>`++esc(opt.title)++`</dc:title><dc:creator>`++esc(opt.creator)++`</dc:creator></cp:coreProperties>`,"application/vnd.openxmlformats-package.core-properties+xml");
+ add("_rels/.rels",relationships(`<Relationship Id="rId1" Type="`++rns++`/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="`++pns++`/metadata/core-properties" Target="docProps/core.xml"/>`));
+ add("[Content_Types].xml",head++`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>`++join(types)++`</Types>`);
+ return parts,report,opt;
+};
+var build=function(document,options){
+ var location={text="输入"};var ok,parts,report,opt=call(createParts,null,document,options,location);
+ if(!ok)return null,location.text++"："++tostring(parts);
+ return parts,null,report,opt;
+};
+buildParts=function(document,options){var p,e,r=build(document,options);return p,e,r;};
+write=function(path,document,options){
+ if(type(path)!="string" || !#path || ..string.lower(..io.splitpath(path).ext : "")!=".xlsx")return null,"请指定 .xlsx 输出路径";
+ var parts,e,report,opt=build(document,options);if(!parts)return null,e;
+ var output,e=writer.write(path,parts,opt);if(!output)return null,e;
+ return output,null,report;
+};
+/*****intellisense()
+fsys.openXml.xlsx.builder = 普通 XLSX 原生数据生成器；独立导入，不加载 reader/MSXML/Office/PPT。\\n支持有限报表样式：document.styles 命名样式（font/fill/border/alignment/numberFormat），单元格 style 引用；支持 sheet.columns/rows/merges/freeze/autoFilter。样式不是完整显示引擎。\n无公式计算/显示引擎；不编辑既有文件，不执行宏或外链。公式是可信输入，不是安全沙箱。
+fsys.openXml.xlsx.builder.buildParts(document,options) = 返回 name,data,level 部件数组,null,report；失败null,err；不写文件。\ndocument={sheets=[{name="数据";data=[[...]]}];date1904=false}。每页data/cells二选一。\n二维data从A1开始；cells=[{ref="B2";value=0},{ref="C2";formula="1+1";cached=2}]。\nnull跳过、空串/0/false分别保存；普通字符串即使以=开头也不是公式。\n日期用time或{kind="date/datetime";value="无时区ISO"}，写数值和日期样式。\nformula显式指定，可选cached/cachedKind；无缓存不伪造0；缓存不是重算结果。
+fsys.openXml.xlsx.builder.write(path,document,options) = 原子写入.xlsx，返回完整路径,null,report；失败null,err。\n默认overwrite=false；protectPaths保护源文件及硬链接别名。\nmaxSheets=100，maxCells=100000，maxInputSlots=1000000（含空白槽位），0为严格限额。\nmaxEntries/maxPartBytes/maxWriteBytes/level同writer；可设creator/title。\nreport含sheetCount/cellCount/inputSlots/dateCellCount/formulaCount/cachedFormulaCount/missingFormulaCacheCount/date1904/recalcRequested/sheets/warnings。\n无通用样式、图表、表对象、宏；样式只覆盖低风险报表子集，不保证精确显示/复杂对象；16位及以上整数请用文本。更多边界见指南。
+end intellisense*****/
+//@guide [» 原生 XLSX 生成](doc://library/fsys/openXml/xlsx/builder/)

@@ -1,0 +1,663 @@
+﻿//client WebDAV 客户端
+import inet.url;
+import string.builder;
+import web.dav.xmlClient;
+import inet.http;
+import inet.httpStatusCode;
+
+namespace web.dav;
+
+class client {
+    ctor(serverUrl,agent,proxy,proxyBypass,flags){
+        if(!serverUrl) error("需要指定 WebDAV 服务器 URL", 2);
+        
+        if(type(serverUrl)=="table"){
+            var args = serverUrl;
+        	return ..web.dav.client(args.serverUrl,args.agent,args.proxy,args.proxyBypass,args.flags);
+        }
+        
+        serverUrl = ..string.trim(serverUrl);
+        if(!..inet.url.is(serverUrl,-1)){
+        	serverUrl = "http://" + serverUrl;
+        }
+        serverUrl = ..string.trimRight(..string.trim(serverUrl), "/") + "/"; 
+        this.serverUrl = serverUrl;
+        
+        {
+        	var tUrl = ..inet.url.split(serverUrl)
+        	if(!tUrl) error("无效的 URL",2);
+        	
+        	if(agent===null) agent =  _userAgents[tUrl.host]; 
+        	this.http = ..inet.http(agent,proxy,proxyBypass,flags);
+        	
+        	if(tUrl.user){
+        		this.http.setAuth(tUrl.user,tUrl.password); 
+        	}
+        	
+        	this.serverRootPath = #tUrl.path?tUrl.path:"/";
+        	tUrl.path = null;
+        	tUrl.location = null;
+        	tUrl.extraInfo = null;
+        	tUrl.user = null;
+        	tUrl.password = null;
+        	
+        	this.serverUrlRoot = tostring(tUrl)
+        }
+ 
+        this.xml = ..web.dav.xmlClient(); 
+         
+        this._args = {
+        	serverUrl=serverUrl,agent=agent,proxy=proxy,proxyBypass=proxyBypass,flags=flags
+        }  
+    }; 
+
+    login = function(username, password){
+        
+        if(username) username = ..string.trim(username)
+        if(password) password = ..string.trim(password)
+        
+    	this.http.setAuth(username,password); 
+    	 
+    	/*
+        分步请求不会自动登录，
+        而 get,post,head 等封装请求会自动登录。
+        而且 WebDAV 的扩展 HTTP 方法登录也不太正常。
+        所以先执行 HEAD 方法登录。
+        */
+        var heads,err,errCode = this.head();
+        var status = this.http.statusCode;
+        
+        if(!heads && !status){
+        	return false,err;
+        }
+        return status && (status!=401) && (status<500);
+    }
+
+    _buildUrl = function(path){ 
+        path = path || "/";
+        path = ..string.replace(path, "\\", "/");
+        if(path == "/") return this.serverUrl;
+         
+        var encodedPath = encodePath(path);
+        
+        return urlAppend(this.serverUrlRoot,encodedPath); 
+    };
+    
+    options = function(path){ 
+        var url = this._buildUrl(path);
+        
+        this.http.beginRequest(url, "OPTIONS");
+        
+        /*
+        要特别注意，inet.http 的所有函数：
+        1. 成功返回对象 或 true 等非 false 值。
+        2. 失败返回 null 或 false,错语信息（可能有）,错误码（可能有）
+        如果已经请求已成功并获取 HTTP 响应状态码则错误码通常是 HTTP 状态码。
+        可以通过 this.http.statusCode 获得最后一次请求的状态码。
+        
+        web.dav.client 所有函数返回值原则上遵循以上规则（除非有特殊需要）。
+        这实际上是所有 aardio 标准库函数遵守的规则（失败时第 2 个返回值为错误信息）。
+        
+        不要将 status,sentSize 改名为 err,errCode，这是 aardio 统一约定的用法。
+        */
+        var ok,status,sentSize = this.http.send();
+        if(!ok) return null,status,sentSize
+         
+        var allow = this.http.readHeader("Allow");
+        var dav = this.http.readHeader("DAV");
+        this.http.endRequest();
+        
+        return {
+            status = status;
+            allow = allow;
+            dav = dav;
+        };
+    };
+    
+    propfind = function(path, depth, props){ 
+        var url = this._buildUrl(path);
+        var body = this.xml.propfindBody(props);
+        this.http.tempHeaders = {
+            ["Depth"] = tostring(depth : 1);
+            ["Content-Type"] = "application/xml; charset=UTF-8";
+        };
+        
+		var ok,err,errCode = this.http.beginRequest(url, "PROPFIND");
+		if(!ok) return err,errCode;
+
+        var ok,status,sentSize = this.http.send(body);
+    
+        if(!ok) {
+            var err,errCode = status,sentSize;
+            if(errCode===12168 && url[#url]!='/'#){
+            	this.http.endRequest();
+            	
+            	url = url + "/";
+            	ok,err,errCode = this.http.beginRequest(url, "PROPFIND");
+				if(!ok) return err,errCode;
+				
+				ok,status,sentSize = this.http.send(body);
+				if(!ok){
+					this.http.endRequest();
+        			return ok,status,sentSize;
+				}
+            }
+            else{
+            	this.http.endRequest();
+        		return ok,status,sentSize;
+        	}
+        }
+        
+        var response = this.http.readAll();
+        this.http.endRequest();
+        
+        if(status == 207){
+            return this.xml.parseMultistatus(response);
+        }
+        
+        return null,response,status;
+    };
+    
+    list = function(path, depth){
+        if(path[#path]!='/'#) path = path + "/";
+        return this.propfind(path, depth : 1);
+    };
+    
+    getInfo = function(path){
+        var resources,err,errCode = this.propfind(path, 0);
+        if(resources && #resources > 0){
+            return resources[1];
+        }
+        return null,err,errCode;
+    };
+    
+    get = function(path,onReceive){ 
+        var url = this._buildUrl(path); 
+        if(!onReceive) return this.http.get(url); 
+        
+        var sb = ..string.builder();
+        var receivedSize = 0;
+        this.http.onReceive = function(str,size,contentLength){
+        	sb.write(str);
+        	receivedSize = receivedSize + size;
+        	onReceive(receivedSize,contentLength)
+        }
+        
+        var ok = this.http.get(url);
+        this.http.onReceive = null;
+        
+        var r;
+        if(ok) r = tostring(sb);
+        sb.free();
+        
+        return r;
+    };
+    
+    download = function(remotePath, localPath,onReceive){ 
+        var url = this._buildUrl(remotePath);
+          
+        this.http.beginRequest(url, "GET");
+         
+        var ok,status,sentSize = this.http.send();
+        if(!ok) {
+        	this.http.endRequest();
+        	return false,status,sentSize;
+    	}
+    
+        if(status == 201 || status == 200 || status == 204){
+        	
+			var file = ..io.file(localPath,"w+b") 
+			var buffer = ..raw.buffer( 1024 * 10 );
+			
+			var receivedSize = 0;
+			for( size in this.http.eachReadBuffer( buffer ) ){ 
+			 	file.writeBuffer(buffer,size);
+			 	
+			 	if(onReceive){
+			 		receivedSize = receivedSize + size;
+			 		if(false===onReceive( receivedSize,this.http.contentLength )){
+			 			file.close();
+			 			this.http.endRequest();
+			 			return false,"Cancelled";
+			 		}
+			 	} 
+			}
+			file.close();
+		
+			this.http.endRequest();
+			return true;
+		}
+		else{
+			this.http.endRequest();
+			return false,status,sentSize;
+		}
+    };
+    
+    head = function(path){ 
+        var url = this._buildUrl(path);
+        
+        var ok,err,errCode = this.http.head(url)
+        if(!ok){
+        	return false,err,errCode;
+        }
+        
+        var headers = {
+            contentLength = this.http.contentLength;
+            contentType = this.http.readHeader("Content-Type");
+            etag = this.http.readHeader("ETag");
+            lastModified = this.http.readHeader("Last-Modified");
+        }; 
+        
+        return headers;
+    };
+    
+    put = function(path, data, lockToken){ 
+        var url = this._buildUrl(path);
+        
+        if(lockToken){
+            this.http.tempHeaders = {
+                ["If"] = '(<' ++ lockToken ++ '>)';
+            };
+        }
+        
+        this.http.beginRequest(url, "PUT");
+        var ok,status,sentSize = this.http.send(data);
+        this.http.endRequest()
+        
+        if(!ok) return ok,status,sentSize;
+         
+        if(status == 201 || status == 200 || status == 204) return true;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    upload = function(remotePath, localPath, lockToken,onSend){
+    
+    	var file = ..io.file(localPath,"r+b");
+    	if(!file) return false, "无法打开本地文件";
+    	
+    	var url = this._buildUrl(remotePath);
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               	
+    	if(lockToken){
+        	this.http.tempHeaders = {
+            	["If"] = '(<' ++ lockToken ++ '>)';
+        	};
+    	}
+    	
+    	var ok,err,errCode = this.http.beginRequest(url, "PUT");
+    	if(!ok) {
+        	file.close();
+        	return false,err,errCode;
+    	}
+    	
+    	var totalSize = file.size();
+    	file.seek("set",0);
+    	
+    	var ok,err,errCode = this.http.beginSendData(totalSize);  
+    	if(!ok) {
+        	this.http.endRequest();
+        	file.close();
+        	return false,err,errCode;
+    	}
+    	
+    	var buffer = ..raw.buffer(0x100000);
+    	var sentSize = 0;
+    	while(true){ 
+        	var readSize = file.readBuffer(buffer);
+        	if(!readSize) break;
+        	
+        	var written = this.http.writeBuffer(buffer,readSize);
+        	if( readSize != written ){
+            	break;
+        	}
+        	
+        	sentSize = sentSize + readSize;
+        	if( onSend ) {
+            	if(false === onSend(sentSize, totalSize) ){
+            	    this.http.endRequest();
+            	    file.close();
+            	    return false,"Cancelled"; 
+            	}
+        	}
+    	} 
+
+    	file.close();
+
+    	var ok,status,sentSize = this.http.endSendData();
+    	if(!ok){
+        	this.http.endRequest();
+        	return false,status,sentSize;
+    	}
+
+    	var response;
+    	if(status === 207){
+        	response = this.http.readAll();
+    	}
+    	
+    	this.http.endRequest();
+    	
+    	if(status === 207){
+        	var results = this.xml.parseMultistatus(response);
+        	if(results){
+        	    for(i=#results;1;-1){
+        	    	var item = results[i];
+                	if(item.status && item.status >= 400){
+                	    return false,item.statusMessage+"( "+item.path+" )",item.status;
+                	}
+            	}
+            	
+            	return true;
+        	}
+        	return false,response,status;
+    	}
+    	
+    	if(status == 201 || status == 200 || status == 204) return true;
+    	return false,..inet.httpStatusCode.format(status),status;
+	};
+    
+    delete = function(path, lockToken){ 
+        var url = this._buildUrl(path);
+        
+        if(lockToken){
+            this.http.tempHeaders = {
+                ["If"] = '(<' ++ lockToken ++ '>)';
+            };
+        }
+        
+        this.http.beginRequest(url, "DELETE");
+        var ok,status,sentSize = this.http.send();
+  
+        this.http.endRequest();
+        if(!ok) return false,status,sentSize;
+        
+        if(status == 204 || status == 200) return true;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    mkcol = function(path){ 
+        var url = this._buildUrl(path);
+        
+        this.http.beginRequest(url, "MKCOL");
+        var ok,status,sentSize = this.http.send();
+         
+        this.http.endRequest();
+        
+        if(!ok) return false,status,sentSize;
+  
+        if( status == 201 ) return true;
+        return false,..inet.httpStatusCode.format(status),status
+    };
+    
+    mkdir = function(path){
+        if(path[#path]!='/'#) path = path + "/";//防止 12168 错误
+        return this.mkcol(path);
+    };
+    
+    copy = function(srcPath, destPath, overwrite){ 
+        var url = this._buildUrl(srcPath);
+        var destUrl = this._buildUrl(destPath);
+        
+        this.http.tempHeaders = {
+            ["Destination"] = destUrl;
+            ["Overwrite"] = overwrite !== false ? "T" : "F";
+        };
+        
+        this.http.beginRequest(url, "COPY");
+        var ok,status,sentSize = this.http.send();
+         
+        this.http.endRequest();
+        
+        if(!ok) return false,status,sentSize;
+        
+        if( status == 201 || status == 204 ) return true;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    move = function(srcPath, destPath, overwrite, lockToken){ 
+        var url = this._buildUrl(srcPath);
+        var destUrl = this._buildUrl(destPath);
+        
+        var headers = {
+            ["Destination"] = destUrl;
+            ["Overwrite"] = overwrite !== false ? "T" : "F";
+        };
+        
+        if(lockToken){
+            headers["If"] = '(<' ++ lockToken ++ '>)';
+        }
+        
+        this.http.tempHeaders = headers;
+        this.http.beginRequest(url, "MOVE");
+        var ok,status,sentSize = this.http.send();
+         
+        this.http.endRequest();
+        
+        if(!ok) return false,status,sentSize; 
+        
+        if( status == 201 || status == 204 ) return true;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    rename = function(srcPath, destPath, overwrite, lockToken){
+        return this.move(srcPath, destPath, overwrite, lockToken);
+    };
+    
+    lock = function(path, resOwner, scope, timeout,...){ 
+        if(type(path)==="function"){
+ 			var callback = path;
+			var token, err = this.lock(resOwner, scope, timeout,...);
+			if(token){
+    			var r,r2,r3 = callback(token); 
+    			var ok,err,errCode = this.unlock(resOwner, token);
+    			if(!ok) return null,err,errCode;
+    			return r,r2,r3;
+			}
+			
+			return false,err;
+        }
+ 
+        var url = this._buildUrl(path);
+        
+        var body = this.xml.lockBody(resOwner, scope);
+        var headers = {
+            ["Content-Type"] = "application/xml; charset=UTF-8";
+            ["Depth"] = "0";
+        };
+        
+        if(timeout){
+            headers["Timeout"] = "Second-" ++ timeout;
+        }
+        
+        this.http.tempHeaders = headers;
+        this.http.beginRequest(url, "LOCK");
+        var ok,status,sentSize = this.http.send(body);
+        if(!ok) {
+            this.http.endRequest();
+        	return false,status,sentSize;
+        }
+         
+        var lockToken = this.http.readHeader("Lock-Token");
+        var response = this.http.readAll();
+        this.http.endRequest();
+        
+        if(status == 200 && lockToken){
+            lockToken = ..string.match(lockToken, "\<([^>]+)\>");
+            return lockToken;
+        }
+        
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    refreshLock = function(path, lockToken, timeout){ 
+        var url = this._buildUrl(path);
+        
+        var headers = {
+            ["If"] = '(<' ++ lockToken ++ '>)';
+        };
+        
+        if(timeout){
+            headers["Timeout"] = "Second-" ++ timeout;
+        }
+        
+        this.http.tempHeaders = headers;
+        
+        this.http.beginRequest(url, "LOCK");
+        var ok,status,sentSize = this.http.send();
+        if(!ok) {
+            this.http.endRequest();
+        	return false,status,sentSize 
+        }
+         
+        var response = this.http.readAll();
+        this.http.endRequest();
+
+        if( status == 200 ) return response;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    unlock = function(path, lockToken){ 
+        var url = this._buildUrl(path);
+        
+        this.http.tempHeaders = {
+            ["Lock-Token"] = '<' ++ lockToken ++ '>';
+        };
+        
+        this.http.beginRequest(url, "UNLOCK");
+        var ok,status,sentSize = this.http.send(); 
+        if(!ok) {
+            this.http.endRequest();
+        	return false,status,sentSize 
+        }
+        
+        this.http.endRequest();
+        
+        if( status == 204 ) return true;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    proppatch = function(path, setProps, removeProps){ 
+        var url = this._buildUrl(path);
+        
+        var body = this.xml.proppatchBody(setProps, removeProps);
+        this.http.tempHeaders = {
+            ["Content-Type"] = "application/xml; charset=UTF-8";
+        };
+        
+        this.http.beginRequest(url, "PROPPATCH");
+        var ok,status,sentSize = this.http.send(body);
+        if(!ok) {
+            this.http.endRequest();
+        	return false,status,sentSize 
+        }
+         
+        var response = this.http.readAll();
+        this.http.endRequest();
+        
+        if( status == 207) return response;
+        return false,..inet.httpStatusCode.format(status),status;
+    };
+    
+    exists = function(path){
+        var headers = this.head(path);
+        return headers && this.http.statusCode == 200;
+    };
+    
+    isCollection = function(path){
+        var info, status = this.getInfo(path);
+        if(info){
+            return info.isCollection;
+        }
+        return false;
+    };
+    
+    lastResponse = function(){
+    	return this.http.lastResponse();
+    }
+    
+    
+    @_meta;
+}
+
+client._meta = {
+	_serialize = function(kernelCall){
+		if(kernelCall){
+			return "global.import('web.dav.client') : web.dav.client("+..table.tostring(owner._args)+")";
+		}
+	}
+	_get = function(k,v){
+		
+		if(k==="lastStatusCode"){
+			return owner.http.statusCode
+		}
+		
+		if(k==="lastRequestUrl"){
+			return owner.http.lastRequestUrl
+		}
+		
+		if(k==="lastReadErrCode"){
+			return owner.http.lastReadErrCode
+		}
+	} 
+}
+
+client._userAgents = {
+	["data.cstcloud.cn"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0 Zotero/8.0";
+}
+
+client.urlEncode = ..inet.url.encode; 
+client.urlAppend = ..inet.url.append;
+client.encodePath = ..inet.url.encodePath
+
+/*****intellisense()
+web.dav.client = WebDAV 客户端。\n非异步客户端，如果有界面则建议在工作线程中运行此客户端。
+web.dav.client( = 创建WebDAV 客户端。\n此对象可作为线程参数传入其他线程。
+web.dav.client(.(serverUrl,agent,proxy,proxyBypass,flags) = 除参数 @serverUrl 必须指定 WebDAV 服务端地址，\n其他参数都是可选参数。\n其余参数用法与 inet.http 相同，请参考 inet.http 构造函数文档。
+web.dav.client() = !webDavClient.
+end intellisense*****/
+
+/*****intellisense(!webDavClient)
+lastStatusCode = 最后一次发送请求后服务端返回的 HTTP 状态码\n100 ~ 101 为信息提示\n200 ~ 206 表示请求成功\n300 ~ 305 表示重定向\n400 ~ 415 表求客户端请求出错\n500 ~ 505 表示服务端错误\n注意每次 HTTP 请求开始该值初始化为空,服务器应答后才会设置该值
+lastResponse() = 获取最后一次服务器返回的原始数据,\n仅在调用了readAll函数、或在get,post函数中间接调用readAll函数时设置该值
+lastReadErrCode = 最后一次读取数据出错时返回的错误代码,例如网络断开连接等等。\n如果最后一次读取数据未出错则此属性为 null。
+lastRequestUrl = 最后一次发送 HTTP 请求使用的网址
+login(.(username,password) = 登录 WebDAV 服务器，登录成功返回 true。\n参数 @username 指定用户名，参数 @password 指定密码\n如果不指定  @username 则切换为匿名登录，连接成功返国 true。
+options(.(path) = 获取指定路径支持的 HTTP 方法和 WebDAV 功能。\n成功返回包含 status、allow、dav 字段的表对象，\n失败返回 null,错误信息,错误码
+propfind(.(path,depth,props) = 获取资源属性。\n参数 @path 指定路径，\n参数 @depth 指定深度（0 或 1），\n参数 @props 可选指定要获取的属性数组。\n成功返回资源列表，\n失败返回 null,错误信息,错误码
+list(.(path,depth) = 列出指定路径下的资源。\n参数 @path 指定路径（解码后的文件路径，如 "/folder/文件 名.txt"）。\n参数 @depth 可选指定深度，默认为 1。\n成功返回资源列表，每项包含 path（URL 解码后的路径）、isCollection、props、status。\n失败返回 null,错误信息,错误码
+getInfo(.(path) = 获取指定路径资源的详细信息。\n参数 @path 指定路径。\n成功返回资源信息对象，\n失败返回 null,错误信息,错误码
+head(.(path) = 获取指定路径资源的 HTTP 头信息。\n参数 @path 指定路径。。\n可选指定接收下载进度的 `onReceive(receivedSize,totalSize)` 回调函数。\n成功返回包含 contentLength、contentType、etag、lastModified 字段的表对象。\n失败返回 false,错误信息,错误码
+get(.(path,onReceive) = 下载指定路径的文件内容。\n参数 @path 指定远程文件路径。\n成功返回文件数据，\n失败返回 null,错误信息,错误码
+download(.(remotePath,localPath,onReceive) = 下载远程文件到本地。\n参数 @remotePath 指定远程文件路径，\n参数 @localPath 指定本地保存路径。\n可选指定接收下载进度的 `onReceive(receivedSize,totalSize)` 回调函数。\n成功返回 true；失败返回 false，错误信息，错误码。\n中途取消（onReceive 回调内返回 true）时返回 false,"Cancelled"
+upload(.(remotePath,localPath,lockToken,onSend) = 上传本地文件到远程路径。\n参数 @remotePath 指定远程文件路径，\n参数 @localPath 指定本地文件路径，\n参数 @lockToken 可选指定锁令牌。\n可选指定接收上传进度的 `onSend(sentSize,totalSize)` 回调函数。\n成功返回 true；失败返回 false，错误信息，错误码。\n中途取消（onSend 回调内返回 true）时返回 false,"Cancelled"
+put(.(path,data,lockToken) = 上传数据到指定路径。\n参数 @path 指定远程路径，\n参数 @data 指定要上传的数据，\n参数 @lockToken 可选指定锁令牌。\n成功返回 true，失败返回 false,错误信息,错误码
+delete(.(path,lockToken) = 删除指定路径的资源。\n参数 @path 指定路径，\n参数 @lockToken 可选指定锁令牌。\n成功返回 true，失败返回 false,错误信息,错误码
+mkcol(.(path) = 创建集合（目录）。\n参数 @path 指定要创建的目录路径。\n成功返回 true，失败返回 false,错误信息,错误码
+mkdir(.(path) = 创建目录，等同于 mkcol 函数。\n参数 @path 指定要创建的目录路径。\n成功返回 true，失败返回 false,错误信息,错误码
+copy(.(srcPath,destPath,overwrite) = 复制资源。\n参数 @srcPath 指定源路径，\n参数 @destPath 指定目标路径，\n参数 @overwrite 可选指定是否覆盖，默认为 true。\n成功返回 true，失败返回 false,错误信息,错误码
+move(.(srcPath,destPath,overwrite,lockToken) = 移动资源。\n参数 @srcPath 指定源路径，\n参数 @destPath 指定目标路径，\n参数 @overwrite 可选指定是否覆盖，默认为 true，\n参数 @lockToken 可选指定锁令牌。\n成功返回 true，失败返回 false,错误信息,错误码
+rename(.(srcPath,destPath,overwrite,lockToken) = 重命名资源，等同于 move 函数。\n参数 @srcPath 指定源路径，\n参数 @destPath 指定目标路径，\n参数 @overwrite 可选指定是否覆盖，默认为 true，\n参数 @lockToken 可选指定锁令牌。\n成功返回 true，失败返回 false,错误信息,错误码
+lock(.(path,resOwner,scope,timeout) = 锁定资源。\n参数 @path 指定路径，\n参数 @resOwner 指定锁的所有者，\n参数 @scope 指定锁的范围（"exclusive" 或 "shared"），\n参数 @timeout 可选指定超时时间（秒）。\n\n\如果在所有参数前面添加回调函数作为参数，则执行回调函数后自动解锁。n\n成功返回锁令牌，\n失败返回 null,错误信息,错误码
+lock(.(callback,path,resOwner,scope,timeout) = @.lock(\n	function(lockToken){\n		__/*锁定资源时执行此回调函数。\n回调参数 lockToken 用于调用其他方法的 lockToken 参数。\n退出此函数时解除锁定。\n成功则返回回调函数的返回值。*/\n	},"/path"\n)
+refreshLock(.(path,lockToken,timeout) = 刷新锁的超时时间。\n参数 @path 指定路径，\n参数 @lockToken 指定锁令牌，\n参数 @timeout 可选指定新的超时时间（秒）。\n成功返回响应内容，\n失败返回 false,错误信息,错误码
+unlock(.(path,lockToken) = 解锁资源。\n参数 @path 指定路径，\n参数 @lockToken 指定锁令牌。\n成功返回 true，失败返回 false,错误信息,错误码
+proppatch(.(path,setProps,removeProps) = 修改资源属性。\n参数 @path 指定路径，\n参数 @setProps 可选指定要设置的属性表，\n参数 @removeProps 可选指定要删除的属性数组。\n成功返回响应内容，\n失败返回 false,错误信息,错误码
+exists(.(path) = 检查资源是否存在。\n参数 @path 指定路径。\n存在返回 true，不存在返回 false
+isCollection(.(path) = 检查资源是否为集合（目录）。\n参数 @path 指定路径。\n是目录返回 true，否则返回 false
+serverUrl = WebDAV 服务器 URL 地址 
+serverUrlRoot = 指向根目录 `/` 的服务器网址。
+serverRootPath = serverUrl 中的路径部分。\n路径为空时则默认设为 `/`
+http = inet.http 客户端对象，用于发送 HTTP 请求
+xml = web.dav.xmlClient 对象，用于处理 WebDAV XML 数据
+end intellisense*****/
+
+/**details(说明)
+WebDav 的操作路径应当始终是相对于 URL 根目录的完整路径。
+操作目录时参数中的目录路径应当以 `/` 结尾以明确表示目录。
+
+例如 WebDav 服务端登录地址为 "http://localhost/webdav/"，
+则下载 "http://localhost/webdav/test.txt" 的请求路径应当是 "/webdav/test.txt"。
+如果发送的命令指定请求路径 "/" 会自动转换为 "/webdav/"
+
+web.dav.client 对象返回或写入的文件路径应当始终是 URL 解码后的路径。
+调用 web.dav.client 的代码不需要解码路径，也不要将参数中的路径进行 URL 编码。
+web.dav.client 会自动编解码，调用方重复编码会导致错误。
+end details**/

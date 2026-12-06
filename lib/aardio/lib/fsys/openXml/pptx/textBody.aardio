@@ -1,0 +1,161 @@
+// 受控的普通形状文字替换。调用方传入独立幻灯片 DOM，校验后提交。
+import fsys.openXml.xml;
+import fsys.openXml.writer;
+namespace fsys.openXml.pptx.textBody;
+var x=..fsys.openXml.xml,w=..fsys.openXml.writer;
+var fail=lambda(s) error(s,0);
+var maxItems=10000; // 上限同时约束段落和软换行，避免构造巨量 DOM 节点。
+var runChildren={r={rPr=true;t=true};br={rPr=true};fld={rPr=true;pPr=true;t=true}};
+var paragraphs=function(value,maxBytes){
+    var input;
+    if(type(value)=="string") input=[value];
+    elseif(..table.isArrayLike(value)) input=value;
+    else fail("value 必须是 UTF-8 字符串或连续字符串数组；用空串或 [] 清空");
+    var count=..table.len(input);
+    if(count!=#input || count>maxItems) fail("段落数组不能留空或超过 10000 项");
+    for k,v in input if(type(k)!="number" || k%1 || k<1 || k>count) fail("段落数组不能带键名或稀疏元素");
+    var result=[],bytes=0;
+    for(i=1,count){
+        var s=input[i];
+        if(s===null) fail("段落数组不能留空");
+        if(type(s)!="string" || ..string.isUtf16(s)) fail("段落必须是 UTF-8 字符串");
+        bytes+=#s;
+        if(bytes>maxBytes) fail("输入文本超过 maxPartBytes");
+        var escaped,err=w.escape((..string.replaceLiteral(s,'\v',"")));
+        if(escaped===null) fail(err);
+        var lines=[""];
+        if(#s) lines=..string.splitLiteral(..string.crlf(s,'\n'),'\n',maxItems-#result+1);
+        if(#result+#lines>maxItems) fail("文字超过 10000 个段落");
+        for j,line in lines ..table.push(result,line);
+    }
+    if(!#result) ..table.push(result,"");
+    return result;
+}
+
+var dropLinks=function(props,a){
+    for i,n in (x.children(props,a)){
+        if(n.baseName==="hlinkClick" || n.baseName==="hlinkMouseOver") props.removeChild(n);
+    }
+}
+var dropDefaultLinks=function(props,a){
+    dropLinks(x.child(props,a,"defRPr"),a);
+}
+var replace=function(node,p,a,allowCreate,value,options,maxBytes){
+    if(options===null) options={};
+    if(type(options)!="table") fail("文字选项必须是表");
+    for k,v in options if(k!=="fields") fail("未知文字选项：" ++ tostring(k));
+    var fields=options.fields;
+    if(fields===null) fields="reject";
+    if(fields!=="reject" && fields!=="text") fail('options.fields 只能是 "reject" 或 "text"');
+    var lines=paragraphs(value,maxBytes),doc=node.ownerDocument;
+    var bodies=x.children(node,p,"txBody"),body=bodies[1];
+    if(#bodies>1 || #x.children(node,p,"spPr")!=1) fail("目标形状的 txBody 或 spPr 结构无效");
+    if(!body && !allowCreate) fail("目标没有文字主体；只为支持的本页占位符创建 txBody");
+    var bodyPr,listStyle;
+    var old=[];
+    for i,c in (x.children(body)){
+        if(c.namespaceURI!==a) fail("文字主体含未知或兼容扩展内容，拒绝整形状替换");
+        var tag=c.baseName;
+        if(tag==="bodyPr" && !bodyPr && !listStyle && !#old) bodyPr=c;
+        elseif(tag==="lstStyle" && !listStyle && !#old) listStyle=c;
+        elseif(tag==="p") ..table.push(old,c);
+        else fail("文字主体内部结构未知、错序或重复");
+    }
+    var first=old[1],pPr,endPr,runPr;
+    for i,para in old {
+        for j,c in (x.children(para)){
+            var tag=c.baseName;
+            if(c.namespaceURI!==a || (tag!=="pPr" && tag!=="r" && tag!=="br" && tag!=="fld" && tag!=="endParaRPr")) fail("段落含未支持内容，拒绝整形状替换");
+            if(tag==="fld" && fields!=="text") fail('目标含域（a:fld）；确认以静态文字替换后使用 {fields="text"}');
+            var allowed=runChildren[tag];
+            if(allowed) for k,child in (x.children(c)){
+                if(child.namespaceURI!==a || !allowed[child.baseName] || (child.baseName==="t" && #x.children(child))) fail("文字运行含未支持内容，拒绝整形状替换");
+            }
+            if(i==1 && !runPr && (tag==="r" || tag==="fld")) runPr=x.child(c,a,"rPr");
+        }
+    }
+    if(first){pPr=x.child(first,a,"pPr");endPr=x.child(first,a,"endParaRPr");}
+    if(!runPr) runPr=endPr;
+    if(!endPr) endPr=runPr;
+
+    // 粗略预算先阻止大格式树反复复制，再由公共 setXml 执行准确字节/节点/深度校验。
+    var estimate=0,items=0,model=[];
+    var pBytes=0; if(pPr) pBytes+=#(pPr.xml); if(endPr) pBytes+=#(endPr.xml);
+    var rBytes=0; if(runPr) rBytes=#(runPr.xml);
+    for i,line in lines {
+        var pieces=[""];
+        if(#line) pieces=..string.splitLiteral(line,'\v',maxItems-items+1);
+        items+=#pieces;
+        if(items>maxItems) fail("段落与软换行合计超过 10000 项");
+        estimate+=pBytes+rBytes*(2*#pieces-1)+#line;
+        if(estimate>maxBytes) fail("展开的文字与格式超过 maxPartBytes");
+        ..table.push(model,pieces);
+    }
+    var element=lambda(name) doc.createNode(1,"a:" ++ name,a);
+    var cloneStyle=function(src,tag){
+        if(!src) return null;
+        var newNode;
+        if(src.baseName===tag) newNode=src.cloneNode(true);
+        else {
+            newNode=element(tag);
+            var attrs=src.attributes;
+            for(i=0,attrs.length-1){
+                var attr=attrs.item(i);
+                if(attr.namespaceURI!=="http://www.w3.org/2000/xmlns/") newNode.attributes.setNamedItem(attr.cloneNode(true));
+            }
+            for i,c in (x.children(src)) newNode.appendChild(c.cloneNode(true));
+        }
+        dropLinks(newNode,a);
+        return newNode;
+    }
+    var appendStyle=function(parent,src,tag){
+        var clone=cloneStyle(src,tag);
+        if(clone) parent.appendChild(clone);
+    }
+    var built=[];
+    for i,pieces in model {
+        var para=element("p");
+        if(pPr){
+            var pp=pPr.cloneNode(true);
+            dropDefaultLinks(pp,a);
+            if(i>1){
+                var num=x.child(pp,a,"buAutoNum");
+                if(num) num.removeAttribute("startAt");
+            }
+            para.appendChild(pp);
+        }
+        for j,chunk in pieces {
+            if(j>1){
+                var br=element("br");appendStyle(br,runPr,"rPr");para.appendChild(br);
+            }
+            if(#chunk){
+                var run=element("r"),t=element("t");
+                appendStyle(run,runPr,"rPr");
+                t.setAttribute("xml:space","preserve");t.text=chunk;
+                run.appendChild(t);para.appendChild(run);
+            }
+        }
+        appendStyle(para,endPr,"endParaRPr");
+        ..table.push(built,para);
+    }
+    if(!body){
+        body=doc.createNode(1,"p:txBody",p);
+        var ext=x.child(node,p,"extLst");
+        if(ext) node.insertBefore(body,ext);else node.appendChild(body);
+    }
+    if(!bodyPr){
+        var prop=element("bodyPr");
+        if(body.firstChild) body.insertBefore(prop,body.firstChild);else body.appendChild(prop);
+    }
+    // 保留列表版式，只移除可能继承到新运行的旧文字链接；关系及形状链接不改。
+    for i,level in (x.children(listStyle,a)) dropDefaultLinks(level,a);
+    for i,para in old body.removeChild(para);
+    for i,para in built body.appendChild(para);
+    return #built;
+}
+
+write=function(node,p,a,allowCreate,value,options,maxBytes){
+    var ok,result=call(replace,null,node,p,a,allowCreate,value,options,maxBytes);
+    if(!ok) return null,tostring(result);
+    return result;
+}
