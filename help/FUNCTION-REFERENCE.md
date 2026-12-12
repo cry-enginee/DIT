@@ -1,8 +1,8 @@
-# DIT 2.0 函数与标准库速查总表（内核函数 + 自研 `lib/` 标准库）
+# DIT 2.0 函数与兼容 lib 库速查总表（内核函数 + 兼容 `lib/` 库）
 
 > **使用说明**：
 > - **第一部分（① 内核函数）**：由 DIT 运行时直接注册到虚拟机全局环境，**无需 `import` / `require`** 即可直接调用。其中跨语言共享模块（`dit`、`shared`、`sync`、`aio`、`crypto`、`__rt_zlib`、`bundle`）在全部 8 套语言中均可直接访问。
-> - **第二部分（② 自研 `lib/` 标准库）**：全部来自 DIT 统一标准库目录（`lib/aardio/`、`lib/lua/`、`lib/php/`），运行时自动映射并省略 `<语言>/` 前缀；`win` 与 `win.ui` 按整合挂载后的规范路径与用法列出。
+> - **第二部分（② 兼容 lib 库）**：全部来自 DIT 兼容 `lib/` 库目录（`lib/aardio/`、`lib/lua/`、`lib/php/`），运行时自动映射并省略 `<语言>/` 前缀；`win` 与 `win.ui` 按整合挂载后的规范路径与用法列出。
 
 ---
 
@@ -32,6 +32,7 @@
 | **`aio.workers`** | `aio.workers(n, lang, code [, arg])` | 拉起 `n` 个操作系统原生线程并行执行同语言脚本（各线程注入 `WORKER_ID`），配合 `sync.*` 实现真多核并行，返回各线程结果数组 | `aio.workers(4, "lua", "return WORKER_ID")` |
 | **`crypto.randomBytes`** | `crypto.randomBytes(n)` | 生成 `n` 字节操作系统密码学安全随机串（CSPRNG） | `var iv = crypto.randomBytes(12)` |
 | **`crypto.constEq`** | `crypto.constEq(a, b)` | 常量时间字节串比较，防时序侧信道攻击，返回布尔值 | `var ok = crypto.constEq(mac1, mac2)` |
+| **`crypto.xorMask`** | `crypto.xorMask(data, mask)` | 字节串循环异或掩码（对 4 字节 WebSocket 掩码走 32 位批处理加速） | `var plain = crypto.xorMask(frame, mask4)` |
 | **`crypto.md5 / sha1 / sha256 / sha512`** | `crypto.sha256(data [, asHex])` | 计算消息摘要；`asHex=true` 返回小写十六进制串，默认返回原始二进制串 | `var h = crypto.sha256("abc", true)` |
 | **`crypto.hmac`** | `crypto.hmac(algo, key, data [, asHex])` | 计算 HMAC（`algo` 支持 `"md5"`/`"sha1"`/`"sha256"`/`"sha512"`） | `var mac = crypto.hmac("sha256", key, msg, true)` |
 | **`crypto.aesCtr`** | `crypto.aesCtr(key, iv16, data)` | AES-128/192/256-CTR 流加解密，返回 `outBytes, nextIv16` | `var ct, nextIv = crypto.aesCtr(k, iv16, pt)` |
@@ -74,9 +75,9 @@
 
 ---
 
-## 二、DIT 自研 `lib/` 标准库函数用法总表
+## 二、DIT 兼容 lib 库函数用法总表
 
-> 本表仅收录 DIT 自研标准库目录 `lib/` 中的模块（`lib/aardio/`、`lib/lua/`、`lib/php/`）。各语言运行时均自动映射并省略 `<语言>/` 目录前缀。
+> 本表收录 DIT 兼容 lib 库目录 `lib/` 中的模块（`lib/aardio/`、`lib/lua/`、`lib/php/`）。各语言运行时均自动映射并省略 `<语言>/` 目录前缀。
 
 ### 2.1 `win` 与 `win.ui` 桌面 GUI 标准库（已按整合挂载后的规范路径组织）
 

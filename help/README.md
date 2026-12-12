@@ -5,14 +5,14 @@
 ## 目录结构
 
 ```text
-distribuild/
-├── launcher.exe # 零黑窗桌面启动入口（PE GUI 子系统：双击启动 DIT Studio，或静默运行 GUI 脚本；CLI 请统一使用 bin\dit.exe）
-├── bin/         # DIT 核心引擎 (Windows x64/x86, Linux x64/ARM64, macOS x64/ARM64) 与独立打包宿主 runners/
-├── ide/         # 独立可运行的 DIT Studio 源码 (web/ + runtime/ + extensions/vscode/)
+dit/
+├── launcher.exe # 零黑窗桌面启动入口（双击启动 DIT Studio，或静默运行 GUI 脚本；CLI 请统一使用 bin\dit.exe）
+├── bin/         # DIT 运行时 (Windows x64/x86, Linux x64/ARM64, macOS ARM64/x64) 与独立打包宿主 runners/
+├── ide/         # 独立可运行的 DIT Studio 工作台 (web/ + runtime/ + extensions/vscode/)
 ├── plugins/     # 动态多语言 Agent 插件包 (plugin.json + main.{lua,aardio} + SKILL.md，支持热重载)
-├── lib/         # 按语言分目录的标准库 (lib/aardio/、lib/lua/、lib/php/ 等，各语言运行时自动去语言前缀映射)
+├── lib/         # 按语言分目录的兼容 lib 库 (lib/aardio/、lib/lua/、lib/php/，运行时自动省略语言前缀)
 ├── example/     # 开箱即跑示例 (dit 多语言性能基准 / hpsocket / aardio / aardio-jit / lua / php / polyglot / tests)
-└── help/        # 帮助手册、函数速查总表与 19 份 aardio-ai-docs 参考文档
+└── help/        # CLI / IDE / 打包手册、内核与兼容 lib 库函数总表及 19 份 aardio-ai-docs 参考文档
 ```
 
 ## 快速开始

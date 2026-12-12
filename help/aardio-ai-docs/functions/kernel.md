@@ -96,6 +96,7 @@ var res  = aio.workers(n, lang, code [, arg])
 ```aardio
 crypto.randomBytes(n)
 crypto.constEq(a, b)
+crypto.xorMask(data, mask)
 crypto.md5(s [, hex])  |  crypto.sha1(s [, hex])  |  crypto.sha256(s [, hex])  |  crypto.sha512(s [, hex])
 crypto.hmac(algo, key, data [, hex])
 var out, nextIv = crypto.aesCtr(key, iv16, data)
