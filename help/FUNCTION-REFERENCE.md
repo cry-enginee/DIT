@@ -30,6 +30,9 @@
 | **`aio.udpBind`** | `aio.udpBind(host, port)` | 绑定异步 UDP 套接字；支持 `.sendTo(data, host, port)` / `.recvFrom([maxBytes])` / `.port()` / `.localAddr()` / `.close()` | `var u = aio.udpBind("0.0.0.0", 0); u.sendTo("hi", "127.0.0.1", 9000)` |
 | **`aio.readFile` / `writeFile`** | `aio.readFile(path)` / `aio.writeFile(path, data)` | 异步读取/写入整个文件内容 | `var s = aio.readFile("a.txt")` |
 | **`aio.workers`** | `aio.workers(n, lang, code [, arg])` | 拉起 `n` 个操作系统原生线程并行执行同语言脚本（各线程注入 `WORKER_ID`），配合 `sync.*` 实现真多核并行，返回各线程结果数组 | `aio.workers(4, "lua", "return WORKER_ID")` |
+| **`aio.cluster`** | `aio.cluster(n, host, port, lang, code [, backlog])` | 启动跨平台多 Proactor TCP 集群：单端口轮询分发新连接至 `n` 个独立 OS Worker 线程（各线程独享独立 VM 与 IOCP/epoll/kqueue，注入 `WORKER_ID`/`WORKER_COUNT`/`WORKER_PORT`/`WORKER_SRV`）；返回集群句柄支持 `.port()`/`.localAddr()`/`.workers()`/`.stop()` | `var cl = aio.cluster(6, "0.0.0.0", 8080, "aardio", workerCode)` |
+| **`aio.parseHttpRequest / Response`** | `aio.parseHttpRequest(buf)` / `aio.parseHttpResponse(buf)` | 原生单遍 HTTP/1.1 请求头/响应头快速解析（零正则、小写键、提取 `contentLength`/`keepAlive`/`isUpgrade`/`isChunked` 与 1-based `bodyOffset`） | `var req, bo = aio.parseHttpRequest(buf)` |
+| **`aio.buildHttpResponseHead / RequestHead`** | `aio.buildHttpResponseHead(code, reason, hdrs, cl, ka)` / `aio.buildHttpRequestHead(m, p, hdrs, defHdrs, hostPort, cl, ka, ua)` | 原生栈缓冲 HTTP/1.1 响应头/请求头快速拼装 | `var h = aio.buildHttpResponseHead(200, "OK", null, 4, true)` |
 | **`crypto.randomBytes`** | `crypto.randomBytes(n)` | 生成 `n` 字节操作系统密码学安全随机串（CSPRNG） | `var iv = crypto.randomBytes(12)` |
 | **`crypto.constEq`** | `crypto.constEq(a, b)` | 常量时间字节串比较，防时序侧信道攻击，返回布尔值 | `var ok = crypto.constEq(mac1, mac2)` |
 | **`crypto.xorMask`** | `crypto.xorMask(data, mask)` | 字节串循环异或掩码（对 4 字节 WebSocket 掩码走 32 位批处理加速） | `var plain = crypto.xorMask(frame, mask4)` |

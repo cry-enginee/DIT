@@ -14,6 +14,8 @@ var _idxOf  = ..string.indexOf;
 var _pack   = ..string.pack;
 var _join   = ..string.join;
 var _push   = ..table.push;
+var _parseHttpReq   = _aio ? _aio.parseHttpRequest : null;
+var _buildRespHead  = _aio ? _aio.buildHttpResponseHead : null;
 
 var hpStatusText = {
     [101] = "Switching Protocols";
@@ -250,30 +252,32 @@ class httpServer {
         if(!e || e.closed || !e.conn) return false;
         var code = statusCode : 200;
         var reason = desc : (hpStatusText[code] : "OK");
-        var bodyStr = (body !== null) ? ..tostring(body) : "";
-        var hasCL = false;
-        var hasCT = false;
-        var hasConn = false;
-        var lines = { "HTTP/1.1 " ++ ..tostring(code) ++ " " ++ reason };
-
-        if(_type(headers) == "table") {
-            for(k, v in headers) {
-                var lk = _lower(..tostring(k));
-                if(lk == "content-length") hasCL = true;
-                elseif(lk == "content-type") hasCT = true;
-                elseif(lk == "connection") hasConn = true;
-                _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+        var bodyStr = (body !== null) ? ((_type(body) == "string") ? body : ..tostring(body)) : "";
+        var ka = (e.httpReq && e.httpReq.keepAlive) ? true : false;
+        var hdrStr;
+        if(_buildRespHead) {
+            hdrStr = _buildRespHead(code, reason, (_type(headers) == "table") ? headers : null, #bodyStr, ka);
+        } else {
+            var hasCL = false;
+            var hasCT = false;
+            var hasConn = false;
+            var lines = { "HTTP/1.1 " ++ ..tostring(code) ++ " " ++ reason };
+            if(_type(headers) == "table") {
+                for(k, v in headers) {
+                    var lk = _lower(..tostring(k));
+                    if(lk == "content-length") hasCL = true;
+                    elseif(lk == "content-type") hasCT = true;
+                    elseif(lk == "connection") hasConn = true;
+                    _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+                }
             }
+            if(!hasCT) _push(lines, "Content-Type: text/plain; charset=utf-8");
+            if(!hasCL) _push(lines, "Content-Length: " ++ ..tostring(#bodyStr));
+            if(!hasConn) _push(lines, ka ? "Connection: keep-alive" : "Connection: close");
+            _push(lines, "");
+            _push(lines, "");
+            hdrStr = _join(lines, '\r\n');
         }
-        if(!hasCT) _push(lines, "Content-Type: text/plain; charset=utf-8");
-        if(!hasCL) _push(lines, "Content-Length: " ++ ..tostring(#bodyStr));
-        if(!hasConn) {
-            var ka = (e.httpReq && e.httpReq.keepAlive) ? "keep-alive" : "close";
-            _push(lines, "Connection: " ++ ka);
-        }
-        _push(lines, "");
-        _push(lines, "");
-        var hdrStr = _join(lines, '\r\n');
         var sent = (#bodyStr > 0) ? e.conn.send(hdrStr, bodyStr) : e.conn.send(hdrStr);
         if(sent === null || sent < 0) return false;
         e.responded = true;
@@ -433,56 +437,93 @@ class httpServer {
         var buf = "";
 
         while(!entry.closed && me.hpState == _hp.SS_STARTED) {
-            // 1. 读满 HTTP 请求头 (\r\n\r\n)
-            var hdrEnd = _idxOf(buf, '\r\n\r\n');
-            while(!hdrEnd) {
-                if(#buf > me.maxHeaderBytes) {
-                    me.hpCloseConn(cid, _hp.SO_RECEIVE, 431);
-                    return;
+            // 1 & 2. 读取并解析 HTTP 请求头（优先原生 C 单遍解析，零正则/零中间切片）
+            var req = null;
+            var bodyOff = 0;
+            if(_parseHttpReq) {
+                if(#buf > 0) req, bodyOff = _parseHttpReq(buf);
+                while(req === null) {
+                    if(#buf > me.maxHeaderBytes) {
+                        me.hpCloseConn(cid, _hp.SO_RECEIVE, 431);
+                        return;
+                    }
+                    var more = conn.recv(16384);
+                    if(more === null || #more == 0) {
+                        me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+                        return;
+                    }
+                    buf = (#buf == 0) ? more : (buf ++ more);
+                    req, bodyOff = _parseHttpReq(buf);
                 }
-                var more = conn.recv(4096);
-                if(more === null || #more == 0) {
-                    me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
-                    return;
+                if(req === false) {
+                    me.sendResponse(cid, "Bad Request", null, 400);
+                    break;
                 }
-                buf = (#buf == 0) ? more : (buf ++ more);
-                hdrEnd = _idxOf(buf, '\r\n\r\n');
+            } else {
+                var hdrEnd = _idxOf(buf, '\r\n\r\n');
+                while(!hdrEnd) {
+                    if(#buf > me.maxHeaderBytes) {
+                        me.hpCloseConn(cid, _hp.SO_RECEIVE, 431);
+                        return;
+                    }
+                    var more = conn.recv(16384);
+                    if(more === null || #more == 0) {
+                        me.hpCloseConn(cid, _hp.SO_RECEIVE, 0);
+                        return;
+                    }
+                    buf = (#buf == 0) ? more : (buf ++ more);
+                    hdrEnd = _idxOf(buf, '\r\n\r\n');
+                }
+                bodyOff = hdrEnd + 4;
+                var hdrBlock = _slice(buf, 1, hdrEnd - 1);
+                var lines = ..string.split(hdrBlock, '<\r\n>');
+                var reqLine = lines[1] : "";
+                var method, uri, ver = ..string.match(reqLine, "^(\S+)\s+(\S+)\s*(\S*)$");
+                if(!method || !uri) {
+                    me.sendResponse(cid, "Bad Request", null, 400);
+                    break;
+                }
+                var qPos = _idxOf(uri, "?");
+                var path = qPos ? _slice(uri, 1, qPos - 1) : uri;
+                var query = qPos ? _slice(uri, qPos + 1) : "";
+                var headers = {};
+                for(i = 2; #lines; 1) {
+                    var ln = lines[i];
+                    var cp = _idxOf(ln, ":");
+                    if(cp && cp > 1) {
+                        headers[_lower(_trim(_slice(ln, 1, cp - 1)))] = _trim(_slice(ln, cp + 1));
+                    }
+                }
+                var cl0 = ..tonumber(headers["content-length"] : "0") : 0;
+                var connHdr = _lower(headers["connection"] : "");
+                var ka0 = (ver == "HTTP/1.0") ? (_idxOf(connHdr, "keep-alive") !== null)
+                                              : (_idxOf(connHdr, "close") === null);
+                var upg0 = _lower(headers["upgrade"] : "");
+                req = {
+                    method = method; uri = uri; path = path; query = query;
+                    version = ver : "HTTP/1.1"; headers = headers;
+                    contentLength = cl0; keepAlive = ka0;
+                    isUpgrade = (upg0 == "websocket" && headers["sec-websocket-key"] !== null);
+                };
             }
 
-            var hdrBlock = _slice(buf, 1, hdrEnd - 1);
-            buf = (#buf >= hdrEnd + 4) ? _slice(buf, hdrEnd + 4) : "";
-
-            // 2. 解析请求行与请求头
-            var lines = ..string.split(hdrBlock, '<\r\n>');
-            var reqLine = lines[1] : "";
-            var method, uri, ver = ..string.match(reqLine, "^(\S+)\s+(\S+)\s*(\S*)$");
-            if(!method || !uri) {
-                me.sendResponse(cid, "Bad Request", null, 400);
-                break;
-            }
-            var qPos = _idxOf(uri, "?");
-            var path = qPos ? _slice(uri, 1, qPos - 1) : uri;
-            var query = qPos ? _slice(uri, qPos + 1) : "";
-
-            var headers = {};
-            for(i = 2; #lines; 1) {
-                var ln = lines[i];
-                var cp = _idxOf(ln, ":");
-                if(cp && cp > 1) {
-                    var k = _lower(_trim(_slice(ln, 1, cp - 1)));
-                    var v = _trim(_slice(ln, cp + 1));
-                    headers[k] = v;
-                }
-            }
-
-            var cl = ..tonumber(headers["content-length"] : "0") : 0;
+            var cl = req.contentLength;
             if(cl < 0 || cl > me.maxBodyBytes) {
                 me.sendResponse(cid, "Payload Too Large", null, 413);
                 break;
             }
-            if(#buf < cl) {
-                var parts = (#buf > 0) ? { buf } : {};
-                var got = #buf;
+            var blen = #buf;
+            var rem = blen - (bodyOff - 1);
+            var body = "";
+            if(cl == 0) {
+                buf = (rem > 0) ? _slice(buf, bodyOff) : "";
+            } elseif(rem >= cl) {
+                body = _slice(buf, bodyOff, bodyOff + cl - 1);
+                buf = (rem > cl) ? _slice(buf, bodyOff + cl) : "";
+            } else {
+                var headPart = (rem > 0) ? _slice(buf, bodyOff) : "";
+                var parts = (#headPart > 0) ? { headPart } : {};
+                var got = #headPart;
                 while(got < cl) {
                     var want = cl - got;
                     if(want < 4096) want = 4096;
@@ -496,35 +537,17 @@ class httpServer {
                     got += #more;
                 }
                 buf = _join(parts, "");
-            }
-            var body = "";
-            if(cl > 0) {
                 body = _slice(buf, 1, cl);
                 buf = (#buf > cl) ? _slice(buf, cl + 1) : "";
             }
-
-            var connHdr = _lower(headers["connection"] : "");
-            var keepAlive = (ver == "HTTP/1.0") ? (_idxOf(connHdr, "keep-alive") !== null)
-                                                 : (_idxOf(connHdr, "close") === null);
-
-            var req = {
-                method = method;
-                uri = uri;
-                path = path;
-                query = query;
-                version = ver : "HTTP/1.1";
-                headers = headers;
-                contentLength = cl;
-                body = body;
-                keepAlive = keepAlive;
-            };
+            req.body = body;
+            var keepAlive = req.keepAlive;
             entry.httpReq = req;
             entry.responded = false;
             if(me.markSilence) entry.activeMs = _hp.nowMs();
 
             // 3. WebSocket Upgrade 检测
-            var upg = _lower(headers["upgrade"] : "");
-            if(upg == "websocket" && headers["sec-websocket-key"]) {
+            if(req.isUpgrade) {
                 if(_type(me.onUpgrade) == "function") {
                     if(me.onUpgrade(me, cid, 1) == _hp.HR_ERROR) break;
                 }
@@ -554,5 +577,8 @@ class httpServer {
     };
 }
 
-// 导出内部 RFC 6455 计算函数供自测与高级用法复用
+// 导出内部 RFC 6455 计算函数与多 Proactor 集群便捷入口
 httpServer.wsAcceptKey = _wsAcceptKey;
+httpServer.cluster = function(count, ip, port, workerCode, backlog) {
+    return _aio.cluster(count : 4, ip : "0.0.0.0", port : 0, "aardio", workerCode, backlog : 512);
+};

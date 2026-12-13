@@ -83,6 +83,11 @@ var conn = aio.connect(host, port [, opts])  // .send(s) .recv([n]) .sendPack(s)
 var udp  = aio.udpBind(host, port)           // .sendTo(s, host, port) .recvFrom([n]) .port() .localAddr() .close()
 var data = aio.readFile(path)  |  aio.writeFile(path, data)
 var res  = aio.workers(n, lang, code [, arg])
+var cl   = aio.cluster(n, host, port, lang, code [, backlog]) // .port() .localAddr() .workers() .stop(); worker 内置 WORKER_ID/WORKER_COUNT/WORKER_PORT/WORKER_SRV
+var req, bodyOff = aio.parseHttpRequest(buf)
+var code, reason, hdrs, bodyOff, cl, chunked, ka = aio.parseHttpResponse(buf)
+var rh = aio.buildHttpResponseHead(code, reason, hdrs, contentLen, keepAlive)
+var qh = aio.buildHttpRequestHead(method, path, hdrs, defHdrs, hostPort, contentLen, keepAlive, userAgent)
 ```
 
 **注意**：在 `aio.spawn(fn)` 启动的异步纤程内调用 `aio.sleep` / `conn.recv` / `srv.accept` 会自动挂起并让出调度权，无需手写回调地狱。
