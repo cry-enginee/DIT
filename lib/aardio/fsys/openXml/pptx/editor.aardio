@@ -5,6 +5,7 @@ import fsys.openXml.xml;
 import fsys.openXml.uri;
 import fsys.openXml.writer;
 import fsys.openXml.docx.omml;
+import fsys.openXml.template;
 
 if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
 if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
@@ -2266,6 +2267,597 @@ self.open = function(path, options) {
         if(s.notes) obj.addNotesText(targetPos, s.notes);
         if(s.transition) obj.setTransition(targetPos, s.transition, true);
         return { index = targetPos; id = newId; partName = newPart; relationshipId = newRid; };
+    };
+
+    // =========================================================================
+    // Template & Markdown Engine: variables / tableRepeats / imageReplacements / markdown
+    // =========================================================================
+    var tpl = ..fsys.openXml.template;
+
+    var registerSlideImage = function(slidePart, info) {
+        var parts = pkg.listParts();
+        var maxNum = 0;
+        for(i = 1; #parts; 1) {
+            var nm = ..string.lower(parts[i].name);
+            var m = ..string.match(nm, "^ppt/media/image(\d+)\.");
+            if(m) {
+                var num = ..tonumber(m, 10);
+                if(num && num > maxNum) maxNum = num;
+            }
+        }
+        var fname = "image" ++ ..tostring(maxNum + 1) ++ "." ++ info.ext;
+        var mPart = "ppt/media/" ++ fname;
+        var ok, aerr = pkg.applyParts({
+            { name = mPart; data = info.data; contentType = info.contentType; }
+        });
+        if(!ok) return null, aerr;
+        var rid = nextRelId(slidePart);
+        ok, aerr = appendRelationship(slidePart, rid, r ++ "/image", "../media/" ++ fname, false);
+        if(!ok) return null, aerr;
+        return rid, mPart;
+    };
+
+    var makePicNode = function(sid, name, descr, rid, xEmu, yEmu, cxEmu, cyEmu) {
+        return x.makeElement("p:pic", {}, {
+            x.makeElement("p:nvPicPr", {}, {
+                x.makeElement("p:cNvPr", { { "id", ..tostring(sid) }, { "name", name }, { "descr", descr } }, {}, p),
+                x.makeElement("p:cNvPicPr", {}, { x.makeElement("a:picLocks", { { "noChangeAspect", "1" } }, {}, a) }, p),
+                x.makeElement("p:nvPr", {}, {}, p)
+            }, p),
+            x.makeElement("p:blipFill", {}, {
+                x.makeElement("a:blip", { { "r:embed", rid } }, {}, a),
+                x.makeElement("a:stretch", {}, { x.makeElement("a:fillRect", {}, {}, a) }, a)
+            }, p),
+            x.makeElement("p:spPr", {}, {
+                x.makeElement("a:xfrm", {}, {
+                    x.makeElement("a:off", { { "x", xEmu }, { "y", yEmu } }, {}, a),
+                    x.makeElement("a:ext", { { "cx", cxEmu }, { "cy", cyEmu } }, {}, a)
+                }, a),
+                x.makeElement("a:prstGeom", { { "prst", "rect" } }, { x.makeElement("a:avLst", {}, {}, a) }, a)
+            }, p)
+        }, p);
+    };
+
+    obj.addImage = function(index, imageSpec) {
+        var tree, root, info = getSlideTree(index);
+        if(!tree) return null, root;
+        var imgInfo, ierr = tpl.loadImageInfo(imageSpec);
+        if(!imgInfo) return null, ierr;
+        var rid, rerr = registerSlideImage(info.partName, imgInfo);
+        if(!rid) return null, rerr;
+        var sid = nextShapeId(root);
+        var s = (..type(imageSpec) == "table") ? imageSpec : {};
+        var wPt = imgInfo.widthPt || ..math.min(imgInfo.naturalWidthPt, 360);
+        var hPt = imgInfo.heightPt || (wPt * (imgInfo.pxHeight / imgInfo.pxWidth));
+        var xEmu = ptToEmuStr(s.x, 72);
+        var yEmu = ptToEmuStr(s.y, 140);
+        var cxEmu = ptToEmuStr(wPt, 300);
+        var cyEmu = ptToEmuStr(hPt, 200);
+        var nm = s.name || s.alt || ("Picture " ++ ..tostring(sid));
+        var ds = s.descr || s.alt || nm;
+        ..table.push(tree.children, makePicNode(sid, nm, ds, rid, xEmu, yEmu, cxEmu, cyEmu));
+        var ok, serr = pkg.setXml(info.partName, root);
+        if(!ok) return null, serr;
+        return { id = sid; name = nm; relationshipId = rid; };
+    };
+
+    var replaceVarsInSlideTree = function(rootEl, variables, opts) {
+        var total = 0;
+        var walk;
+        walk = function(el) {
+            if(!el || el.kind != "element") return true;
+            if(el.baseName == "p" && (el.namespaceURI == a || el.namespaceURI == "")) {
+                var c, err = tpl.replaceTokensInParagraph(el, a, "t", variables, opts);
+                if(c === null) return null, err;
+                total += c;
+                return true;
+            }
+            if(el.children) {
+                for(i = 1; #el.children; 1) {
+                    var ok, err = walk(el.children[i]);
+                    if(!ok) return null, err;
+                }
+            }
+            return true;
+        };
+        var ok, err = walk(rootEl);
+        if(!ok) return null, err;
+        return total;
+    };
+
+    // 1. variables: cross-run {{expr}} replacement across all slides, tables, notes, and comments
+    obj.renderVariables = function(variables, opts) {
+        var list, err = getSlides();
+        if(!list) return null, err;
+        if(..type(variables) != "table") return 0;
+        var total = 0;
+
+        for(si = 1; #list; 1) {
+            var sInfo = list[si];
+            var sRoot = pkg.readXml(sInfo.partName);
+            if(sRoot) {
+                var c, rerr = replaceVarsInSlideTree(sRoot, variables, opts);
+                if(c === null) return null, rerr;
+                if(c > 0) {
+                    total += c;
+                    var ok, serr = pkg.setXml(sInfo.partName, sRoot);
+                    if(!ok) return null, serr;
+                }
+            }
+            // Also replace in slide notes & comments
+            var sRels = pkg.getRelationships(sInfo.partName) : {};
+            for(ri = 1; #sRels; 1) {
+                var rel = sRels[ri];
+                if(rel.external || !rel.partName || !pkg.hasPart(rel.partName)) continue;
+                var rt = rel.type : "";
+                if(..string.endsWith(rt, "/notesSlide")) {
+                    var nRoot = pkg.readXml(rel.partName);
+                    if(nRoot) {
+                        var nc, nerr = replaceVarsInSlideTree(nRoot, variables, opts);
+                        if(nc === null) return null, nerr;
+                        if(nc > 0) {
+                            total += nc;
+                            pkg.setXml(rel.partName, nRoot);
+                        }
+                    }
+                } elseif(..string.endsWith(rt, "/comments")) {
+                    var cRoot = pkg.readXml(rel.partName);
+                    if(cRoot) {
+                        var changed = false;
+                        var cms = x.children(cRoot, p, "cm");
+                        for(ci = 1; #cms; 1) {
+                            var tNode = x.child(cms[ci], p, "text");
+                            if(tNode) {
+                                var nt, nc = tpl.interpolate(x.text(tNode), variables, opts);
+                                if(nt === null) return null, nc;
+                                if(nc > 0) {
+                                    tNode.children = { x.makeText(nt) };
+                                    total += nc;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if(changed) pkg.setXml(rel.partName, cRoot);
+                    }
+                }
+            }
+        }
+        return total;
+    };
+
+    // 2. tableRepeats: clone template <a:tr> rows in PPTX tables preserving all cell styling
+    var pptRowContainsText = function(trNode, needle) {
+        var found = false;
+        var walk;
+        walk = function(el) {
+            if(found || !el || el.kind != "element") return;
+            if(el.baseName == "p") {
+                if(..string.indexOf(tpl.findTextInParagraph(el, a, "t"), needle)) found = true;
+                return;
+            }
+            if(el.children) for(i = 1; #el.children; 1) walk(el.children[i]);
+        };
+        walk(trNode);
+        return found;
+    };
+
+    obj.repeatTableRows = function(tableRepeats, opts) {
+        var list, err = getSlides();
+        if(!list) return null, err;
+        if(..type(tableRepeats) != "table") return 0;
+
+        var specList = {};
+        if(tableRepeats.rows !== null) ..table.push(specList, tableRepeats);
+        elseif(#tableRepeats > 0) specList = tableRepeats;
+        else {
+            for(k, v in tableRepeats) {
+                if(..type(v) == "table") ..table.push(specList, { key = k; rows = v; });
+            }
+        }
+
+        var globalFallback = (..type(opts) == "table") ? (opts.variables || opts.fallback) : null;
+        var expandedTotal = 0;
+
+        for(spi = 1; #specList; 1) {
+            var spec = specList[spi];
+            if(..type(spec) != "table") continue;
+            var rows = spec.rows : {};
+            var removeEmpty = true;
+            if(spec.removeEmpty === false) removeEmpty = false;
+
+            var sStart = 1;
+            var sEnd = #list;
+            if(..type(spec.slideIndex) == "number") { sStart = spec.slideIndex; sEnd = spec.slideIndex; }
+
+            var needles = {};
+            if(spec.match) ..table.push(needles, ..tostring(spec.match));
+            if(spec.key) {
+                ..table.push(needles, "{{" ++ ..tostring(spec.key) ++ ".");
+                ..table.push(needles, "{{" ++ ..tostring(spec.key) ++ "}}");
+            }
+            if(#rows > 0 && ..type(rows[1]) == "table") {
+                for(rk, _ in rows[1]) if(..type(rk) == "string") ..table.push(needles, "{{" ++ rk);
+            }
+
+            var doneSpec = false;
+            for(si = sStart; sEnd; 1) {
+                if(si < 1 || si > #list) continue;
+                var sInfo = list[si];
+                var sRoot = pkg.readXml(sInfo.partName);
+                if(!sRoot) continue;
+
+                var tblNodes = findDescendants(sRoot, function(el) { return el.baseName == "tbl" && (el.namespaceURI == a || el.namespaceURI == ""); });
+                var targetTbl = null;
+                var targetTrIdx = null;
+
+                if(..type(spec.tableIndex) == "number" && ..type(spec.rowIndex) == "number") {
+                    targetTbl = tblNodes[spec.tableIndex];
+                    if(targetTbl && targetTbl.children) {
+                        var trSeq = 0;
+                        for(ci = 1; #targetTbl.children; 1) {
+                            if(targetTbl.children[ci].kind == "element" && targetTbl.children[ci].baseName == "tr") {
+                                trSeq += 1;
+                                if(trSeq == spec.rowIndex) { targetTrIdx = ci; break; }
+                            }
+                        }
+                    }
+                } else {
+                    for(ti = 1; #tblNodes; 1) {
+                        var tbl = tblNodes[ti];
+                        if(!tbl.children) continue;
+                        for(ci = 1; #tbl.children; 1) {
+                            var ch = tbl.children[ci];
+                            if(ch.kind == "element" && ch.baseName == "tr") {
+                                for(ni = 1; #needles; 1) {
+                                    if(pptRowContainsText(ch, needles[ni])) { targetTbl = tbl; targetTrIdx = ci; break; }
+                                }
+                                if(targetTbl) break;
+                            }
+                        }
+                        if(targetTbl) break;
+                    }
+                }
+
+                if(targetTbl && targetTrIdx) {
+                    var tplRow = targetTbl.children[targetTrIdx];
+                    ..table.remove(targetTbl.children, targetTrIdx);
+                    if(#rows == 0) {
+                        if(!removeEmpty) {
+                            var emptyC = tpl.cloneXmlNode(tplRow);
+                            replaceVarsInSlideTree(emptyC, {}, { missing = "empty" });
+                            ..table.insert(targetTbl.children, emptyC, targetTrIdx);
+                        }
+                    } else {
+                        for(ri = 1; #rows; 1) {
+                            var item = rows[ri];
+                            var rowCtx = {};
+                            if(..type(item) == "table") for(k, v in item) rowCtx[k] = v;
+                            else { rowCtx["value"] = item; if(spec.key) rowCtx[spec.key] = item; }
+                            rowCtx["@index"] = ri;
+                            rowCtx["@index0"] = ri - 1;
+                            rowCtx["@count"] = #rows;
+                            rowCtx["@first"] = (ri == 1);
+                            rowCtx["@last"] = (ri == #rows);
+
+                            var cloned = tpl.cloneXmlNode(tplRow);
+                            var c, rerr = replaceVarsInSlideTree(cloned, rowCtx, {
+                                prefix = spec.key;
+                                fallback = spec.variables || globalFallback;
+                                missing = (..type(opts) == "table" && opts.missing) ? opts.missing : (spec.missing : "keep");
+                            });
+                            if(c === null) return null, rerr;
+                            ..table.insert(targetTbl.children, cloned, targetTrIdx + ri - 1);
+                            expandedTotal += 1;
+                        }
+                    }
+                    var ok, serr = pkg.setXml(sInfo.partName, sRoot);
+                    if(!ok) return null, serr;
+                    doneSpec = true;
+                    break;
+                }
+            }
+        }
+        return expandedTotal;
+    };
+
+    // 3. imageReplacements: replace <p:pic> by name/descr/media OR convert matching {{placeholder}} shape into <p:pic>
+    obj.replaceImages = function(imageReplacements, opts) {
+        var list, err = getSlides();
+        if(!list) return null, err;
+        if(..type(imageReplacements) != "table") return 0;
+
+        var items = {};
+        if(#imageReplacements > 0) {
+            items = imageReplacements;
+        } else {
+            for(k, v in imageReplacements) {
+                var entry = (..type(v) == "table") ? ..table.assign({}, v) : { path = v; };
+                entry.target = k;
+                ..table.push(items, entry);
+            }
+        }
+
+        var total = 0;
+        for(ii = 1; #items; 1) {
+            var item = items[ii];
+            if(..type(item) != "table" || item.target === null) continue;
+            var imgInfo, ierr = tpl.loadImageInfo(item);
+            if(!imgInfo) return null, ierr;
+
+            var sStart = 1;
+            var sEnd = #list;
+            if(..type(item.slideIndex) == "number") { sStart = item.slideIndex; sEnd = item.slideIndex; }
+            var targetStr = ..tostring(item.target);
+            var targetLow = ..string.lower(targetStr);
+            var phAlt = ..string.startsWith(targetStr, "{{") ? targetStr : ("{{" ++ targetStr ++ "}}");
+            var itemReplaced = 0;
+
+            for(si = sStart; sEnd; 1) {
+                if(si < 1 || si > #list) continue;
+                var tree, sRoot, sInfo = getSlideTree(si);
+                if(!tree) continue;
+                var sRels = pkg.getRelationships(sInfo.partName) : {};
+                var relById = {};
+                for(ri = 1; #sRels; 1) relById[sRels[ri].id] = sRels[ri];
+                var slideDirty = false;
+
+                // Pass 1: match existing <p:pic>
+                var pics = findDescendants(tree, function(el) { return el.baseName == "pic" && el.namespaceURI == p; });
+                for(pi = 1; #pics; 1) {
+                    var pic = pics[pi];
+                    var nv = x.child(pic, p, "nvPicPr");
+                    var cNv = nv ? x.child(nv, p, "cNvPr") : null;
+                    var bf = x.child(pic, p, "blipFill");
+                    var blip = bf ? x.child(bf, a, "blip") : null;
+                    var emb = blip ? (x.attribute(blip, "embed", r) || x.attribute(blip, "r:embed")) : null;
+                    var rel = emb ? relById[emb] : null;
+                    var mPart = rel ? (rel.partName : "") : "";
+                    var mBase = ..string.match(mPart, "([^/]+)$") : "";
+
+                    var matched = false;
+                    if(cNv) {
+                        var nm = ..string.lower(x.attribute(cNv, "name") : "");
+                        var ds = ..string.lower(x.attribute(cNv, "descr") : "");
+                        var tt = ..string.lower(x.attribute(cNv, "title") : "");
+                        if(nm == targetLow || ds == targetLow || tt == targetLow) matched = true;
+                    }
+                    if(!matched && (#mPart > 0 && ..string.lower(mPart) == targetLow || #mBase > 0 && ..string.lower(mBase) == targetLow)) matched = true;
+
+                    if(matched && blip) {
+                        var newRid, rerr = registerSlideImage(sInfo.partName, imgInfo);
+                        if(!newRid) return null, rerr;
+                        if(blip.attrs) {
+                            var updated = false;
+                            for(ai = 1; #blip.attrs; 1) {
+                                if(blip.attrs[ai].localName == "embed") { blip.attrs[ai].value = newRid; updated = true; break; }
+                            }
+                            if(!updated) x.setAttribute(blip, "r:embed", newRid);
+                        } else {
+                            x.setAttribute(blip, "r:embed", newRid);
+                        }
+                        slideDirty = true;
+                        itemReplaced += 1;
+                    }
+                }
+
+                // Pass 2: match <p:sp> containing {{target}} placeholder and replace with <p:pic> at same geometry
+                if(itemReplaced == 0 && tree.children) {
+                    for(ci = 1; #tree.children; 1) {
+                        var ch = tree.children[ci];
+                        if(ch.kind == "element" && ch.baseName == "sp" && ch.namespaceURI == p) {
+                            var txBody = x.child(ch, p, "txBody");
+                            var spText = txBody ? x.text(txBody) : "";
+                            if(..string.indexOf(spText, targetStr) || (phAlt != targetStr && ..string.indexOf(spText, phAlt))) {
+                                var spPr = x.child(ch, p, "spPr");
+                                var xfrm = spPr ? x.child(spPr, a, "xfrm") : null;
+                                var off = xfrm ? x.child(xfrm, a, "off") : null;
+                                var ext = xfrm ? x.child(xfrm, a, "ext") : null;
+                                var xEmu = (off && x.attribute(off, "x")) ? x.attribute(off, "x") : ptToEmuStr(item.x, 72);
+                                var yEmu = (off && x.attribute(off, "y")) ? x.attribute(off, "y") : ptToEmuStr(item.y, 120);
+                                var cxEmu = (ext && x.attribute(ext, "cx")) ? x.attribute(ext, "cx") : ptToEmuStr(imgInfo.widthPt, 360);
+                                var cyEmu = (ext && x.attribute(ext, "cy")) ? x.attribute(ext, "cy") : ptToEmuStr(imgInfo.heightPt, 240);
+                                var newRid, rerr = registerSlideImage(sInfo.partName, imgInfo);
+                                if(!newRid) return null, rerr;
+                                var sid = nextShapeId(sRoot);
+                                tree.children[ci] = makePicNode(sid, item.name || targetStr, item.descr || targetStr, newRid, xEmu, yEmu, cxEmu, cyEmu);
+                                slideDirty = true;
+                                itemReplaced += 1;
+                            }
+                        }
+                    }
+                }
+
+                if(slideDirty) {
+                    var ok, serr = pkg.setXml(sInfo.partName, sRoot);
+                    if(!ok) return null, serr;
+                }
+            }
+            total += itemReplaced;
+        }
+        return total;
+    };
+
+    // 4. markdown: render Markdown onto slides (split by --- into multiple slides, or replace {{placeholder}})
+    var applyMdBlocksToSlide = function(slideIdx, blocks) {
+        var curY = 36;
+        var hasTitle = false;
+        var bodyLines = {};
+        var flushBody = function() {
+            if(#bodyLines > 0) {
+                var h = ..math.min(340, ..math.max(60, #bodyLines * 28 + 16));
+                obj.addTextBox(slideIdx, { name = "Body"; text = ..string.join(bodyLines, '\n'); x = 48; y = curY; width = 864; height = h; fontSize = 18; });
+                curY += h + 14;
+                bodyLines = {};
+            }
+        };
+        for(bi = 1; #blocks; 1) {
+            var b = blocks[bi];
+            if(b.kind == "heading" && !hasTitle) {
+                hasTitle = true;
+                obj.addTextBox(slideIdx, { name = "Title"; text = b.text; x = 48; y = 30; width = 864; height = 56; fontSize = 28; bold = true; });
+                curY = 100;
+            } elseif(b.kind == "heading") {
+                flushBody();
+                obj.addTextBox(slideIdx, { text = b.text; x = 48; y = curY; width = 864; height = 40; fontSize = 22; bold = true; });
+                curY += 46;
+            } elseif(b.kind == "paragraph" || b.kind == "quote") {
+                ..table.push(bodyLines, (b.kind == "quote" ? "“" ++ b.text ++ "”" : b.text));
+            } elseif(b.kind == "list") {
+                for(li = 1; #b.items; 1) {
+                    var mark = b.ordered ? (..tostring(li) ++ ". ") : "• ";
+                    ..table.push(bodyLines, mark ++ b.items[li].text);
+                }
+            } elseif(b.kind == "code") {
+                flushBody();
+                var h = ..math.min(220, ..math.max(60, #..string.split(b.text : "", '\n') * 20 + 20));
+                obj.addTextBox(slideIdx, { text = b.text; x = 48; y = curY; width = 864; height = h; fontSize = 14; });
+                curY += h + 12;
+            } elseif(b.kind == "table") {
+                flushBody();
+                var rows = {};
+                for(ri = 1; #b.rows; 1) ..table.push(rows, b.rows[ri].values);
+                var h = ..math.min(240, #rows * 34);
+                obj.addTable(slideIdx, { rows = rows; x = 48; y = curY; width = 864; height = h; });
+                curY += h + 14;
+            } elseif(b.kind == "equation") {
+                flushBody();
+                obj.addEquation(slideIdx, b.expression, { x = 60; y = curY; width = 840; height = 64; });
+                curY += 72;
+            } elseif(b.kind == "image") {
+                flushBody();
+                obj.addImage(slideIdx, { path = b.src; alt = b.alt; name = b.alt; x = 72; y = curY; width = 360; });
+                curY += 200;
+            } elseif(b.kind == "note") {
+                obj.addNotesText(slideIdx, b.text);
+            }
+        }
+        flushBody();
+    };
+
+    obj.appendMarkdownSlides = function(mdText, opts) {
+        var allBlocks = tpl.parseMarkdown(mdText, opts);
+        var groups = {};
+        var cur = {};
+        for(i = 1; #allBlocks; 1) {
+            var b = allBlocks[i];
+            if(b.kind == "rule") {
+                if(#cur > 0) { ..table.push(groups, cur); cur = {}; }
+            } elseif(b.kind == "heading" && b.level == 1 && #cur > 0) {
+                ..table.push(groups, cur);
+                cur = { b };
+            } else {
+                ..table.push(cur, b);
+            }
+        }
+        if(#cur > 0) ..table.push(groups, cur);
+        for(gi = 1; #groups; 1) {
+            var res, err = obj.addSlide({});
+            if(!res) return null, err;
+            applyMdBlocksToSlide(res.index, groups[gi]);
+        }
+        return #groups;
+    };
+
+    obj.replaceWithMarkdown = function(placeholder, mdText, opts) {
+        var list, err = getSlides();
+        if(!list) return null, err;
+        var ph = ..tostring(placeholder : "");
+        if(#ph == 0) return 0;
+        var phAlt = ..string.startsWith(ph, "{{") ? ph : ("{{" ++ ph ++ "}}");
+        var blocks = tpl.parseMarkdown(mdText, opts);
+        var plainLines = {};
+        for(bi = 1; #blocks; 1) {
+            var b = blocks[bi];
+            if(b.kind == "list") {
+                for(li = 1; #b.items; 1) ..table.push(plainLines, (b.ordered ? (..tostring(li) ++ ". ") : "• ") ++ b.items[li].text);
+            } elseif(b.kind == "heading" || b.kind == "paragraph" || b.kind == "quote" || b.kind == "code") {
+                ..table.push(plainLines, b.text);
+            }
+        }
+        var mdPlain = ..string.join(plainLines, '\n');
+        var replaced = 0;
+
+        for(si = 1; #list; 1) {
+            var tree, sRoot, sInfo = getSlideTree(si);
+            if(!tree || !tree.children) continue;
+            var hit = false;
+            for(ci = 1; #tree.children; 1) {
+                var ch = tree.children[ci];
+                if(ch.kind == "element" && ch.baseName == "sp" && ch.namespaceURI == p) {
+                    var txBody = x.child(ch, p, "txBody");
+                    var spText = txBody ? x.text(txBody) : "";
+                    if(..string.indexOf(spText, ph) || (phAlt != ph && ..string.indexOf(spText, phAlt))) {
+                        // Replace txBody paragraphs directly so multi-line Markdown lines render cleanly
+                        var bodyPr = x.child(txBody, a, "bodyPr") || x.makeElement("a:bodyPr", { { "wrap", "square" } }, {}, a);
+                        var lstStyle = x.child(txBody, a, "lstStyle") || x.makeElement("a:lstStyle", {}, {}, a);
+                        var newTxChs = { bodyPr, lstStyle };
+                        for(li = 1; #plainLines; 1) {
+                            ..table.push(newTxChs, x.makeElement("a:p", {}, {
+                                x.makeElement("a:r", {}, {
+                                    x.makeElement("a:rPr", { { "lang", "zh-CN" }, { "sz", "1600" } }, {}, a),
+                                    x.makeElement("a:t", {}, { x.makeText(plainLines[li]) }, a)
+                                }, a)
+                            }, a));
+                        }
+                        if(#plainLines == 0) ..table.push(newTxChs, x.makeElement("a:p", {}, {}, a));
+                        txBody.children = newTxChs;
+                        pkg.setXml(sInfo.partName, sRoot);
+                        // Also add structured tables/equations/notes from the Markdown block to this slide
+                        for(bi = 1; #blocks; 1) {
+                            if(blocks[bi].kind == "table") {
+                                var rows = {};
+                                for(ri = 1; #blocks[bi].rows; 1) ..table.push(rows, blocks[bi].rows[ri].values);
+                                obj.addTable(si, { rows = rows; x = 48; y = 260; width = 864; height = #rows * 34; });
+                            } elseif(blocks[bi].kind == "equation") {
+                                obj.addEquation(si, blocks[bi].expression, { x = 60; y = 380; width = 800; height = 64; });
+                            } elseif(blocks[bi].kind == "note") {
+                                obj.addNotesText(si, blocks[bi].text);
+                            }
+                        }
+                        hit = true;
+                        replaced += 1;
+                    }
+                }
+            }
+        }
+        return replaced;
+    };
+
+    // 5. One-stop template rendering: tableRepeats -> markdown -> imageReplacements -> variables
+    obj.renderTemplate = function(spec, opts) {
+        if(..type(spec) != "table") return null, "template spec must be a table";
+        var summary = { tableRepeats = 0; markdown = 0; imageReplacements = 0; variables = 0; };
+        var rOpts = (..type(opts) == "table") ? opts : {};
+
+        if(spec.tableRepeats) {
+            var c, err = obj.repeatTableRows(spec.tableRepeats, { variables = spec.variables; missing = rOpts.missing; });
+            if(c === null) return null, err;
+            summary.tableRepeats = c;
+        }
+        if(spec.markdown) {
+            if(..type(spec.markdown) == "string") {
+                var c, err = obj.appendMarkdownSlides(spec.markdown, rOpts);
+                if(c === null) return null, err;
+                summary.markdown = c;
+            } elseif(..type(spec.markdown) == "table") {
+                for(k, v in spec.markdown) {
+                    var c, err = obj.replaceWithMarkdown(k, v, rOpts);
+                    if(c === null) return null, err;
+                    summary.markdown += c;
+                }
+            }
+        }
+        if(spec.imageReplacements) {
+            var c, err = obj.replaceImages(spec.imageReplacements, rOpts);
+            if(c === null) return null, err;
+            summary.imageReplacements = c;
+        }
+        if(spec.variables) {
+            var c, err = obj.renderVariables(spec.variables, rOpts);
+            if(c === null) return null, err;
+            summary.variables = c;
+        }
+        return summary;
     };
 
     obj.changedParts = function() {

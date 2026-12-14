@@ -4,6 +4,7 @@ import fsys.openXml.editor;
 import fsys.openXml.xml;
 import fsys.openXml.uri;
 import fsys.openXml.docx.omml;
+import fsys.openXml.template;
 
 if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
 if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
@@ -15,10 +16,14 @@ namespace ..fsys.openXml.docx.editor;
 var x = ..fsys.openXml.xml;
 var u = ..fsys.openXml.uri;
 var omml = ..fsys.openXml.docx.omml;
+var tpl = ..fsys.openXml.template;
 
 var NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 var NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 var NS_M = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+var NS_WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+var NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main";
+var NS_PIC = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 var NS_RELS = "http://schemas.openxmlformats.org/package/2006/relationships";
 var CT_COMMENTS = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
 var CT_SETTINGS = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
@@ -37,8 +42,11 @@ self.open = function(path, options) {
     if(!docRoot) { pkgEd.close(); return null, rerr; }
     var wUri = docRoot.namespaceURI;
     if(docRoot.baseName != "document") { pkgEd.close(); return null, "not a valid docx document"; }
-    // Ensure xmlns:m is declared on root so added equations serialize cleanly
+    // Ensure namespaces for added equations & drawings are declared on root
     if(!x.attribute(docRoot, "xmlns:m")) x.setAttribute(docRoot, "xmlns:m", NS_M);
+    if(!x.attribute(docRoot, "xmlns:wp")) x.setAttribute(docRoot, "xmlns:wp", NS_WP);
+    if(!x.attribute(docRoot, "xmlns:a")) x.setAttribute(docRoot, "xmlns:a", NS_A);
+    if(!x.attribute(docRoot, "xmlns:pic")) x.setAttribute(docRoot, "xmlns:pic", NS_PIC);
 
     var body = x.child(docRoot, wUri, "body");
     if(!body) { pkgEd.close(); return null, "docx missing body"; }
@@ -234,7 +242,7 @@ self.open = function(path, options) {
                                 count += 1;
                                 docDirty = true;
                                 if(!asRevision) {
-                                    var replaced = ..string.replace(cur, "@" ++ oldS, newS);
+                                    var replaced = ..string.replaceLiteral(cur, oldS, newS);
                                     tNode.children = { x.makeText(replaced) };
                                     x.setAttribute(tNode, "xml:space", "preserve");
                                 } else {
@@ -392,6 +400,808 @@ self.open = function(path, options) {
             settingsPart = sPart;
         }
         return true;
+    };
+
+    // =========================================================================
+    // Template & Markdown Engine: variables / tableRepeats / imageReplacements / markdown
+    // =========================================================================
+    var nextMediaNum = function() {
+        var parts = pkgEd.listParts();
+        var maxNum = 0;
+        for(i = 1; #parts; 1) {
+            var nm = ..string.lower(parts[i].name);
+            var m = ..string.match(nm, "^word/media/image(\d+)\.");
+            if(m) {
+                var num = ..tonumber(m, 10);
+                if(num && num > maxNum) maxNum = num;
+            }
+        }
+        return maxNum + 1;
+    };
+
+    var nextDrawingId = function() {
+        var maxId = 100;
+        var scan;
+        scan = function(el) {
+            if(!el || el.kind != "element") return;
+            if(el.baseName == "docPr" || el.baseName == "cNvPr") {
+                var idv = ..tonumber(x.attribute(el, "id"), 10);
+                if(idv && idv > maxId) maxId = idv;
+            }
+            if(el.children) for(i = 1; #el.children; 1) scan(el.children[i]);
+        };
+        scan(docRoot);
+        return maxId + 1;
+    };
+
+    var addDocRelationship = function(relType, target, external) {
+        maxRid += 1;
+        var rid = "rId" ++ ..tostring(maxRid);
+        var attrs = { { "Id", rid }, { "Type", relType }, { "Target", target } };
+        if(external) ..table.push(attrs, { "TargetMode", "External" });
+        ..table.push(relsRoot.children, x.makeElement("Relationship", attrs, {}, NS_RELS));
+        relsDirty = true;
+        return rid;
+    };
+
+    var addPartRelationship = function(partName, relType, target) {
+        if(partName == mainPart) return addDocRelationship(relType, target, false);
+        var rp = u.relationshipPart(partName);
+        var rRoot = pkgEd.hasPart(rp) ? pkgEd.readXml(rp) : x.makeElement("Relationships", { { "xmlns", NS_RELS } }, {}, NS_RELS);
+        var localMax = 0;
+        if(rRoot.children) {
+            for(i = 1; #rRoot.children; 1) {
+                var ch = rRoot.children[i];
+                if(ch.kind == "element" && ch.baseName == "Relationship") {
+                    var n = ..tonumber(..string.match(x.attribute(ch, "Id") : "", "^rId(\d+)$"), 10);
+                    if(n && n > localMax) localMax = n;
+                }
+            }
+        }
+        var rid = "rId" ++ ..tostring(localMax + 1);
+        ..table.push(rRoot.children, x.makeElement("Relationship", {
+            { "Id", rid }, { "Type", relType }, { "Target", target }
+        }, {}, NS_RELS));
+        pkgEd.writeEntry(rp, x.serialize(rRoot, true));
+        return rid;
+    };
+
+    var registerMediaImage = function(info) {
+        var mNum = nextMediaNum();
+        var fname = "image" ++ ..tostring(mNum) ++ "." ++ info.ext;
+        var partName = "word/media/" ++ fname;
+        var ok, aerr = pkgEd.applyParts({
+            { name = partName; data = info.data; contentType = info.contentType; }
+        });
+        if(!ok) return null, aerr;
+        return partName, "media/" ++ fname;
+    };
+
+    var makeInlineDrawingRun = function(info, rid, name, descr) {
+        var did = nextDrawingId();
+        var wPt = info.widthPt || ..math.min(info.naturalWidthPt, 420);
+        var hPt = info.heightPt || (wPt * (info.pxHeight / info.pxWidth));
+        var cx = ..tostring(..math.floor(wPt * 12700 + 0.5));
+        var cy = ..tostring(..math.floor(hPt * 12700 + 0.5));
+        var nm = x.escape(name || info.alt || ("Image " ++ ..tostring(did)));
+        var ds = x.escape(descr || info.alt || name || ("Image " ++ ..tostring(did)));
+        var frag = '<w:r xmlns:w="' ++ wUri ++ '" xmlns:r="' ++ NS_R ++ '" xmlns:wp="' ++ NS_WP ++ '" xmlns:a="' ++ NS_A ++ '" xmlns:pic="' ++ NS_PIC ++ '">'
+            ++ '<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
+            ++ '<wp:extent cx="' ++ cx ++ '" cy="' ++ cy ++ '"/>'
+            ++ '<wp:docPr id="' ++ ..tostring(did) ++ '" name="' ++ nm ++ '" descr="' ++ ds ++ '"/>'
+            ++ '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+            ++ '<a:graphic><a:graphicData uri="' ++ NS_PIC ++ '">'
+            ++ '<pic:pic><pic:nvPicPr><pic:cNvPr id="' ++ ..tostring(did) ++ '" name="' ++ nm ++ '" descr="' ++ ds ++ '"/><pic:cNvPicPr/></pic:nvPicPr>'
+            ++ '<pic:blipFill><a:blip r:embed="' ++ rid ++ '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            ++ '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' ++ cx ++ '" cy="' ++ cy ++ '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
+            ++ '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
+        var node, perr = x.parse(frag);
+        if(!node) return null, perr;
+        // Strip redundant xmlns attrs now that docRoot declares them
+        if(node.attrs) {
+            var kept = {};
+            for(i = 1; #node.attrs; 1) {
+                if(!..string.startsWith(node.attrs[i].name, "xmlns:")) ..table.push(kept, node.attrs[i]);
+            }
+            node.attrs = (#kept > 0) ? kept : null;
+        }
+        return node;
+    };
+
+    var replaceVarsInTree = function(rootEl, variables, opts) {
+        var total = 0;
+        var walk;
+        walk = function(el) {
+            if(!el || el.kind != "element") return true;
+            if(el.baseName == "p" && (el.namespaceURI == wUri || el.namespaceURI == "")) {
+                var cnt, rerr = tpl.replaceTokensInParagraph(el, wUri, "t", variables, opts);
+                if(cnt === null) return null, rerr;
+                total += cnt;
+                return true;
+            }
+            if(el.children) {
+                for(i = 1; #el.children; 1) {
+                    var ok, rerr = walk(el.children[i]);
+                    if(!ok) return null, rerr;
+                }
+            }
+            return true;
+        };
+        var ok, err = walk(rootEl);
+        if(!ok) return null, err;
+        return total;
+    };
+
+    // 1. variables: cross-run {{expr}} replacement across body, tables, headers, footers, comments, footnotes, endnotes
+    ed.renderVariables = function(variables, opts) {
+        if(closed) return null, "editor closed";
+        if(..type(variables) != "table") return 0;
+        var total = 0;
+        var bodyCnt, berr = replaceVarsInTree(body, variables, opts);
+        if(bodyCnt === null) return null, berr;
+        if(bodyCnt > 0) { total += bodyCnt; docDirty = true; }
+
+        // Also update headers, footers, footnotes, endnotes, and comments
+        var curRels = pkgEd.getRelationships(mainPart) : {};
+        for(i = 1; #curRels; 1) {
+            var rel = curRels[i];
+            if(rel.external || !rel.partName || !pkgEd.hasPart(rel.partName)) continue;
+            var rt = rel.type : "";
+            if(..string.endsWith(rt, "/header") || ..string.endsWith(rt, "/footer")
+                || ..string.endsWith(rt, "/footnotes") || ..string.endsWith(rt, "/endnotes")) {
+                var subRoot = pkgEd.readXml(rel.partName);
+                if(subRoot) {
+                    var sc, serr = replaceVarsInTree(subRoot, variables, opts);
+                    if(sc === null) return null, serr;
+                    if(sc > 0) {
+                        total += sc;
+                        pkgEd.setPart(rel.partName, x.serialize(subRoot, true));
+                    }
+                }
+            } elseif(..string.endsWith(rt, "/comments")) {
+                var cRoot = ensureCommentsRoot();
+                if(cRoot) {
+                    var cc, cerr = replaceVarsInTree(cRoot, variables, opts);
+                    if(cc === null) return null, cerr;
+                    if(cc > 0) { total += cc; commentsDirty = true; }
+                }
+            }
+        }
+        return total;
+    };
+
+    // 2. tableRepeats: clone template <w:tr> rows preserving full cell/border/font styling
+    var collectTables;
+    collectTables = function(container, out) {
+        if(!container || !container.children) return;
+        for(i = 1; #container.children; 1) {
+            var ch = container.children[i];
+            if(ch.kind == "element") {
+                if(ch.baseName == "tbl") ..table.push(out, ch);
+                collectTables(ch, out);
+            }
+        }
+    };
+
+    var rowContainsText = function(trNode, needle) {
+        var found = false;
+        var walk;
+        walk = function(el) {
+            if(found || !el || el.kind != "element") return;
+            if(el.baseName == "p") {
+                if(..string.indexOf(tpl.findTextInParagraph(el, wUri, "t"), needle)) found = true;
+                return;
+            }
+            if(el.children) for(i = 1; #el.children; 1) walk(el.children[i]);
+        };
+        walk(trNode);
+        return found;
+    };
+
+    ed.repeatTableRows = function(tableRepeats, opts) {
+        if(closed) return null, "editor closed";
+        if(..type(tableRepeats) != "table") return 0;
+
+        // Normalize input: accept single spec, array of specs, or { keyName = rowsArray } map
+        var specList = {};
+        if(tableRepeats.rows !== null) {
+            ..table.push(specList, tableRepeats);
+        } elseif(#tableRepeats > 0) {
+            specList = tableRepeats;
+        } else {
+            for(k, v in tableRepeats) {
+                if(..type(v) == "table") ..table.push(specList, { key = k; rows = v; });
+            }
+        }
+
+        var globalFallback = (..type(opts) == "table") ? (opts.variables || opts.fallback) : null;
+        var expandedTotal = 0;
+
+        for(si = 1; #specList; 1) {
+            var spec = specList[si];
+            if(..type(spec) != "table") continue;
+            var rows = spec.rows : {};
+            var removeEmpty = true;
+            if(spec.removeEmpty === false) removeEmpty = false;
+
+            var allTables = {};
+            collectTables(body, allTables);
+
+            var targetTbl = null;
+            var targetTrChildIdx = null;
+
+            if(..type(spec.tableIndex) == "number") {
+                targetTbl = allTables[spec.tableIndex];
+                if(targetTbl && targetTbl.children) {
+                    var wantRow = (..type(spec.rowIndex) == "number") ? spec.rowIndex : 2;
+                    var seenTr = 0;
+                    for(ci = 1; #targetTbl.children; 1) {
+                        var ch = targetTbl.children[ci];
+                        if(ch.kind == "element" && ch.baseName == "tr") {
+                            seenTr += 1;
+                            if(seenTr == wantRow) { targetTrChildIdx = ci; break; }
+                        }
+                    }
+                }
+            } else {
+                // Auto-locate template row by spec.match, {{key.}}, or row field placeholders
+                var needles = {};
+                if(spec.match) ..table.push(needles, ..tostring(spec.match));
+                if(spec.key) {
+                    ..table.push(needles, "{{" ++ ..tostring(spec.key) ++ ".");
+                    ..table.push(needles, "{{" ++ ..tostring(spec.key) ++ "}}");
+                }
+                if(#rows > 0 && ..type(rows[1]) == "table") {
+                    for(rk, _ in rows[1]) {
+                        if(..type(rk) == "string") ..table.push(needles, "{{" ++ rk);
+                    }
+                }
+                for(ti = 1; #allTables; 1) {
+                    var tbl = allTables[ti];
+                    if(!tbl.children) continue;
+                    for(ci = 1; #tbl.children; 1) {
+                        var ch = tbl.children[ci];
+                        if(ch.kind == "element" && ch.baseName == "tr") {
+                            for(ni = 1; #needles; 1) {
+                                if(rowContainsText(ch, needles[ni])) {
+                                    targetTbl = tbl;
+                                    targetTrChildIdx = ci;
+                                    break;
+                                }
+                            }
+                            if(targetTbl) break;
+                        }
+                    }
+                    if(targetTbl) break;
+                }
+            }
+
+            if(!targetTbl || !targetTrChildIdx) continue;
+            var tplRow = targetTbl.children[targetTrChildIdx];
+            ..table.remove(targetTbl.children, targetTrChildIdx);
+            docDirty = true;
+
+            if(#rows == 0) {
+                if(!removeEmpty) {
+                    var emptyClone = tpl.cloneXmlNode(tplRow);
+                    replaceVarsInTree(emptyClone, {}, { missing = "empty" });
+                    ..table.insert(targetTbl.children, emptyClone, targetTrChildIdx);
+                }
+                continue;
+            }
+
+            for(ri = 1; #rows; 1) {
+                var item = rows[ri];
+                var rowCtx = {};
+                if(..type(item) == "table") {
+                    for(k, v in item) rowCtx[k] = v;
+                } else {
+                    rowCtx["value"] = item;
+                    if(spec.key) rowCtx[spec.key] = item;
+                }
+                rowCtx["@index"] = ri;
+                rowCtx["@index0"] = ri - 1;
+                rowCtx["@count"] = #rows;
+                rowCtx["@first"] = (ri == 1);
+                rowCtx["@last"] = (ri == #rows);
+
+                var cloned = tpl.cloneXmlNode(tplRow);
+                var rOpts = {
+                    prefix = spec.key;
+                    fallback = spec.variables || globalFallback;
+                    missing = (..type(opts) == "table" && opts.missing) ? opts.missing : (spec.missing : "keep");
+                };
+                var cnt, rerr = replaceVarsInTree(cloned, rowCtx, rOpts);
+                if(cnt === null) return null, rerr;
+                ..table.insert(targetTbl.children, cloned, targetTrChildIdx + ri - 1);
+                expandedTotal += 1;
+            }
+        }
+        return expandedTotal;
+    };
+
+    // 3. imageReplacements: replace existing <w:drawing> by docPr name/descr/media/index OR insert at {{placeholder}}
+    var updateDrawingInRoot = function(rootEl, partName, target, info) {
+        var partRels = pkgEd.getRelationships(partName) : {};
+        var relById = {};
+        for(i = 1; #partRels; 1) relById[partRels[i].id] = partRels[i];
+
+        var targetIsNum = (..type(target) == "number");
+        var targetLow = "";
+        if(!targetIsNum) targetLow = ..string.lower(..tostring(target));
+        var drawingIdx = 0;
+        var replaced = 0;
+
+        var findChildRec;
+        findChildRec = function(el, bn) {
+            if(!el || !el.children) return null;
+            for(i = 1; #el.children; 1) {
+                var ch = el.children[i];
+                if(ch.kind == "element") {
+                    if(ch.baseName == bn) return ch;
+                    var f = findChildRec(ch, bn);
+                    if(f) return f;
+                }
+            }
+            return null;
+        };
+
+        var walk;
+        walk = function(el) {
+            if(!el || el.kind != "element") return true;
+            if(el.baseName == "drawing") {
+                drawingIdx += 1;
+                var docPr = findChildRec(el, "docPr");
+                var cNvPr = findChildRec(el, "cNvPr");
+                var blip = findChildRec(el, "blip");
+                var embedId = blip ? (x.attribute(blip, "embed", NS_R) || x.attribute(blip, "r:embed")) : null;
+                var rel = embedId ? relById[embedId] : null;
+                var mediaPart = rel ? (rel.partName : "") : "";
+                var mediaBase = ..string.match(mediaPart, "([^/]+)$") : "";
+
+                var matched = false;
+                if(targetIsNum) {
+                    if(drawingIdx == target) matched = true;
+                } else {
+                    var cands = {};
+                    if(docPr) {
+                        if(x.attribute(docPr, "name")) ..table.push(cands, x.attribute(docPr, "name"));
+                        if(x.attribute(docPr, "descr")) ..table.push(cands, x.attribute(docPr, "descr"));
+                        if(x.attribute(docPr, "title")) ..table.push(cands, x.attribute(docPr, "title"));
+                    }
+                    if(cNvPr) {
+                        if(x.attribute(cNvPr, "name")) ..table.push(cands, x.attribute(cNvPr, "name"));
+                        if(x.attribute(cNvPr, "descr")) ..table.push(cands, x.attribute(cNvPr, "descr"));
+                    }
+                    if(#mediaPart > 0) ..table.push(cands, mediaPart);
+                    if(#mediaBase > 0) ..table.push(cands, mediaBase);
+                    for(ci = 1; #cands; 1) {
+                        if(..string.lower(cands[ci]) == targetLow) { matched = true; break; }
+                    }
+                }
+
+                if(matched && blip) {
+                    var newPart, relTarget = registerMediaImage(info);
+                    if(!newPart) return null, relTarget;
+                    var newRid = addPartRelationship(partName, NS_R ++ "/image", relTarget);
+                    // Update r:embed attribute
+                    if(blip.attrs) {
+                        var updated = false;
+                        for(ai = 1; #blip.attrs; 1) {
+                            if(blip.attrs[ai].localName == "embed") { blip.attrs[ai].value = newRid; updated = true; break; }
+                        }
+                        if(!updated) x.setAttribute(blip, "r:embed", newRid);
+                    } else {
+                        x.setAttribute(blip, "r:embed", newRid);
+                    }
+                    // Update extent if explicit widthPt/heightPt provided
+                    if(info.widthPt || info.heightPt) {
+                        var ext = findChildRec(el, "extent");
+                        var oldCx = ext ? ..tonumber(x.attribute(ext, "cx"), 10) : null;
+                        var oldCy = ext ? ..tonumber(x.attribute(ext, "cy"), 10) : null;
+                        var wPt = info.widthPt || (oldCx ? (oldCx / 12700) : info.naturalWidthPt);
+                        var hPt = info.heightPt || (info.keepAspect ? (wPt * (info.pxHeight / info.pxWidth)) : (oldCy ? (oldCy / 12700) : info.naturalHeightPt));
+                        var cxStr = ..tostring(..math.floor(wPt * 12700 + 0.5));
+                        var cyStr = ..tostring(..math.floor(hPt * 12700 + 0.5));
+                        if(ext) { x.setAttribute(ext, "cx", cxStr); x.setAttribute(ext, "cy", cyStr); }
+                        var spPr = findChildRec(el, "spPr");
+                        var aExt = spPr ? findChildRec(spPr, "ext") : null;
+                        if(aExt) { x.setAttribute(aExt, "cx", cxStr); x.setAttribute(aExt, "cy", cyStr); }
+                    }
+                    replaced += 1;
+                }
+                return true;
+            }
+            if(el.children) {
+                for(i = 1; #el.children; 1) {
+                    var ok, err = walk(el.children[i]);
+                    if(!ok) return null, err;
+                }
+            }
+            return true;
+        };
+
+        var ok, err = walk(rootEl);
+        if(!ok) return null, err;
+        return replaced;
+    };
+
+    var insertImageAtPlaceholder = function(container, placeholder, info, labelName) {
+        var inserted = 0;
+        var phAlt = ..string.startsWith(placeholder, "{{") ? placeholder : ("{{" ++ placeholder ++ "}}");
+        var walk;
+        walk = function(el) {
+            if(!el || el.kind != "element") return true;
+            if(el.baseName == "p") {
+                var full = tpl.findTextInParagraph(el, wUri, "t");
+                var hit = null;
+                if(..string.indexOf(full, placeholder)) hit = placeholder;
+                elseif(phAlt != placeholder && ..string.indexOf(full, phAlt)) hit = phAlt;
+                if(hit) {
+                    var newPart, relTarget = registerMediaImage(info);
+                    if(!newPart) return null, relTarget;
+                    var rid = addDocRelationship(NS_R ++ "/image", relTarget, false);
+                    var runNode, rerr = makeInlineDrawingRun(info, rid, labelName || placeholder, labelName || placeholder);
+                    if(!runNode) return null, rerr;
+                    // Remove placeholder text via cross-run empty replacement or keep surrounding text
+                    var remain = ..string.replace(full, "@" ++ hit, "");
+                    // Rebuild paragraph keeping pPr + remaining text (if any) + inline drawing
+                    var pPr = x.child(el, wUri, "pPr");
+                    var newChs = {};
+                    if(pPr) ..table.push(newChs, pPr);
+                    if(#..string.trim(remain) > 0) {
+                        ..table.push(newChs, x.makeElement("w:r", {}, {
+                            x.makeElement("w:t", { { "xml:space", "preserve" } }, { x.makeText(remain) }, wUri)
+                        }, wUri));
+                    }
+                    ..table.push(newChs, runNode);
+                    el.children = newChs;
+                    inserted += 1;
+                }
+                return true;
+            }
+            if(el.children) {
+                for(i = 1; #el.children; 1) {
+                    var ok, err = walk(el.children[i]);
+                    if(!ok) return null, err;
+                }
+            }
+            return true;
+        };
+        var ok, err = walk(container);
+        if(!ok) return null, err;
+        return inserted;
+    };
+
+    ed.replaceImage = function(target, imageSpec, opts) {
+        if(closed) return null, "editor closed";
+        var info, ierr = tpl.loadImageInfo(imageSpec);
+        if(!info) return null, ierr;
+        var count = 0;
+        var c1, e1 = updateDrawingInRoot(body, mainPart, target, info);
+        if(c1 === null) return null, e1;
+        if(c1 > 0) { count += c1; docDirty = true; }
+
+        // Check headers & footers too
+        var curRels = pkgEd.getRelationships(mainPart) : {};
+        for(i = 1; #curRels; 1) {
+            var rel = curRels[i];
+            if(rel.external || !rel.partName || !pkgEd.hasPart(rel.partName)) continue;
+            var rt = rel.type : "";
+            if(..string.endsWith(rt, "/header") || ..string.endsWith(rt, "/footer")) {
+                var subRoot = pkgEd.readXml(rel.partName);
+                if(subRoot) {
+                    var sc, se = updateDrawingInRoot(subRoot, rel.partName, target, info);
+                    if(sc === null) return null, se;
+                    if(sc > 0) {
+                        count += sc;
+                        pkgEd.setPart(rel.partName, x.serialize(subRoot, true));
+                    }
+                }
+            }
+        }
+
+        // Pass 2: if no existing <w:drawing> matched, insert inline drawing at {{target}} text placeholder
+        if(count == 0 && ..type(target) == "string") {
+            var c2, e2 = insertImageAtPlaceholder(body, target, info, target);
+            if(c2 === null) return null, e2;
+            if(c2 > 0) { count += c2; docDirty = true; }
+        }
+        return count;
+    };
+
+    ed.replaceImages = function(imageReplacements, opts) {
+        if(closed) return null, "editor closed";
+        if(..type(imageReplacements) != "table") return 0;
+        var total = 0;
+        if(#imageReplacements > 0) {
+            for(i = 1; #imageReplacements; 1) {
+                var item = imageReplacements[i];
+                if(..type(item) == "table" && item.target !== null) {
+                    var c, err = ed.replaceImage(item.target, item, opts);
+                    if(c === null) return null, err;
+                    total += c;
+                }
+            }
+        } else {
+            for(k, v in imageReplacements) {
+                var c, err = ed.replaceImage(k, v, opts);
+                if(c === null) return null, err;
+                total += c;
+            }
+        }
+        return total;
+    };
+
+    // 4. markdown: convert Markdown AST blocks directly to native ECMA-376 <w:p> / <w:tbl> / <m:oMathPara> / <w:drawing>
+    var mdRunsToNodes = function(runs) {
+        var out = {};
+        if(!runs) return out;
+        for(i = 1; #runs; 1) {
+            var r = runs[i];
+            if(r.equation) {
+                var eqNode = x.parse(omml.toXml(r.equation, false, true));
+                if(eqNode) ..table.push(out, eqNode);
+                continue;
+            }
+            var rPrChs = {};
+            if(r.bold) ..table.push(rPrChs, x.makeElement("w:b", {}, {}, wUri));
+            if(r.italic) ..table.push(rPrChs, x.makeElement("w:i", {}, {}, wUri));
+            if(r.strike) ..table.push(rPrChs, x.makeElement("w:strike", {}, {}, wUri));
+            if(r.code || r.font) {
+                var fn = r.font : "Consolas";
+                ..table.push(rPrChs, x.makeElement("w:rFonts", { { "w:ascii", fn }, { "w:hAnsi", fn } }, {}, wUri));
+            }
+            if(r.code) {
+                ..table.push(rPrChs, x.makeElement("w:shd", { { "w:val", "clear" }, { "w:color", "auto" }, { "w:fill", "F0F2F5" } }, {}, wUri));
+            }
+            if(r.hyperlink) {
+                ..table.push(rPrChs, x.makeElement("w:color", { { "w:val", "0969DA" } }, {}, wUri));
+                ..table.push(rPrChs, x.makeElement("w:u", { { "w:val", "single" } }, {}, wUri));
+            }
+            var rChs = {};
+            if(#rPrChs > 0) ..table.push(rChs, x.makeElement("w:rPr", {}, rPrChs, wUri));
+            ..table.push(rChs, x.makeElement("w:t", { { "xml:space", "preserve" } }, { x.makeText(r.text : "") }, wUri));
+            var runEl = x.makeElement("w:r", {}, rChs, wUri);
+            if(r.hyperlink) {
+                var lowUrl = ..string.lower(r.hyperlink);
+                if(..string.startsWith(lowUrl, "http://") || ..string.startsWith(lowUrl, "https://") || ..string.startsWith(lowUrl, "mailto:")) {
+                    var rid = addDocRelationship(NS_R ++ "/hyperlink", r.hyperlink, true);
+                    ..table.push(out, x.makeElement("w:hyperlink", { { "r:id", rid }, { "w:history", "1" } }, { runEl }, wUri));
+                } else {
+                    ..table.push(out, runEl);
+                }
+            } else {
+                ..table.push(out, runEl);
+            }
+        }
+        return out;
+    };
+
+    var markdownToXmlNodes = function(mdText, opts) {
+        var blocks = tpl.parseMarkdown(mdText, opts);
+        var nodes = {};
+        for(bi = 1; #blocks; 1) {
+            var b = blocks[bi];
+            if(b.kind == "heading") {
+                var lvl = b.level : 1;
+                if(lvl < 1) lvl = 1;
+                if(lvl > 6) lvl = 6;
+                var chs = {
+                    x.makeElement("w:pPr", {}, {
+                        x.makeElement("w:pStyle", { { "w:val", "Heading" ++ ..tostring(lvl) } }, {}, wUri)
+                    }, wUri)
+                };
+                var rNodes = mdRunsToNodes(b.runs);
+                for(ri = 1; #rNodes; 1) ..table.push(chs, rNodes[ri]);
+                ..table.push(nodes, x.makeElement("w:p", {}, chs, wUri));
+            } elseif(b.kind == "equation") {
+                var eqNode = x.parse(omml.toXml(b.expression, true, true));
+                if(eqNode) ..table.push(nodes, x.makeElement("w:p", {}, { eqNode }, wUri));
+            } elseif(b.kind == "code") {
+                var pPr = x.makeElement("w:pPr", {}, {
+                    x.makeElement("w:shd", { { "w:val", "clear" }, { "w:color", "auto" }, { "w:fill", "F6F8FA" } }, {}, wUri)
+                }, wUri);
+                var lines = ..string.split(b.text : "", '\n');
+                var rChs = {
+                    x.makeElement("w:rPr", {}, {
+                        x.makeElement("w:rFonts", { { "w:ascii", "Consolas" }, { "w:hAnsi", "Consolas" } }, {}, wUri),
+                        x.makeElement("w:sz", { { "w:val", "19" } }, {}, wUri)
+                    }, wUri)
+                };
+                for(li = 1; #lines; 1) {
+                    if(li > 1) ..table.push(rChs, x.makeElement("w:br", {}, {}, wUri));
+                    ..table.push(rChs, x.makeElement("w:t", { { "xml:space", "preserve" } }, { x.makeText(lines[li]) }, wUri));
+                }
+                ..table.push(nodes, x.makeElement("w:p", {}, { pPr, x.makeElement("w:r", {}, rChs, wUri) }, wUri));
+            } elseif(b.kind == "quote") {
+                var pPr = x.makeElement("w:pPr", {}, {
+                    x.makeElement("w:pBdr", {}, {
+                        x.makeElement("w:left", { { "w:val", "single" }, { "w:sz", "18" }, { "w:space", "8" }, { "w:color", "D0D7DE" } }, {}, wUri)
+                    }, wUri),
+                    x.makeElement("w:ind", { { "w:left", "360" } }, {}, wUri)
+                }, wUri);
+                var chs = { pPr };
+                var rNodes = mdRunsToNodes(b.runs);
+                for(ri = 1; #rNodes; 1) ..table.push(chs, rNodes[ri]);
+                ..table.push(nodes, x.makeElement("w:p", {}, chs, wUri));
+            } elseif(b.kind == "rule") {
+                var pPr = x.makeElement("w:pPr", {}, {
+                    x.makeElement("w:pBdr", {}, {
+                        x.makeElement("w:bottom", { { "w:val", "single" }, { "w:sz", "6" }, { "w:space", "4" }, { "w:color", "D0D7DE" } }, {}, wUri)
+                    }, wUri)
+                }, wUri);
+                ..table.push(nodes, x.makeElement("w:p", {}, { pPr }, wUri));
+            } elseif(b.kind == "list") {
+                for(li = 1; #b.items; 1) {
+                    var it = b.items[li];
+                    var indLeft = ..tostring(360 + (it.level : 0) * 360);
+                    var pPr = x.makeElement("w:pPr", {}, {
+                        x.makeElement("w:ind", { { "w:left", indLeft }, { "w:hanging", "240" } }, {}, wUri)
+                    }, wUri);
+                    var prefix = b.ordered ? (..tostring(li) ++ ". ") : "• ";
+                    var chs = {
+                        pPr,
+                        x.makeElement("w:r", {}, {
+                            x.makeElement("w:t", { { "xml:space", "preserve" } }, { x.makeText(prefix) }, wUri)
+                        }, wUri)
+                    };
+                    var rNodes = mdRunsToNodes(it.runs);
+                    for(ri = 1; #rNodes; 1) ..table.push(chs, rNodes[ri]);
+                    ..table.push(nodes, x.makeElement("w:p", {}, chs, wUri));
+                }
+            } elseif(b.kind == "table") {
+                var rows = b.rows : {};
+                var colCnt = 0;
+                for(ri = 1; #rows; 1) if(#rows[ri].cells > colCnt) colCnt = #rows[ri].cells;
+                if(colCnt > 0) {
+                    var colW = ..tostring(..math.floor(9026 / colCnt));
+                    var gridCols = {};
+                    for(ci = 1; colCnt; 1) ..table.push(gridCols, x.makeElement("w:gridCol", { { "w:w", colW } }, {}, wUri));
+                    var tblPr = x.makeElement("w:tblPr", {}, {
+                        x.makeElement("w:tblW", { { "w:w", "9026" }, { "w:type", "dxa" } }, {}, wUri),
+                        x.makeElement("w:tblBorders", {}, {
+                            x.makeElement("w:top", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri),
+                            x.makeElement("w:left", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri),
+                            x.makeElement("w:bottom", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri),
+                            x.makeElement("w:right", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri),
+                            x.makeElement("w:insideH", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri),
+                            x.makeElement("w:insideV", { { "w:val", "single" }, { "w:sz", "4" }, { "w:color", "D0D7DE" } }, {}, wUri)
+                        }, wUri)
+                    }, wUri);
+                    var tblChs = { tblPr, x.makeElement("w:tblGrid", {}, gridCols, wUri) };
+                    for(ri = 1; #rows; 1) {
+                        var trChs = {};
+                        if(rows[ri].header) ..table.push(trChs, x.makeElement("w:trPr", {}, { x.makeElement("w:tblHeader", {}, {}, wUri) }, wUri));
+                        for(ci = 1; colCnt; 1) {
+                            var cellObj = rows[ri].cells[ci];
+                            var tcPrChs = { x.makeElement("w:tcW", { { "w:w", colW }, { "w:type", "dxa" } }, {}, wUri) };
+                            if(rows[ri].header) {
+                                ..table.push(tcPrChs, x.makeElement("w:shd", { { "w:val", "clear" }, { "w:color", "auto" }, { "w:fill", "F6F8FA" } }, {}, wUri));
+                            }
+                            var pChs = cellObj ? mdRunsToNodes(cellObj.runs) : {};
+                            ..table.push(trChs, x.makeElement("w:tc", {}, {
+                                x.makeElement("w:tcPr", {}, tcPrChs, wUri),
+                                x.makeElement("w:p", {}, pChs, wUri)
+                            }, wUri));
+                        }
+                        ..table.push(tblChs, x.makeElement("w:tr", {}, trChs, wUri));
+                    }
+                    ..table.push(nodes, x.makeElement("w:tbl", {}, tblChs, wUri));
+                }
+            } elseif(b.kind == "image") {
+                var imgInfo = tpl.loadImageInfo(b.src);
+                if(imgInfo) {
+                    var newPart, relTarget = registerMediaImage(imgInfo);
+                    if(newPart) {
+                        var rid = addDocRelationship(NS_R ++ "/image", relTarget, false);
+                        var runNode = makeInlineDrawingRun(imgInfo, rid, b.alt, b.alt);
+                        if(runNode) ..table.push(nodes, x.makeElement("w:p", {}, { runNode }, wUri));
+                    }
+                } else {
+                    ..table.push(nodes, x.makeElement("w:p", {}, {
+                        x.makeElement("w:r", {}, { x.makeElement("w:t", { { "xml:space", "preserve" } }, { x.makeText("[" ++ (b.alt : "image") ++ "]") }, wUri) }, wUri)
+                    }, wUri));
+                }
+            } elseif(b.kind == "paragraph") {
+                var rNodes = mdRunsToNodes(b.runs);
+                ..table.push(nodes, x.makeElement("w:p", {}, rNodes, wUri));
+            }
+        }
+        return nodes;
+    };
+
+    ed.appendMarkdown = function(mdText, opts) {
+        if(closed) return null, "editor closed";
+        var nodes = markdownToXmlNodes(mdText, opts);
+        var insIdx = findSectPrIndex();
+        for(i = 1; #nodes; 1) {
+            ..table.insert(body.children, nodes[i], insIdx + i - 1);
+        }
+        if(#nodes > 0) docDirty = true;
+        return #nodes;
+    };
+
+    ed.replaceWithMarkdown = function(placeholder, mdText, opts) {
+        if(closed) return null, "editor closed";
+        var ph = ..tostring(placeholder : "");
+        if(#ph == 0) return 0;
+        var phAlt = ..string.startsWith(ph, "{{") ? ph : ("{{" ++ ph ++ "}}");
+        var replaced = 0;
+
+        var walkContainer;
+        walkContainer = function(container) {
+            if(!container || !container.children) return;
+            var i = 1;
+            while(i <= #container.children) {
+                var ch = container.children[i];
+                if(ch.kind == "element") {
+                    if(ch.baseName == "p") {
+                        var full = tpl.findTextInParagraph(ch, wUri, "t");
+                        if(..string.indexOf(full, ph) || (phAlt != ph && ..string.indexOf(full, phAlt))) {
+                            var nodes = markdownToXmlNodes(mdText, opts);
+                            ..table.remove(container.children, i);
+                            for(ni = 1; #nodes; 1) {
+                                ..table.insert(container.children, nodes[ni], i + ni - 1);
+                            }
+                            if(#nodes == 0 && container.baseName == "tc") {
+                                // WordprocessingML requires every <w:tc> to end with a <w:p>
+                                ..table.insert(container.children, x.makeElement("w:p", {}, {}, wUri), i);
+                                i += 1;
+                            } else {
+                                i += #nodes;
+                            }
+                            replaced += 1;
+                            docDirty = true;
+                            continue;
+                        }
+                    } elseif(ch.baseName == "tbl" || ch.baseName == "tr" || ch.baseName == "tc") {
+                        walkContainer(ch);
+                    }
+                }
+                i += 1;
+            }
+        };
+        walkContainer(body);
+        return replaced;
+    };
+
+    // 5. One-stop template rendering: tableRepeats -> markdown -> imageReplacements -> variables
+    ed.renderTemplate = function(spec, opts) {
+        if(closed) return null, "editor closed";
+        if(..type(spec) != "table") return null, "template spec must be a table";
+        var summary = { tableRepeats = 0; markdown = 0; imageReplacements = 0; variables = 0; };
+        var rOpts = (..type(opts) == "table") ? opts : {};
+
+        if(spec.tableRepeats) {
+            var c, err = ed.repeatTableRows(spec.tableRepeats, { variables = spec.variables; missing = rOpts.missing; });
+            if(c === null) return null, err;
+            summary.tableRepeats = c;
+        }
+        if(spec.markdown) {
+            if(..type(spec.markdown) == "string") {
+                var c, err = ed.appendMarkdown(spec.markdown, rOpts);
+                if(c === null) return null, err;
+                summary.markdown = c;
+            } elseif(..type(spec.markdown) == "table") {
+                for(k, v in spec.markdown) {
+                    var c, err = ed.replaceWithMarkdown(k, v, rOpts);
+                    if(c === null) return null, err;
+                    summary.markdown += c;
+                }
+            }
+        }
+        if(spec.imageReplacements) {
+            var c, err = ed.replaceImages(spec.imageReplacements, rOpts);
+            if(c === null) return null, err;
+            summary.imageReplacements = c;
+        }
+        if(spec.variables) {
+            var c, err = ed.renderVariables(spec.variables, rOpts);
+            if(c === null) return null, err;
+            summary.variables = c;
+        }
+        return summary;
     };
 
     ed.save = function(outputPath, saveOpts) {

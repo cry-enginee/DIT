@@ -15,6 +15,14 @@ var _win = ..win;
 var _u32 = ::User32;
 var _g32 = ::Gdi32;
 
+// Enable Per-Monitor V2 DPI awareness on Windows 10 1607+ before any window is created
+try {
+    var apiSetProcDpiCtx = _u32.api("SetProcessDpiAwarenessContext", "bool(pointer ctx)");
+    if(!apiSetProcDpiCtx(topointer(-4)/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/)) {
+        apiSetProcDpiCtx(topointer(-3)/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE*/);
+    }
+}
+
 // Win32 UI API bindings (unified x86/x64 via `addr` / `pointer`)
 var apiRegisterClassExW      = _u32.api("RegisterClassExW", "WORD(struct lpwcx)");
 var apiUnregisterClassW      = _u32.api("UnregisterClassW", "bool(ustring cls, addr hInst)");
@@ -66,6 +74,9 @@ var WM_COPYDATA         = 0x004A;
 var WM_NOTIFY           = 0x004E;
 var WM_DISPLAYCHANGE    = 0x007E;
 var WM_NCLBUTTONDOWN    = 0x00A1;
+var WM_KEYDOWN          = 0x0100;
+var WM_KEYUP            = 0x0101;
+var WM_CHAR             = 0x0102;
 var WM_COMMAND          = 0x0111;
 var WM_SYSCOMMAND       = 0x0112;
 var WM_TIMER            = 0x0113;
@@ -75,9 +86,15 @@ var WM_CTLCOLOREDIT     = 0x0133;
 var WM_CTLCOLORLISTBOX  = 0x0134;
 var WM_CTLCOLORBTN      = 0x0135;
 var WM_CTLCOLORSTATIC   = 0x0138;
+var WM_MOUSEMOVE        = 0x0200;
 var WM_LBUTTONDOWN      = 0x0201;
 var WM_LBUTTONUP        = 0x0202;
 var WM_LBUTTONDBLCLK    = 0x0203;
+var WM_RBUTTONDOWN      = 0x0204;
+var WM_RBUTTONUP        = 0x0205;
+var WM_MBUTTONDOWN      = 0x0207;
+var WM_MBUTTONUP        = 0x0208;
+var WM_MOUSEWHEEL       = 0x020A;
 var WM_ENTERSIZEMOVE    = 0x0231;
 var WM_EXITSIZEMOVE     = 0x0232;
 var WM_DROPFILES        = 0x0233;
@@ -105,6 +122,7 @@ var plusByHwnd = {};
 var nextCtrlId = 1001;
 var nextTimerId = 1;
 var defaultFont = null;
+var scaledDefaultFonts = {};
 var classesRegistered = false;
 var shuttingDown = false;
 var formWndProcCb = null;
@@ -113,7 +131,15 @@ var formClassName = "DIT_WIN_FORM_CLS";
 var plusClassName = "DIT_WIN_PLUS_CLS";
 var classGcGuard = null;
 
-var getDefaultFont = function() {
+var getDefaultFont = function(scaleY) {
+    if(scaleY && scaleY != 1) {
+        var h = -..math.round(13 * scaleY);
+        if(h > -8) h = -8;
+        if(!scaledDefaultFonts[h]) {
+            scaledDefaultFonts[h] = apiCreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI");
+        }
+        if(scaledDefaultFonts[h]) return scaledDefaultFonts[h];
+    }
     if(!defaultFont) {
         defaultFont = apiCreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI");
         if(!defaultFont) defaultFont = apiGetStockObject(17);
@@ -279,6 +305,7 @@ defaultProc[WM_TIMER] = function(form, hwnd, message, wParam, lParam) {
 };
 
 defaultProc[WM_SIZE] = function(form, hwnd, message, wParam, lParam) {
+    if(form.dpiScalingActive) return 0;
     if(wParam == 1) { // SIZE_MINIMIZED
         form.prevSizeStatus = "minimized";
         if(type(form.onMinimized) == "function") form.onMinimized();
@@ -309,6 +336,9 @@ defaultProc[WM_MOVE] = function(form, hwnd, message, wParam, lParam) {
 defaultProc[WM_SHOWWINDOW] = function(form, hwnd, message, wParam, lParam) {
     if(hwnd == form.hwnd) {
         if(wParam != 0) form.wasShown = true;
+        if(type(form._beforeShowWindowInCustom) == "function") {
+            form._beforeShowWindowInCustom(wParam != 0, lParam);
+        }
         if(type(form.beforeShowWindow) == "function") {
             form.beforeShowWindow(wParam != 0, lParam);
         }
@@ -632,11 +662,15 @@ defaultProc[WM_DROPFILES] = function(form, hwnd, message, wParam, lParam) {
 };
 
 defaultProc[WM_DPICHANGED] = function(form, hwnd, message, wParam, lParam) {
+    var dpiX = ::HIWORD(wParam);
+    var dpiY = ::LOWORD(wParam);
+    var rc = lParam ? ..raw.convert(topointer(lParam), ::RECT()) : null;
     if(type(form.onDpiChanged) == "function") {
-        var dpiX = ::HIWORD(wParam);
-        var dpiY = ::LOWORD(wParam);
-        var rc = lParam ? ..raw.convert(topointer(lParam), ::RECT()) : ::RECT();
-        return form.onDpiChanged(dpiX, dpiY, rc);
+        return form.onDpiChanged(dpiX, dpiY, rc || ::RECT());
+    }
+    if(!form.disableDpiScaling && dpiX > 0 && dpiY > 0 && type(form.enableDpiScaling) == "function") {
+        form.enableDpiScaling(dpiX / 96, dpiY / 96, rc);
+        return 0;
     }
     return null;
 };
@@ -704,6 +738,11 @@ defaultProc[WM_MOUSEACTIVATE] = function(form, hwnd, message, wParam, lParam) {
     return null;
 };
 
+defaultProc[WM_MOUSEMOVE] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onMouseMove) == "function") return form.onMouseMove(wParam, lParam);
+    return null;
+};
+
 defaultProc[WM_LBUTTONDOWN] = function(form, hwnd, message, wParam, lParam) {
     if(type(form.onMouseDown) == "function") return form.onMouseDown(wParam, lParam);
     return null;
@@ -721,6 +760,56 @@ defaultProc[WM_LBUTTONDBLCLK] = function(form, hwnd, message, wParam, lParam) {
         var ok, r = call(cb, form, wParam, lParam);
         if(ok) return r;
     }
+    return null;
+};
+
+defaultProc[WM_RBUTTONDOWN] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onRightMouseDown) == "function") return form.onRightMouseDown(wParam, lParam);
+    return null;
+};
+
+defaultProc[WM_RBUTTONUP] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onRightMouseUp) == "function") return form.onRightMouseUp(wParam, lParam);
+    return null;
+};
+
+defaultProc[WM_MBUTTONDOWN] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onMiddleMouseDown) == "function") return form.onMiddleMouseDown(wParam, lParam);
+    return null;
+};
+
+defaultProc[WM_MBUTTONUP] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onMiddleMouseUp) == "function") return form.onMiddleMouseUp(wParam, lParam);
+    return null;
+};
+
+defaultProc[WM_MOUSEWHEEL] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onMouseWheel) == "function") {
+        var delta = (wParam >> 16) & 0xFFFF;
+        if(delta >= 0x8000) delta = delta - 0x10000;
+        return form.onMouseWheel(wParam & 0xFFFF, delta, lParam);
+    }
+    return null;
+};
+
+defaultProc[WM_KEYDOWN] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onKeyDown) == "function") {
+        var r = form.onKeyDown(wParam, lParam, (lParam & 0x40000000) != 0);
+        if(r !== null) return r;
+    }
+    if(wParam == 0x1B/*_VK_ESCAPE*/ && form.isModal && type(form.onCancel) == "function") {
+        return form.onCancel();
+    }
+    return null;
+};
+
+defaultProc[WM_KEYUP] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onKeyUp) == "function") return form.onKeyUp(wParam, lParam);
+    return null;
+};
+
+defaultProc[WM_CHAR] = function(form, hwnd, message, wParam, lParam) {
+    if(type(form.onChar) == "function") return form.onChar(wParam, lParam);
     return null;
 };
 
@@ -853,19 +942,23 @@ var formWndProc = function(hwnd, msg, wParam, lParam) {
     var form = formByHwnd[hwnd];
     if(!form) return apiDefWindowProcW(hwnd, msg, wParam, lParam);
 
-    if(type(form.wndproc) == "function") {
-        var r = form.wndproc(hwnd, msg, wParam, lParam);
+    var wp = form[["wndproc__"]];
+    if(type(wp) == "function") {
+        var r = form.wndproc__(hwnd, msg, wParam, lParam);
         if(r !== null && msg != WM_DESTROY) return r;
-    } elseif(type(form.wndproc) == "table") {
-        var fn = form.wndproc[msg];
+    } elseif(type(form[["wndproc"]]) == "function") {
+        var r = form[["wndproc"]](hwnd, msg, wParam, lParam);
+        if(r !== null && msg != WM_DESTROY) return r;
+    } elseif(type(form[["wndproc"]]) == "table") {
+        var fn = form[["wndproc"]][msg];
         if(type(fn) == "function") {
             var r = fn(hwnd, msg, wParam, lParam);
             if(r !== null && msg != WM_DESTROY) return r;
         }
     }
 
-    if(msg == WM_DESTROY && type(form.tailWndproc) == "function") {
-        try { form.tailWndproc(hwnd, msg, wParam, lParam); } catch(e) {}
+    if(msg == WM_DESTROY && type(form[["tailWndproc"]]) == "function") {
+        try { form[["tailWndproc"]](hwnd, msg, wParam, lParam); } catch(e) {}
     }
 
     var handler = defaultProc[msg];
@@ -874,8 +967,8 @@ var formWndProc = function(hwnd, msg, wParam, lParam) {
         if(r !== null) return r;
     }
 
-    if(msg != WM_DESTROY && type(form.tailWndproc) == "function") {
-        var r = form.tailWndproc(hwnd, msg, wParam, lParam);
+    if(msg != WM_DESTROY && type(form[["tailWndproc"]]) == "function") {
+        var r = form[["tailWndproc"]](hwnd, msg, wParam, lParam);
         if(r !== null) return r;
     }
 
@@ -1030,7 +1123,7 @@ var makeControl = function(form, def, ctrlId) {
         elseif(def.align == "right") style = style | 0x0002;
     } elseif(clsName == "static") {
         winCls = "STATIC";
-        style = style | 0x0100;
+        if(def.notify) style = style | 0x0100;
         if(def.center) style = style | 0x0200;
         if(def.align == "center") style = style | 0x0001;
         elseif(def.align == "right") style = style | 0x0002;
@@ -1063,17 +1156,24 @@ var makeControl = function(form, def, ctrlId) {
     var height = def.height !== null ? def.height : ((def.bottom !== null ? def.bottom : top + 28) - top);
     if(width < 0) width = 0;
     if(height < 0) height = 0;
+    var defRect = ::RECT(left, top, left + width, top + height);
+    var sx = form[["dpiScaleX"]] : 1;
+    var sy = form[["dpiScaleY"]] : 1;
+    var createLeft = (sx != 1) ? ..math.round(left * sx) : left;
+    var createTop  = (sy != 1) ? ..math.round(top * sy) : top;
+    var createW    = (sx != 1) ? ..math.round(width * sx) : width;
+    var createH    = (sy != 1) ? ..math.round(height * sy) : height;
 
     var initText = tostring(def.text : "");
     var hwnd = apiCreateWindowExW(
         exStyle, winCls, initText, style,
-        left, top, width, height,
+        createLeft, createTop, createW, createH,
         form.hwnd, ctrlId, .._HINSTANCE : 0, null
     );
 
     var ctrlFont = createFontFromSpec(def.font);
     if(hwnd && !isPlus) {
-        var useFont = ctrlFont : (form.hFont ? form.hFont : getDefaultFont());
+        var useFont = ctrlFont : (form.hFont ? form.hFont : getDefaultFont(sy));
         _win.sendMessage(hwnd, WM_SETFONT, useFont, 1);
     }
 
@@ -1082,6 +1182,10 @@ var makeControl = function(form, def, ctrlId) {
         id = ctrlId;
         cls = clsName;
         parent = form;
+        _parentForm = form;
+        _defRect = defRect;
+        dpiScaleX = sx;
+        dpiScaleY = sy;
         bgColorVal = null;
         bgBrush = null;
         textColorVal = def.color;
@@ -1194,7 +1298,148 @@ var formMetaProperty = {};
 formMetaProperty.getForm     = function() { return owner; };
 formMetaProperty.getCtrlById = function(id) { return owner.ctrlsById[id]; };
 formMetaProperty.getCtrl     = function(h) { return h ? owner.ctrlsByHwnd[h] : null; };
-formMetaProperty.show        = function(flag) { return _win.show(owner.hwnd, flag); };
+formMetaProperty.enableDpiScaling = function(scaleX, scaleY, suggestedRect) {
+    if(!owner || !owner.hwnd || !_win.isWindow(owner.hwnd)) return;
+    if(scaleX === false) {
+        if((owner[["dpiScaleX"]] : 1) != 1 || (owner[["dpiScaleY"]] : 1) != 1) {
+            owner.enableDpiScaling(1, 1);
+        }
+        owner.onDpiChanged = null;
+        owner.disableDpiScaling = true;
+        return;
+    }
+    if(scaleX == "init") {
+        if(owner.disableDpiScaling || owner.dpiInited) return;
+        owner.dpiInited = true;
+        scaleX, scaleY = ..gdi.getDpiScale(null, owner.hwnd);
+    } elseif(!(scaleX && scaleY)) {
+        scaleX, scaleY = ..gdi.getDpiScale(null, owner.hwnd);
+    }
+    if(!scaleX || scaleX <= 0) scaleX = 1;
+    if(!scaleY || scaleY <= 0) scaleY = scaleX;
+
+    var origX = owner[["dpiScaleX"]] : 1;
+    var origY = owner[["dpiScaleY"]] : 1;
+    owner[["dpiScaleX"]] = scaleX;
+    owner[["dpiScaleY"]] = scaleY;
+    if(origX == scaleX && origY == scaleY) return;
+
+    var rx = scaleX / origX;
+    var ry = scaleY / origY;
+    var isChildForm = (_win.getStyle(owner.hwnd, WS_CHILD) != 0);
+
+    // 1. Scale top-level window frame (child forms are sized by their container, e.g. custom/tabPanel)
+    owner.dpiScalingActive = true;
+    if(!isChildForm) {
+        if(suggestedRect && type(suggestedRect) == "table") {
+            _win.setRect(owner.hwnd, suggestedRect);
+        } else {
+            var curWin = _win.getRect(owner.hwnd, true);
+            var curCli = _win.getClientRect(owner.hwnd);
+            var baseCW = owner._defClientRect ? (owner._defClientRect.right - owner._defClientRect.left) : (curCli.right - curCli.left);
+            var baseCH = owner._defClientRect ? (owner._defClientRect.bottom - owner._defClientRect.top) : (curCli.bottom - curCli.top);
+            var newCW = ..math.round(baseCW * scaleX);
+            var newCH = ..math.round(baseCH * scaleY);
+            var oldW = curWin.right - curWin.left;
+            var oldH = curWin.bottom - curWin.top;
+            var ncW = oldW - (curCli.right - curCli.left);
+            var ncH = oldH - (curCli.bottom - curCli.top);
+            var newW = newCW + ncW;
+            var newH = newCH + ncH;
+            var nx = curWin.left - ..math.floor((newW - oldW) / 2);
+            var ny = curWin.top - ..math.floor((newH - oldH) / 2);
+            if(nx < 0) nx = 0;
+            if(ny < 0) ny = 0;
+            _win.setPos(owner.hwnd, nx, ny, newW, newH, 0, 0x14/*_SWP_NOZORDER | _SWP_NOACTIVATE*/);
+        }
+    }
+
+    // 2. Scale all child controls (positions, fonts, listview columns, and nested custom forms)
+    var seen = {};
+    var maps = { owner.ctrlsByHwnd; owner._ctrlHwnd };
+    for(mi = 1; #maps; 1) {
+        var mp = maps[mi];
+        if(type(mp) != "table") continue;
+        for(chHwnd, ctrl in mp) {
+            if(!ctrl || !ctrl.hwnd || seen[ctrl.hwnd]) continue;
+            seen[ctrl.hwnd] = true;
+            if(!_win.isWindow(ctrl.hwnd)) continue;
+
+            var dr = ctrl._defRect;
+            var nl, nt, nw, nh;
+            if(dr && dr.right !== null && dr.bottom !== null) {
+                nl = ..math.round(dr.left * scaleX);
+                nt = ..math.round(dr.top * scaleY);
+                nw = ..math.round((dr.right - dr.left) * scaleX);
+                nh = ..math.round((dr.bottom - dr.top) * scaleY);
+            } else {
+                var cx, cy, cw, ch = _win.getPos(ctrl.hwnd);
+                nl = ..math.round(cx * rx);
+                nt = ..math.round(cy * ry);
+                nw = ..math.round(cw * rx);
+                nh = ..math.round(ch * ry);
+            }
+            if(ctrl.cls == "combobox" && nh < ..math.round(120 * scaleY)) nh = ..math.round(120 * scaleY);
+            _win.setPos(ctrl.hwnd, nl, nt, nw, nh, 0, 0x14/*_SWP_NOZORDER | _SWP_NOACTIVATE*/);
+
+            if(ctrl.cls == "listview" || ctrl.cls == "vlistview" || ctrl.cls == "checklist") {
+                var colCount = (type(ctrl.columnCount) == "number") ? ctrl.columnCount : 0;
+                if(colCount <= 0) {
+                    var hdr = _win.sendMessage(ctrl.hwnd, 0x101F/*_LVM_GETHEADER*/, 0, 0);
+                    if(hdr) colCount = _win.sendMessage(hdr, 0x1200/*_HDM_GETITEMCOUNT*/, 0, 0);
+                }
+                for(ci = 0; colCount - 1; 1) {
+                    var cwCol = _win.sendMessage(ctrl.hwnd, 0x101D/*_LVM_GETCOLUMNWIDTH*/, ci, 0);
+                    if(cwCol > 0) {
+                        _win.sendMessage(ctrl.hwnd, 0x101E/*_LVM_SETCOLUMNWIDTH*/, ci, ..math.round(cwCol * rx));
+                    }
+                }
+            }
+
+            if(type(ctrl.enableDpiScaling) == "function") {
+                ctrl.enableDpiScaling(scaleX, scaleY);
+            } else {
+                ctrl.dpiScaleX = scaleX;
+                ctrl.dpiScaleY = scaleY;
+                var hf = getDefaultFont(scaleY);
+                if(hf) _win.sendMessage(ctrl.hwnd, WM_SETFONT, hf, 1);
+            }
+        }
+    }
+    owner.dpiScalingActive = false;
+
+    // 3. Cascade DPI scaling to embedded child forms (e.g. win.ui.ctrl.custom._forms)
+    if(type(owner._forms) == "table") {
+        var hostCli = _win.getClientRect(owner.hwnd);
+        for(fi = 1; #owner._forms; 1) {
+            var cfrm = owner._forms[fi];
+            if(cfrm && cfrm.hwnd && _win.isWindow(cfrm.hwnd)) {
+                if(type(cfrm.setRect) == "function") cfrm.setRect(hostCli);
+                if(type(cfrm.enableDpiScaling) == "function") cfrm.enableDpiScaling(scaleX, scaleY);
+            }
+        }
+    }
+    if(type(owner._afterDpiChanged) == "function") {
+        owner._afterDpiChanged(scaleX, scaleY, origX, origY);
+    }
+
+    var curCli = _win.getClientRect(owner.hwnd);
+    var ccx = curCli.right - curCli.left;
+    var ccy = curCli.bottom - curCli.top;
+    if(type(owner.adjust) == "function") owner.adjust(ccx, ccy, 0);
+    for(i = 1; #owner.resizeHooks; 1) {
+        var hook = owner.resizeHooks[i];
+        if(type(hook) == "function") hook(ccx, ccy, 0);
+    }
+    owner.invalidate();
+};
+
+formMetaProperty.show = function(flag) {
+    if(flag !== false && flag !== 0 && !owner.disableDpiScaling && !owner.dpiInited && owner.hwnd && (_win.getStyle(owner.hwnd, WS_CHILD) == 0)) {
+        owner.enableDpiScaling("init");
+    }
+    return _win.show(owner.hwnd, flag);
+};
 formMetaProperty.close       = function(async) {
     if(!owner || !owner.hwnd) return;
     if(async) _win.postMessage(owner.hwnd, WM_CLOSE, 0, 0);
@@ -1496,7 +1741,62 @@ formMetaProperty._gc = function() {
     }
 };
 
+var setFormWndproc = function(form, v) {
+    if(v === null) {
+        form[["wndproc__"]] = null;
+        form[["wndprocMap__"]] = null;
+        return;
+    }
+
+    var tv = type(v);
+    if(tv == "table") {
+        if(form[["wndprocMap__"]]) {
+            ..table.assign(form[["wndprocMap__"]], v);
+            return;
+        } else {
+            form[["wndprocMap__"]] = v;
+            v = function(hwnd, message, wParam, lParam) {
+                var map = form[["wndprocMap__"]];
+                var proc = map ? map[message] : null;
+                if(type(proc) == "function") {
+                    var ok, ret = ..call(proc, form, hwnd, message, wParam, lParam);
+                    if(ok) return ret;
+                    error(ret, 3);
+                }
+                return null;
+            };
+        }
+    } elseif(tv != "function") {
+        error("消息回调函数必须是一个函数对象!", 3);
+    }
+
+    var pre = form[["wndproc__"]];
+    if(pre) {
+        form[["wndproc__"]] = function(hwnd, message, wParam, lParam) {
+            var ok, ret = ..call(v, form, hwnd, message, wParam, lParam);
+            if(!ok) error(ret, 2);
+            if(ret !== null) return ret;
+            var ok2, ret2 = ..call(pre, form, hwnd, message, wParam, lParam);
+            if(ok2) return ret2;
+            error(ret2, 3);
+        };
+    } else {
+        form[["wndproc__"]] = v;
+    }
+};
+
+var setFormTailWndproc = function(form, v) {
+    if(v === null) return;
+    var pre = form[["wndproc__"]];
+    form[["wndproc__"]] = null;
+    setFormWndproc(form, v);
+    if(pre) {
+        setFormWndproc(form, pre);
+    }
+};
+
 formMetaProperty._get = function(k) {
+    if(k == "wndproc") return owner[["wndproc__"]];
     if(k == "text") return _win.getText(owner.hwnd);
     if(k == "bgcolor") return owner.bgColorVal;
     if(k == "width") { var rc = _win.getClientRect(owner.hwnd); return rc.right - rc.left; }
@@ -1534,6 +1834,10 @@ formMetaProperty._set = function(k, v) {
             if(v) _win.modifyStyleEx(owner.hwnd, 0, 0x00080000);
             else _win.modifyStyleEx(owner.hwnd, 0x00080000, 0);
         }
+    } elseif(k == "wndproc") {
+        setFormWndproc(owner, v);
+    } elseif(k == "tailWndproc") {
+        setFormTailWndproc(owner, v);
     } else {
         owner[[k]] = v;
     }
@@ -1594,16 +1898,23 @@ var createForm = function(cfg) {
     if(clientW <= 0) clientW = 480;
     if(clientH <= 0) clientH = 300;
 
+    var isChild = (cfg.mode == "child");
     var style = cfg.style !== null ? cfg.style : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN);
-    if(cfg.mode == "popup") style = 0x80000000 | WS_CLIPCHILDREN;
-    elseif(cfg.mode == "child") style = WS_CHILD | WS_CLIPCHILDREN;
-    if(cfg.border == "none") style = 0x80000000 | WS_CLIPCHILDREN;
-    elseif(cfg.border == "dialog frame") style = 0x00C80000 | WS_CLIPCHILDREN;
-    elseif(cfg.border == "thin") style = 0x00C80000 | WS_CLIPCHILDREN;
-    if(cfg.title === false) style = style & (~0x00C00000);
-    if(cfg.sysmenu === false) style = style & (~0x00080000);
-    if(cfg.max === false) style = style & (~0x00010000);
-    if(cfg.min === false) style = style & (~0x00020000);
+    if(cfg.mode == "popup") style = (0x80000000 | WS_CLIPCHILDREN) >>> 0;
+    elseif(isChild) style = WS_CHILD | WS_CLIPCHILDREN;
+    if(cfg.border == "none") {
+        if(isChild) {
+            style = (style & (~0x00CC0000)) >>> 0;
+        } else {
+            style = (0x80000000 | WS_CLIPCHILDREN) >>> 0;
+        }
+    } elseif(cfg.border == "dialog frame" || cfg.border == "thin") {
+        style = (isChild ? (WS_CHILD | 0x00800000) : 0x00C80000) | WS_CLIPCHILDREN;
+    }
+    if(cfg.title === false) style = (style & (~0x00C00000)) >>> 0;
+    if(cfg.sysmenu === false) style = (style & (~0x00080000)) >>> 0;
+    if(cfg.max === false) style = (style & (~0x00010000)) >>> 0;
+    if(cfg.min === false) style = (style & (~0x00020000)) >>> 0;
 
     var exStyle = cfg.exstyle : 0;
     if(cfg.topmost) exStyle = exStyle | 0x00000008;
@@ -1613,15 +1924,25 @@ var createForm = function(cfg) {
     var parentHwnd = 0;
     if(cfg.parent) parentHwnd = type(cfg.parent) == "table" ? (cfg.parent.hwnd : 0) : cfg.parent;
 
-    var adj = ::RECT(0, 0, clientW, clientH);
-    var okAdj;
-    okAdj, adj = apiAdjustWindowRectEx(adj, style, false, exStyle);
-    var winW = adj.right - adj.left;
-    var winH = adj.bottom - adj.top;
+    var winW = clientW;
+    var winH = clientH;
+    if(!isChild) {
+        var adj = ::RECT(0, 0, clientW, clientH);
+        var okAdj;
+        okAdj, adj = apiAdjustWindowRectEx(adj, style, false, exStyle);
+        winW = adj.right - adj.left;
+        winH = adj.bottom - adj.top;
+    }
 
-    var scrW, scrH = _win.getScreen();
-    var posX = (cfg.left !== null && cfg.left >= 0) ? cfg.left : ..math.floor((scrW - winW) / 2);
-    var posY = (cfg.top !== null && cfg.top >= 0) ? cfg.top : ..math.floor((scrH - winH) / 2);
+    var posX, posY;
+    if(isChild) {
+        posX = cfg.left !== null ? cfg.left : 0;
+        posY = cfg.top !== null ? cfg.top : 0;
+    } else {
+        var scrW, scrH = _win.getScreen();
+        posX = (cfg.left !== null && cfg.left >= 0) ? cfg.left : ..math.floor((scrW - winW) / 2);
+        posY = (cfg.top !== null && cfg.top >= 0) ? cfg.top : ..math.floor((scrH - winH) / 2);
+    }
 
     var hwnd = apiCreateWindowExW(
         exStyle, formClassName, title, style,
@@ -1663,7 +1984,6 @@ var createForm = function(cfg) {
         continueModal = false;
         modalResult = null;
         opacityVal = 255;
-        wndproc = null;
         adjust = null;
         onClose = null;
         onDestroy = null;

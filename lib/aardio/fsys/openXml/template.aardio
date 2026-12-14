@@ -1,0 +1,877 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.openXml.template（x86/x64 统一模板变量、跨 Run 替换、图片嗅探与 Markdown 解析引擎）
+import fsys;
+import fsys.openXml.xml;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
+if(..type(..global.fsys.openXml.template) == "function") ..global.fsys.openXml.template = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.template); elseif(..type(..global.fsys.openXml.template) != "table" && ..type(..global.fsys.openXml.template) != "class") ..global.fsys.openXml.template = {};
+
+namespace ..fsys.openXml.template;
+
+var x = ..fsys.openXml.xml;
+var sSub = ..string.sub;
+var sIndexOf = ..string.indexOf;
+var sJoin = ..string.join;
+var sTrim = ..string.trim;
+var tPush = ..table.push;
+
+// =========================================================================
+// 1. Deep-clone XML DOM nodes (lossless template row / paragraph cloning)
+// =========================================================================
+var cloneXmlNode;
+cloneXmlNode = function(node) {
+    if(..type(node) != "table") return node;
+    if(node.kind == "text") {
+        return { kind = "text"; text = node.text; };
+    }
+    var attrs = null;
+    if(node.attrs) {
+        attrs = {};
+        for(i = 1; #node.attrs; 1) {
+            var a = node.attrs[i];
+            tPush(attrs, { name = a.name; prefix = a.prefix; localName = a.localName; uri = a.uri; value = a.value; });
+        }
+    }
+    var children = null;
+    if(node.children) {
+        children = {};
+        for(i = 1; #node.children; 1) {
+            tPush(children, cloneXmlNode(node.children[i]));
+        }
+    }
+    return {
+        kind = node.kind;
+        tagName = node.tagName;
+        prefix = node.prefix;
+        baseName = node.baseName;
+        namespaceURI = node.namespaceURI;
+        attrs = attrs;
+        children = children;
+    };
+};
+self.cloneXmlNode = cloneXmlNode;
+
+// =========================================================================
+// 2. Variable path resolution & {{expr}} interpolation
+// =========================================================================
+var lookupInRoot = function(root, path) {
+    if(..type(root) != "table" || !path || #path == 0) return null, false;
+    // Direct exact key first (supports flat keys like "user.name" or "@index")
+    var direct = root[[path]];
+    if(direct !== null) return direct, true;
+
+    // Parse dotted & bracketed segments: a.b[1].c
+    var cur = root;
+    var i = 1;
+    var n = #path;
+    while(i <= n) {
+        if(..type(cur) != "table") return null, false;
+        var b = path[i];
+        if(b == 0x2E) { // '.'
+            i += 1;
+            continue;
+        }
+        if(b == 0x5B) { // '['
+            var closeIdx = sIndexOf(path, "]", i + 1);
+            if(!closeIdx) return null, false;
+            var rawIdx = sTrim(sSub(path, i + 1, closeIdx - 1));
+            var numIdx = ..tonumber(rawIdx, 10);
+            if(numIdx !== null) {
+                cur = cur[[numIdx]];
+            } else {
+                // Strip optional quotes
+                if(#rawIdx >= 2 && ((rawIdx[1] == 0x22 && rawIdx[#rawIdx] == 0x22) || (rawIdx[1] == 0x27 && rawIdx[#rawIdx] == 0x27))) {
+                    rawIdx = sSub(rawIdx, 2, #rawIdx - 1);
+                }
+                cur = cur[[rawIdx]];
+            }
+            if(cur === null) return null, false;
+            i = closeIdx + 1;
+            continue;
+        }
+        var segStart = i;
+        while(i <= n && path[i] != 0x2E && path[i] != 0x5B) i += 1;
+        var seg = sSub(path, segStart, i - 1);
+        cur = cur[[seg]];
+        if(cur === null) return null, false;
+    }
+    return cur, true;
+};
+
+var resolveValue = function(expr, vars, opts) {
+    var trimmed = sTrim(expr : "");
+    if(#trimmed == 0) return null, false;
+
+    // Support default fallback: {{expr | defaultValue}}
+    var pipePos = sIndexOf(trimmed, "|");
+    var pathExpr = trimmed;
+    var defaultStr = null;
+    if(pipePos) {
+        pathExpr = sTrim(sSub(trimmed, 1, pipePos - 1));
+        defaultStr = sTrim(sSub(trimmed, pipePos + 1));
+    }
+
+    var val, found = lookupInRoot(vars, pathExpr);
+    if(!found && opts && opts.prefix) {
+        var pfx = opts.prefix ++ ".";
+        if(..string.startsWith(pathExpr, pfx)) {
+            val, found = lookupInRoot(vars, sSub(pathExpr, #pfx + 1));
+        }
+    }
+    if(!found && opts && opts.fallback) {
+        val, found = lookupInRoot(opts.fallback, pathExpr);
+    }
+    if(found) return val, true;
+    if(defaultStr !== null) return defaultStr, true;
+    return null, false;
+};
+self.resolveValue = resolveValue;
+
+var formatScalar = function(v) {
+    if(v === null) return "";
+    if(..type(v) == "boolean") return v ? "true" : "false";
+    return ..tostring(v);
+};
+
+// Interpolate {{expr}} tokens in a string.
+// Returns: newText, replacedCount, exactValue (raw typed value if whole string was a single token)
+self.interpolate = function(text, vars, opts) {
+    if(text === null) return "", 0, null;
+    var s = ..tostring(text);
+    var o = (..type(opts) == "table") ? opts : {};
+    var openTag = o.openTag : "{{";
+    var closeTag = o.closeTag : "}}";
+    var missingMode = o.missing : "keep";
+    var oLen = #openTag;
+    var cLen = #closeTag;
+
+    var first = sIndexOf(s, openTag, 1);
+    if(!first) return s, 0, null;
+
+    var parts = {};
+    var pos = 1;
+    var n = #s;
+    var count = 0;
+    var singleExact = null;
+    var singleTokenOnly = false;
+
+    while(pos <= n) {
+        var op = sIndexOf(s, openTag, pos);
+        if(!op) {
+            if(pos <= n) tPush(parts, sSub(s, pos, n));
+            break;
+        }
+        var cl = sIndexOf(s, closeTag, op + oLen);
+        if(!cl) {
+            tPush(parts, sSub(s, pos, n));
+            break;
+        }
+        if(op > pos) tPush(parts, sSub(s, pos, op - 1));
+        var inner = sSub(s, op + oLen, cl - 1);
+        var val, found = resolveValue(inner, vars, o);
+        if(found) {
+            count += 1;
+            var strVal = formatScalar(val);
+            tPush(parts, strVal);
+            if(op == 1 && (cl + cLen - 1) == n) {
+                singleTokenOnly = true;
+                singleExact = val;
+            }
+        } else {
+            if(missingMode == "empty") {
+                count += 1;
+            } elseif(missingMode == "error") {
+                return null, "missing template variable: " ++ sTrim(inner);
+            } else {
+                tPush(parts, sSub(s, op, cl + cLen - 1));
+            }
+        }
+        pos = cl + cLen;
+    }
+
+    var out = sJoin(parts, "");
+    if(singleTokenOnly) return out, count, singleExact;
+    return out, count, null;
+};
+
+// =========================================================================
+// 3. Cross-Run lossless placeholder replacement in OOXML paragraphs (<w:t> / <a:t>)
+// =========================================================================
+var collectTextNodes = function(container, nsUri, textTag) {
+    var nodes = {};
+    var walk;
+    walk = function(el) {
+        if(!el || el.kind != "element") return;
+        // Skip tracked deletions when replacing template variables
+        if(el.baseName == "del") return;
+        if(el.baseName == textTag && (!nsUri || el.namespaceURI == nsUri || el.namespaceURI == "")) {
+            tPush(nodes, el);
+            return;
+        }
+        if(el.children) {
+            for(i = 1; #el.children; 1) walk(el.children[i]);
+        }
+    };
+    walk(container);
+    return nodes;
+};
+
+var setXmlTextNode = function(tNode, newText) {
+    tNode.children = { x.makeText(newText) };
+    if(#newText > 0 && (newText[1] == 0x20 || newText[#newText] == 0x20 || newText[1] == 0x09 || newText[#newText] == 0x09 || sIndexOf(newText, '\n'))) {
+        x.setAttribute(tNode, "xml:space", "preserve");
+    }
+};
+
+// Span-preserving cross-run token replacement!
+// Preserves per-run formatting (<w:rPr>/<a:rPr>) even when a paragraph has multiple styled runs
+// AND seamlessly merges tokens split across runs like "<w:t>{{</w:t><w:t>name</w:t><w:t>}}</w:t>".
+self.replaceTokensInParagraph = function(pNode, nsUri, textTag, vars, opts) {
+    var tNodes = collectTextNodes(pNode, nsUri, textTag);
+    if(#tNodes == 0) return 0;
+
+    var o = (..type(opts) == "table") ? opts : {};
+    var openTag = o.openTag : "{{";
+    var closeTag = o.closeTag : "}}";
+    var missingMode = o.missing : "keep";
+    var oLen = #openTag;
+    var cLen = #closeTag;
+
+    // Build concatenated text and per-node byte ranges [startPos, endPos] (1-based inclusive)
+    var texts = {};
+    var starts = {};
+    var ends = {};
+    var curOff = 1;
+    for(i = 1; #tNodes; 1) {
+        var txt = x.text(tNodes[i]);
+        texts[i] = txt;
+        starts[i] = curOff;
+        ends[i] = curOff + #txt - 1;
+        curOff += #txt;
+    }
+    var full = sJoin(texts, "");
+    if(!sIndexOf(full, openTag, 1)) return 0;
+
+    // Find all tokens to replace (collect from left to right, apply from right to left so offsets stay valid)
+    var edits = {};
+    var pos = 1;
+    var n = #full;
+    while(pos <= n) {
+        var op = sIndexOf(full, openTag, pos);
+        if(!op) break;
+        var cl = sIndexOf(full, closeTag, op + oLen);
+        if(!cl) break;
+        var inner = sSub(full, op + oLen, cl - 1);
+        var val, found = resolveValue(inner, vars, o);
+        if(found) {
+            tPush(edits, { s = op; e = cl + cLen - 1; rep = formatScalar(val); });
+        } elseif(missingMode == "empty") {
+            tPush(edits, { s = op; e = cl + cLen - 1; rep = ""; });
+        } elseif(missingMode == "error") {
+            return null, "missing template variable: " ++ sTrim(inner);
+        }
+        pos = cl + cLen;
+    }
+    if(#edits == 0) return 0;
+
+    // Apply edits from right to left across the text nodes
+    for(ei = #edits; 1; -1) {
+        var ed = edits[ei];
+        var firstIdx = null;
+        var lastIdx = null;
+        for(ni = 1; #tNodes; 1) {
+            if(ends[ni] < starts[ni]) continue; // empty node
+            if(starts[ni] <= ed.e && ends[ni] >= ed.s) {
+                if(firstIdx === null) firstIdx = ni;
+                lastIdx = ni;
+            }
+        }
+        if(firstIdx === null) continue;
+        var localStart = ed.s - starts[firstIdx] + 1;
+        var localEnd = ed.e - starts[lastIdx] + 1;
+        var head = (localStart > 1) ? sSub(texts[firstIdx], 1, localStart - 1) : "";
+        var tail = (localEnd < #texts[lastIdx]) ? sSub(texts[lastIdx], localEnd + 1) : "";
+        if(firstIdx == lastIdx) {
+            texts[firstIdx] = head ++ ed.rep ++ tail;
+        } else {
+            texts[firstIdx] = head ++ ed.rep;
+            for(mi = firstIdx + 1; lastIdx - 1; 1) texts[mi] = "";
+            texts[lastIdx] = tail;
+        }
+    }
+
+    for(i = 1; #tNodes; 1) {
+        setXmlTextNode(tNodes[i], texts[i]);
+    }
+    return #edits;
+};
+
+// Replace a literal placeholder substring across runs in a paragraph (used for markdown / image placeholders)
+self.findTextInParagraph = function(pNode, nsUri, textTag) {
+    var tNodes = collectTextNodes(pNode, nsUri, textTag);
+    if(#tNodes == 0) return "";
+    var parts = {};
+    for(i = 1; #tNodes; 1) tPush(parts, x.text(tNodes[i]));
+    return sJoin(parts, "");
+};
+
+// =========================================================================
+// 4. Image sniffing & pixel dimension decoding (PNG / JPEG / GIF / BMP)
+// =========================================================================
+var rdBE16 = function(s, p) { return s[p] * 256 + s[p + 1]; };
+var rdBE32 = function(s, p) { return s[p] * 16777216 + s[p + 1] * 65536 + s[p + 2] * 256 + s[p + 3]; };
+var rdLE16 = function(s, p) { return s[p] + s[p + 1] * 256; };
+var rdLE32 = function(s, p) { return s[p] + s[p + 1] * 256 + s[p + 2] * 65536 + s[p + 3] * 16777216; };
+
+self.loadImageInfo = function(spec) {
+    var data = null;
+    var widthPt = null;
+    var heightPt = null;
+    var keepAspect = true;
+    var alt = null;
+
+    if(..type(spec) == "table") {
+        if(spec.data !== null) data = ..tostring(spec.data);
+        elseif(spec.path !== null) {
+            var ps = ..tostring(spec.path);
+            if(#ps >= 4 && ((ps[1] == 0x89 && ps[2] == 0x50 && ps[3] == 0x4E && ps[4] == 0x47)
+                || (ps[1] == 0xFF && ps[2] == 0xD8)
+                || (ps[1] == 0x47 && ps[2] == 0x49 && ps[3] == 0x46 && ps[4] == 0x38)
+                || (ps[1] == 0x42 && ps[2] == 0x4D)
+                || sIndexOf(ps, '\0'))) {
+                data = ps;
+            } else {
+                data = ..string.load(..io.fullpath(ps));
+            }
+        }
+        widthPt = spec.widthPt || spec.width;
+        heightPt = spec.heightPt || spec.height;
+        if(spec.keepAspect === false) keepAspect = false;
+        alt = spec.alt || spec.descr || spec.name;
+    } elseif(..type(spec) == "string") {
+        if(#spec < 512 && !sIndexOf(spec, '\0') && ..io.exist(spec)) {
+            data = ..string.load(spec);
+        } else {
+            data = spec;
+        }
+    }
+    if(!data || #data < 8) return null, "invalid image data or file not found";
+
+    var ext = null;
+    var contentType = null;
+    var pxW = 0;
+    var pxH = 0;
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if(#data >= 24 && data[1] == 0x89 && data[2] == 0x50 && data[3] == 0x4E && data[4] == 0x47) {
+        ext = "png";
+        contentType = "image/png";
+        pxW = rdBE32(data, 17);
+        pxH = rdBE32(data, 21);
+    }
+    // JPEG: FF D8
+    elseif(#data >= 4 && data[1] == 0xFF && data[2] == 0xD8) {
+        ext = "jpg";
+        contentType = "image/jpeg";
+        var pos = 3;
+        var n = #data;
+        while(pos + 8 <= n) {
+            if(data[pos] != 0xFF) break;
+            while(pos <= n && data[pos] == 0xFF) pos += 1;
+            if(pos > n) break;
+            var marker = data[pos];
+            pos += 1;
+            if(marker == 0xD9 || marker == 0xDA) break;
+            if(marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+            if(pos + 1 > n) break;
+            var segLen = rdBE16(data, pos);
+            if(segLen < 2 || pos + segLen - 1 > n) break;
+            if((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+                if(pos + 6 <= n) {
+                    pxH = rdBE16(data, pos + 3);
+                    pxW = rdBE16(data, pos + 5);
+                }
+                break;
+            }
+            pos += segLen;
+        }
+    }
+    // GIF: GIF87a / GIF89a
+    elseif(#data >= 10 && data[1] == 0x47 && data[2] == 0x49 && data[3] == 0x46 && data[4] == 0x38) {
+        ext = "gif";
+        contentType = "image/gif";
+        pxW = rdLE16(data, 7);
+        pxH = rdLE16(data, 9);
+    }
+    // BMP: BM
+    elseif(#data >= 26 && data[1] == 0x42 && data[2] == 0x4D) {
+        ext = "bmp";
+        contentType = "image/bmp";
+        pxW = rdLE32(data, 19);
+        pxH = rdLE32(data, 23);
+        if(pxH >= 2147483648) pxH = 4294967296 - pxH;
+    } else {
+        return null, "unsupported image format (requires PNG/JPEG/GIF/BMP)";
+    }
+
+    if(pxW <= 0) pxW = 320;
+    if(pxH <= 0) pxH = 240;
+
+    // Default 96 DPI -> 1 px = 0.75 pt = 9525 EMU
+    var natWPt = pxW * 0.75;
+    var natHPt = pxH * 0.75;
+    if(widthPt && !heightPt && keepAspect) heightPt = widthPt * (pxH / pxW);
+    elseif(!widthPt && heightPt && keepAspect) widthPt = heightPt * (pxW / pxH);
+
+    return {
+        data = data;
+        ext = ext;
+        contentType = contentType;
+        pxWidth = pxW;
+        pxHeight = pxH;
+        widthPt = widthPt;
+        heightPt = heightPt;
+        naturalWidthPt = natWPt;
+        naturalHeightPt = natHPt;
+        keepAspect = keepAspect;
+        alt = alt;
+    };
+};
+
+// =========================================================================
+// 5. Pure-aardio Markdown Parser (Headings / Inline Styles / OMML Math / Lists / Tables / Code / Quotes / Images / Rules)
+// =========================================================================
+var parseMarkdownInline = function(line) {
+    var runs = {};
+    if(!line || #line == 0) return runs;
+    var s = ..tostring(line);
+    var n = #s;
+    var i = 1;
+    var buf = {};
+
+    var flushPlain = function() {
+        if(#buf > 0) {
+            tPush(runs, { text = sJoin(buf, ""); });
+            buf = {};
+        }
+    };
+
+    while(i <= n) {
+        var c = s[i];
+
+        // Escaped char \* \_ \` \[ \$ \\
+        if(c == 0x5C && i + 1 <= n) {
+            tPush(buf, sSub(s, i + 1, i + 1));
+            i += 2;
+            continue;
+        }
+
+        // Inline code: `code`
+        if(c == 0x60) {
+            var endTick = sIndexOf(s, "`", i + 1);
+            if(endTick) {
+                flushPlain();
+                tPush(runs, { text = sSub(s, i + 1, endTick - 1); code = true; font = "Consolas"; });
+                i = endTick + 1;
+                continue;
+            }
+        }
+
+        // Inline math: $expr$ (not $$)
+        if(c == 0x24 && (i + 1 > n || s[i + 1] != 0x24)) {
+            var endMath = sIndexOf(s, "$", i + 1);
+            if(endMath && endMath > i + 1) {
+                var expr = sSub(s, i + 1, endMath - 1);
+                if(!sIndexOf(expr, '\n')) {
+                    flushPlain();
+                    tPush(runs, { equation = expr; display = false; text = expr; });
+                    i = endMath + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Bold + Italic: ***text***
+        if(c == 0x2A && i + 2 <= n && s[i + 1] == 0x2A && s[i + 2] == 0x2A) {
+            var endBI = sIndexOf(s, "***", i + 3);
+            if(endBI) {
+                flushPlain();
+                tPush(runs, { text = sSub(s, i + 3, endBI - 1); bold = true; italic = true; });
+                i = endBI + 3;
+                continue;
+            }
+        }
+
+        // Bold: **text** or __text__
+        if((c == 0x2A && i + 1 <= n && s[i + 1] == 0x2A) || (c == 0x5F && i + 1 <= n && s[i + 1] == 0x5F)) {
+            var delim = (c == 0x2A) ? "**" : "__";
+            var endB = sIndexOf(s, delim, i + 2);
+            if(endB && endB > i + 2) {
+                flushPlain();
+                tPush(runs, { text = sSub(s, i + 2, endB - 1); bold = true; });
+                i = endB + 2;
+                continue;
+            }
+        }
+
+        // Strikethrough: ~~text~~
+        if(c == 0x7E && i + 1 <= n && s[i + 1] == 0x7E) {
+            var endS = sIndexOf(s, "~~", i + 2);
+            if(endS && endS > i + 2) {
+                flushPlain();
+                tPush(runs, { text = sSub(s, i + 2, endS - 1); strike = true; });
+                i = endS + 2;
+                continue;
+            }
+        }
+
+        // Italic: *text* (only when not followed by space)
+        if(c == 0x2A && i + 1 <= n && s[i + 1] != 0x20 && s[i + 1] != 0x2A) {
+            var endI = sIndexOf(s, "*", i + 1);
+            if(endI && endI > i + 1) {
+                flushPlain();
+                tPush(runs, { text = sSub(s, i + 1, endI - 1); italic = true; });
+                i = endI + 1;
+                continue;
+            }
+        }
+
+        // Link: [label](url)
+        if(c == 0x5B) {
+            var closeBr = sIndexOf(s, "]", i + 1);
+            if(closeBr && closeBr + 1 <= n && s[closeBr + 1] == 0x28) {
+                var closePr = sIndexOf(s, ")", closeBr + 2);
+                if(closePr) {
+                    var label = sSub(s, i + 1, closeBr - 1);
+                    var url = sTrim(sSub(s, closeBr + 2, closePr - 1));
+                    flushPlain();
+                    tPush(runs, { text = label; hyperlink = url; });
+                    i = closePr + 1;
+                    continue;
+                }
+            }
+        }
+
+        tPush(buf, sSub(s, i, i));
+        i += 1;
+    }
+
+    flushPlain();
+    return runs;
+};
+self.parseMarkdownInline = parseMarkdownInline;
+
+var runsToPlain = function(runs) {
+    var out = {};
+    for(i = 1; #runs; 1) tPush(out, runs[i].text : runs[i].equation : "");
+    return sJoin(out, "");
+};
+
+var splitPipeRow = function(line) {
+    var s = sTrim(line);
+    if(#s >= 1 && s[1] == 0x7C) s = sSub(s, 2);
+    if(#s >= 1 && s[#s] == 0x7C) s = sSub(s, 1, #s - 1);
+    var raw = ..string.split(s, "|");
+    var cells = {};
+    for(i = 1; #raw; 1) tPush(cells, sTrim(raw[i]));
+    return cells;
+};
+
+var isTableSeparatorLine = function(line) {
+    var s = sTrim(line);
+    if(!sIndexOf(s, "-")) return false;
+    var cells = splitPipeRow(s);
+    if(#cells == 0) return false;
+    var aligns = {};
+    for(i = 1; #cells; 1) {
+        var c = cells[i];
+        if(#c == 0) return false;
+        if(!..string.match(c, "^\:?\-+\:?$")) return false;
+        var leftC = (c[1] == 0x3A);
+        var rightC = (c[#c] == 0x3A);
+        if(leftC && rightC) tPush(aligns, "center");
+        elseif(rightC) tPush(aligns, "right");
+        else tPush(aligns, "left");
+    }
+    return aligns;
+};
+
+self.parseMarkdown = function(mdText, opts) {
+    if(mdText === null) return {};
+    var norm = ..string.replace(..tostring(mdText), '\r\n', '\n');
+    norm = ..string.replace(norm, '\r', '\n');
+    var lines = ..string.split(norm, '\n');
+    var blocks = {};
+    var i = 1;
+    var n = #lines;
+
+    while(i <= n) {
+        var raw = lines[i];
+        var trimmed = sTrim(raw);
+
+        if(#trimmed == 0) {
+            i += 1;
+            continue;
+        }
+
+        // Speaker note comment: <!-- notes: ... -->
+        if(..string.startsWith(trimmed, "<!--") && ..string.endsWith(trimmed, "-->")) {
+            var inner = sTrim(sSub(trimmed, 5, #trimmed - 3));
+            var low = ..string.lower(inner);
+            if(..string.startsWith(low, "notes:") || ..string.startsWith(low, "note:")) {
+                var cPos = sIndexOf(inner, ":");
+                tPush(blocks, { kind = "note"; text = sTrim(sSub(inner, cPos + 1)); });
+            }
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block ```lang ... ```
+        if(..string.startsWith(trimmed, "```")) {
+            var lang = sTrim(sSub(trimmed, 4));
+            var codeLines = {};
+            i += 1;
+            while(i <= n && !..string.startsWith(sTrim(lines[i]), "```")) {
+                tPush(codeLines, lines[i]);
+                i += 1;
+            }
+            if(i <= n) i += 1;
+            tPush(blocks, { kind = "code"; lang = lang; text = sJoin(codeLines, '\n'); });
+            continue;
+        }
+
+        // Display math block: $$...$$ (single line or multi-line)
+        if(..string.startsWith(trimmed, "$$")) {
+            if(#trimmed >= 4 && ..string.endsWith(trimmed, "$$")) {
+                var expr = sTrim(sSub(trimmed, 3, #trimmed - 2));
+                tPush(blocks, { kind = "equation"; expression = expr; display = true; text = expr; });
+                i += 1;
+                continue;
+            }
+            var eqLines = {};
+            var firstRest = sTrim(sSub(trimmed, 3));
+            if(#firstRest > 0) tPush(eqLines, firstRest);
+            i += 1;
+            while(i <= n) {
+                var lt = sTrim(lines[i]);
+                if(..string.endsWith(lt, "$$")) {
+                    var before = sTrim(sSub(lt, 1, #lt - 2));
+                    if(#before > 0) tPush(eqLines, before);
+                    i += 1;
+                    break;
+                }
+                tPush(eqLines, lines[i]);
+                i += 1;
+            }
+            var expr = sTrim(sJoin(eqLines, " "));
+            tPush(blocks, { kind = "equation"; expression = expr; display = true; text = expr; });
+            continue;
+        }
+
+        // Horizontal rule: --- / *** / ___
+        if(..string.match(trimmed, "^(\-{3,}|\*{3,}|_{3,})$")) {
+            tPush(blocks, { kind = "rule"; });
+            i += 1;
+            continue;
+        }
+
+        // ATX Heading: # .. ######
+        var hashes, hTitle = ..string.match(trimmed, "^(#{1,6})\s+(.+)$");
+        if(hashes && hTitle) {
+            var hClean = ..string.replace(hTitle, "\s+#+$", "");
+            var runs = parseMarkdownInline(hClean);
+            tPush(blocks, { kind = "heading"; level = #hashes; text = runsToPlain(runs); runs = runs; });
+            i += 1;
+            continue;
+        }
+
+        // Standalone image line: ![alt](src)
+        var imgAlt, imgSrc = ..string.match(trimmed, "^!\[([^\]]*)\]\(([^\)]+)\)$");
+        if(imgSrc) {
+            tPush(blocks, { kind = "image"; alt = imgAlt : ""; src = sTrim(imgSrc); });
+            i += 1;
+            continue;
+        }
+
+        // GFM Table: header line with '|' + separator line
+        if(sIndexOf(trimmed, "|") && i + 1 <= n) {
+            var aligns = isTableSeparatorLine(lines[i + 1]);
+            if(aligns) {
+                var hdrCells = splitPipeRow(trimmed);
+                var rows = {};
+                var makeRow = function(cellStrs, isHdr) {
+                    var cObjs = {};
+                    var vals = {};
+                    for(ci = 1; #cellStrs; 1) {
+                        var rs = parseMarkdownInline(cellStrs[ci]);
+                        var pt = runsToPlain(rs);
+                        tPush(cObjs, { text = pt; runs = rs; });
+                        tPush(vals, pt);
+                    }
+                    return { header = isHdr; cells = cObjs; values = vals; };
+                };
+                tPush(rows, makeRow(hdrCells, true));
+                i += 2;
+                while(i <= n && sIndexOf(lines[i], "|") && #sTrim(lines[i]) > 0) {
+                    tPush(rows, makeRow(splitPipeRow(lines[i]), false));
+                    i += 1;
+                }
+                tPush(blocks, { kind = "table"; alignments = aligns; rows = rows; });
+                continue;
+            }
+        }
+
+        // Blockquote: > ...
+        if(..string.startsWith(trimmed, ">")) {
+            var qLines = {};
+            while(i <= n && ..string.startsWith(sTrim(lines[i]), ">")) {
+                var ql = sTrim(lines[i]);
+                ql = sTrim(sSub(ql, 2));
+                tPush(qLines, ql);
+                i += 1;
+            }
+            var qTxt = sJoin(qLines, '\n');
+            var runs = parseMarkdownInline(qTxt);
+            tPush(blocks, { kind = "quote"; text = runsToPlain(runs); runs = runs; });
+            continue;
+        }
+
+        // Unordered or Ordered List (- / * / + or 1.)
+        var ulItem = ..string.match(trimmed, "^[\-\*\+]\s+(.+)$");
+        var olNum, olItem = ..string.match(trimmed, "^(\d+)[\.\)]\s+(.+)$");
+        if(ulItem || olItem) {
+            var ordered = olItem ? true : false;
+            var items = {};
+            while(i <= n) {
+                var curRaw = lines[i];
+                var curT = sTrim(curRaw);
+                if(#curT == 0) break;
+                var mText = null;
+                if(ordered) {
+                    var _, mt = ..string.match(curT, "^(\d+)[\.\)]\s+(.+)$");
+                    mText = mt;
+                } else {
+                    mText = ..string.match(curT, "^[\-\*\+]\s+(.+)$");
+                }
+                if(!mText) break;
+                // Count indentation level (every 2 spaces = 1 level)
+                var spaces = 0;
+                for(si = 1; #curRaw; 1) {
+                    if(curRaw[si] == 0x20) spaces += 1;
+                    elseif(curRaw[si] == 0x09) spaces += 2;
+                    else break;
+                }
+                var lvl = ..math.floor(spaces / 2);
+                var checked = null;
+                if(..string.startsWith(mText, "[x] ") || ..string.startsWith(mText, "[X] ")) {
+                    checked = true;
+                    mText = "☑ " ++ sSub(mText, 5);
+                } elseif(..string.startsWith(mText, "[ ] ")) {
+                    checked = false;
+                    mText = "☐ " ++ sSub(mText, 5);
+                }
+                var runs = parseMarkdownInline(mText);
+                tPush(items, { text = runsToPlain(runs); runs = runs; level = lvl; checked = checked; });
+                i += 1;
+            }
+            tPush(blocks, { kind = "list"; ordered = ordered; items = items; });
+            continue;
+        }
+
+        // Plain paragraph (collect consecutive non-block lines)
+        var pLines = {};
+        while(i <= n) {
+            var lt = sTrim(lines[i]);
+            if(#lt == 0) break;
+            if(..string.startsWith(lt, "#") || ..string.startsWith(lt, "```") || ..string.startsWith(lt, "$$")
+                || ..string.startsWith(lt, ">") || ..string.match(lt, "^(\-{3,}|\*{3,}|_{3,})$")
+                || ..string.match(lt, "^[\-\*\+]\s+") || ..string.match(lt, "^\d+[\.\)]\s+")
+                || ..string.match(lt, "^!\[([^\]]*)\]\(([^\)]+)\)$")) {
+                if(#pLines > 0) break;
+            }
+            if(sIndexOf(lt, "|") && i + 1 <= n && isTableSeparatorLine(lines[i + 1])) {
+                if(#pLines > 0) break;
+            }
+            tPush(pLines, lt);
+            i += 1;
+        }
+        var pStr = sJoin(pLines, " ");
+        var runs = parseMarkdownInline(pStr);
+        tPush(blocks, { kind = "paragraph"; text = runsToPlain(runs); runs = runs; });
+    }
+
+    return blocks;
+};
+
+// Serialize structured blocks back to Markdown
+self.blocksToMarkdown = function(blocks) {
+    var out = {};
+    if(!blocks) return "";
+    for(i = 1; #blocks; 1) {
+        var b = blocks[i];
+        var kind = b.kind : "paragraph";
+        var d = b.data || b;
+        if(kind == "heading" || (d.style && ..string.startsWith(d.style, "Heading"))) {
+            var lvl = d.level || d.heading || ..tonumber(..string.match(d.style : "", "Heading(\d+)"), 10) || 1;
+            if(lvl < 1) lvl = 1;
+            if(lvl > 6) lvl = 6;
+            tPush(out, ..string.repeat(lvl, "#") ++ " " ++ (d.text : ""));
+        } elseif(kind == "equation" || (d.equation && (!d.text || d.text == d.equation))) {
+            tPush(out, "$$\n" ++ (d.expression || d.equation || d.text || "") ++ "\n$$");
+        } elseif(kind == "code" || d.style == "CodeBlock") {
+            tPush(out, "```" ++ (d.lang : "") ++ '\n' ++ (d.text : "") ++ '\n```');
+        } elseif(kind == "quote") {
+            tPush(out, "> " ++ ..string.replace(d.text : "", '\n', '\n> '));
+        } elseif(kind == "rule") {
+            tPush(out, "---");
+        } elseif(kind == "table") {
+            var rows = d.rows : {};
+            if(#rows > 0) {
+                var tblLines = {};
+                var colCnt = 0;
+                for(ri = 1; #rows; 1) {
+                    var vals = rows[ri].values : rows[ri];
+                    if(#vals > colCnt) colCnt = #vals;
+                }
+                for(ri = 1; #rows; 1) {
+                    var vals = rows[ri].values : rows[ri];
+                    var rowCells = {};
+                    for(ci = 1; colCnt; 1) {
+                        var v = (vals[ci] !== null) ? ..tostring(vals[ci]) : "";
+                        v = ..string.replace(v, '\r\n', " ");
+                        v = ..string.replace(v, '\n', " ");
+                        if(sIndexOf(v, "|")) {
+                            var segs = ..string.split(v, "|");
+                            v = sJoin(segs, '\|');
+                        }
+                        tPush(rowCells, v);
+                    }
+                    tPush(tblLines, "| " ++ sJoin(rowCells, " | ") ++ " |");
+                    if(ri == 1) {
+                        var seps = {};
+                        for(ci = 1; colCnt; 1) tPush(seps, "---");
+                        tPush(tblLines, "| " ++ sJoin(seps, " | ") ++ " |");
+                    }
+                }
+                tPush(out, sJoin(tblLines, '\n'));
+            }
+        } elseif(kind == "list") {
+            var items = d.items : {};
+            var lLines = {};
+            for(li = 1; #items; 1) {
+                var ind = ..string.repeat((items[li].level : 0) * 2, " ");
+                var mark = d.ordered ? (..tostring(li) ++ ". ") : "- ";
+                tPush(lLines, ind ++ mark ++ (items[li].text : ""));
+            }
+            tPush(out, sJoin(lLines, '\n'));
+        } elseif(kind == "paragraph") {
+            if(d.list) {
+                var mark = (d.list == "decimal" || d.list == "ordered") ? "1. " : "- ";
+                tPush(out, mark ++ (d.text : ""));
+            } elseif(d.text && #d.text > 0) {
+                tPush(out, d.text);
+            }
+        }
+    }
+    return sJoin(out, '\n\n');
+};

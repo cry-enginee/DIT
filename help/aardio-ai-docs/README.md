@@ -49,9 +49,9 @@
 | [functions/raw-dll.md](functions/raw-dll.md) | **内存、结构体与外部 DLL（raw）**：`raw.buffer`, `raw.sizeof`, `raw.convert`, `raw.copy / raw.realloc / raw.tostring / raw.toPointer`, `raw.loadDll`, `dll.api（外部函数声明与 & 输出参数）`, `raw.tostdcall / raw.tocdecl` |
 | [functions/thread-fiber.md](functions/thread-fiber.md) | **多线程与协程（thread / fiber）**：`thread.create / thread.waitClose`, `thread.invoke / thread.invokeAndWait`, `thread.set / thread.get / thread.add`, `thread.lock`, `fiber.create / resume / yield / status` |
 | [functions/com.md](functions/com.md) | **COM 组件自动化（com）**：`com.CreateObject / com.GetObject`, `com.Release / com.IsObject / com.IsIUnknown / com.ImplInterface`, `com.Variant / com.SafeArray` |
-| [functions/stdlib.md](functions/stdlib.md) | **DIT 兼容 lib 库**：`console`, `JSON`, `string.builder`, `inet.http / whttp`, `win.ui / win.sys.* / win.gfx.* / win.runtime.* / win.ui.agent`, `web.view`, `gdip`, `hpsocket`, `crypt / zlib`, `dns / ssh / sftp`, `fsys.excel / word / ppt` |
+| [functions/stdlib.md](functions/stdlib.md) | **DIT 自研标准库**：`console`, `JSON`, `string.builder`, `inet.http / whttp`, `win.ui / win.sys.* / win.gfx.* / win.runtime.* / win.ui.agent`, `web.view`, `gdip`, `hpsocket`, `crypt / zlib`, `dns / ssh / sftp`, `fsys.excel / word / ppt` |
 
-> 完整一表速查（① 内核函数 + ② 兼容 lib 库全览）：[../FUNCTION-REFERENCE.md](../FUNCTION-REFERENCE.md)
+> 完整一表速查（① 内核函数 + ② 自研 `lib/` 标准库全览）：[../FUNCTION-REFERENCE.md](../FUNCTION-REFERENCE.md)
 
 ### 模板与排错
 | 文件 | 内容 |

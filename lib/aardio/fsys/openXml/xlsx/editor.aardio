@@ -6,6 +6,7 @@ import fsys.openXml.xlsx.address;
 import fsys.openXml.xlsx.styles;
 import fsys.openXml.writer;
 import fsys.openXml.uri;
+import fsys.openXml.template;
 import fsys.file;
 
 if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
@@ -1114,6 +1115,142 @@ self.open = function(path, options) {
             fullCalcOnLoad = setFullCalc;
         };
         return outPath, null, report;
+    };
+
+    ed.replaceImages = function(imageReplacements, opts) {
+        if(closed) return null, "editor closed";
+        if(..type(imageReplacements) != "table") return 0;
+        var tpl = ..fsys.openXml.template;
+        var items = {};
+        if(#imageReplacements > 0) {
+            items = imageReplacements;
+        } else {
+            for(k, v in imageReplacements) {
+                var entry = (..type(v) == "table") ? ..table.assign({}, v) : { path = v; };
+                entry.target = k;
+                ..table.push(items, entry);
+            }
+        }
+
+        var parts = pkgEd.listParts();
+        var maxMediaNum = 0;
+        for(i = 1; #parts; 1) {
+            var m = ..string.match(..string.lower(parts[i].name), "^xl/media/image(\d+)\.");
+            if(m) {
+                var num = ..tonumber(m, 10);
+                if(num && num > maxMediaNum) maxMediaNum = num;
+            }
+        }
+
+        var findChildRec;
+        findChildRec = function(el, bn) {
+            if(!el || !el.children) return null;
+            for(i = 1; #el.children; 1) {
+                var ch = el.children[i];
+                if(ch.kind == "element") {
+                    if(ch.baseName == bn) return ch;
+                    var f = findChildRec(ch, bn);
+                    if(f) return f;
+                }
+            }
+            return null;
+        };
+
+        var total = 0;
+        for(ii = 1; #items; 1) {
+            var item = items[ii];
+            if(..type(item) != "table" || item.target === null) continue;
+            var info, ierr = tpl.loadImageInfo(item);
+            if(!info) return null, ierr;
+            var targetLow = ..string.lower(..tostring(item.target));
+            var hitCount = 0;
+
+            // Pass 1: match drawing <xdr:pic> by cNvPr name/descr/title or target media name
+            for(pi = 1; #parts; 1) {
+                var pName = parts[pi].name;
+                if(!..string.startsWith(..string.lower(pName), "xl/drawings/drawing") || !..string.endsWith(..string.lower(pName), ".xml")) continue;
+                var dRoot = pkgEd.readXml(pName);
+                if(!dRoot) continue;
+                var dRels = pkgEd.getRelationships(pName) : {};
+                var relById = {};
+                var maxLocalRid = 0;
+                for(ri = 1; #dRels; 1) {
+                    relById[dRels[ri].id] = dRels[ri];
+                    var rn = ..tonumber(..string.match(dRels[ri].id : "", "^rId(\d+)$"), 10);
+                    if(rn && rn > maxLocalRid) maxLocalRid = rn;
+                }
+                var drawingDirty = false;
+                var dRelPart = u.relationshipPart(pName);
+                var dRelRoot = pkgEd.hasPart(dRelPart) ? pkgEd.readXml(dRelPart) : x.makeElement("Relationships", { { "xmlns", NS_RELS } }, {}, NS_RELS);
+                var dRelDirty = false;
+
+                var walk;
+                walk = function(el) {
+                    if(!el || el.kind != "element") return;
+                    if(el.baseName == "pic") {
+                        var cNv = findChildRec(el, "cNvPr");
+                        var blip = findChildRec(el, "blip");
+                        var emb = blip ? (x.attribute(blip, "embed", NS_REL_TRANS) || x.attribute(blip, "r:embed")) : null;
+                        var rel = emb ? relById[emb] : null;
+                        var mPart = rel ? (rel.partName : "") : "";
+                        var mBase = ..string.match(mPart, "([^/]+)$") : "";
+                        var matched = false;
+                        if(cNv) {
+                            var nm = ..string.lower(x.attribute(cNv, "name") : "");
+                            var ds = ..string.lower(x.attribute(cNv, "descr") : "");
+                            var tt = ..string.lower(x.attribute(cNv, "title") : "");
+                            if(nm == targetLow || ds == targetLow || tt == targetLow) matched = true;
+                        }
+                        if(!matched && (#mPart > 0 && ..string.lower(mPart) == targetLow || #mBase > 0 && ..string.lower(mBase) == targetLow)) matched = true;
+                        if(matched && blip) {
+                            maxMediaNum += 1;
+                            var fname = "image" ++ ..tostring(maxMediaNum) ++ "." ++ info.ext;
+                            var newMediaPart = "xl/media/" ++ fname;
+                            pkgEd.applyParts({ { name = newMediaPart; data = info.data; contentType = info.contentType; } });
+                            maxLocalRid += 1;
+                            var newRid = "rId" ++ ..tostring(maxLocalRid);
+                            ..table.push(dRelRoot.children, x.makeElement("Relationship", {
+                                { "Id", newRid }, { "Type", NS_REL_TRANS ++ "/image" }, { "Target", "../media/" ++ fname }
+                            }, {}, NS_RELS));
+                            dRelDirty = true;
+                            if(blip.attrs) {
+                                var upd = false;
+                                for(ai = 1; #blip.attrs; 1) {
+                                    if(blip.attrs[ai].localName == "embed") { blip.attrs[ai].value = newRid; upd = true; break; }
+                                }
+                                if(!upd) x.setAttribute(blip, "r:embed", newRid);
+                            } else {
+                                x.setAttribute(blip, "r:embed", newRid);
+                            }
+                            drawingDirty = true;
+                            hitCount += 1;
+                        }
+                        return;
+                    }
+                    if(el.children) for(i = 1; #el.children; 1) walk(el.children[i]);
+                };
+                walk(dRoot);
+                if(drawingDirty) pkgEd.writeEntry(pName, x.serialize(dRoot, true));
+                if(dRelDirty) pkgEd.writeEntry(dRelPart, x.serialize(dRelRoot, true));
+            }
+
+            // Pass 2: direct media entry replacement (e.g. target = "image1.png" or "xl/media/image1.png")
+            if(hitCount == 0) {
+                for(pi = 1; #parts; 1) {
+                    var pName = parts[pi].name;
+                    var low = ..string.lower(pName);
+                    if(..string.startsWith(low, "xl/media/")) {
+                        var base = ..string.match(low, "([^/]+)$") : "";
+                        if(low == targetLow || base == targetLow) {
+                            pkgEd.setPart(pName, info.data);
+                            hitCount += 1;
+                        }
+                    }
+                }
+            }
+            total += hitCount;
+        }
+        return total;
     };
 
     ed.close = function() {

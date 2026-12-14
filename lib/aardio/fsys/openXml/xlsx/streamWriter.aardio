@@ -1,0 +1,806 @@
+// DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：fsys.openXml.xlsx.streamWriter
+// 高性能恒定低内存流式 XLSX 写入器与 OOXML ZIP Raw Pass-Through 模板流式补丁器（x86/x64 统一）
+import fsys;
+import fsys.openXml;
+import fsys.openXml.uri;
+import fsys.openXml.file;
+import fsys.openXml.xml;
+import fsys.openXml.xlsx.address;
+import zlib;
+import zlib.unzip;
+
+if(..type(..global.fsys) == "function") ..global.fsys = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys); elseif(..type(..global.fsys) != "table" && ..type(..global.fsys) != "class") ..global.fsys = {};
+if(..type(..global.fsys.openXml) == "function") ..global.fsys.openXml = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml); elseif(..type(..global.fsys.openXml) != "table" && ..type(..global.fsys.openXml) != "class") ..global.fsys.openXml = {};
+if(..type(..global.fsys.openXml.xlsx) == "function") ..global.fsys.openXml.xlsx = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.xlsx); elseif(..type(..global.fsys.openXml.xlsx) != "table" && ..type(..global.fsys.openXml.xlsx) != "class") ..global.fsys.openXml.xlsx = {};
+if(..type(..global.fsys.openXml.xlsx.streamWriter) == "function") ..global.fsys.openXml.xlsx.streamWriter = (function(f){ var w = {}; w@ = { _call = function(...){ return f(...); }; }; return w; })(..global.fsys.openXml.xlsx.streamWriter); elseif(..type(..global.fsys.openXml.xlsx.streamWriter) != "table" && ..type(..global.fsys.openXml.xlsx.streamWriter) != "class") ..global.fsys.openXml.xlsx.streamWriter = {};
+
+namespace ..fsys.openXml.xlsx.streamWriter;
+
+var XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+var NS_SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+var NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var NS_RELS = "http://schemas.openxmlformats.org/package/2006/relationships";
+var NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types";
+var NS_CP = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+var NS_DC = "http://purl.org/dc/elements/1.1/";
+var REL_CORE_PROPS = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+
+var DEFAULT_DOS_TIME = 0;
+var DEFAULT_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
+
+var STYLE_PRESETS = {
+    general = 0;
+    header = 1;
+    bold = 2;
+    date = 3;
+    datetime = 4;
+    percent = 5;
+    currency = 6;
+    number = 7;
+    integer = 8;
+    wrap = 9;
+};
+
+// Precomputed column letters cache (1 -> "A", 27 -> "AA", ...)
+var COL_CACHE = {};
+var colLetters = function(idx) {
+    var cached = COL_CACHE[idx];
+    if(cached) return cached;
+    var n = idx;
+    var s = "";
+    while(n > 0) {
+        var rem = (n - 1) % 26;
+        s = ..string.pack(65 + rem) ++ s;
+        n = ..math.floor((n - 1) / 26);
+    }
+    COL_CACHE[idx] = s;
+    return s;
+};
+for(ci = 1; 256; 1) colLetters(ci);
+
+// Fast XML text escape: 3 C memchr checks on clean strings (zero regex overhead)
+var fastXmlEsc = function(s) {
+    if(!s || #s == 0) return "";
+    var out = s;
+    if(..string.indexOf(out, "&")) out = ..string.replaceLiteral(out, "&", "&amp;");
+    if(..string.indexOf(out, "<")) out = ..string.replaceLiteral(out, "<", "&lt;");
+    if(..string.indexOf(out, ">")) out = ..string.replaceLiteral(out, ">", "&gt;");
+    return out;
+};
+
+var fastXmlAttr = function(s) {
+    if(!s || #s == 0) return "";
+    var out = fastXmlEsc(..tostring(s));
+    if(..string.indexOf(out, '"')) out = ..string.replaceLiteral(out, '"', "&quot;");
+    return out;
+};
+
+var needsSpacePreserve = function(s) {
+    if(!s || #s == 0) return false;
+    var f = s[1];
+    var l = s[#s];
+    if(f == 0x20 || f == 0x09 || f == 0x0A || f == 0x0D || l == 0x20 || l == 0x09 || l == 0x0A || l == 0x0D) return true;
+    return (..string.indexOf(s, '\n') != null) || (..string.indexOf(s, '\t') != null);
+};
+
+var resolveStyleIndex = function(styleOpt) {
+    if(styleOpt === null) return null;
+    if(..type(styleOpt) == "number") return ..math.floor(styleOpt);
+    if(..type(styleOpt) == "string") return STYLE_PRESETS[..string.lower(styleOpt)];
+    return null;
+};
+
+var buildDefaultStylesXml = function() {
+    return XML_DECL ++
+        '<styleSheet xmlns="' ++ NS_SML ++ '">' ++
+        '<numFmts count="3">' ++
+            '<numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>' ++
+            '<numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/>' ++
+            '<numFmt numFmtId="166" formatCode="¥#,##0.00"/>' ++
+        '</numFmts>' ++
+        '<fonts count="2">' ++
+            '<font><sz val="11"/><name val="Calibri"/></font>' ++
+            '<font><b/><sz val="11"/><name val="Calibri"/></font>' ++
+        '</fonts>' ++
+        '<fills count="3">' ++
+            '<fill><patternFill patternType="none"/></fill>' ++
+            '<fill><patternFill patternType="gray125"/></fill>' ++
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>' ++
+        '</fills>' ++
+        '<borders count="2">' ++
+            '<border><left/><right/><top/><bottom/><diagonal/></border>' ++
+            '<border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom><diagonal/></border>' ++
+        '</borders>' ++
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' ++
+        '<cellXfs count="10">' ++
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' ++
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' ++
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' ++
+            '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' ++
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf>' ++
+        '</cellXfs>' ++
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' ++
+        '</styleSheet>';
+};
+
+// ============================================================================
+// Direct-to-disk ZIP Writer (writes each entry straight to file handle, O(1) entry accumulation)
+// ============================================================================
+var wrU16 = function(buf, pos, v) {
+    buf[pos] = v & 0xFF;
+    buf[pos + 1] = (v >>> 8) & 0xFF;
+};
+var wrU32 = function(buf, pos, v) {
+    buf[pos] = v & 0xFF;
+    buf[pos + 1] = (v >>> 8) & 0xFF;
+    buf[pos + 2] = (v >>> 16) & 0xFF;
+    buf[pos + 3] = (v >>> 24) & 0xFF;
+};
+
+var makeLocalHeader = function(name, flags, method, dosTime, dosDate, crcInt, compSize, uncompSize) {
+    var hdr = ..raw.buffer(30);
+    hdr[1] = 0x50; hdr[2] = 0x4B; hdr[3] = 0x03; hdr[4] = 0x04;
+    wrU16(hdr, 5, 20);
+    wrU16(hdr, 7, flags);
+    wrU16(hdr, 9, method);
+    wrU16(hdr, 11, dosTime);
+    wrU16(hdr, 13, dosDate);
+    wrU32(hdr, 15, crcInt);
+    wrU32(hdr, 19, compSize);
+    wrU32(hdr, 23, uncompSize);
+    wrU16(hdr, 27, #name);
+    wrU16(hdr, 29, 0);
+    return ..tostring(hdr) ++ name;
+};
+
+var makeCentralHeader = function(rec) {
+    var hdr = ..raw.buffer(46);
+    hdr[1] = 0x50; hdr[2] = 0x4B; hdr[3] = 0x01; hdr[4] = 0x02;
+    wrU16(hdr, 5, 20);
+    wrU16(hdr, 7, 20);
+    wrU16(hdr, 9, rec.flags);
+    wrU16(hdr, 11, rec.method);
+    wrU16(hdr, 13, rec.dosTime);
+    wrU16(hdr, 15, rec.dosDate);
+    wrU32(hdr, 17, rec.crcInt);
+    wrU32(hdr, 21, rec.compSize);
+    wrU32(hdr, 25, rec.uncompSize);
+    wrU16(hdr, 29, #rec.name);
+    wrU16(hdr, 31, 0);
+    wrU16(hdr, 33, 0);
+    wrU16(hdr, 35, 0);
+    wrU16(hdr, 37, 0);
+    wrU32(hdr, 39, rec.extAttr : 0);
+    wrU32(hdr, 43, rec.offset);
+    return ..tostring(hdr) ++ rec.name;
+};
+
+var makeEocd = function(count, cdSize, cdOffset) {
+    var eocd = ..raw.buffer(22);
+    eocd[1] = 0x50; eocd[2] = 0x4B; eocd[3] = 0x05; eocd[4] = 0x06;
+    wrU16(eocd, 5, 0);
+    wrU16(eocd, 7, 0);
+    wrU16(eocd, 9, count);
+    wrU16(eocd, 11, count);
+    wrU32(eocd, 13, cdSize);
+    wrU32(eocd, 17, cdOffset);
+    wrU16(eocd, 21, 0);
+    return ..tostring(eocd);
+};
+
+var openDiskZip = function(zipPath) {
+    var fp, err = ..io.open(zipPath, "wb");
+    if(!fp) return null, "unable to open zip output: " ++ ..tostring(err);
+    var records = {};
+    var offset = 0;
+    var closed = false;
+
+    var obj = {};
+    obj.writeRaw = function(name, rawData, method, crcInt, uncompSize, dosTime, dosDate, flags) {
+        if(closed) return false, "zip closed";
+        var normName = ..fsys.openXml.uri.normalizeName(name);
+        if(#normName == 0) return false, "empty entry name";
+        var payload = rawData !== null ? rawData : "";
+        var m = method : 0;
+        var fl = (flags !== null) ? flags : 0x0800;
+        var dt = (dosTime !== null) ? dosTime : DEFAULT_DOS_TIME;
+        var dd = (dosDate !== null) ? dosDate : DEFAULT_DOS_DATE;
+        var lhdr = makeLocalHeader(normName, fl, m, dt, dd, crcInt, #payload, uncompSize);
+        fp.write(lhdr);
+        if(#payload > 0) fp.write(payload);
+        ..table.push(records, {
+            name = normName;
+            flags = fl;
+            method = m;
+            dosTime = dt;
+            dosDate = dd;
+            crcInt = crcInt;
+            compSize = #payload;
+            uncompSize = uncompSize;
+            offset = offset;
+            extAttr = ..string.endWith(normName, "/") ? 0x10 : 0;
+        });
+        offset = offset + #lhdr + #payload;
+        return true;
+    };
+
+    obj.writeData = function(name, data, level) {
+        var s = (data !== null) ? ..tostring(data) : "";
+        var lv = (level !== null) ? level : 1;
+        var crcInt = ..zlib.crc32Int(s);
+        var method = 0;
+        var payload = s;
+        if(lv > 0 && #s >= 32) {
+            var def = ..zlib.deflateRaw(s, lv);
+            if(def !== null && #def < #s) {
+                method = 8;
+                payload = def;
+            }
+        }
+        return obj.writeRaw(name, payload, method, crcInt, #s, DEFAULT_DOS_TIME, DEFAULT_DOS_DATE, 0x0800);
+    };
+
+    obj.writeFile = function(name, filePath, level) {
+        var data = ..string.load(filePath);
+        if(data === null) return false, "unable to load staged part: " ++ ..tostring(filePath);
+        var ok, err = obj.writeData(name, data, level);
+        data = null;
+        return ok, err;
+    };
+
+    obj.finish = function() {
+        if(closed) return true;
+        closed = true;
+        var cdOffset = offset;
+        var cdSize = 0;
+        for(i = 1; #records; 1) {
+            var ch = makeCentralHeader(records[i]);
+            fp.write(ch);
+            cdSize += #ch;
+        }
+        fp.write(makeEocd(#records, cdSize, cdOffset));
+        fp.close();
+        records = null;
+        return true;
+    };
+
+    obj.abort = function() {
+        if(!closed) {
+            closed = true;
+            fp.close();
+        }
+    };
+
+    return obj;
+};
+
+// Serialize a single row's cells directly into target buffer array (inlineStr, zero SST overhead)
+var appendRowXml = function(buf, rowIdx, values, defaultStyleIdx, parseFormulas) {
+    var rStr = ..tostring(rowIdx);
+    ..table.push(buf, '<row r="', rStr, '">');
+    var nCols = (#values > 0) ? #values : 0;
+    for(ci = 1; nCols; 1) {
+        var v = values[ci];
+        if(v !== null) {
+            var colStr = colLetters(ci);
+            var sIdx = defaultStyleIdx;
+            var formulaStr = null;
+            var rawVal = v;
+
+            var vt = ..type(v);
+            if(vt == "table") {
+                if(v.style !== null) {
+                    var rs = resolveStyleIndex(v.style);
+                    if(rs !== null) sIdx = rs;
+                }
+                if(v.formula !== null && #..tostring(v.formula) > 0) {
+                    formulaStr = ..tostring(v.formula);
+                    if(..string.left(formulaStr, 1) == "=") formulaStr = ..string.sub(formulaStr, 2);
+                }
+                rawVal = v.value;
+                vt = ..type(rawVal);
+            } elseif(parseFormulas && vt == "string" && #v > 1 && v[1] == 0x3D) {
+                formulaStr = ..string.sub(v, 2);
+                rawVal = null;
+                vt = "null";
+            }
+
+            var sAttr = (sIdx !== null && sIdx > 0) ? (' s="' ++ ..tostring(sIdx) ++ '"') : "";
+            if(formulaStr !== null) {
+                ..table.push(buf, '<c r="', colStr, rStr, '"', sAttr, '><f>', fastXmlEsc(formulaStr), '</f>');
+                if(rawVal !== null) {
+                    if(vt == "number") ..table.push(buf, '<v>', ..tostring(rawVal), '</v>');
+                    elseif(vt == "boolean") ..table.push(buf, '<v>', rawVal ? "1" : "0", '</v>');
+                    else ..table.push(buf, '<v>', fastXmlEsc(..tostring(rawVal)), '</v>');
+                }
+                ..table.push(buf, '</c>');
+            } elseif(vt == "number") {
+                ..table.push(buf, '<c r="', colStr, rStr, '"', sAttr, '><v>', ..tostring(rawVal), '</v></c>');
+            } elseif(vt == "boolean") {
+                ..table.push(buf, '<c r="', colStr, rStr, '" t="b"', sAttr, '><v>', rawVal ? "1" : "0", '</v></c>');
+            } else {
+                var txt = (rawVal === null) ? "" : ..tostring(rawVal);
+                if(#txt == 0) {
+                    if(#sAttr > 0) ..table.push(buf, '<c r="', colStr, rStr, '"', sAttr, '/>');
+                } else {
+                    var escTxt = fastXmlEsc(txt);
+                    if(needsSpacePreserve(txt)) {
+                        ..table.push(buf, '<c r="', colStr, rStr, '" t="inlineStr"', sAttr, '><is><t xml:space="preserve">', escTxt, '</t></is></c>');
+                    } else {
+                        ..table.push(buf, '<c r="', colStr, rStr, '" t="inlineStr"', sAttr, '><is><t>', escTxt, '</t></is></c>');
+                    }
+                }
+            }
+        }
+    }
+    ..table.push(buf, '</row>');
+    return nCols;
+};
+
+// ============================================================================
+// Public API 1: Streaming Multi-Sheet Workbook Creator
+// ============================================================================
+self.create = function(outputPath, options) {
+    if(!outputPath || #..tostring(outputPath) == 0) return null, "outputPath required";
+    var opts = options : {};
+    var overwrite = (opts.overwrite !== false);
+    var level = (opts.compressionLevel !== null) ? opts.compressionLevel : 1;
+    var flushEvery = (opts.flushEvery && opts.flushEvery > 0) ? ..math.floor(opts.flushEvery) : 512;
+    var parseFormulas = (opts.parseFormulas === true);
+
+    var stage, serr = ..fsys.openXml.file.stage(outputPath, overwrite, opts.protectPaths);
+    if(!stage) return null, serr;
+
+    var dz, zerr = openDiskZip(stage.tempPath);
+    if(!dz) { stage.discard(); return null, zerr; }
+
+    var sheetsMeta = {};
+    var sheetNamesUsed = {};
+    var activeSheet = null;
+    var totalRowsAll = 0;
+    var totalCellsAll = 0;
+    var closed = false;
+    var tempFiles = {};
+
+    var cleanupTemps = function() {
+        for(i = 1; #tempFiles; 1) {
+            if(..io.exist(tempFiles[i])) ..io.remove(tempFiles[i]);
+        }
+        tempFiles = {};
+    };
+
+    var sw = {};
+
+    sw.beginSheet = function(name, sheetOpts) {
+        if(closed) return null, "streamWriter already closed";
+        if(activeSheet) return null, "previous sheet must call endSheet() before beginSheet()";
+        var sOpts = sheetOpts : {};
+        var si = #sheetsMeta + 1;
+        var sName = (name && #..tostring(name) > 0) ? ..tostring(name) : ("Sheet" ++ ..tostring(si));
+        sName = ..string.replace(sName, "[\:\\/?*\[\]]", "_");
+        if(#sName == 0) sName = "Sheet" ++ ..tostring(si);
+        var baseNm = sName;
+        var dupIdx = 1;
+        while(sheetNamesUsed[..string.lower(sName)]) {
+            dupIdx += 1;
+            sName = baseNm ++ "_" ++ ..tostring(dupIdx);
+        }
+        sheetNamesUsed[..string.lower(sName)] = true;
+
+        var xmlTmpPath = stage.tempPath ++ ".s" ++ ..tostring(si) ++ ".xml";
+        var sfp, ferr = ..io.open(xmlTmpPath, "wb");
+        if(!sfp) return null, "unable to open temp sheet xml: " ++ ..tostring(ferr);
+        ..table.push(tempFiles, xmlTmpPath);
+
+        // Write worksheet header
+        var head = { XML_DECL, '<worksheet xmlns="', NS_SML, '" xmlns:r="', NS_R, '">' };
+        if(sOpts.freeze && ..type(sOpts.freeze) == "table") {
+            var fr = sOpts.freeze.row : 0;
+            var fc = sOpts.freeze.col : 0;
+            if(fr > 0 || fc > 0) {
+                var topLeft = colLetters(fc + 1) ++ ..tostring(fr + 1);
+                var paneAttrs = {};
+                if(fc > 0) ..table.push(paneAttrs, 'xSplit="' ++ ..tostring(fc) ++ '"');
+                if(fr > 0) ..table.push(paneAttrs, 'ySplit="' ++ ..tostring(fr) ++ '"');
+                ..table.push(paneAttrs, 'topLeftCell="' ++ topLeft ++ '"');
+                ..table.push(paneAttrs, 'state="frozen"');
+                ..table.push(head, '<sheetViews><sheetView workbookViewId="0"><pane ', ..string.join(paneAttrs, " "), '/></sheetView></sheetViews>');
+            }
+        }
+        if(..type(sOpts.cols) == "table" && #sOpts.cols > 0) {
+            ..table.push(head, '<cols>');
+            for(ci = 1; #sOpts.cols; 1) {
+                var c = sOpts.cols[ci];
+                if(..type(c) == "table") {
+                    var cMin = c.min : ci;
+                    var cMax = c.max : cMin;
+                    var cW = c.width : 14;
+                    ..table.push(head, '<col min="', ..tostring(cMin), '" max="', ..tostring(cMax), '" width="', ..tostring(cW), '" customWidth="1"/>');
+                }
+            }
+            ..table.push(head, '</cols>');
+        }
+        ..table.push(head, '<sheetData>');
+        sfp.write(..string.join(head, ""));
+
+        var rowBuf = {};
+        var bufferedRows = 0;
+        var rowCount = 0;
+        var cellCount = 0;
+        var sheetEnded = false;
+
+        var flushBuf = function() {
+            if(#rowBuf > 0) {
+                sfp.write(..string.join(rowBuf, ""));
+                rowBuf = {};
+                bufferedRows = 0;
+            }
+        };
+
+        var sh = {};
+        sh.writeRow = function(values, rowOpts) {
+            if(sheetEnded || closed) return false, "sheet already ended";
+            if(..type(values) != "table") return false, "row must be a table";
+            rowCount += 1;
+            var defStyle = (..type(rowOpts) == "table") ? resolveStyleIndex(rowOpts.style) : null;
+            var nc = appendRowXml(rowBuf, rowCount, values, defStyle, parseFormulas);
+            cellCount += nc;
+            bufferedRows += 1;
+            if(bufferedRows >= flushEvery) flushBuf();
+            return true;
+        };
+
+        sh.writeRows = function(rows) {
+            if(sheetEnded || closed) return false, "sheet already ended";
+            if(..type(rows) != "table") return false, "rows must be a table";
+            for(i = 1; #rows; 1) {
+                var ok, err = sh.writeRow(rows[i]);
+                if(!ok) return false, err;
+            }
+            return true;
+        };
+
+        sh.rowCount = function() { return rowCount; };
+
+        sh.endSheet = function() {
+            if(sheetEnded) return true;
+            sheetEnded = true;
+            flushBuf();
+            var tail = { '</sheetData>' };
+            if(sOpts.autoFilter && #..tostring(sOpts.autoFilter) > 0) {
+                ..table.push(tail, '<autoFilter ref="', fastXmlAttr(sOpts.autoFilter), '"/>');
+            }
+            ..table.push(tail, '</worksheet>');
+            sfp.write(..string.join(tail, ""));
+            sfp.close();
+
+            var sheetFile = "worksheets/sheet" ++ ..tostring(si) ++ ".xml";
+            var sheetPart = "xl/" ++ sheetFile;
+            var ok, werr = dz.writeFile(sheetPart, xmlTmpPath, level);
+            if(..io.exist(xmlTmpPath)) ..io.remove(xmlTmpPath);
+            activeSheet = null;
+            if(!ok) return null, werr;
+
+            totalRowsAll += rowCount;
+            totalCellsAll += cellCount;
+            ..table.push(sheetsMeta, {
+                index = si;
+                name = sName;
+                sheetFile = sheetFile;
+                sheetPart = sheetPart;
+                rowCount = rowCount;
+                cellCount = cellCount;
+            });
+            return { name = sName; rowCount = rowCount; cellCount = cellCount; };
+        };
+
+        activeSheet = sh;
+
+        // Optional header columns written automatically
+        if(..type(sOpts.columns) == "table" && #sOpts.columns > 0) {
+            var hdrStyle = (sOpts.headerStyle === false) ? null : "header";
+            sh.writeRow(sOpts.columns, hdrStyle ? { style = hdrStyle } : null);
+        }
+
+        return sh;
+    };
+
+    sw.close = function() {
+        if(closed) return null, "already closed";
+        if(activeSheet) {
+            var okE, errE = activeSheet.endSheet();
+            if(!okE) { sw.abort(); return null, errE; }
+        }
+        if(#sheetsMeta == 0) {
+            var defSh = sw.beginSheet("Sheet1");
+            if(defSh) defSh.endSheet();
+        }
+        closed = true;
+
+        var wbSheetTags = {};
+        var wbRelTags = {};
+        var ctOverrideTags = {
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        };
+        var rootRelTags = {
+            '<Relationship Id="rId1" Type="' ++ NS_R ++ '/officeDocument" Target="xl/workbook.xml"/>'
+        };
+
+        var nextRelId = 1;
+        for(i = 1; #sheetsMeta; 1) {
+            var sm = sheetsMeta[i];
+            var rid = "rId" ++ ..tostring(nextRelId);
+            nextRelId += 1;
+            ..table.push(wbSheetTags, '<sheet name="' ++ fastXmlAttr(sm.name) ++ '" sheetId="' ++ ..tostring(sm.index) ++ '" r:id="' ++ rid ++ '"/>');
+            ..table.push(wbRelTags, '<Relationship Id="' ++ rid ++ '" Type="' ++ NS_R ++ '/worksheet" Target="' ++ sm.sheetFile ++ '"/>');
+            ..table.push(ctOverrideTags, '<Override PartName="/' ++ sm.sheetPart ++ '" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>');
+        }
+
+        var stylesRid = "rId" ++ ..tostring(nextRelId);
+        ..table.push(wbRelTags, '<Relationship Id="' ++ stylesRid ++ '" Type="' ++ NS_R ++ '/styles" Target="styles.xml"/>');
+        dz.writeData("xl/styles.xml", buildDefaultStylesXml(), level);
+
+        if(..type(opts.properties) == "table") {
+            var props = opts.properties;
+            var cp = { XML_DECL, '<cp:coreProperties xmlns:cp="', NS_CP, '" xmlns:dc="', NS_DC, '">' };
+            if(props.title) ..table.push(cp, '<dc:title>', fastXmlEsc(..tostring(props.title)), '</dc:title>');
+            if(props.creator || props.author) ..table.push(cp, '<dc:creator>', fastXmlEsc(..tostring(props.creator || props.author)), '</dc:creator>');
+            ..table.push(cp, '</cp:coreProperties>');
+            dz.writeData("docProps/core.xml", ..string.join(cp, ""), level);
+            ..table.push(rootRelTags, '<Relationship Id="rId2" Type="' ++ REL_CORE_PROPS ++ '" Target="docProps/core.xml"/>');
+            ..table.push(ctOverrideTags, '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>');
+        }
+
+        dz.writeData("xl/workbook.xml", XML_DECL ++ '<workbook xmlns="' ++ NS_SML ++ '" xmlns:r="' ++ NS_R ++ '"><sheets>' ++ ..string.join(wbSheetTags, "") ++ '</sheets></workbook>', level);
+        dz.writeData("xl/_rels/workbook.xml.rels", XML_DECL ++ '<Relationships xmlns="' ++ NS_RELS ++ '">' ++ ..string.join(wbRelTags, "") ++ '</Relationships>', level);
+        dz.writeData("_rels/.rels", XML_DECL ++ '<Relationships xmlns="' ++ NS_RELS ++ '">' ++ ..string.join(rootRelTags, "") ++ '</Relationships>', level);
+        dz.writeData("[Content_Types].xml", XML_DECL ++ '<Types xmlns="' ++ NS_CT ++ '"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' ++ ..string.join(ctOverrideTags, "") ++ '</Types>', level);
+
+        dz.finish();
+        cleanupTemps();
+        var outPath, cerr = stage.commit();
+        if(!outPath) { stage.discard(); return null, cerr; }
+
+        var report = {
+            path = outPath;
+            sheetCount = #sheetsMeta;
+            rowCount = totalRowsAll;
+            cellCount = totalCellsAll;
+            sizeBytes = ..io.getSize(outPath) : 0;
+        };
+        return outPath, null, report;
+    };
+
+    sw.abort = function() {
+        closed = true;
+        dz.abort();
+        cleanupTemps();
+        stage.discard();
+    };
+
+    return sw;
+};
+
+// ============================================================================
+// Public API 2: OOXML ZIP Raw Pass-Through Streaming Template Patcher
+// Preserves cover sheets, charts, media, styles & macros byte-for-byte;
+// streams rows into the target worksheet and strips stale xl/calcChain.xml.
+// ============================================================================
+var resolveTargetSheetEntry = function(uz, targetSheet) {
+    var wbXml = uz.readFile("xl/workbook.xml");
+    var relsXml = uz.readFile("xl/_rels/workbook.xml.rels");
+    if(!wbXml || !relsXml) return null, "template missing workbook.xml or rels";
+
+    var x = ..fsys.openXml.xml;
+    var relDoc = x.parse(relsXml);
+    var wbDoc = x.parse(wbXml);
+    if(!relDoc || !wbDoc) return null, "failed to parse workbook.xml or rels";
+
+    var relMap = {};
+    var relNodes = x.children(relDoc, null, "Relationship");
+    for(i = 1; #relNodes; 1) {
+        var rn = relNodes[i];
+        var id = x.attribute(rn, "Id");
+        var tgt = x.attribute(rn, "Target");
+        if(id && tgt) relMap[id] = tgt;
+    }
+
+    var sheetsNode = x.child(wbDoc, null, "sheets");
+    var sheetNodes = sheetsNode ? x.children(sheetsNode, null, "sheet") : {};
+    var wantIndex = (..type(targetSheet) == "number") ? targetSheet : null;
+    var wantName = (..type(targetSheet) == "string" && #targetSheet > 0) ? targetSheet : null;
+    var firstEntry = null;
+
+    for(idx = 1; #sheetNodes; 1) {
+        var sn = sheetNodes[idx];
+        var nm = x.attribute(sn, "name");
+        var rid = x.attribute(sn, "id", NS_R) || x.attribute(sn, "r:id") || x.attribute(sn, "id");
+        var tgt = rid ? relMap[rid] : null;
+        if(tgt) {
+            var entry = ..string.startWith(tgt, "/") ? ..string.sub(tgt, 2) : ("xl/" ++ tgt);
+            entry = ..fsys.openXml.uri.normalizeName(entry);
+            if(!firstEntry) firstEntry = entry;
+            if((wantIndex !== null && idx == wantIndex) || (wantName !== null && nm == wantName)) {
+                return entry;
+            }
+        }
+    }
+    if(firstEntry && !wantName && wantIndex === null) return firstEntry;
+    return null, "target sheet not found in template: " ++ ..tostring(targetSheet);
+};
+
+self.patchTemplate = function(templatePath, outputPath, targetSheet, options) {
+    if(!templatePath || !..io.exist(templatePath)) return null, "templatePath not found";
+    if(!outputPath || #..tostring(outputPath) == 0) return null, "outputPath required";
+    var opts = options : {};
+    var overwrite = (opts.overwrite !== false);
+    var level = (opts.compressionLevel !== null) ? opts.compressionLevel : 1;
+    var flushEvery = (opts.flushEvery && opts.flushEvery > 0) ? ..math.floor(opts.flushEvery) : 512;
+    var startRow = (opts.startRow && opts.startRow >= 1) ? ..math.floor(opts.startRow) : 1;
+    var parseFormulas = (opts.parseFormulas === true);
+
+    var uz = ..zlib.unzip(templatePath);
+    if(!uz) return null, "unable to open template xlsx";
+
+    var targetEntry, terr = resolveTargetSheetEntry(uz, targetSheet);
+    if(!targetEntry) { uz.close(); return null, terr; }
+
+    var origSheetXml = uz.readFile(targetEntry);
+    if(!origSheetXml) { uz.close(); return null, "unable to read target sheet xml: " ++ targetEntry; }
+
+    var stage, serr = ..fsys.openXml.file.stage(outputPath, overwrite, opts.protectPaths);
+    if(!stage) { uz.close(); return null, serr; }
+
+    var dz, zerr = openDiskZip(stage.tempPath);
+    if(!dz) { uz.close(); stage.discard(); return null, zerr; }
+
+    // Copy all untouched entries raw directly to output ZIP, skipping target sheet and stale calcChain.xml
+    var entries = uz.listEntries();
+    for(i = 1; #entries; 1) {
+        var nm = ..fsys.openXml.uri.normalizeName(entries[i].name);
+        if(nm != targetEntry && ..string.lower(nm) != "xl/calcchain.xml") {
+            var re = uz.readRawEntry(entries[i].name);
+            if(re) {
+                dz.writeRaw(nm, re.rawData, re.method, re.crcInt, re.uncompressedSize, re.dosTime, re.dosDate, re.flags);
+            }
+        }
+    }
+    uz.close();
+
+    // Split original sheet XML around <sheetData>...</sheetData> (or self-closing <sheetData/>),
+    // keeping rows < startRow if requested
+    var sdOpenStart = ..string.indexOf(origSheetXml, "<sheetData");
+    var sdOpenEnd = sdOpenStart ? ..string.indexOf(origSheetXml, ">", sdOpenStart) : null;
+    var sdCloseStart = ..string.indexOf(origSheetXml, "</sheetData>");
+    var prefixXml = XML_DECL ++ '<worksheet xmlns="' ++ NS_SML ++ '" xmlns:r="' ++ NS_R ++ '"><sheetData>';
+    var suffixXml = '</sheetData></worksheet>';
+    if(sdOpenStart) {
+        var beforeSd = ..string.sub(origSheetXml, 1, sdOpenStart - 1);
+        var dimS = ..string.indexOf(beforeSd, "<dimension");
+        if(dimS) {
+            var dimE = ..string.indexOf(beforeSd, "/>", dimS);
+            if(dimE) beforeSd = ..string.sub(beforeSd, 1, dimS - 1) ++ ..string.sub(beforeSd, dimE + 2);
+        }
+        prefixXml = beforeSd ++ "<sheetData>";
+        if(sdCloseStart && sdCloseStart > sdOpenEnd) {
+            if(startRow > 1) {
+                var inner = ..string.sub(origSheetXml, sdOpenEnd + 1, sdCloseStart - 1);
+                var kept = {};
+                var pos = 1;
+                var lenInner = #inner;
+                while(pos <= lenInner) {
+                    var rs = ..string.indexOf(inner, "<row", pos);
+                    if(!rs) break;
+                    var re = ..string.indexOf(inner, "</row>", rs);
+                    var tagEnd = ..string.indexOf(inner, ">", rs);
+                    if(!tagEnd) break;
+                    var rowTag;
+                    var nextPos;
+                    if(inner[tagEnd - 1] == 0x2F) {
+                        rowTag = ..string.sub(inner, rs, tagEnd);
+                        nextPos = tagEnd + 1;
+                    } elseif(re) {
+                        rowTag = ..string.sub(inner, rs, re + 5);
+                        nextPos = re + 6;
+                    } else {
+                        break;
+                    }
+                    var rNum = tonumber(..string.match(rowTag, 'r="(\\d+)"'));
+                    if(rNum !== null && rNum < startRow) ..table.push(kept, rowTag);
+                    pos = nextPos;
+                }
+                if(#kept > 0) prefixXml = prefixXml ++ ..string.join(kept, "");
+            }
+            suffixXml = ..string.sub(origSheetXml, sdCloseStart);
+        } else {
+            suffixXml = "</sheetData>" ++ ..string.sub(origSheetXml, sdOpenEnd + 1);
+        }
+    }
+    origSheetXml = null;
+
+    var xmlTmpPath = stage.tempPath ++ ".patch.xml";
+    var sfp, ferr = ..io.open(xmlTmpPath, "wb");
+    if(!sfp) { dz.abort(); stage.discard(); return null, "unable to open patch temp xml: " ++ ..tostring(ferr); }
+    sfp.write(prefixXml);
+
+    var rowBuf = {};
+    var bufferedRows = 0;
+    var curRow = startRow - 1;
+    var rowsWritten = 0;
+    var cellsWritten = 0;
+    var closed = false;
+
+    var flushBuf = function() {
+        if(#rowBuf > 0) {
+            sfp.write(..string.join(rowBuf, ""));
+            rowBuf = {};
+            bufferedRows = 0;
+        }
+    };
+
+    var p = {};
+    p.writeRow = function(values, rowOpts) {
+        if(closed) return false, "patcher already closed";
+        if(..type(values) != "table") return false, "row must be a table";
+        curRow += 1;
+        rowsWritten += 1;
+        var defStyle = (..type(rowOpts) == "table") ? resolveStyleIndex(rowOpts.style) : null;
+        var nc = appendRowXml(rowBuf, curRow, values, defStyle, parseFormulas);
+        cellsWritten += nc;
+        bufferedRows += 1;
+        if(bufferedRows >= flushEvery) flushBuf();
+        return true;
+    };
+
+    p.writeRows = function(rows) {
+        if(closed) return false, "patcher already closed";
+        if(..type(rows) != "table") return false, "rows must be a table";
+        for(i = 1; #rows; 1) {
+            var ok, err = p.writeRow(rows[i]);
+            if(!ok) return false, err;
+        }
+        return true;
+    };
+
+    p.close = function() {
+        if(closed) return null, "already closed";
+        closed = true;
+        flushBuf();
+        sfp.write(suffixXml);
+        sfp.close();
+
+        var ok, werr = dz.writeFile(targetEntry, xmlTmpPath, level);
+        if(..io.exist(xmlTmpPath)) ..io.remove(xmlTmpPath);
+        if(!ok) { dz.abort(); stage.discard(); return null, werr; }
+
+        dz.finish();
+        var outPath, cerr = stage.commit();
+        if(!outPath) { stage.discard(); return null, cerr; }
+
+        return outPath, null, {
+            path = outPath;
+            targetEntry = targetEntry;
+            rowsWritten = rowsWritten;
+            cellsWritten = cellsWritten;
+            sizeBytes = ..io.getSize(outPath) : 0;
+        };
+    };
+
+    p.abort = function() {
+        if(!closed) {
+            closed = true;
+            sfp.close();
+        }
+        if(..io.exist(xmlTmpPath)) ..io.remove(xmlTmpPath);
+        dz.abort();
+        stage.discard();
+    };
+
+    return p;
+};
