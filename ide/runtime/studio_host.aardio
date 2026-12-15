@@ -278,6 +278,64 @@ var findWorkspace = function(){
 	return io.fullpath(".");
 };
 
+var pathDirOf = function(p){
+	if(!p || #p == 0) return "";
+	var s = string.replace(tostring(p), "/", "\\");
+	var last = 0;
+	for(i = 1; #s; 1){
+		if(s[i] == 92) last = i;
+	}
+	if(last <= 1) return "";
+	return string.slice(s, 1, last - 1);
+};
+
+var findRuntimeExes = function(curExe, curArch){
+	curArch = curArch || (is64 ? "x64" : "x86");
+	var res = {};
+	if(!isWin){
+		res[curArch] = curExe;
+		return res;
+	}
+	var dirs = {};
+	var seenDir = {};
+	var addDir = function(d){
+		if(!d || #d == 0) return;
+		var full = io.fullpath(d) || d;
+		var key = string.lower(full);
+		if(!seenDir[key]){
+			seenDir[key] = true;
+			table.push(dirs, full);
+		}
+	};
+	if(curExe && #curExe > 0) addDir(pathDirOf(curExe));
+	if(#exeDir > 0){
+		addDir(exeDir);
+		addDir(io.joinpath(exeDir, "bin"));
+		addDir(io.joinpath(exeDir, "..\\bin"));
+		addDir(io.joinpath(exeDir, "..\\build"));
+	}
+	addDir("bin");
+	addDir("..\\bin");
+	addDir("runtime\\distribuild\\bin");
+	addDir("runtime\\build");
+	addDir(".");
+
+	var pickFirst = function(names){
+		for(di = 1; #dirs; 1){
+			for(ni = 1; #names; 1){
+				var p = io.joinpath(dirs[di], names[ni]);
+				if(io.exist(p)) return io.fullpath(p);
+			}
+		}
+		return null;
+	};
+
+	if(curExe && io.exist(curExe)) res[curArch] = io.fullpath(curExe);
+	if(!res["x64"]) res["x64"] = pickFirst({ "dit-win-x64-jit.exe"; "dit-win-x64.exe" });
+	if(!res["x86"]) res["x86"] = pickFirst({ "dit-win-x86.exe" });
+	return res;
+};
+
 var exe = findExe();
 if(!exe){
 	io.print("studio_host.aardio: cannot locate dit executable");
@@ -289,66 +347,92 @@ if(!webDir){
 	return 1;
 }
 var wsDir = findWorkspace();
+var availExes = findRuntimeExes(exe);
 
 var hlEnv = string.getenv("DIT_STUDIO_HEADLESS");
 var headless = (hlEnv && #hlEnv > 0 && hlEnv != "0");
 var autoCloseMs = tonumber(string.getenv("DIT_STUDIO_AUTOCLOSE_MS")) : 0;
 
-var hPipeRead, hServeProc = spawnServePipe(exe, webDir, wsDir);
-if(!hPipeRead){
-	io.print("studio_host.aardio: failed to spawn dit serve");
-	return 1;
-}
-
-var readyLine = readPipeLine(hPipeRead);
-if(!readyLine || !string.startsWith(readyLine, "DIT_SERVE_READY ")){
-	io.print("studio_host.aardio: unexpected serve output: " ++ tostring(readyLine));
-	closeServePipe(hPipeRead, hServeProc, true);
-	return 1;
-}
-
-var pIdx = string.indexOf(readyLine, '"port":');
-var port = 0;
-if(pIdx){
-	var k = pIdx + 7;
-	var rn = #readyLine;
-	while(k <= rn){
-		var b = readyLine[k];
-		if(b < 48 || b > 57) break;
-		port = port * 10 + (b - 48);
-		k = k + 1;
+var startServe = function(targetExe, targetArch){
+	var hPipeRead, hServeProc = spawnServePipe(targetExe, webDir, wsDir);
+	if(!hPipeRead){
+		return { ok = false; error = "failed to spawn dit serve: " ++ tostring(targetExe) };
 	}
-}
-if(port <= 0){
-	io.print("studio_host.aardio: invalid bound port");
-	closeServePipe(hPipeRead, hServeProc, true);
+
+	var readyLine = readPipeLine(hPipeRead);
+	if(!readyLine || !string.startsWith(readyLine, "DIT_SERVE_READY ")){
+		closeServePipe(hPipeRead, hServeProc, true);
+		return { ok = false; error = "unexpected serve output: " ++ tostring(readyLine) };
+	}
+
+	var pIdx = string.indexOf(readyLine, '"port":');
+	var port = 0;
+	if(pIdx){
+		var k = pIdx + 7;
+		var rn = #readyLine;
+		while(k <= rn){
+			var b = readyLine[k];
+			if(b < 48 || b > 57) break;
+			port = port * 10 + (b - 48);
+			k = k + 1;
+		}
+	}
+	if(port <= 0){
+		closeServePipe(hPipeRead, hServeProc, true);
+		return { ok = false; error = "invalid bound port" };
+	}
+
+	var baseUrl = "http://127.0.0.1:" ++ port;
+	return {
+		ok = true;
+		arch = targetArch;
+		exe = targetExe;
+		port = port;
+		hRead = hPipeRead;
+		hProc = hServeProc;
+		baseUrl = baseUrl;
+		url = baseUrl ++ "/?token=" ++ tok;
+		wsUrl = "ws://127.0.0.1:" ++ port ++ "/ws?token=" ++ tok;
+		shutdownUrl = baseUrl ++ "/shutdown?token=" ++ tok;
+		stopped = false;
+	};
+};
+
+var stopServeObj = function(s, forceKill){
+	if(!s || s.stopped) return;
+	s.stopped = true;
+	httpGetSilent(s.shutdownUrl);
+	closeServePipe(s.hRead, s.hProc, forceKill ? true : false);
+	s.hRead = null;
+	s.hProc = null;
+};
+
+var initialArch = is64 ? "x64" : "x86";
+var activeSrv = startServe(exe, initialArch);
+if(!activeSrv.ok){
+	io.print("studio_host.aardio: " ++ tostring(activeSrv.error));
 	return 1;
 }
 
-var baseUrl = "http://127.0.0.1:" ++ port;
-var url = baseUrl ++ "/?token=" ++ tok;
-var shutdownUrl = baseUrl ++ "/shutdown?token=" ++ tok;
-
-var stopped = false;
-var stopServe = function(){
-	if(stopped) return;
-	stopped = true;
-	httpGetSilent(shutdownUrl);
-	closeServePipe(hPipeRead, hServeProc, false);
-	hPipeRead = null;
-	hServeProc = null;
+var pendingOldSrvs = {};
+var stopAllServes = function(){
+	stopServeObj(activeSrv, false);
+	for(i = 1; #pendingOldSrvs; 1){
+		stopServeObj(pendingOldSrvs[i], true);
+	}
+	pendingOldSrvs = {};
 };
 
 if(headless){
-	httpGetSilent(baseUrl ++ "/health");
-	stopServe();
-	io.print("DIT_AARDIO_NATIVE_HOST_OK port=" ++ port ++ " url=" ++ baseUrl);
+	httpGetSilent(activeSrv.baseUrl ++ "/health");
+	stopAllServes();
+	io.print("DIT_AARDIO_NATIVE_HOST_OK port=" ++ activeSrv.port ++ " url=" ++ activeSrv.baseUrl ++ " arch=" ++ activeSrv.arch);
 	return 0;
 }
 
 // Create native desktop host window with embedded WebView (Win32 WebView2 / macOS WKWebView)
 var winform = win.form(
-	text = "DIT Studio — AI-Native Multi-Language IDE";
+	text = "DIT Studio [" ++ activeSrv.arch ++ "] — AI-Native Multi-Language IDE";
 	right = 1360;
 	bottom = 860;
 	bgcolor = 0x1D1714;
@@ -360,27 +444,86 @@ var wb = web.view(winform);
 if(!wb || !wb.valid){
 	io.print("studio_host.aardio: native WebView runtime unavailable, cannot embed IDE window");
 	winform.close();
-	stopServe();
+	stopAllServes();
 	return 1;
 }
+
+wb.export({
+	ditHostRuntimeInfo = function(){
+		availExes = findRuntimeExes(activeSrv.exe, activeSrv.arch);
+		return {
+			ok = true;
+			host = true;
+			arch = activeSrv.arch;
+			exe = activeSrv.exe;
+			port = activeSrv.port;
+			wsUrl = activeSrv.wsUrl;
+			available = availExes;
+		};
+	};
+	ditHostSwitchRuntime = function(targetArch){
+		targetArch = string.lower(tostring(targetArch || ""));
+		if(targetArch != "x64" && targetArch != "x86"){
+			return { ok = false; error = "不支持的目标架构: " ++ targetArch };
+		}
+		availExes = findRuntimeExes(activeSrv.exe, activeSrv.arch);
+		if(targetArch == activeSrv.arch){
+			return {
+				ok = true;
+				unchanged = true;
+				host = true;
+				arch = activeSrv.arch;
+				exe = activeSrv.exe;
+				port = activeSrv.port;
+				wsUrl = activeSrv.wsUrl;
+				available = availExes;
+			};
+		}
+		var nextExe = availExes[targetArch];
+		if(!nextExe || !io.exist(nextExe)){
+			return { ok = false; error = "未找到 " ++ targetArch ++ " 运行时可执行文件" };
+		}
+		var nextSrv = startServe(nextExe, targetArch);
+		if(!nextSrv.ok){
+			return { ok = false; error = "启动 " ++ targetArch ++ " 运行时失败: " ++ tostring(nextSrv.error) };
+		}
+		var oldSrv = activeSrv;
+		activeSrv = nextSrv;
+		table.push(pendingOldSrvs, oldSrv);
+		winform.text = "DIT Studio [" ++ activeSrv.arch ++ "] — AI-Native Multi-Language IDE";
+		winform.setTimeout(function(){
+			stopServeObj(oldSrv, true);
+		}, 800);
+		return {
+			ok = true;
+			host = true;
+			arch = activeSrv.arch;
+			exe = activeSrv.exe;
+			port = activeSrv.port;
+			wsUrl = activeSrv.wsUrl;
+			url = activeSrv.url;
+			available = availExes;
+		};
+	};
+});
 
 winform.onDestroy = function(){
 	wb.close();
 	cleanupWinIcon();
-	stopServe();
+	stopAllServes();
 };
 
 winform.show(true);
 focusNativeWindow(winform.hwnd);
-wb.go(url);
+wb.go(activeSrv.url);
 
 if(autoCloseMs > 0){
 	winform.setTimeout(function(){
-		io.print("DIT_NATIVE_WEBVIEW_OK port=" ++ port ++ " valid=" ++ tostring(wb.valid));
+		io.print("DIT_NATIVE_WEBVIEW_OK port=" ++ activeSrv.port ++ " valid=" ++ tostring(wb.valid));
 		winform.close();
 	}, autoCloseMs);
 }
 
 win.loopMessage();
-stopServe();
+stopAllServes();
 return 0;

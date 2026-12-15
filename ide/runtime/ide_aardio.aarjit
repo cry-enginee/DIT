@@ -3598,6 +3598,217 @@ aau.scratch_save_as = function(req){
 	};
 }
 
+// =========================================================================
+// Runtime Architecture Discovery & Live Switch (x64 <-> x86)
+// =========================================================================
+var findRuntimeExes = function(){
+	var is64 = (raw.sizeof("addr") == 8);
+	var curArch = is64 ? "x64" : "x86";
+	var curExe = findDitExe();
+	var av = {};
+	var dirs = {};
+	var seen = {};
+	var addDir = function(d){
+		if(!d || #d == 0) return;
+		var full = io.fullpath(d) || d;
+		var lo = string.lower(full);
+		if(!seen[lo]){
+			seen[lo] = true;
+			table.push(dirs, full);
+		}
+	};
+	if(curExe && #curExe > 0) addDir(pathParent(curExe));
+	var distRoot = findDistRoot();
+	if(distRoot && #distRoot > 0){
+		addDir(distRoot ++ "\\bin");
+		addDir(distRoot ++ "\\runtime\\distribuild\\bin");
+		addDir(distRoot ++ "\\runtime\\build");
+	}
+	addDir("bin");
+	addDir("..\\bin");
+	addDir("runtime\\distribuild\\bin");
+	addDir("runtime\\build");
+	addDir(".");
+
+	var pickFirst = function(names){
+		for(di = 1; #dirs; 1){
+			for(ni = 1; #names; 1){
+				var p = dirs[di] ++ "\\" ++ names[ni];
+				if(io.exist(p)) return io.fullpath(p) || p;
+			}
+		}
+		return null;
+	};
+
+	if(curExe && io.exist(curExe)) av[curArch] = io.fullpath(curExe) || curExe;
+	if(!av["x64"]) av["x64"] = pickFirst({ "dit-win-x64-jit.exe"; "dit-win-x64.exe" });
+	if(!av["x86"]) av["x86"] = pickFirst({ "dit-win-x86.exe" });
+	return curArch, curExe, av;
+};
+
+aau.runtime_info = function(req){
+	var curArch, curExe, av = findRuntimeExes();
+	return {
+		ok = true;
+		arch = curArch;
+		exe = curExe || "";
+		available = av;
+		engine = "aardio-jit"
+	};
+};
+
+aau.runtime_handoff_save = function(req){
+	var data = (req && req.json) || "{}";
+	var dir = getStudioDataDir();
+	var full = dir ++ "\runtime-handoff.json";
+	var f = io.open(full, "wb");
+	if(!f) return { ok = false; error = "cannot write runtime-handoff.json" };
+	f.write(data);
+	f.close();
+	return { ok = true; bytes = #data; engine = "aardio-jit" };
+};
+
+aau.runtime_handoff_take = function(req){
+	var dir = getStudioDataDir();
+	var full = dir ++ "\runtime-handoff.json";
+	if(!io.exist(full)){
+		return { ok = true; exists = false; json = ""; engine = "aardio-jit" };
+	}
+	var f = io.open(full, "rb");
+	if(!f) return { ok = false; error = "cannot read runtime-handoff.json" };
+	var data = f.read(-1) || "";
+	f.close();
+	io.remove(full);
+	return { ok = true; exists = true; json = data; engine = "aardio-jit" };
+};
+
+aau.runtime_switch = function(req){
+	var targetArch = string.lower(tostring((req && req.arch) || ""));
+	if(targetArch != "x64" && targetArch != "x86"){
+		return { ok = false; error = "不支持的目标架构: " ++ targetArch };
+	}
+	var curArch, curExe, av = findRuntimeExes();
+	if(targetArch == curArch){
+		return { ok = true; unchanged = true; arch = curArch; exe = curExe || ""; available = av };
+	}
+	var nextExe = av[targetArch];
+	if(!nextExe || !io.exist(nextExe)){
+		return { ok = false; error = "未找到 " ++ targetArch ++ " 运行时可执行文件" };
+	}
+
+	var distRoot = findDistRoot();
+	var webDir = null;
+	var webCands = {
+		distRoot ++ "\\ide\\web";
+		distRoot ++ "\\studio\\web";
+		"ide\\web";
+		"studio\\web";
+		"..\\ide\\web";
+		"..\\studio\\web";
+	};
+	for(i = 1; #webCands; 1){
+		if(io.exist(webCands[i] ++ "\\index.html")){
+			webDir = io.fullpath(webCands[i]) || webCands[i];
+			break;
+		}
+	}
+	if(!webDir) return { ok = false; error = "未找到 ide/web 静态目录" };
+	var wsDir = (req && req.workspace && #req.workspace > 0 && io.exist(req.workspace))
+		? (io.fullpath(req.workspace) || req.workspace)
+		: (io.fullpath(".") || ".");
+
+	var newTok = genNonceHex() ++ genNonceHex() ++ genNonceHex();
+	var cmdLine = buildWinCmdLine(nextExe, { "serve"; "--port"; "0"; "--token"; newTok; "--static"; webDir; "--workspace"; wsDir });
+
+	var is64 = (raw.sizeof("addr") == 8);
+	var k32 = raw.loadDll("kernel32.dll");
+	var apiCreatePipe = k32.api("CreatePipe", "bool(addr& hRead, addr& hWrite, pointer lpAttr, INT nSize)");
+	var apiSetHandleInfo = k32.api("SetHandleInformation", "bool(addr hObj, INT dwMask, INT dwFlags)");
+	var apiCreateProcessW = k32.api("CreateProcessW", "bool(ustring app, pointer cmdLine, pointer pAttr, pointer tAttr, bool inherit, INT flags, pointer env, ustring cwd, pointer si, pointer pi)");
+	var apiReadFile = k32.api("ReadFile", "bool(addr hFile, pointer buf, INT toRead, INT& read, pointer ov)");
+	var apiCloseHandle = k32.api("CloseHandle", "bool(addr h)");
+	var apiTerminateProcess = k32.api("TerminateProcess", "bool(addr hProc, INT code)");
+
+	var sa = raw.buffer(is64 ? 24 : 12);
+	bufWriteU32(sa, 1, #sa);
+	bufWriteU32(sa, is64 ? 17 : 9, 1);
+	var okP, hRead, hWrite = apiCreatePipe(0, 0, sa, 0);
+	if(!okP || !hRead || !hWrite) return { ok = false; error = "CreatePipe failed" };
+	apiSetHandleInfo(hRead, 1, 0);
+
+	var si = raw.buffer(is64 ? 104 : 68);
+	bufWriteU32(si, 1, #si);
+	bufWriteU32(si, is64 ? 61 : 45, 0x00000101);
+	bufWritePtr(si, is64 ? 89 : 61, hWrite, is64);
+	bufWritePtr(si, is64 ? 97 : 65, hWrite, is64);
+
+	var pi = raw.buffer(is64 ? 24 : 16);
+	var cmdW = string.toUtf16(cmdLine) ++ '\0\0';
+	var cmdBuf = raw.buffer(#cmdW, cmdW);
+	var created = apiCreateProcessW(nextExe, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, null, si, pi);
+	apiCloseHandle(hWrite);
+	if(!created){
+		apiCloseHandle(hRead);
+		return { ok = false; error = "启动目标运行时进程失败: " ++ nextExe };
+	}
+	var hProc = bufReadPtr(pi, 1, is64);
+	var hThr = bufReadPtr(pi, is64 ? 9 : 5, is64);
+	if(hThr) apiCloseHandle(hThr);
+
+	var chBuf = raw.buffer(1);
+	var lineParts = {};
+	while(#lineParts < 16384){
+		var okR, nr = apiReadFile(hRead, chBuf, 1, 0, null);
+		if(!okR || nr <= 0) break;
+		var b = chBuf[1];
+		if(b == 10) break;
+		if(b != 13) table.push(lineParts, string.pack(b));
+	}
+	apiCloseHandle(hRead);
+	var readyLine = string.join(lineParts, "");
+	if(!readyLine || !string.startsWith(readyLine, "DIT_SERVE_READY ")){
+		if(hProc){
+			apiTerminateProcess(hProc, 1);
+			apiCloseHandle(hProc);
+		}
+		return { ok = false; error = "目标运行时未就绪: " ++ tostring(readyLine) };
+	}
+
+	var port = 0;
+	var pIdx = string.indexOf(readyLine, '"port":');
+	if(pIdx){
+		var k = pIdx + 7;
+		var rn = #readyLine;
+		while(k <= rn){
+			var b = readyLine[k];
+			if(b < 48 || b > 57) break;
+			port = port * 10 + (b - 48);
+			k = k + 1;
+		}
+	}
+	if(port <= 0){
+		if(hProc){
+			apiTerminateProcess(hProc, 1);
+			apiCloseHandle(hProc);
+		}
+		return { ok = false; error = "无法解析目标运行时端口" };
+	}
+	if(hProc) apiCloseHandle(hProc);
+
+	return {
+		ok = true;
+		host = false;
+		arch = targetArch;
+		exe = nextExe;
+		port = port;
+		token = newTok;
+		wsUrl = "ws://127.0.0.1:" ++ tostring(port) ++ "/ws?token=" ++ newTok;
+		url = "http://127.0.0.1:" ++ tostring(port) ++ "/?token=" ++ newTok;
+		available = av;
+		engine = "aardio-jit"
+	};
+};
+
 // Auto-bootstrap DSH-style dynamic Agent Plugin Runtime (`ide_agents.lua`) in the same RtProject VM
 {
 	var root = findDistRoot();

@@ -1195,6 +1195,10 @@ local ALLOWED_AAU_ACTIONS = {
   dap_poll = true,
   dap_stop = true,
   scratch_save_as = true,
+  runtime_info = true,
+  runtime_switch = true,
+  runtime_handoff_save = true,
+  runtime_handoff_take = true,
 }
 
 function ide.dispatch(req)

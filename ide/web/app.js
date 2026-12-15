@@ -24,6 +24,9 @@
   const statusLeft = document.getElementById('statusLeft');
   const statusRight = document.getElementById('statusRight');
   const lspBadge = document.getElementById('lspBadge');
+  const archSwitchEl = document.getElementById('archSwitch');
+  const btnArchX64 = document.getElementById('btnArchX64');
+  const btnArchX86 = document.getElementById('btnArchX86');
   const bottomPane = document.getElementById('bottomPane');
   const sideDrawer = document.getElementById('sideDrawer');
   const drawerTitle = document.getElementById('drawerTitle');
@@ -3090,14 +3093,158 @@
     }
   });
 
+  // Runtime Architecture Switcher (x64 <-> x86)
+  let currentRuntimeArch = 'x64';
+  let availableRuntimeExes = {};
+  let runtimeSwitching = false;
+  let activeServeOrigin = window.location.origin;
+  let activeServeToken = '';
+
   // WebSocket Connection Status Feedback
   rpc.onStatus = (st) => {
-    if (st === 'closed' || st === 'error') {
+    if (st === 'connected') {
+      lspBadge.textContent = `LSP · ${currentRuntimeArch.toUpperCase()}`;
+      lspBadge.className = 'sb-btn ok';
+    } else if (st === 'closed' || st === 'error') {
       lspBadge.textContent = 'Offline';
       lspBadge.className = 'sb-btn err';
       statusLeft.textContent = st === 'closed' ? 'WebSocket 连接已断开' : 'WebSocket 连接错误';
     }
   };
+
+  function renderArchSwitch(arch, available, exePath) {
+    const norm = (String(arch || '').toLowerCase() === 'x86') ? 'x86' : 'x64';
+    currentRuntimeArch = norm;
+    if (available && typeof available === 'object') {
+      availableRuntimeExes = available;
+    }
+    const hasX64 = !!(availableRuntimeExes.x64 || norm === 'x64');
+    const hasX86 = !!(availableRuntimeExes.x86 || norm === 'x86');
+    if (btnArchX64) {
+      btnArchX64.classList.toggle('active', norm === 'x64');
+      btnArchX64.disabled = runtimeSwitching || !hasX64;
+      btnArchX64.title = norm === 'x64'
+        ? `当前运行时: x64${exePath ? ` (${exePath})` : ''} · 点击切换到 x86`
+        : (hasX64 ? `点击切换到 64 位运行时 (${availableRuntimeExes.x64})` : '未找到 64 位运行时可执行文件');
+    }
+    if (btnArchX86) {
+      btnArchX86.classList.toggle('active', norm === 'x86');
+      btnArchX86.disabled = runtimeSwitching || !hasX86;
+      btnArchX86.title = norm === 'x86'
+        ? `当前运行时: x86${exePath ? ` (${exePath})` : ''} · 点击切换到 x64`
+        : (hasX86 ? `点击切换到 32 位运行时 (${availableRuntimeExes.x86})` : '未找到 32 位运行时可执行文件');
+    }
+    if (archSwitchEl) {
+      archSwitchEl.classList.toggle('switching', runtimeSwitching);
+    }
+    if (rpc.connected && lspBadge) {
+      lspBadge.textContent = `LSP · ${norm.toUpperCase()}`;
+      lspBadge.className = 'sb-btn ok';
+    }
+    const bmAutoOpt = document.querySelector('#bmTarget option[value="auto"]');
+    if (bmAutoOpt) {
+      bmAutoOpt.textContent = norm === 'x86'
+        ? '自动匹配当前运行时 (win-x86)'
+        : '自动匹配当前运行时 (win-x64-jit)';
+    }
+  }
+
+  async function syncRuntimeArchInfo(engineInfo) {
+    let infoRes = null;
+    if (typeof window.ditHostRuntimeInfo === 'function') {
+      infoRes = await window.ditHostRuntimeInfo().catch(() => null);
+    }
+    if (!infoRes || !infoRes.ok) {
+      infoRes = await rpc.call('ide.runtime.call', { action: 'runtime_info' }).catch(() => null);
+    }
+    const arch = (infoRes && infoRes.arch) || (engineInfo && engineInfo.arch) || 'x64';
+    const av = (infoRes && infoRes.available) || {};
+    const exe = (infoRes && infoRes.exe) || '';
+    renderArchSwitch(arch, av, exe);
+  }
+
+  async function switchRuntimeArch(requestedArch) {
+    if (runtimeSwitching) return;
+    // Clicking the already-active half toggles to the other runtime; clicking the inactive half switches directly to it
+    const otherArch = currentRuntimeArch === 'x64' ? 'x86' : 'x64';
+    const targetArch = (requestedArch === currentRuntimeArch) ? otherArch : requestedArch;
+    if (targetArch !== 'x64' && targetArch !== 'x86') return;
+    if (!availableRuntimeExes[targetArch]) {
+      statusLeft.textContent = `无法切换：未找到 ${targetArch} 运行时可执行文件`;
+      return;
+    }
+
+    const prevArch = currentRuntimeArch;
+    runtimeSwitching = true;
+    renderArchSwitch(prevArch, availableRuntimeExes);
+    statusLeft.textContent = `正在切换运行时: ${prevArch} → ${targetArch} ...`;
+    appendOutput(`[Runtime] ⇄ 正在切换运行时: ${prevArch} → ${targetArch} ...`, true);
+
+    try {
+      // Save current open projects, active tab, and unsaved buffers so the new runtime origin restores seamlessly
+      const activeDoc = getActiveCodeDoc();
+      const handoff = {
+        ts: Date.now(),
+        fromArch: prevArch,
+        targetArch,
+        projects: Array.from((runtimeMgr && runtimeMgr.openProjects) ? runtimeMgr.openProjects.values() : [])
+          .filter((p) => p && p.rootDir)
+          .map((p) => ({ dir: p.rootDir, mode: p.mode || 'shared' })),
+        activeProjectDir: activeProjectDir || '',
+        activeTabPath: activeDoc ? activeDoc.path : '',
+        dirtyTabs: Array.from(tabs.values())
+          .filter((t) => t && t.kind === 'code' && (t.isScratch || t.dirty))
+          .map((t) => ({
+            path: t.path,
+            lang: t.lang,
+            text: t.text || '',
+            rootDir: t.rootDir || '',
+            savedFullPath: t.savedFullPath || '',
+            isScratch: !!t.isScratch,
+            dirty: !!t.dirty
+          }))
+      };
+      await rpc.call('ide.runtime.call', {
+        action: 'runtime_handoff_save',
+        json: JSON.stringify(handoff)
+      }).catch(() => null);
+
+      const useHost = (typeof window.ditHostSwitchRuntime === 'function');
+      const sw = useHost
+        ? await window.ditHostSwitchRuntime(targetArch)
+        : await rpc.call('ide.runtime.call', {
+            action: 'runtime_switch',
+            arch: targetArch,
+            workspace: activeProjectDir || ''
+          });
+      if (!sw || !sw.ok) {
+        throw new Error((sw && sw.error) || `切换到 ${targetArch} 失败`);
+      }
+
+      if (sw.url && !sw.unchanged) {
+        // Shut down the old `dit serve` cleanly over its active WebSocket, then navigate to the new same-origin URL
+        rpc._switching = true;
+        await rpc.call('gateway.shutdown').catch(() => {});
+        window.location.replace(sw.url);
+        return;
+      }
+
+      // Already on target runtime (unchanged)
+      const info = await rpc.call('engine.info');
+      runtimeSwitching = false;
+      renderArchSwitch(info.arch || targetArch, sw.available || availableRuntimeExes, sw.exe || '');
+      appendOutput(`[Runtime] ✓ 当前已在 ${info.arch} 运行时 (${sw.exe || info.name}, jit=${info.jit})`, true);
+      statusLeft.textContent = `当前运行时: ${String(info.arch || targetArch).toUpperCase()}${info.jit ? ' (JIT)' : ''}`;
+    } catch (err) {
+      runtimeSwitching = false;
+      renderArchSwitch(prevArch, availableRuntimeExes);
+      appendOutput(`[Runtime] ✗ 切换运行时失败: ${err.message || err}`, true);
+      statusLeft.textContent = `切换运行时失败: ${err.message || err}`;
+    }
+  }
+
+  if (btnArchX64) btnArchX64.addEventListener('click', () => switchRuntimeArch('x64'));
+  if (btnArchX86) btnArchX86.addEventListener('click', () => switchRuntimeArch('x86'));
 
   // Bootstrap — starts clean with 0 user projects (NEVER creates a fake dit-studio-main project!).
   // Only auto-opens a project if the startup workspace explicitly contains `dit.toml` or `default.aproj`.
@@ -3106,6 +3253,7 @@
     const info = await rpc.call('engine.info');
     logWs(`Connected: ${info.name} ${info.version} (${info.os}/${info.arch}, jit=${info.jit})`);
     await rpc.call('initialize', {}, 'lsp');
+    await syncRuntimeArchInfo(info);
     await loadDocsList();
     // Restore disk-persisted IDE settings (%LOCALAPPDATA%\dit-studio\settings.json)
     const savedSettings = await settingsStore.load();
@@ -3124,20 +3272,78 @@
     await historyMgr.load();
     await agentHarness.syncRemote(false);
 
-    const rootInfo = await rpc.call('ide.fs.root').catch(() => null);
+    // Restore pending runtime-switch handoff (open projects, active file, unsaved scratch/dirty tabs)
+    let handoff = null;
+    const hRes = await rpc.call('ide.runtime.call', { action: 'runtime_handoff_take' }).catch(() => null);
+    if (hRes && hRes.ok && hRes.exists && hRes.json) {
+      try {
+        const parsed = JSON.parse(hRes.json);
+        if (parsed && (!parsed.ts || (Date.now() - parsed.ts) < 60000)) {
+          handoff = parsed;
+        }
+      } catch (_) {}
+    }
+
     let openedInitial = false;
-    if (rootInfo && rootInfo.ok && rootInfo.root) {
-      const probe = await rpc.call('ide.runtime.call', { action: 'project_open', dir: rootInfo.root }).catch(() => null);
-      if (probe && probe.ok && probe.hasConfig) {
-        openedInitial = true;
-        await runtimeMgr.cb.onOpenProject({ dir: probe.rootDir, mode: 'shared' });
-        terminal.setCwd(probe.rootDir);
+    if (handoff && Array.isArray(handoff.projects) && handoff.projects.length > 0) {
+      for (const p of handoff.projects) {
+        if (p && p.dir) {
+          await runtimeMgr.cb.onOpenProject({ dir: p.dir, mode: p.mode || 'shared' }).catch(() => null);
+          openedInitial = true;
+        }
+      }
+      if (handoff.activeProjectDir) {
+        for (const [pid, proj] of runtimeMgr.openProjects) {
+          if (proj.rootDir && proj.rootDir.toLowerCase() === handoff.activeProjectDir.toLowerCase()) {
+            runtimeMgr.selectTarget(proj.mode || 'shared', pid, null, proj.rootDir);
+            terminal.setCwd(proj.rootDir);
+            break;
+          }
+        }
+      }
+      if (handoff.activeTabPath && activeProjectDir) {
+        await openFile(handoff.activeTabPath).catch(() => null);
+      }
+    } else {
+      const rootInfo = await rpc.call('ide.fs.root').catch(() => null);
+      if (rootInfo && rootInfo.ok && rootInfo.root) {
+        const probe = await rpc.call('ide.runtime.call', { action: 'project_open', dir: rootInfo.root }).catch(() => null);
+        if (probe && probe.ok && probe.hasConfig) {
+          openedInitial = true;
+          await runtimeMgr.cb.onOpenProject({ dir: probe.rootDir, mode: 'shared' });
+          terminal.setCwd(probe.rootDir);
+        }
       }
     }
+
+    if (handoff && Array.isArray(handoff.dirtyTabs) && handoff.dirtyTabs.length > 0) {
+      for (const dt of handoff.dirtyTabs) {
+        if (dt.isScratch) {
+          openCodeBuffer(dt.path || 'New1.aardio', dt.text || '', dt.lang || 'aardio', true);
+          const sc = getActiveCodeDoc();
+          if (sc) sc.dirty = true;
+        } else if (dt.rootDir && dt.path) {
+          const k = `${activeProjectId}:${dt.path}`;
+          const existing = tabs.get(k);
+          if (existing && existing.kind === 'code') {
+            existing.text = dt.text;
+            existing.dirty = true;
+            if (activeKey === k) editor.setText(existing.text, existing.lang);
+          }
+        }
+      }
+      renderTabs();
+    }
+
     if (!openedInitial) {
       await refreshProjectExplorer();
       await runtimeMgr.refresh();
       statusLeft.textContent = '就绪 · 未打开项目（点击「+ 新项目」或「📂 打开目录」）';
+    }
+    if (handoff) {
+      const swMsg = `[Runtime] ✓ 已切换运行时: ${handoff.fromArch || '?'} → ${info.arch} (jit=${info.jit})`;
+      appendOutput(swMsg, true);
+      statusLeft.textContent = `已切换运行时: ${String(info.arch || '').toUpperCase()}${info.jit ? ' (JIT)' : ''}`;
     }
     runtimeMgr.setAutoPoll(true);
 

@@ -402,6 +402,12 @@ var _typeInvokeRaw = function(pType, memberName, flags, pTargetUnk, args, appDom
         return false, _getComErrorMessage(hr, memberName), hr;
     }
 
+    var retVt = ..raw.convert(vRet, { WORD vt }).vt;
+    if((retVt & 0x0FFF) == 36/*VT_RECORD*/) {
+        _variantClear(vRet);
+        return false, "VT_RECORD requires boxed bridge", -2147352568/*DISP_E_BADVARTYPE*/;
+    }
+
     var res = _varRead(vRet, appDom);
     _variantClear(vRet);
     return true, res, hr;
@@ -417,15 +423,22 @@ var _invokeViaBridge = function(pType, memberName, flags, pTargetUnk, args, appD
     if(n === null) n = 0;
 
     var al = appDom.createArrayList();
+    var alType = al[["_dotNetTypePtr"]];
+    var alUnk = al[["_dotNetObject"]];
+    var addFlags = _bfPublic | _bfInstance | _bfInvokeMethod;
     for(i = 1; n; 1) {
         var a = args[i];
         if(_isNetObjectArray(a)) {
             var itemAl = appDom.createArrayList();
-            for(j = 1; #a; 1) itemAl.Add(a[j]);
+            var itemType = itemAl[["_dotNetTypePtr"]];
+            var itemUnk = itemAl[["_dotNetObject"]];
+            for(j = 1; #a; 1) {
+                _typeInvokeRaw(itemType, "Add", addFlags, itemUnk, { a[j] }, appDom, 1);
+            }
             var boxed = bridge.ToTypedArray(itemAl);
-            al.Add(boxed);
+            _typeInvokeRaw(alType, "Add", addFlags, alUnk, { boxed }, appDom, 1);
         } else {
-            al.Add(a);
+            _typeInvokeRaw(alType, "Add", addFlags, alUnk, { a }, appDom, 1);
         }
     }
 
@@ -462,6 +475,9 @@ _typeInvoke = function(pType, memberName, flags, pTargetUnk, args, appDom, argCo
     if(appDom && !appDom.inBridgeInit && hr != -2147352570/*DISP_E_UNKNOWNNAME*/ && (isCallFlag || hr != -2146233069/*MissingMethod/Field*/)) {
         var ok2, res2, hr2 = _invokeViaBridge(pType, memberName, flags, pTargetUnk, args, appDom, argCount);
         if(ok2) return ok2, res2, hr2;
+        if(hr == -2146232828/*0x80131604 TargetInvocationException*/ && ..type(res2) == "string" && #res2 > 0 && res2 != res) {
+            return false, res2, hr2;
+        }
     }
     return ok, res, hr;
 };
@@ -1692,15 +1708,31 @@ class appDomain {
             var pAsmType = this._getMscorlibTypePtr("System.Reflection.Assembly");
             var asm = null;
 
+            var loadFromDiskPath = function(pathStr) {
+                var full = ..io.fullpath(pathStr);
+                // Try UnsafeLoadFrom first so .NET 4 without <loadFromRemoteSources> does not poison
+                // Fusion's failure cache with 0x80131515 before UnsafeLoadFrom can run.
+                var okU, resU = _typeInvoke(pAsmType, "UnsafeLoadFrom", _bfPublic | _bfStatic | _bfInvokeMethod, null, { full }, this, 1);
+                if(okU && resU && resU[["_dotNetObject"]]) {
+                    return _wrapAssemblyPtr(resU[["_dotNetObject"]], this, false);
+                }
+                var okF, resF = _typeInvoke(pAsmType, "LoadFrom", _bfPublic | _bfStatic | _bfInvokeMethod, null, { full }, this, 1);
+                if(okF && resF && resF[["_dotNetObject"]]) {
+                    return _wrapAssemblyPtr(resF[["_dotNetObject"]], this, false);
+                }
+                var okL, resL = _typeInvoke(pAsmType, "LoadFile", _bfPublic | _bfStatic | _bfInvokeMethod, null, { full }, this, 1);
+                if(okL && resL && resL[["_dotNetObject"]]) {
+                    return _wrapAssemblyPtr(resL[["_dotNetObject"]], this, false);
+                }
+                return null;
+            };
+
             // 1. Check virtual reference table
             var refData = this._references[name];
             if(refData !== null) {
                 if(..type(refData) == "function") refData = refData(name);
                 if(..type(refData) == "string" && #refData < 512 && ..io.exist(refData)) {
-                    var okF, resF = _typeInvoke(pAsmType, "LoadFrom", _bfPublic | _bfStatic | _bfInvokeMethod, null, { ..io.fullpath(refData) }, this, 1);
-                    if(okF && resF && resF[["_dotNetObject"]]) {
-                        asm = _wrapAssemblyPtr(resF[["_dotNetObject"]], this, false);
-                    }
+                    asm = loadFromDiskPath(refData);
                 } elseif(..type(refData) == "string" || ..type(refData) == "buffer") {
                     var sa = _bytesToSafeArray(refData);
                     if(sa) {
@@ -1715,11 +1747,7 @@ class appDomain {
 
             // 2. Existing file path on disk
             if(!asm && #name < 512 && ..io.exist(name)) {
-                var full = ..io.fullpath(name);
-                var okF, resF = _typeInvoke(pAsmType, "LoadFrom", _bfPublic | _bfStatic | _bfInvokeMethod, null, { full }, this, 1);
-                if(okF && resF && resF[["_dotNetObject"]]) {
-                    asm = _wrapAssemblyPtr(resF[["_dotNetObject"]], this, false);
-                }
+                asm = loadFromDiskPath(name);
             }
 
             // 3. Assembly.LoadWithPartialName (GAC short names: System, UIAutomationClient, etc.)
@@ -1807,15 +1835,311 @@ class appDomain {
             return this.load(dst);
         };
 
+        // Precompiled AnyCPU MSIL helper assembly (DitClr.AssemblyResolver + DitClr.Bridge).
+        // Loaded directly in memory via Assembly.Load(byte[]) with zero csc.exe spawn or %TEMP% writes
+        // so packed standalone EXEs work cleanly even under strict AV/EDR/AppLocker policies.
+        var _embeddedBridgeB64 = '
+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
+AQYTBgkffV8TBwkgAAEAAF85rwIAAAIRB29fAAAKEwgRCBMtFhMuOMUAAAARLREumhMJEQlvYAAACgQoYQAACjqmAAAAEQlvYgAACjqaAAAAEQlvVQAAChMK
+EQqOaREGjmlAhAAAABcTCxYTDCtaEQYRDJotLREKEQyab0wAAApvLwAACiw8EQoRDJpvTAAACig5AAAKFCg9AAAKLCUWEwsrLhEKEQyab0wAAAoRBhEMmm8r
+AAAKKC4AAAosBRYTCysOEQwXWBMMEQwRCo5pMp4RCywWEQkDEQZvYwAACigNAAAGEyzdIAQAABEuF1gTLhEuES2OaT8w////EQgTLxYTMCtRES8RMJoTDREN
+b2AAAAoEKGEAAAotNRENb2IAAAotLBENb1UAAAoRBhYWKBUAAAYTDhEOLBYRDQMRDm9jAAAKKA0AAAYTLN27AwAAETAXWBMwETARL45pMqcUEw8UExAg////
+fxMREQgTMRYTMitfETERMpoTEhESb2AAAAoEKGEAAAotQxESb2IAAAotOhESb1UAAAoTExETjmkRBo5pMScRE45pEREvHxETEQYXFigVAAAGExQRFCwOERIT
+DxEUExARE45pExERMhdYEzIRMhExjmkymREPFChkAAAKLBYRDwMREG9jAAAKKA0AAAYTLN0QAwAAEQgTMxYTNCtRETMRNJoTFREVb2AAAAoEKGEAAAotNREV
+b2IAAAotLBEVb1UAAAoRBhcXKBUAAAYTFhEWLBYRFQMRFm9jAAAKKA0AAAYTLN28AgAAETQXWBM0ETQRM45pMqcRCBM1FhM2K1IRNRE2mhMXERdvYAAACgQo
+YQAACi02ERdvYgAACiwtERcRBhIYKBgAAAYTGREZFChkAAAKLBYRGQMRGG9jAAAKKA0AAAYTLN1ZAgAAETYXWBM2ETYRNY5pMqY4OAIAAAkgAAIAAF85JQEA
+AAIfFG9lAAAKExoRGhM3FhM4KzgRNxE4mhMbERtvVQAAChEGFhYoFQAABhMcERwsFREbERxvZgAACigNAAAGEyzd9QEAABE4F1gTOBE4ETeOaTLAFBMdFBMe
+IP///38THxEaEzkWEzorRxE5ETqaEyARIG9VAAAKEyERIY5pEQaOaTEnESGOaREfLx8RIREGFxYoFQAABhMiESIsDhEgEx0RIhMeESGOaRMfEToXWBM6EToR
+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
+6wCBABEB8AB5AAsE9gCJADgE/AAMAD4ECgGRAFYEEgGZAG4EFwEUAHwEIgGZAJYEKAEUAJ0EWgAUAKcEMAGJAKsENgEcAD4ECgEhALAENgAhAL8ENgAhAMgE
+NgApANEETACpABEBXwGpANEETAAMAOcEZAEcAOcEZAEUABEBbQG5AAYFFwEhAA0FdwEUAB0FfgEkACsFjQGZADcFkgGRAD4FkgEkAEYFmAHJAFsF4gDRAHkF
+uAEMABEBvQEcABEBvQEUABEB4gAJABEB4gAJABcBTAAxACYBWgAxADEBXgAxADoBYwAJAKMFxwE5AKsFmAE5ALcFxwE5AMYFzAE5ANQFmAE5AOQFmAE5APQF
+mAE5ABoG1AFBAJ0EWgBBAHwEXgA5AHcB4gExADQG8QE5AEMGxwE5AFAG+QFJAaoGDQI5ALwGFAJRAdUGGQJZAeIGHgI5APIGzAFhAREBJQJRAQYHKgJpAREB
+LwI5AA8HWgA5ABwHmAE5ACwHmAE5AD4HxwE5AFcHTACZAPIGNAI5AGQHOgJRAXgHQAJJAIMHmAFJAKYHWAJJALUHXgJJAMYHxwE5ANgHRAB5AQsBYgKBATQG
+ZwJZAeIGbQKRAQ8IgAI5ABkImAE5ADAIWgA5AE0IOgKZAWYItgKZAWQHOgJRAHQIvAJZAIYI1wJZAKMFxwFZALMITACZADcF3AKZADcF4wJZABEB6QI5ANMI
++QI5AGoJBwPpAdEETACZAMYFNAKZAYAJmAGZAZ4JEANRAMYFFwM5ALUJHwPxAZ4JKQPxAcYFLwM5ANIJOQP5AcYFQwP5Ad4JmAH5AesJxwH5AToBTQM5AAYK
+VQMBAsYFXwMBAg8KxwEBAjoBaQP5AR0KmAH5ATEBEAMBAjEBbwMuABMA/AMuABsABQQ7AVABWgGcAdsB6gH/AUcCdAKIAqECxALwAnQDBAABAAAAQwFpAAIA
+CgADAAMBHAFIAYcBBIAAAAAAAAAAAAAAAAAAAAAAzgMAAAQAAAAAAAAAAAAAAAEAUAAAAAAAAAAAPE1vZHVsZT4ARGl0Q2xyQnJpZGdlLmRsbABBc3NlbWJs
+eVJlc29sdmVyAERpdENscgBCb3hlZFZhbHVlAEJveGVkQXJyYXkAQnJpZGdlAG1zY29ybGliAFN5c3RlbQBPYmplY3QAU3lzdGVtLkNvbGxlY3Rpb25zLkdl
+bmVyaWMARGljdGlvbmFyeWAyAF9wYXRocwBfYnl0ZXMATGlzdGAxAF9kaXJzAF9ob29rZWQARW5zdXJlSG9vawBBZGRQYXRoAEFkZEJ5dGVzAFN5c3RlbS5S
+ZWZsZWN0aW9uAEFzc2VtYmx5AExvYWREaXNrAFJlc29sdmVFdmVudEFyZ3MAUmVzb2x2ZQBWYWx1ZQAuY3RvcgBUb1N0cmluZwBBcnJheQBnZXRfTGVuZ3Ro
+AEdldFZhbHVlAFNldFZhbHVlAExlbmd0aABXcmFwUmVzdWx0AFR5cGUAU3lzdGVtLkNvbGxlY3Rpb25zAEFycmF5TGlzdABNYWtlR2VuZXJpY1R5cGUAQ3Jl
+YXRlVHlwZWRBcnJheQBUb1R5cGVkQXJyYXkASXNOdW1lcmljVmFsdWUAQ29udmVydFNpbmdsZVZhbHVlAFBhcmFtZXRlckluZm8ASXNPcHRpb25hbFBhcmFt
+AEdldERlZmF1bHRQYXJhbVZhbHVlAENvbnZlcnRBcmdzRm9yTWV0aG9kAFdpZGVuSW5mZXJyZWRUeXBlAEluZmVyR2VuZXJpY1R5cGVzAE1ldGhvZEluZm8A
+VHJ5Q2xvc2VHZW5lcmljTWV0aG9kAEV4Y2VwdGlvbgBVbndyYXBUYXJnZXRFeGNlcHRpb24ASW52b2tlVW5ib3hlZABuYW1lAHBhdGgAZGF0YQBzZW5kZXIA
+YXJncwB2AGFycgBpAHJlcwBnZW5UeXBlAHR5cGVBcmdzAGVsZW1UeXBlAGxlbgBpdGVtcwBhAHB0AGNvbnZlcnRlZABTeXN0ZW0uUnVudGltZS5JbnRlcm9w
+U2VydmljZXMAT3V0QXR0cmlidXRlAHAAcHMAYWxsb3dPcHRpb25hbABhbGxvd1BhcmFtcwBjdXIAbmV4dABwYXJhbVR5cGUAYXJnVHlwZQBpbmZlcnJlZABt
+AGNvbnZBcmdzAGV4AHQAdGFyZ2V0AGZsYWdzAHJhd0FyZ3MAU3lzdGVtLlJ1bnRpbWUuQ29tcGlsZXJTZXJ2aWNlcwBDb21waWxhdGlvblJlbGF4YXRpb25z
+QXR0cmlidXRlAFJ1bnRpbWVDb21wYXRpYmlsaXR5QXR0cmlidXRlAERpdENsckJyaWRnZQBBcHBEb21haW4AZ2V0X0N1cnJlbnREb21haW4AUmVzb2x2ZUV2
+ZW50SGFuZGxlcgBhZGRfQXNzZW1ibHlSZXNvbHZlAFN5c3RlbS5UaHJlYWRpbmcATW9uaXRvcgBFbnRlcgBzZXRfSXRlbQBTeXN0ZW0uSU8AUGF0aABHZXRE
+aXJlY3RvcnlOYW1lAFN0cmluZwBJc051bGxPckVtcHR5AGdldF9JdGVtAFN0cmluZ0NvbXBhcmlzb24ARXF1YWxzAGdldF9Db3VudABBZGQARXhpdABVbnNh
+ZmVMb2FkRnJvbQBMb2FkRnJvbQBMb2FkRmlsZQBnZXRfTmFtZQBBc3NlbWJseU5hbWUAVHJ5R2V0VmFsdWUASUVudW1lcmFibGVgMQBGaWxlAEV4aXN0cwBM
+b2FkAEVudW1lcmF0b3IAR2V0RW51bWVyYXRvcgBnZXRfQ3VycmVudABDb25jYXQAQ29tYmluZQBNb3ZlTmV4dABJRGlzcG9zYWJsZQBEaXNwb3NlAC5jY3Rv
+cgBTdHJpbmdDb21wYXJlcgBnZXRfT3JkaW5hbElnbm9yZUNhc2UASUVxdWFsaXR5Q29tcGFyZXJgMQBHZXRUeXBlAGdldF9Jc0FycmF5AEdldEVsZW1lbnRU
+eXBlAG9wX0luZXF1YWxpdHkAZ2V0X0lzVmFsdWVUeXBlAGdldF9Jc1ByaW1pdGl2ZQBnZXRfSXNFbnVtAERhdGVUaW1lAFJ1bnRpbWVUeXBlSGFuZGxlAEdl
+dFR5cGVGcm9tSGFuZGxlAERlY2ltYWwAQ3JlYXRlSW5zdGFuY2UAZ2V0X0Jhc2VUeXBlAElzQXNzaWduYWJsZUZyb20AQnl0ZQBTQnl0ZQBJbnQxNgBVSW50
+MTYASW50MzIAVUludDMyAEludDY0AFVJbnQ2NABTaW5nbGUARG91YmxlAE51bGxhYmxlAEdldFVuZGVybHlpbmdUeXBlAElzSW5zdGFuY2VPZlR5cGUAQ29u
+dmVydABUb0ludDY0AEVudW0AVG9PYmplY3QASW50UHRyAG9wX0VxdWFsaXR5AFVJbnRQdHIAVG9VSW50NjQAR2V0QXJyYXlSYW5rAGdldF9Jc0ludGVyZmFj
+ZQBnZXRfSXNHZW5lcmljVHlwZQBHZXRHZW5lcmljVHlwZURlZmluaXRpb24AZ2V0X0Z1bGxOYW1lAEdldEdlbmVyaWNBcmd1bWVudHMAQ2hhbmdlVHlwZQBn
+ZXRfSXNPcHRpb25hbABQYXJhbWV0ZXJBdHRyaWJ1dGVzAGdldF9BdHRyaWJ1dGVzAGdldF9EZWZhdWx0VmFsdWUAZ2V0X1BhcmFtZXRlclR5cGUATWlzc2lu
+ZwBEQk51bGwAQWN0aXZhdG9yAFBhcmFtQXJyYXlBdHRyaWJ1dGUAQXR0cmlidXRlAElzRGVmaW5lZABnZXRfSXNHZW5lcmljUGFyYW1ldGVyAGdldF9HZW5l
+cmljUGFyYW1ldGVyUG9zaXRpb24AR2V0SW50ZXJmYWNlcwBNZXRob2RCYXNlAEdldFBhcmFtZXRlcnMATWFrZUdlbmVyaWNNZXRob2QAZ2V0X0lubmVyRXhj
+ZXB0aW9uAFRhcmdldEludm9jYXRpb25FeGNlcHRpb24AZ2V0X01lc3NhZ2UAQmluZGluZ0ZsYWdzAEJpbmRlcgBJbnZva2VNZW1iZXIATWlzc2luZ01ldGhv
+ZEV4Y2VwdGlvbgBNaXNzaW5nRmllbGRFeGNlcHRpb24AQW1iaWd1b3VzTWF0Y2hFeGNlcHRpb24AVGFyZ2V0UGFyYW1ldGVyQ291bnRFeGNlcHRpb24AQXJn
+dW1lbnRFeGNlcHRpb24ASW52YWxpZENhc3RFeGNlcHRpb24AR2V0TWV0aG9kcwBNZW1iZXJJbmZvAGdldF9Jc0dlbmVyaWNNZXRob2REZWZpbml0aW9uAElu
+dm9rZQBDb25zdHJ1Y3RvckluZm8AR2V0Q29uc3RydWN0b3JzAFByb3BlcnR5SW5mbwBHZXRQcm9wZXJ0eQBnZXRfQ2FuV3JpdGUAZ2V0X1Byb3BlcnR5VHlw
+ZQBGaWVsZEluZm8AR2V0RmllbGQAZ2V0X0ZpZWxkVHlwZQBnZXRfQ2FuUmVhZAAAAAAACS4AZABsAGwAAAEAUVMAeQBzAHQAZQBtAC4AQwBvAGwAbABlAGMA
+dABpAG8AbgBzAC4ARwBlAG4AZQByAGkAYwAuAEkARQBuAHUAbQBlAHIAYQBiAGwAZQBgADEAAEVTAHkAcwB0AGUAbQAuAEMAbwBsAGwAZQBjAHQAaQBvAG4A
+cwAuAEcAZQBuAGUAcgBpAGMALgBJAEwAaQBzAHQAYAAxAABRUwB5AHMAdABlAG0ALgBDAG8AbABsAGUAYwB0AGkAbwBuAHMALgBHAGUAbgBlAHIAaQBjAC4A
+SQBDAG8AbABsAGUAYwB0AGkAbwBuAGAAMQAAVVMAeQBzAHQAZQBtAC4AQwBvAGwAbABlAGMAdABpAG8AbgBzAC4ARwBlAG4AZQByAGkAYwAuAEkAUgBlAGEA
+ZABPAG4AbAB5AEwAaQBzAHQAYAAxAABhUwB5AHMAdABlAG0ALgBDAG8AbABsAGUAYwB0AGkAbwBuAHMALgBHAGUAbgBlAHIAaQBjAC4ASQBSAGUAYQBkAE8A
+bgBsAHkAQwBvAGwAbABlAGMAdABpAG8AbgBgADEAAAU6ACAAAA0gAC0ALQAtAD4AIAABAJUcqIGtSaxNgLvPNu7RABsACLd6XFYZNOCJBwYVEgkCDg4IBhUS
+CQIOHQUGBhUSDQEOAgYCAwAAAQUAAgEODgYAAgEOHQUFAAESEQ4HAAISERwSFQIGHAQgAQEcAyAADgMGEhkFIAEBEhkDIAAIBCABHAgFIAIBHAgDKAAIBAAB
+HBwIAAISHRIdEiEHAAISEBIdCAYAARIQEiEEAAECHAgAAwIcEh0QHAUAAQISJQUAARwSJQsABB0cHRIlHRwCAggAAhIdEh0SHQoAAwESHRIdHRIdCwADEikS
+KR0cEB0cBgABEi0SLQoABRwSHRwOCBIhAyAAAQQgAQEIBAAAEj0FIAIBHBgFIAEBEkEGAAIBHBACBhUSCQIODgcgAgETABMBBAABDg4EAAECDgUVEg0BDgUg
+ARMACAcAAwIODhFRBSABARMABAABARwMBwUOAggCFRIJAg4OBxUSCQIOHQUJBwICFRIJAg4OBAcBEhEEIAEBDgggAgITABATAQkgAQEVElkBEwAGAAESER0F
+CCAAFRFhARMABRURYQEOBCAAEwAFAAIODg4DIAACGwcKDg4dBRUSDQEODg4CEhEVEgkCDg4VEWEBDgQAABJpCSABARUSbQETAAQgABIdBwACAhIdEh0GAAES
+HRF1BgcCEh0SHQcgARIdHRIdBgcCHRIdCAcAAhIZEh0IBSABAhIdDQcIHBIdCBwSHRIZCBwGAAESHRIdBCABAhwEAAEKHAYAAhwSHQoEIAEBCgQAAQscBCAB
+AQsFAAICDg4FIAAdEh0GAAIcHBIdEAcJEh0SHRIdDhIZEhkIHAIFIAARgLkDIAAcBAYSgL0FAAEcEh0GAAIcEh0cCwcGHBIdEh0SHRwcBwACAhIlEh0YBxES
+HQgdHAIIHBIdCBIZAggcCB0cCBwIFAcJCBIdHRIdHRIdCB0SHQgdEh0IBSAAHRIlByABEikdEh0SBwgdEiUIHRIdHRIdCAgSKRIpBCAAEi0GAAMODg4OBQAB
+Dh0OBiACAQ4SLQgHBBItDg4dDg0gBRwOEYDVEoDZHB0cCCABHRIpEYDVBiACHBwdHAcAAgISKRIpCSABHRKA+RGA1QUgARwdHAkAAgISgPkSgPkJIAISgP0O
+EYDVCQACAhKA/RKA/QcgAwEcHB0cCSACEoEBDhGA1QkAAgISgQESgQEFIAIBHBwEIAEcHICGBz0dHAgcEYDVHBItHRwRgNUdEikSKR0SJQIIEikdHBIpHRwI
+EikdEiUdHBIpHRwSKR0cEikdEoD5EoD5HRwSgPkdHAgSgPkdEiUdHBKA+R0cEoD9HBKBARwSgP0SgQESgNEcHRIpCB0SKQgdEikIHRIpCB0SKQgdEoD5CB0S
+gPkIHRKA+QgIAQAIAAAAAAAeAQABAFQCFldyYXBOb25FeGNlcHRpb25UaHJvd3MBdE0AAAAAAAAAAAAAjk0AAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBN
+AAAAAAAAAAAAAAAAX0NvckRsbE1haW4AbXNjb3JlZS5kbGwAAAAAAP8lACAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABABAAAAAYAACAAAAAAAAAAAAAAAAAAAABAAEA
+AAAwAACAAAAAAAAAAAAAAAAAAAABAAAAAABIAAAAWGAAAFwCAAAAAAAAAAAAAFwCNAAAAFYAUwBfAFYARQBSAFMASQBPAE4AXwBJAE4ARgBPAAAAAAC9BO/+
+AAABAAAAAAAAAAAAAAAAAAAAAAA/AAAAAAAAAAQAAAACAAAAAAAAAAAAAAAAAAAARAAAAAEAVgBhAHIARgBpAGwAZQBJAG4AZgBvAAAAAAAkAAQAAABUAHIA
+YQBuAHMAbABhAHQAaQBvAG4AAAAAAAAAsAS8AQAAAQBTAHQAcgBpAG4AZwBGAGkAbABlAEkAbgBmAG8AAACYAQAAAQAwADAAMAAwADAANABiADAAAAAsAAIA
+AQBGAGkAbABlAEQAZQBzAGMAcgBpAHAAdABpAG8AbgAAAAAAIAAAADAACAABAEYAaQBsAGUAVgBlAHIAcwBpAG8AbgAAAAAAMAAuADAALgAwAC4AMAAAAEQA
+EQABAEkAbgB0AGUAcgBuAGEAbABOAGEAbQBlAAAARABpAHQAQwBsAHIAQgByAGkAZABnAGUALgBkAGwAbAAAAAAAKAACAAEATABlAGcAYQBsAEMAbwBwAHkA
+cgBpAGcAaAB0AAAAIAAAAEwAEQABAE8AcgBpAGcAaQBuAGEAbABGAGkAbABlAG4AYQBtAGUAAABEAGkAdABDAGwAcgBCAHIAaQBkAGcAZQAuAGQAbABsAAAA
+AAA0AAgAAQBQAHIAbwBkAHUAYwB0AFYAZQByAHMAaQBvAG4AAAAwAC4AMAAuADAALgAwAAAAOAAIAAEAQQBzAHMAZQBtAGIAbAB5ACAAVgBlAHIAcwBpAG8A
+bgAAADAALgAwAC4AMAAuADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAMAAAA
+oD0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+';
+        var loadEmbeddedBridgeAsm = function(dom) {
+            if(dom[["embeddedBridgeAsm__"]]) return dom[["embeddedBridgeAsm__"]];
+            if(dom[["embeddedBridgeFailed__"]]) return null;
+            try {
+                var c32 = ..raw.loadDll("Crypt32.dll");
+                var fnDec = c32.api("CryptStringToBinaryA", "bool(string psz, INT cch, INT dwFlags, pointer pb, INT& pcb, pointer pdwSkip, pointer pdwFlags)");
+                var ok1, need = fnDec(_embeddedBridgeB64, #_embeddedBridgeB64, 1/*CRYPT_STRING_BASE64*/, null, 0, null, null);
+                if(ok1 && need > 0) {
+                    var buf = ..raw.buffer(need, 0);
+                    var ok2, got = fnDec(_embeddedBridgeB64, #_embeddedBridgeB64, 1/*CRYPT_STRING_BASE64*/, buf, need, null, null);
+                    if(ok2 && got > 0) {
+                        var pAsmType = dom._getMscorlibTypePtr("System.Reflection.Assembly");
+                        var okL, resL = _typeInvokeRaw(pAsmType, "Load", _bfPublic | _bfStatic | _bfInvokeMethod, null, { buf }, dom, 1);
+                        if(okL && resL && resL[["_dotNetObject"]]) {
+                            var asmW = _wrapAssemblyPtr(resL[["_dotNetObject"]], dom, false);
+                            if(asmW) {
+                                dom[["embeddedBridgeAsm__"]] = asmW;
+                                return asmW;
+                            }
+                        }
+                    }
+                }
+            } catch(e) {
+                dom[["embeddedBridgeErr__"]] = e;
+            }
+            dom[["embeddedBridgeFailed__"]] = true;
+            return null;
+        };
+
+        var ensureRefResolver = function(dom) {
+            if(dom[["refResolver__"]]) return dom[["refResolver__"]];
+            if(dom[["refResolverFailed__"]]) return null;
+            var embAsm = loadEmbeddedBridgeAsm(dom);
+            if(embAsm) {
+                var pRes = embAsm[["_getTypePtr"]]("DitClr.AssemblyResolver");
+                if(pRes) {
+                    var rCls = _wrapTypePtr("DitClr.AssemblyResolver", pRes, embAsm, dom, null);
+                    _comRelease(pRes);
+                    dom[["refResolver__"]] = rCls;
+                    return rCls;
+                }
+            }
+            try {
+                var comp = dom.createCompiler("C#");
+                comp.Source = '
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+public static class __DitAssemblyResolver {
+    private static readonly Dictionary<string, string> _paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, byte[]> _bytes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<string> _dirs = new List<string>();
+    private static bool _hooked = false;
+    private static void EnsureHook() {
+        if (!_hooked) {
+            _hooked = true;
+            AppDomain.CurrentDomain.AssemblyResolve += Resolve;
+        }
+    }
+    public static void AddPath(string name, string path) {
+        lock (_paths) {
+            _paths[name] = path;
+            try {
+                string d = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(d)) {
+                    bool exists = false;
+                    for (int i = 0; i < _dirs.Count; i++) {
+                        if (string.Equals(_dirs[i], d, StringComparison.OrdinalIgnoreCase)) { exists = true; break; }
+                    }
+                    if (!exists) _dirs.Add(d);
+                }
+            } catch {}
+            EnsureHook();
+        }
+    }
+    public static void AddBytes(string name, byte[] data) {
+        lock (_paths) {
+            _bytes[name] = data;
+            EnsureHook();
+        }
+    }
+    private static Assembly LoadDisk(string path) {
+        try { return Assembly.UnsafeLoadFrom(path); } catch {}
+        try { return Assembly.LoadFrom(path); } catch {}
+        try { return Assembly.LoadFile(path); } catch {}
+        return null;
+    }
+    private static Assembly Resolve(object sender, ResolveEventArgs args) {
+        string shortName = new AssemblyName(args.Name).Name;
+        string path = null;
+        byte[] data = null;
+        List<string> dirs = null;
+        lock (_paths) {
+            _paths.TryGetValue(shortName, out path);
+            if (path == null) _bytes.TryGetValue(shortName, out data);
+            if (path == null && data == null && _dirs.Count > 0) dirs = new List<string>(_dirs);
+        }
+        if (path != null && File.Exists(path)) return LoadDisk(path);
+        if (data != null) { try { return Assembly.Load(data); } catch {} }
+        if (dirs != null) {
+            foreach (string d in dirs) {
+                string cand = Path.Combine(d, shortName + ".dll");
+                if (File.Exists(cand)) return LoadDisk(cand);
+            }
+        }
+        return null;
+    }
+}
+';
+                var rAsm = comp.Compile();
+                if(rAsm) {
+                    var rCls = rAsm[["import"]]("__DitAssemblyResolver");
+                    if(rCls) {
+                        dom[["refResolver__"]] = rCls;
+                        return rCls;
+                    }
+                }
+            } catch(e) {
+                dom[["refResolverErr__"]] = e;
+            }
+            dom[["refResolverFailed__"]] = true;
+            return null;
+        };
+
+        var registerRefItem = function(dom, k, v) {
+            dom._references[k] = v;
+            if(..type(k) != "string" || #k == 0 || v === null) return;
+            var rr = ensureRefResolver(dom);
+            if(!rr) return;
+            if(..type(v) == "string" && #v < 512 && ..io.exist(v)) {
+                rr.AddPath(k, ..io.fullpath(v));
+            } elseif(..type(v) == "string" || ..type(v) == "buffer") {
+                try { rr.AddBytes(k, ..dotNet.buffer(v)); } catch(e) {}
+            }
+        };
+
         this.reference = function(nameOrMap, pathOrData) {
             if(..type(nameOrMap) == "table") {
                 for(k, v in nameOrMap) {
-                    this._references[k] = v;
+                    registerRefItem(this, k, v);
                 }
                 return;
             }
             if(..type(nameOrMap) == "string") {
-                this._references[nameOrMap] = pathOrData;
+                registerRefItem(this, nameOrMap, pathOrData);
             }
         };
 
@@ -1998,6 +2322,16 @@ class appDomain {
             if(bridgeCache) return bridgeCache;
             if(this.inBridgeInit) return null;
             this.inBridgeInit = true;
+            var embAsm = loadEmbeddedBridgeAsm(this);
+            if(embAsm) {
+                var pEmb = embAsm[["_getTypePtr"]]("DitClr.Bridge");
+                if(pEmb) {
+                    bridgeCache = _wrapTypePtr("DitClr.Bridge", pEmb, embAsm, this, null);
+                    _comRelease(pEmb);
+                    this.inBridgeInit = false;
+                    return bridgeCache;
+                }
+            }
             var comp = this.createCompiler("C#");
             comp.Source = /*
 using System;
@@ -2064,27 +2398,211 @@ namespace DitClr {
             }
             return new BoxedArray(arr);
         }
-        private static object[] ConvertArgsForMethod(ParameterInfo[] ps, object[] args) {
-            if (ps == null || args == null || ps.Length != args.Length) return null;
-            object[] conv = new object[args.Length];
-            for (int i = 0; i < args.Length; i++) {
-                object a = args[i];
-                Type pt = ps[i].ParameterType;
-                if (a == null) {
-                    if (pt.IsValueType) return null;
-                    conv[i] = null;
-                } else if (pt.IsInstanceOfType(a)) {
-                    conv[i] = a;
-                } else if (pt.IsEnum && (a is int || a is long || a is short || a is byte || a is uint || a is double)) {
-                    conv[i] = Enum.ToObject(pt, Convert.ToInt64(a));
-                } else if (pt == typeof(IntPtr) && (a is int || a is long || a is double)) {
-                    conv[i] = new IntPtr(Convert.ToInt64(a));
-                } else {
-                    try { conv[i] = Convert.ChangeType(a, pt); }
-                    catch { return null; }
+        private static bool IsNumericValue(object a) {
+            return a is byte || a is sbyte || a is short || a is ushort || a is int || a is uint || a is long || a is ulong || a is float || a is double || a is decimal;
+        }
+        private static bool ConvertSingleValue(object a, Type pt, out object converted) {
+            converted = null;
+            Type under = Nullable.GetUnderlyingType(pt);
+            if (a == null) {
+                if (under != null || !pt.IsValueType) {
+                    converted = null;
+                    return true;
+                }
+                return false;
+            }
+            Type targetType = under != null ? under : pt;
+            if (targetType.IsInstanceOfType(a)) {
+                converted = a;
+                return true;
+            }
+            if (targetType.IsEnum && IsNumericValue(a)) {
+                try {
+                    converted = Enum.ToObject(targetType, Convert.ToInt64(a));
+                    return true;
+                } catch { return false; }
+            }
+            if (targetType == typeof(IntPtr) && IsNumericValue(a)) {
+                converted = new IntPtr(Convert.ToInt64(a));
+                return true;
+            }
+            if (targetType == typeof(UIntPtr) && IsNumericValue(a)) {
+                converted = new UIntPtr(Convert.ToUInt64(a));
+                return true;
+            }
+            if (a is Array) {
+                Type destElem = null;
+                if (targetType.IsArray && targetType.GetArrayRank() == 1) {
+                    destElem = targetType.GetElementType();
+                } else if (targetType.IsInterface && targetType.IsGenericType) {
+                    string gfn = targetType.GetGenericTypeDefinition().FullName;
+                    if (gfn == "System.Collections.Generic.IEnumerable`1"
+                        || gfn == "System.Collections.Generic.IList`1"
+                        || gfn == "System.Collections.Generic.ICollection`1"
+                        || gfn == "System.Collections.Generic.IReadOnlyList`1"
+                        || gfn == "System.Collections.Generic.IReadOnlyCollection`1") {
+                        destElem = targetType.GetGenericArguments()[0];
+                    }
+                }
+                if (destElem != null) {
+                    Array src = (Array)a;
+                    Array dst = Array.CreateInstance(destElem, src.Length);
+                    for (int i = 0; i < src.Length; i++) {
+                        object ec;
+                        if (!ConvertSingleValue(src.GetValue(i), destElem, out ec)) return false;
+                        dst.SetValue(ec, i);
+                    }
+                    if (targetType.IsInstanceOfType(dst)) {
+                        converted = dst;
+                        return true;
+                    }
                 }
             }
+            try {
+                converted = Convert.ChangeType(a, targetType);
+                return true;
+            } catch { return false; }
+        }
+        private static bool IsOptionalParam(ParameterInfo p) {
+            return p.IsOptional || (p.Attributes & ParameterAttributes.HasDefault) != 0;
+        }
+        private static object GetDefaultParamValue(ParameterInfo p) {
+            object dv = p.DefaultValue;
+            Type pt = p.ParameterType;
+            Type under = Nullable.GetUnderlyingType(pt);
+            if (dv == null || dv == Type.Missing || dv == DBNull.Value) {
+                if (under != null || !pt.IsValueType) return null;
+                try { return Activator.CreateInstance(pt); } catch { return null; }
+            }
+            Type targetType = under != null ? under : pt;
+            if (targetType.IsEnum && !(dv is Enum)) {
+                try { return Enum.ToObject(targetType, dv); } catch {}
+            }
+            if (!targetType.IsInstanceOfType(dv)) {
+                object cv;
+                if (ConvertSingleValue(dv, pt, out cv)) return cv;
+            }
+            return dv;
+        }
+        private static object[] ConvertArgsForMethod(ParameterInfo[] ps, object[] args, bool allowOptional, bool allowParams) {
+            if (ps == null || args == null) return null;
+            if (allowParams && ps.Length > 0 && Attribute.IsDefined(ps[ps.Length - 1], typeof(ParamArrayAttribute))) {
+                Type arrType = ps[ps.Length - 1].ParameterType;
+                if (arrType.IsArray && arrType.GetArrayRank() == 1) {
+                    int fixedCount = ps.Length - 1;
+                    if (args.Length >= fixedCount) {
+                        object[] convP = new object[ps.Length];
+                        bool okFixed = true;
+                        for (int i = 0; i < fixedCount; i++) {
+                            object cv;
+                            if (!ConvertSingleValue(args[i], ps[i].ParameterType, out cv)) { okFixed = false; break; }
+                            convP[i] = cv;
+                        }
+                        if (okFixed) {
+                            Type elemType = arrType.GetElementType();
+                            int restLen = args.Length - fixedCount;
+                            Array restArr = Array.CreateInstance(elemType, restLen);
+                            bool okRest = true;
+                            for (int i = 0; i < restLen; i++) {
+                                object cv;
+                                if (!ConvertSingleValue(args[fixedCount + i], elemType, out cv)) { okRest = false; break; }
+                                restArr.SetValue(cv, i);
+                            }
+                            if (okRest) {
+                                convP[fixedCount] = restArr;
+                                return convP;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!allowOptional) {
+                if (ps.Length != args.Length) return null;
+            } else {
+                if (args.Length > ps.Length) return null;
+                for (int i = args.Length; i < ps.Length; i++) {
+                    if (!IsOptionalParam(ps[i])) return null;
+                }
+            }
+            object[] conv = new object[ps.Length];
+            for (int i = 0; i < args.Length; i++) {
+                object cv;
+                if (!ConvertSingleValue(args[i], ps[i].ParameterType, out cv)) return null;
+                conv[i] = cv;
+            }
+            for (int i = args.Length; i < ps.Length; i++) {
+                conv[i] = GetDefaultParamValue(ps[i]);
+            }
             return conv;
+        }
+        private static Type WidenInferredType(Type cur, Type next) {
+            if (cur == null) return next;
+            if (cur == next) return cur;
+            if (cur.IsAssignableFrom(next)) return cur;
+            if (next.IsAssignableFrom(cur)) return next;
+            if ((cur == typeof(int) || cur == typeof(float) || cur == typeof(double))
+                && (next == typeof(int) || next == typeof(float) || next == typeof(double))) {
+                if (cur == typeof(double) || next == typeof(double)) return typeof(double);
+                if (cur == typeof(float) || next == typeof(float)) return typeof(float);
+            }
+            return cur;
+        }
+        private static void InferGenericTypes(Type paramType, Type argType, Type[] inferred) {
+            if (paramType == null || argType == null) return;
+            if (paramType.IsGenericParameter) {
+                int pos = paramType.GenericParameterPosition;
+                if (pos >= 0 && pos < inferred.Length) {
+                    inferred[pos] = WidenInferredType(inferred[pos], argType);
+                }
+                return;
+            }
+            if (paramType.IsArray && argType.IsArray) {
+                InferGenericTypes(paramType.GetElementType(), argType.GetElementType(), inferred);
+                return;
+            }
+            if (paramType.IsGenericType) {
+                Type pDef = paramType.GetGenericTypeDefinition();
+                Type[] pArgs = paramType.GetGenericArguments();
+                if (argType.IsGenericType && argType.GetGenericTypeDefinition() == pDef) {
+                    Type[] aArgs = argType.GetGenericArguments();
+                    for (int i = 0; i < pArgs.Length && i < aArgs.Length; i++) {
+                        InferGenericTypes(pArgs[i], aArgs[i], inferred);
+                    }
+                    return;
+                }
+                Type[] ifaces = argType.GetInterfaces();
+                for (int k = 0; k < ifaces.Length; k++) {
+                    if (ifaces[k].IsGenericType && ifaces[k].GetGenericTypeDefinition() == pDef) {
+                        Type[] aArgs = ifaces[k].GetGenericArguments();
+                        for (int i = 0; i < pArgs.Length && i < aArgs.Length; i++) {
+                            InferGenericTypes(pArgs[i], aArgs[i], inferred);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        private static MethodInfo TryCloseGenericMethod(MethodInfo m, object[] args, out object[] convArgs) {
+            convArgs = null;
+            ParameterInfo[] ps = m.GetParameters();
+            if (args.Length > ps.Length) return null;
+            for (int i = args.Length; i < ps.Length; i++) {
+                if (!IsOptionalParam(ps[i])) return null;
+            }
+            Type[] genParams = m.GetGenericArguments();
+            Type[] inferred = new Type[genParams.Length];
+            for (int i = 0; i < args.Length; i++) {
+                if (args[i] != null) InferGenericTypes(ps[i].ParameterType, args[i].GetType(), inferred);
+            }
+            for (int i = 0; i < inferred.Length; i++) {
+                if (inferred[i] == null) return null;
+            }
+            try {
+                MethodInfo closed = m.MakeGenericMethod(inferred);
+                convArgs = ConvertArgsForMethod(closed.GetParameters(), args, true, false);
+                if (convArgs != null) return closed;
+            } catch {}
+            return null;
         }
         public static object InvokeUnboxed(Type t, object target, string name, int flags, ArrayList rawArgs) {
             if (target is BoxedValue) {
@@ -2109,10 +2627,11 @@ namespace DitClr {
                 object res = t.InvokeMember(name, bf, null, target, args);
                 return WrapResult(res);
             } catch (Exception ex) {
-                if (!(ex is MissingMethodException || ex is AmbiguousMatchException)) throw;
+                if (!(ex is MissingMethodException || ex is MissingFieldException || ex is AmbiguousMatchException || ex is TargetParameterCountException || ex is ArgumentException || ex is InvalidCastException)) throw;
                 object[] callArgs = args != null ? args : new object[0];
+                BindingFlags memberBf = bf & (BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.FlattenHierarchy | BindingFlags.IgnoreCase);
                 if ((bf & BindingFlags.InvokeMethod) != 0) {
-                    MethodInfo[] methods = t.GetMethods(bf);
+                    MethodInfo[] methods = t.GetMethods(memberBf);
                     // Pass 1: exact non-generic match
                     foreach (MethodInfo m in methods) {
                         if (m.Name != name || m.IsGenericMethodDefinition) continue;
@@ -2121,68 +2640,101 @@ namespace DitClr {
                         bool exact = true;
                         for (int i = 0; i < ps.Length; i++) {
                             if (callArgs[i] == null) {
-                                if (ps[i].ParameterType.IsValueType) { exact = false; break; }
+                                if (ps[i].ParameterType.IsValueType && Nullable.GetUnderlyingType(ps[i].ParameterType) == null) { exact = false; break; }
                             } else if (ps[i].ParameterType != callArgs[i].GetType()) {
                                 exact = false; break;
                             }
                         }
                         if (exact) return WrapResult(m.Invoke(target, callArgs));
                     }
-                    // Pass 2: assignable/convertible non-generic match
+                    // Pass 2: assignable/convertible non-generic match (exact arity)
                     foreach (MethodInfo m in methods) {
                         if (m.Name != name || m.IsGenericMethodDefinition) continue;
-                        object[] conv = ConvertArgsForMethod(m.GetParameters(), callArgs);
+                        object[] conv = ConvertArgsForMethod(m.GetParameters(), callArgs, false, false);
                         if (conv != null) {
                             return WrapResult(m.Invoke(target, conv));
+                        }
+                    }
+                    // Pass 3: non-generic match with optional default parameters (prefer closest parameter count)
+                    MethodInfo bestOpt = null;
+                    object[] bestOptArgs = null;
+                    int bestOptLen = int.MaxValue;
+                    foreach (MethodInfo m in methods) {
+                        if (m.Name != name || m.IsGenericMethodDefinition) continue;
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length <= callArgs.Length || ps.Length >= bestOptLen) continue;
+                        object[] conv = ConvertArgsForMethod(ps, callArgs, true, false);
+                        if (conv != null) {
+                            bestOpt = m;
+                            bestOptArgs = conv;
+                            bestOptLen = ps.Length;
+                        }
+                    }
+                    if (bestOpt != null) return WrapResult(bestOpt.Invoke(target, bestOptArgs));
+                    // Pass 4: non-generic match with params array
+                    foreach (MethodInfo m in methods) {
+                        if (m.Name != name || m.IsGenericMethodDefinition) continue;
+                        object[] conv = ConvertArgsForMethod(m.GetParameters(), callArgs, true, true);
+                        if (conv != null) {
+                            return WrapResult(m.Invoke(target, conv));
+                        }
+                    }
+                    // Pass 5: generic method definition with type inference (including optional params)
+                    foreach (MethodInfo m in methods) {
+                        if (m.Name != name || !m.IsGenericMethodDefinition) continue;
+                        object[] conv;
+                        MethodInfo closed = TryCloseGenericMethod(m, callArgs, out conv);
+                        if (closed != null) {
+                            return WrapResult(closed.Invoke(target, conv));
                         }
                     }
                 } else if ((bf & BindingFlags.CreateInstance) != 0) {
                     ConstructorInfo[] ctors = t.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
                     foreach (ConstructorInfo c in ctors) {
-                        object[] conv = ConvertArgsForMethod(c.GetParameters(), callArgs);
+                        object[] conv = ConvertArgsForMethod(c.GetParameters(), callArgs, false, false);
+                        if (conv != null) return WrapResult(c.Invoke(conv));
+                    }
+                    ConstructorInfo bestCtor = null;
+                    object[] bestCtorArgs = null;
+                    int bestCtorLen = int.MaxValue;
+                    foreach (ConstructorInfo c in ctors) {
+                        ParameterInfo[] ps = c.GetParameters();
+                        if (ps.Length <= callArgs.Length || ps.Length >= bestCtorLen) continue;
+                        object[] conv = ConvertArgsForMethod(ps, callArgs, true, false);
                         if (conv != null) {
-                            return WrapResult(c.Invoke(conv));
+                            bestCtor = c;
+                            bestCtorArgs = conv;
+                            bestCtorLen = ps.Length;
                         }
+                    }
+                    if (bestCtor != null) return WrapResult(bestCtor.Invoke(bestCtorArgs));
+                    foreach (ConstructorInfo c in ctors) {
+                        object[] conv = ConvertArgsForMethod(c.GetParameters(), callArgs, true, true);
+                        if (conv != null) return WrapResult(c.Invoke(conv));
                     }
                 } else if ((bf & (BindingFlags.SetProperty | BindingFlags.SetField)) != 0 && callArgs.Length == 1) {
-                    PropertyInfo pi = t.GetProperty(name, bf | BindingFlags.FlattenHierarchy);
+                    PropertyInfo pi = t.GetProperty(name, memberBf | BindingFlags.FlattenHierarchy);
                     if (pi != null && pi.CanWrite) {
-                        object a = callArgs[0];
-                        Type pt = pi.PropertyType;
-                        object val = a;
-                        if (a != null && !pt.IsInstanceOfType(a)) {
-                            if (pt.IsEnum && (a is int || a is long || a is short || a is byte || a is uint || a is double)) {
-                                val = Enum.ToObject(pt, Convert.ToInt64(a));
-                            } else if (pt == typeof(IntPtr) && (a is int || a is long || a is double)) {
-                                val = new IntPtr(Convert.ToInt64(a));
-                            } else {
-                                val = Convert.ChangeType(a, pt);
-                            }
+                        object val;
+                        if (ConvertSingleValue(callArgs[0], pi.PropertyType, out val)) {
+                            pi.SetValue(target, val, null);
+                            return null;
                         }
-                        pi.SetValue(target, val, null);
-                        return null;
                     }
-                    FieldInfo fi = t.GetField(name, bf | BindingFlags.FlattenHierarchy);
+                    FieldInfo fi = t.GetField(name, memberBf | BindingFlags.FlattenHierarchy);
                     if (fi != null) {
-                        object a = callArgs[0];
-                        Type pt = fi.FieldType;
-                        object val = a;
-                        if (a != null && !pt.IsInstanceOfType(a)) {
-                            if (pt.IsEnum && (a is int || a is long || a is short || a is byte || a is uint || a is double)) {
-                                val = Enum.ToObject(pt, Convert.ToInt64(a));
-                            } else {
-                                val = Convert.ChangeType(a, pt);
-                            }
+                        object val;
+                        if (ConvertSingleValue(callArgs[0], fi.FieldType, out val)) {
+                            fi.SetValue(target, val);
+                            return null;
                         }
-                        fi.SetValue(target, val);
-                        return null;
                     }
                 } else if ((bf & (BindingFlags.GetProperty | BindingFlags.GetField)) != 0 && callArgs.Length == 0) {
-                    PropertyInfo pi = t.GetProperty(name, bf | BindingFlags.FlattenHierarchy);
+                    PropertyInfo pi = t.GetProperty(name, memberBf | BindingFlags.FlattenHierarchy);
                     if (pi != null && pi.CanRead) {
                         return WrapResult(pi.GetValue(target, null));
                     }
-                    FieldInfo fi = t.GetField(name, bf | BindingFlags.FlattenHierarchy);
+                    FieldInfo fi = t.GetField(name, memberBf | BindingFlags.FlattenHierarchy);
                     if (fi != null) {
                         return WrapResult(fi.GetValue(target));
                     }
@@ -2689,12 +3241,25 @@ var _setParentImpl = function(n, f, dockFill) {
             n.Invalidate();
             return 0;
         };
-        f._adjust = function(cx, cy, wParam) {
-            n.Width = cx;
-            n.Height = cy;
+        var syncSize = function(cx, cy) {
+            if(cx === null || cy === null) {
+                var r = f.getClientRect();
+                cx = r.width();
+                cy = r.height();
+            }
+            ..win.setPos(n.Handle, 0, 0, cx, cy);
+            try {
+                n.Width = cx;
+                n.Height = cy;
+            }
+        };
+        var prevAdj = f[["_adjust"]];
+        f[["_adjust"]] = function(cx, cy, wParam) {
+            if(..type(prevAdj) == "function") prevAdj(cx, cy, wParam);
+            syncSize(cx, cy);
         };
         var rc = f.getClientRect();
-        ..win.setPos(n.Handle, 0, 0, rc.width(), rc.height());
+        syncSize(rc.width(), rc.height());
         n.Show();
     }
 };

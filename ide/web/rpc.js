@@ -9,6 +9,9 @@ class DitRpcClient {
     this.notifyHandlers = [];
     this.lastRttMs = 0;
     this.onStatus = null;
+    this._switching = false;
+    this._token = '';
+    this._wsUrl = '';
   }
 
   get connected() {
@@ -27,9 +30,51 @@ class DitRpcClient {
     }
   }
 
+  _openSocket(url) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      this.ws = ws;
+      this._wsUrl = url;
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this._switching = false;
+        if (this.onStatus) this.onStatus('connected');
+        resolve();
+      };
+      ws.onerror = () => {
+        if (this.ws !== ws) return;
+        if (!this._switching && this.onStatus) this.onStatus('error');
+        reject(new Error(`WebSocket connection failed (${url})`));
+      };
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
+        if (!this._switching && this.onStatus) this.onStatus('closed');
+        for (const [, p] of this.pending) p.reject(new Error('WebSocket disconnected'));
+        this.pending.clear();
+      };
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          this.lastRttMs = performance.now() - p.t0;
+          if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
+          else p.resolve(msg.result);
+          return;
+        }
+        if (msg.method) {
+          for (const h of this.notifyHandlers) h(msg);
+        }
+      };
+    });
+  }
+
   connect() {
     const params = new URLSearchParams(window.location.search);
-    const token = params.get('token') || '';
+    const token = params.get('token') || this._token || '';
+    this._token = token;
     if (token && window.history && typeof window.history.replaceState === 'function') {
       try {
         const clean = new URL(window.location.href);
@@ -47,39 +92,28 @@ class DitRpcClient {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       url = `${proto}//${window.location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
     }
+    return this._openSocket(url);
+  }
 
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
-      this.ws = ws;
-      ws.onopen = () => {
-        if (this.onStatus) this.onStatus('connected');
-        resolve();
-      };
-      ws.onerror = (e) => {
-        if (this.onStatus) this.onStatus('error');
-        reject(e);
-      };
-      ws.onclose = () => {
-        if (this.onStatus) this.onStatus('closed');
-        for (const [, p] of this.pending) p.reject(new Error('WebSocket disconnected'));
-        this.pending.clear();
-      };
-      ws.onmessage = (ev) => {
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch (_) { return; }
-        if (msg.id !== undefined && this.pending.has(msg.id)) {
-          const p = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          this.lastRttMs = performance.now() - p.t0;
-          if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
-          else p.resolve(msg.result);
-          return;
-        }
-        if (msg.method) {
-          for (const h of this.notifyHandlers) h(msg);
-        }
-      };
-    });
+  async reconnect(newWsUrl) {
+    if (!newWsUrl || !this._isAllowedWsUrl(newWsUrl)) {
+      throw new Error('Invalid target WebSocket URL');
+    }
+    const prevWs = this.ws;
+    this._switching = true;
+    for (const [, p] of this.pending) p.reject(new Error('Switching runtime'));
+    this.pending.clear();
+    try {
+      await this._openSocket(newWsUrl);
+    } catch (err) {
+      this._switching = false;
+      this.ws = prevWs;
+      throw err;
+    }
+    if (prevWs && prevWs !== this.ws) {
+      try { prevWs.onopen = prevWs.onerror = prevWs.onclose = prevWs.onmessage = null; } catch (_) {}
+      try { prevWs.close(); } catch (_) {}
+    }
   }
 
   onNotify(fn) {
