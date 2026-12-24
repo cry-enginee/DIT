@@ -60,9 +60,9 @@
 
 ## macOS 实机运行与性能测试截图
 
-> 测试环境：\macOS 13.7.8 Ventura (x86_64)\ · 运行时：\dit-macos-x64-gui\（\dit 2.0.0, jit=1, macos_gui=1\，原生 AppKit / CoreGraphics / CoreText / WKWebView，零 Wine / 零 Electron）
+> 测试环境：`macOS 13.7.8 Ventura (x86_64)` · 运行时：`dit-macos-x64-gui`（`dit 2.0.0, jit=1, macos_gui=1`，原生 AppKit / CoreGraphics / CoreText / WKWebView，零 Wine / 零 Electron）
 
-### 1. aardio 原生 GUI（渐变与圆角按钮 \plus/linearGradient.aardio\）
+### 1. aardio 原生 GUI（渐变与圆角按钮 `plus/linearGradient.aardio`）
 
 ![macOS DIT Studio 运行 aardio plus 渐变与圆角控件](screenshots/macos-01-aardio-gui-gradient.png)
 
