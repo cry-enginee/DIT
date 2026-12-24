@@ -57,3 +57,23 @@
 - [单文件打包指南](help/PACKAGING.md)
 - [详细发行说明与基准测试（Readme.txt）](Readme.txt)
 - [图文使用手册（DIT-Guide.pdf）](DIT-Guide.pdf)
+
+## macOS 实机运行与性能测试截图
+
+> 测试环境：\macOS 13.7.8 Ventura (x86_64)\ · 运行时：\dit-macos-x64-gui\（\dit 2.0.0, jit=1, macos_gui=1\，原生 AppKit / CoreGraphics / CoreText / WKWebView，零 Wine / 零 Electron）
+
+### 1. aardio 原生 GUI（渐变与圆角按钮 \plus/linearGradient.aardio\）
+
+![macOS DIT Studio 运行 aardio plus 渐变与圆角控件](screenshots/macos-01-aardio-gui-gradient.png)
+
+### 2. aardio 原生 GUI（图标字体复选/单选框 + 环形进度条）
+
+![macOS DIT Studio 运行 aardio plus 复选单选框与环形进度条](screenshots/macos-02-aardio-gui-plus.png)
+
+### 3. aardio Tier B x64 Loop JIT 性能测试（源码 + 实时耗时）
+
+![macOS aardio Tier B JIT 性能测试](screenshots/macos-03-perf-aardio-jit.png)
+
+### 4. Lua 5.5 Tier B x64 Loop JIT 性能测试（源码 + 实时耗时）
+
+![macOS Lua 5.5 Tier B JIT 性能测试](screenshots/macos-04-perf-lua-jit.png)
