@@ -55,8 +55,7 @@
 ### 完整一站式手册
 | 文件 | 内容 |
 |---|---|
-| [../AARDIO-TUTORIAL.md](../AARDIO-TUTORIAL.md) | **完整 aardio 教程 + 全量内核/内置/标准库函数入参·出参·返回值总手册** |
-| [../FUNCTION-REFERENCE.md](../FUNCTION-REFERENCE.md) | DIT 2.0 内核函数 + 自研 `lib/` 标准库一表速查总表 |
+| [../AARDIO-TUTORIAL.md](../AARDIO-TUTORIAL.md) | **完整 aardio 教程 + 原生优先选型 + 全量内核/内置/标准库函数入参·出参·返回值总手册** |
 
 ### 语言参考（`language/`）
 | 文件 | 涵盖主题 |

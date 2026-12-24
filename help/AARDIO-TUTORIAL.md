@@ -710,3 +710,13 @@ win.loopMessage();
 | **`crypt.*` / `zlib.*`** | `crypt.aes` / `crypt.hmac` / `crypt.jwt`（`sign`/`verify`）/ `crypt.rsa`；`zlib.compress` / `uncompress` / `gzCompress` / `gzUncompress` / `zlib.zip` / `zlib.unzip` | 基于内核 `crypto` / `__rt_zlib`（跨平台零 DLL） | 密文/验签负载/压缩包结果 |
 | **`dns` / `ssh` / `sftp`** | `dns.query(domain [, qtype, opts])`（Do53/DoT/DoH）；`ssh.client`（`connect`/`auth`/`exec`）；`sftp.client`（`get`/`put`/`list`） | 基于内核 `aio` + `crypto`，含严格主机密钥与路径穿越防护 | 解析记录 / 执行输出 / 传输状态 |
 | **`fsys.excel` / `word` / `ppt`** | 跨平台零 COM 读写 `.xlsx`/`.xls`、`.docx`/`.doc`、`.pptx`/`.ppt` | 读写 Office 文档（无需安装 MS Office） | 工作簿/文档/演示对象 |
+
+---
+
+### 4.12 附：同 VM 多语言标准库（`lib/lua/` 与 `lib/php/`，自动省略语言前缀）
+
+| 语言 | 模块路径 | 导入与核心函数用法 |
+|---|---|---|
+| **Lua 5.5 / 5.4 / Teal** | `lib/lua/dit_helpers.lua` | `local h = require("dit_helpers")` → `h.sum(arr)`（数组求和）、`h.share(key, val)`（写入同 VM 跨语言 `shared` 表）、`h.keys(t)`（提取表键数组） |
+| **PHP 8（自动自举）** | `lib/php/builtin/{array,math,misc,spl,string}.php` | 自动加载无需 `require`：`array_*`、`abs`/`min`/`max`/`round`/`pow`/`sqrt`/`intdiv`/`base_convert`/`random_int`、`explode`/`implode`/`trim`/`str_starts_with`/`str_ends_with`/`str_contains`/`str_pad`/`str_ireplace`/`strtr`、`md5`/`sha1`/`hash_equals`/`bin2hex`/`hex2bin`/`ctype_*`/`str_getcsv` 及 `Throwable`/`Exception` SPL 接口 |
+| **PHP 8（按需扩展）** | `lib/php/ext/DateTime.php`、`lib/php/ext/SplContainers.php` | `require_once 'ext/DateTime.php';`（`DateTime`/`DateTimeImmutable`/`DateTimeZone`/`DateInterval`）<br>`require_once 'ext/SplContainers.php';`（`ArrayObject`/`SplStack`/`SplQueue`） |

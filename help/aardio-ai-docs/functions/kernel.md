@@ -1,6 +1,6 @@
 # 函数参考 · DIT 内核函数（跨语言共享与平台原语）
 
-> 返回总索引：[README.md](../README.md) · 完整速查总表：[../../FUNCTION-REFERENCE.md](../../FUNCTION-REFERENCE.md)
+> 返回总索引：[README.md](../README.md) · 完整教程与全量速查：[../../AARDIO-TUTORIAL.md](../../AARDIO-TUTORIAL.md)
 
 以下为 DIT 引擎启动即内置的原生内核模块，**无需 `import` / `require`** 即可在脚本中直接调用。跨语言共享模块在全部 8 套语言（`aardio`、`aardio-jit`、`lua`、`lua54`、`teal`、`starlark`、`js`、`php`）中均一致可用。
 

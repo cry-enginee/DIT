@@ -11,8 +11,8 @@ distribuild/
 ├── ide/         # 独立可运行的 DIT Studio 源码 (web/ + runtime/ + extensions/vscode/)
 ├── plugins/     # 动态多语言 Agent 插件包 (plugin.json + main.{lua,aardio} + SKILL.md，支持热重载)
 ├── lib/         # 按语言分目录的标准库 (lib/aardio/、lib/lua/、lib/php/ 等，各语言运行时自动去语言前缀映射)
-├── example/     # 开箱即跑示例 (dit 多语言性能基准 / hpsocket / aardio / aardio-jit / lua / php / polyglot / tests)
-└── help/        # 帮助手册、函数速查总表与 19 份 aardio-ai-docs 参考文档
+├── example/     # 开箱即跑示例 (dit 多语言性能基准 / hpsocket / aardio / lua / php / polyglot / tests)
+└── help/        # 快速指南、完整 aardio 教程与 19 份渐进式 aardio-ai-docs 参考文档
 ```
 
 ## 快速开始
@@ -36,4 +36,4 @@ distribuild/
   --asset .\example\polyglot\config.json -o .\polyglot-demo.exe
 ```
 
-更多详细说明请查阅：[AARDIO-TUTORIAL.md](AARDIO-TUTORIAL.md) · [FUNCTION-REFERENCE.md](FUNCTION-REFERENCE.md) · [CLI.md](CLI.md) · [IDE.md](IDE.md) · [PACKAGING.md](PACKAGING.md) · [aardio-ai-docs/README.md](aardio-ai-docs/README.md)
+更多详细说明请查阅：[AARDIO-TUTORIAL.md](AARDIO-TUTORIAL.md) · [CLI.md](CLI.md) · [IDE.md](IDE.md) · [PACKAGING.md](PACKAGING.md) · [aardio-ai-docs/README.md](aardio-ai-docs/README.md)
