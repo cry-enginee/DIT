@@ -1140,7 +1140,12 @@
       statusLeft.textContent = `预检失败: ${doc.path}`;
       return;
     }
-    const modeLabel = r.launchMode === 'console' ? 'Win32 控制台弹窗' : (r.launchMode === 'gui' ? 'Win32 GUI 零黑窗' : '内嵌运行');
+    const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
+    const isMac = (osName === 'macos');
+    const isLinux = (osName === 'linux');
+    const conLabel = isMac ? 'macOS 终端弹窗' : (isLinux ? 'Linux 终端' : 'Win32 控制台弹窗');
+    const guiLabel = isMac ? 'macOS GUI 窗口' : (isLinux ? 'Linux GUI 窗口' : 'Win32 GUI 零黑窗');
+    const modeLabel = r.launchMode === 'console' ? conLabel : (r.launchMode === 'gui' ? guiLabel : '内嵌运行');
     const issues = Array.isArray(r.issues) ? r.issues : [];
     const deps = Array.isArray(r.deps) ? r.deps : [];
     if (r.ok) {
@@ -1220,7 +1225,12 @@
         if (/\bimport\s+console\b/.test(sib.text) || /\bconsole\.(open|log|pause|more|setTitle|writeColorText)\s*\(/.test(sib.text)) continue;
         preloads.push({ path: sib.path, lang: sib.lang, code: sib.text });
       }
-      const modeTag = launchMode === 'console' ? 'Win32 控制台' : 'Win32 GUI';
+      const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
+      const modeTag = (osName === 'macos')
+        ? (launchMode === 'console' ? 'macOS 终端' : 'macOS GUI')
+        : ((osName === 'linux')
+          ? (launchMode === 'console' ? 'Linux 终端' : 'Linux GUI')
+          : (launchMode === 'console' ? 'Win32 控制台' : 'Win32 GUI'));
       appendOutput(`[${modeTag}] ▶ 正在独立窗口启动 ${doc.path}${preloads.length ? ` (+${preloads.map((p) => p.path).join(', ')})` : ''} ...`, true);
       const gr = await rpc.call('ide.runtime.call', {
         action: 'launch_gui',
@@ -1526,9 +1536,8 @@
       }
     },
     onGuiExited: (exitedList) => {
-      const guiTag = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os === 'macos')
-        ? 'macOS GUI'
-        : 'Win32 GUI';
+      const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
+      const guiTag = (osName === 'macos') ? 'macOS GUI' : ((osName === 'linux') ? 'Linux GUI' : 'Win32 GUI');
       for (const t of exitedList) {
         const dur = window.DitUtils.fmtUptime(t.uptimeMs || 0);
         const ec = t.exitCode != null ? t.exitCode : 0;
@@ -1770,7 +1779,9 @@
     },
     runGuiCode: async (path, code) => {
       switchBottomTab('output');
-      appendOutput(`[Win32 GUI] ▶ 正在启动 ${path} ...`, true);
+      const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
+      const guiTag = (osName === 'macos') ? 'macOS GUI' : ((osName === 'linux') ? 'Linux GUI' : 'Win32 GUI');
+      appendOutput(`[${guiTag}] ▶ 正在独立窗口启动 ${path} ...`, true);
       const gr = await rpc.call('ide.runtime.call', {
         action: 'launch_gui',
         projectId: activeProjectId,
@@ -1779,11 +1790,11 @@
         code
       });
       if (gr && gr.ok) {
-        appendOutput(`[Win32 GUI] ✓ 已启动 ${path} (PID ${gr.pid})`, true);
+        appendOutput(`[${guiTag}] ✓ 已启动 ${path} (PID ${gr.pid})`, true);
         statusLeft.textContent = `已启动: ${path} (PID ${gr.pid})`;
         runtimeMgr.refresh();
       } else {
-        appendOutput(`[Win32 GUI] ✗ 启动失败: ${(gr && gr.error) || 'unknown error'}`, true);
+        appendOutput(`[${guiTag}] ✗ 启动失败: ${(gr && gr.error) || 'unknown error'}`, true);
       }
     },
     openDebugRepl: (lang, prefillExpr) => {

@@ -5,6 +5,236 @@ import wsock.err;
 
 namespace wsock.tcp;
 
+if(.._OS != "windows") {
+    class client {
+        ctor(bufferSize, hConn, fromForeignThread) {
+            if(type(bufferSize) == "table" && bufferSize[["recv"]]) {
+                hConn = bufferSize;
+                bufferSize = null;
+            } elseif(type(bufferSize) == "pointer") {
+                hConn = bufferSize;
+                bufferSize = null;
+            }
+            this.bufferSize = bufferSize : 0x100000;
+            this.readDelayInterval = 100;
+            this.readyState = hConn ? 1 : 0;
+            this.$conn = (type(hConn) == "table" && hConn[["recv"]]) ? hConn : null;
+            this.$peekBuf = "";
+            this.$fromForeignThread = fromForeignThread;
+            this.sendTimeout = 0;
+            this.recvTimeout = 0;
+            ..table.gc(this, "close");
+        };
+        connect = function(ip, port) {
+            if(port === null && type(ip) == "string") {
+                var h, p = ..string.match(ip, "^([^\:]+)\:(\d+)$");
+                if(h && p) { ip = h; port = tonumber(p); }
+            }
+            if(!ip || port === null) return null, "请指定IP或端口地址";
+            var c, err = ..aio.connect(tostring(ip), tonumber(port));
+            if(!c) return null, err || "连接服务端失败";
+            this.$conn = c;
+            this.readyState = 1;
+            return true;
+        };
+        connectTimeout = function(ip, port, timeoutSec) {
+            var ok, err = this.connect(ip, port);
+            return ok ? true : false, err;
+        };
+        bind = function() { return true; };
+        startTls = function(host) {
+            if(!this.$conn || !this.$conn.startTls) return false, "disconnected";
+            return this.$conn.startTls(host);
+        };
+        unRead = function(v) {
+            if(v === null) return;
+            var s = (type(v) == "table" && v[["_struct"]]) ? ..raw.tostring(..raw.buffer(v)) : tostring(v);
+            this.$peekBuf = s ++ (this.$peekBuf || "");
+        };
+        read = function(len) {
+            if(!this.$conn && #(this.$peekBuf || "") == 0) return null;
+            if(len === null) return this.readTo('\r\n');
+            if(type(len) == "table" && len[["_struct"]]) {
+                var sz = ..raw.sizeof(len);
+                var data = this.readEx(sz);
+                if(!data || #data < sz) return null;
+                return ..raw.convert(..raw.buffer(data), len);
+            }
+            if(len < 0) return this.readAll();
+            if(len == 0) return "";
+            if(#this.$peekBuf > 0) {
+                var take = (#this.$peekBuf >= len) ? ..string.left(this.$peekBuf, len) : this.$peekBuf;
+                this.$peekBuf = (#this.$peekBuf > #take) ? ..string.slice(this.$peekBuf, #take + 1) : "";
+                if(#take == len || !this.$conn) return take;
+                var more = this.$conn.recv(len - #take);
+                return more ? (take ++ more) : take;
+            }
+            return this.$conn.recv(len);
+        };
+        readEx = function(l) {
+            if(!l || l <= 0) error("必须指定大于 0 的长度参数", 2);
+            var parts = {};
+            var remain = l;
+            if(#this.$peekBuf > 0) {
+                var take = (#this.$peekBuf >= remain) ? ..string.left(this.$peekBuf, remain) : this.$peekBuf;
+                this.$peekBuf = (#this.$peekBuf > #take) ? ..string.slice(this.$peekBuf, #take + 1) : "";
+                ..table.push(parts, take);
+                remain -= #take;
+            }
+            while(remain > 0 && this.$conn) {
+                var d = this.$conn.recv(remain);
+                if(!d || #d == 0) break;
+                ..table.push(parts, d);
+                remain -= #d;
+            }
+            var res = ..string.join(parts, "");
+            return (#res > 0) ? res : null;
+        };
+        readTo = function(ends) {
+            if(type(ends) != "string" || #ends == 0) error("参数错误", 2);
+            while(true) {
+                var idx = ..string.indexOf(this.$peekBuf, ends);
+                if(idx) {
+                    var res = (idx > 1) ? ..string.slice(this.$peekBuf, 1, idx - 1) : "";
+                    this.$peekBuf = ..string.slice(this.$peekBuf, idx + #ends);
+                    return res;
+                }
+                if(!this.$conn) break;
+                var d = this.$conn.recv(4096);
+                if(!d || #d == 0) break;
+                this.$peekBuf = this.$peekBuf ++ d;
+            }
+            if(#this.$peekBuf > 0) {
+                var rem = this.$peekBuf;
+                this.$peekBuf = "";
+                return rem, true;
+            }
+            return null;
+        };
+        readAll = function() {
+            var parts = {};
+            if(#this.$peekBuf > 0) {
+                ..table.push(parts, this.$peekBuf);
+                this.$peekBuf = "";
+            }
+            while(this.$conn) {
+                var d = this.$conn.recv(this.bufferSize || 65536);
+                if(!d || #d == 0) break;
+                ..table.push(parts, d);
+            }
+            if(#parts == 0) return null;
+            return ..string.join(parts, "");
+        };
+        readBuffer = function(buf, l) {
+            var want = l : (buf ? #buf : this.bufferSize);
+            var s = this.read(want);
+            if(!s) return null;
+            if(!buf) return ..raw.buffer(s);
+            ..raw.copy(buf, s, #s);
+            return #s;
+        };
+        peek = function(l) {
+            l = l || this.bufferSize || 4096;
+            if(#this.$peekBuf == 0 && this.$conn && this.$conn.peek) {
+                var d = this.$conn.peek(l);
+                if(d) this.$peekBuf = d;
+            }
+            if(#this.$peekBuf == 0) return null;
+            return (#this.$peekBuf > l) ? ..string.left(this.$peekBuf, l) : this.$peekBuf;
+        };
+        eachRead = function(remainSize) {
+            var cli = this;
+            return function() {
+                var want = cli.bufferSize || 4096;
+                if(remainSize !== null) {
+                    if(remainSize <= 0) return null;
+                    if(want > remainSize) want = remainSize;
+                }
+                var d = cli.read(want);
+                if(d && #d > 0) {
+                    if(remainSize !== null) remainSize -= #d;
+                    return d, #d, remainSize;
+                }
+            };
+        };
+        write = function(s, ...) {
+            if(!this.$conn) return null, "TCP 客户端已断开";
+            if(s !== null) {
+                var st = type(s);
+                if(st == "number") s = tostring(s);
+                elseif(st == "table" && s[["_struct"]]) s = ..raw.buffer(s);
+                var ok, err = this.$conn.send(s);
+                if(ok === null || ok === false) return null, err || "发送失败";
+                if(... === null) return true;
+            } elseif(... === null) {
+                return true;
+            }
+            return this.write(...);
+        };
+        writeBuffer = function(str, len) {
+            if(!this.$conn) return null, "TCP 客户端已断开";
+            var s = (len !== null && len < #str) ? ..string.left(tostring(str), len) : str;
+            var n, err = this.$conn.send(s);
+            return (n !== null && n !== false) ? true : null, err;
+        };
+        send = function(s, len) {
+            if(!this.$conn) return null, "TCP 客户端已断开";
+            var data = (len !== null && len < #s) ? ..string.left(tostring(s), len) : s;
+            return this.$conn.send(data);
+        };
+        recv = function(size) {
+            return this.read(size || this.bufferSize || 4096);
+        };
+        recvBuffer = function(buf, len) {
+            return this.readBuffer(buf, len);
+        };
+        setTimeouts = function(s, r) { this.sendTimeout = s : 0; this.recvTimeout = r : 0; return true; };
+        setopt = function() { return true; };
+        getopt = function() { return 65536; };
+        reuseAddress = function() { return true; };
+        getLocalIp = function() {
+            if(this.$conn && this.$conn.localAddr) return this.$conn.localAddr();
+            return "127.0.0.1", 0;
+        };
+        getRemoteIp = function() {
+            if(this.$conn && this.$conn.remoteAddr) return this.$conn.remoteAddr();
+            return null;
+        };
+        isSendPending = function() { return true; };
+        flush = function() { return (this.$conn !== null) && (this.readyState != 3); };
+        shutdown = function() { this.readyState = 2; };
+        close = function() {
+            if(this.readyState == 3) return true;
+            this.readyState = 3;
+            if(!this.$fromForeignThread && this.$conn && this.$conn.close) {
+                this.$conn.close();
+            }
+            this.$conn = null;
+            return true;
+        };
+        isClosed = function() { return (this.readyState == 3) || !this.$conn; };
+        isConnected = function() { return (this.readyState == 1) && (this.$conn !== null); };
+    }
+    namespace client {
+        test = function(host, port, timeout) {
+            var hosts = (type(host) == "table") ? host : (host ? { host } : { "www.apple.com"; "www.baidu.com" });
+            for(i = 1; #hosts; 1) {
+                var ok, c = pcall(..aio.connect, hosts[i], port : 80);
+                if(ok && c) {
+                    var ip = c.localAddr ? c.localAddr() : "127.0.0.1";
+                    if(c.close) c.close();
+                    return ip;
+                }
+            }
+            return null;
+        };
+        getLocalIp = function(host, port, timeout) {
+            return test(host || "www.baidu.com", port, timeout) || ..wsock.getLocalIp();
+        };
+    }
+    return;
+}
+
 class client {
     ctor(bufferSize, hSocket, fromForeignThread) {
         if(!..wsock.open()) {
