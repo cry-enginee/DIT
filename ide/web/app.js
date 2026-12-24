@@ -2436,13 +2436,16 @@
 
   // File Tree Drawer (100% pure-aardio scoped project FS with full CRUD: New Folder / Rename / Delete / Copy Path / Reveal!)
   async function loadDir(rel, container, depth) {
-    if (!activeProjectDir || !container) return;
+    if (!activeProjectDir || !container) return false;
     const r = await rpc.call('ide.runtime.call', {
       action: 'project_fs_list',
       rootDir: activeProjectDir,
       rel: rel || ''
-    });
-    if (!r || !r.ok) return;
+    }).catch((err) => ({ ok: false, error: String(err && err.message || err) }));
+    if (!r || !r.ok) {
+      statusLeft.textContent = `展开目录失败: ${(r && r.error) || rel || activeProjectDir}`;
+      return false;
+    }
     container.innerHTML = '';
     for (const e of (r.entries || [])) {
       const childPath = rel ? `${rel}/${e.name}` : e.name;
@@ -2518,9 +2521,22 @@
         let loaded = false;
         row.addEventListener('click', async () => {
           const open = sub.style.display !== 'none';
-          sub.style.display = open ? 'none' : 'block';
-          labelSpan.textContent = `${open ? '▸ ' : '▾ '}${e.name}`;
-          if (!loaded) { loaded = true; await loadDir(childPath, sub, depth + 1); }
+          if (open) {
+            sub.style.display = 'none';
+            labelSpan.textContent = `▸ ${e.name}`;
+            return;
+          }
+          sub.style.display = 'block';
+          labelSpan.textContent = `▾ ${e.name}`;
+          if (!loaded) {
+            const ok = await loadDir(childPath, sub, depth + 1);
+            if (ok) {
+              loaded = true;
+            } else {
+              sub.style.display = 'none';
+              labelSpan.textContent = `▸ ${e.name}`;
+            }
+          }
         });
       } else {
         row.draggable = true;
@@ -2532,6 +2548,7 @@
         row.addEventListener('click', () => openFile(childPath));
       }
     }
+    return true;
   }
   document.getElementById('btnRefreshTree').addEventListener('click', () => refreshProjectExplorer());
   const btnNewFolder = document.getElementById('btnNewFolder');
