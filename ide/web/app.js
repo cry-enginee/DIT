@@ -21,8 +21,61 @@
   const outputLog = document.getElementById('outputLog');
   const wsLog = document.getElementById('wsLog');
   const replLog = document.getElementById('replLog');
+  const statusBarEl = document.getElementById('statusbar');
   const statusLeft = document.getElementById('statusLeft');
   const statusRight = document.getElementById('statusRight');
+  const statusToastEl = document.getElementById('statusToast');
+  const statusToastIcon = document.getElementById('statusToastIcon');
+  const statusToastMsg = document.getElementById('statusToastMsg');
+  const statusToastClose = document.getElementById('statusToastClose');
+  let _statusToastTimer = null;
+
+  const ERROR_MSG_RE = /(失败|错误|出错|无法|无效|不存在|未授权|越界|拒绝|异常|报错|Error|FAIL)/i;
+  const WARN_MSG_RE = /(警告|未打开项目|请先|不能为空|取消)/i;
+
+  function applyStatusVisual(text, forcedLevel) {
+    const msg = String(text || '').trim();
+    const level = forcedLevel || (ERROR_MSG_RE.test(msg) ? 'error' : (WARN_MSG_RE.test(msg) ? 'warn' : 'info'));
+    if (statusBarEl) {
+      statusBarEl.classList.remove('is-error', 'is-warn');
+      if (level === 'error') {
+        void statusBarEl.offsetWidth;
+        statusBarEl.classList.add('is-error');
+      } else if (level === 'warn') {
+        statusBarEl.classList.add('is-warn');
+      }
+    }
+    if (statusToastEl && statusToastMsg) {
+      if (_statusToastTimer) { clearTimeout(_statusToastTimer); _statusToastTimer = null; }
+      if (level === 'error' || level === 'warn') {
+        statusToastMsg.textContent = msg;
+        statusToastEl.classList.toggle('is-warn', level === 'warn');
+        if (statusToastIcon) statusToastIcon.textContent = level === 'warn' ? '▲' : '⚠';
+        statusToastEl.classList.remove('hidden');
+        _statusToastTimer = setTimeout(() => {
+          statusToastEl.classList.add('hidden');
+          if (statusBarEl) statusBarEl.classList.remove('is-error', 'is-warn');
+        }, level === 'error' ? 8000 : 4500);
+      } else {
+        statusToastEl.classList.add('hidden');
+      }
+    }
+  }
+  if (statusToastClose && statusToastEl) {
+    statusToastClose.addEventListener('click', () => {
+      statusToastEl.classList.add('hidden');
+      if (statusBarEl) statusBarEl.classList.remove('is-error', 'is-warn');
+    });
+  }
+  if (statusLeft && typeof MutationObserver !== 'undefined') {
+    new MutationObserver(() => applyStatusVisual(statusLeft.textContent)).observe(statusLeft, {
+      childList: true, characterData: true, subtree: true
+    });
+  }
+  window.DitSetStatus = (msg, level) => {
+    if (statusLeft) statusLeft.textContent = String(msg || '');
+    applyStatusVisual(msg, level);
+  };
   const lspBadge = document.getElementById('lspBadge');
   const archSwitchEl = document.getElementById('archSwitch');
   const btnArchX64 = document.getElementById('btnArchX64');

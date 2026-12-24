@@ -445,13 +445,36 @@ var bufWritePtr = function(b, off1, v, is64){
 	}
 }
 
+var isWinOs = (_OS == "windows");
+var PATH_SEP = isWinOs ? "\\" : "/";
+
 var normalizeDir = function(p){
 	if(!p) return "";
-	var s = string.trim(string.replace(tostring(p), "/", "\\"));
-	while(#s > 3 && string.endsWith(s, "\\")){
-		s = string.slice(s, 1, #s - 1);
+	var s = string.trim(tostring(p));
+	if(isWinOs){
+		s = string.replace(s, "/", "\\");
+		while(#s > 3 && string.endsWith(s, "\\")){
+			s = string.slice(s, 1, #s - 1);
+		}
+	} else {
+		s = string.replace(s, "\\", "/");
+		while(#s > 1 && string.endsWith(s, "/")){
+			s = string.slice(s, 1, #s - 1);
+		}
 	}
 	return s;
+}
+
+var joinPath = function(a, b){
+	var base = normalizeDir(a);
+	if(!b || #b == 0) return base;
+	var sub = isWinOs ? string.replace(tostring(b), "/", "\\") : string.replace(tostring(b), "\\", "/");
+	while(#sub > 0 && (string.startsWith(sub, "/") || string.startsWith(sub, "\\"))){
+		sub = string.slice(sub, 2);
+	}
+	if(#base == 0) return sub;
+	if(string.endsWith(base, PATH_SEP)) return base ++ sub;
+	return base ++ PATH_SEP ++ sub;
 }
 
 var pathParent = function(p){
@@ -522,8 +545,8 @@ var isPathUnderRoot = function(fullPath, rootPath){
 	var loRoot = canonicalPathLo(rootPath);
 	if(#loFull == 0 || #loRoot == 0) return false;
 	if(loFull == loRoot) return true;
-	if(string.endsWith(loRoot, '\\')) return string.startsWith(loFull, loRoot);
-	return string.startsWith(loFull, loRoot ++ '\\');
+	if(string.endsWith(loRoot, PATH_SEP)) return string.startsWith(loFull, loRoot);
+	return string.startsWith(loFull, loRoot ++ PATH_SEP);
 }
 
 shared.ide = shared.ide || {};
@@ -550,7 +573,7 @@ var resolveSafeUnderRoot = function(root, rel){
 	if(!isApprovedRootDir(root)) return null, "未授权的项目目录";
 	if(!isSafeRelPath(rel)) return null, "非法项目文件路径";
 	var fullRoot = normalizeDir(io.fullpath(root) || root);
-	var cand = fullRoot ++ "\\" ++ string.replace(rel, "/", "\\");
+	var cand = joinPath(fullRoot, rel);
 	var full = io.fullpath(cand) || cand;
 	if(!isPathUnderRoot(full, fullRoot)) return null, "路径越界";
 	return full, null;
@@ -1574,6 +1597,45 @@ var findDataName = function(fd){
 	return readWideZ(fd, 45, 520);
 }
 
+// Cross-platform directory listing helper (Win32 FindFirstFileW on Windows; builtin io.list on POSIX/macOS)
+var listDirNative = function(dirPath){
+	var items = {};
+	if(!dirPath || #dirPath == 0 || !io.exist(dirPath)) return items;
+	if(!isWinOs){
+		var names = io.list(dirPath, "*");
+		if(type(names) == "table"){
+			for(i = 1; #names; 1){
+				var nm = names[i];
+				if(!nm || #nm == 0 || nm == "." || nm == "..") continue;
+				var full = joinPath(dirPath, nm);
+				var isD = io.isDir(full) ? true : false;
+				var sz = isD ? 0 : (tonumber(io.getSize(full)) || 0);
+				table.push(items, { name = nm; isDir = isD; isReparse = false; size = sz });
+			}
+		}
+		return items;
+	}
+	var api = getFsApi();
+	var fd = raw.buffer(592);
+	var h = api.findFirstW(toWideBuf(dirPath ++ "\\*"), fd);
+	if(isInvalidFindHandle(h)) return items;
+	while(true){
+		var attr = findDataAttr(fd);
+		var name = findDataName(fd);
+		if(#name > 0 && name != "." && name != ".."){
+			table.push(items, {
+				name = name;
+				isDir = ((attr & 16) != 0);
+				isReparse = ((attr & 0x400) != 0);
+				size = findDataSize(fd);
+			});
+		}
+		if(!api.findNextW(h, fd)) break;
+	}
+	api.findClose(h);
+	return items;
+}
+
 var findDistRoot = function(){
 	var exe = findDitExe();
 	if(exe){
@@ -1583,14 +1645,14 @@ var findDistRoot = function(){
 		var cands = { d2; d3; d1 };
 		for(i = 1; #cands; 1){
 			var d = cands[i];
-			if(d && #d > 0 && io.exist(d ++ "\\lib")) return d;
+			if(d && #d > 0 && io.exist(joinPath(d, "lib"))) return d;
 		}
 	}
-	var fallbacks = { "."; ".."; "..\\.."; "runtime\\distribuild" };
+	var fallbacks = { "."; ".."; joinPath("..", ".."); joinPath("runtime", "distribuild") };
 	for(i = 1; #fallbacks; 1){
-		if(io.exist(fallbacks[i] ++ "\\lib")) return io.fullpath(fallbacks[i]);
+		if(io.exist(joinPath(fallbacks[i], "lib"))) return normalizeDir(io.fullpath(fallbacks[i]));
 	}
-	return io.fullpath(".");
+	return normalizeDir(io.fullpath("."));
 }
 
 var inferScriptLang = function(name){
@@ -1610,47 +1672,37 @@ var scanScriptTree;
 scanScriptTree = function(baseDir, relPrefix, depth, maxDepth, skipDir, queryLo, out, limit){
 	if(depth > maxDepth || #out >= limit) return;
 	if(!io.exist(baseDir)) return;
-	var api = getFsApi();
-	var fd = raw.buffer(592);
-	var h = api.findFirstW(toWideBuf(baseDir ++ "\\*"), fd);
-	if(isInvalidFindHandle(h)) return;
+	var rawEnts = listDirNative(baseDir);
 	var subDirs = {};
-	while(true){
-		var attr = findDataAttr(fd);
-		var isDir = ((attr & 16) != 0);
-		var isReparse = ((attr & 0x400) != 0);
-		var name = findDataName(fd);
-		if(#name > 0 && name != "." && name != ".."){
-			if(isDir){
-				if(!isReparse && (!skipDir || string.lower(name) != skipDir)){
-					table.push(subDirs, name);
-				}
-			} else {
-				var lang = inferScriptLang(name);
-				if(lang){
-					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
-					var okMatch = (!queryLo || #queryLo == 0) || (string.indexOf(string.lower(rel), queryLo) != null);
-					if(okMatch && #out < limit){
-						var sz = findDataSize(fd);
-						table.push(out, {
-							name = name;
-							relPath = rel;
-							fullPath = baseDir ++ "\\" ++ name;
-							lang = lang;
-							size = sz;
-						});
-					}
+	for(ei = 1; #rawEnts; 1){
+		var e = rawEnts[ei];
+		var name = e.name;
+		if(e.isDir){
+			if(!e.isReparse && (!skipDir || string.lower(name) != skipDir)){
+				table.push(subDirs, name);
+			}
+		} else {
+			var lang = inferScriptLang(name);
+			if(lang){
+				var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+				var okMatch = (!queryLo || #queryLo == 0) || (string.indexOf(string.lower(rel), queryLo) != null);
+				if(okMatch && #out < limit){
+					table.push(out, {
+						name = name;
+						relPath = rel;
+						fullPath = joinPath(baseDir, name);
+						lang = lang;
+						size = e.size;
+					});
 				}
 			}
 		}
-		if(!api.findNextW(h, fd)) break;
 	}
-	api.findClose(h);
 	for(i = 1; #subDirs; 1){
 		if(#out >= limit) break;
 		var dn = subDirs[i];
 		var nextRel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ dn) : dn;
-		scanScriptTree(baseDir ++ "\\" ++ dn, nextRel, depth + 1, maxDepth, null, queryLo, out, limit);
+		scanScriptTree(joinPath(baseDir, dn), nextRel, depth + 1, maxDepth, null, queryLo, out, limit);
 	}
 }
 
@@ -1756,7 +1808,7 @@ var resolveMountedRel = function(baseDir, rel){
 	var cands = { relBase ++ ".aardio"; relBase ++ "/_.aardio"; relBase ++ ".aarjit" };
 	for(i = 1; #cands; 1){
 		var candRel = cands[i];
-		var candFull = io.fullpath(baseDir ++ "\\" ++ string.replace(candRel, "/", "\\"));
+		var candFull = io.fullpath(joinPath(baseDir, candRel));
 		if(candFull && isPathUnderRoot(candFull, baseDir) && io.exist(candFull)){
 			return candFull, candRel;
 		}
@@ -1766,29 +1818,29 @@ var resolveMountedRel = function(baseDir, rel){
 
 var resolveStdlibBase = function(root, grp){
 	if(grp == "lua"){
-		return root ++ "\\lib\\lua", "lib/lua";
+		return joinPath(root, "lib/lua"), "lib/lua";
 	}
 	if(grp == "php"){
-		return root ++ "\\lib\\php", "lib/php";
+		return joinPath(root, "lib/php"), "lib/php";
 	}
 	if(grp == "js"){
-		return root ++ "\\lib\\js", "lib/js";
+		return joinPath(root, "lib/js"), "lib/js";
 	}
 	if(grp == "teal"){
-		return root ++ "\\lib\\teal", "lib/teal";
+		return joinPath(root, "lib/teal"), "lib/teal";
 	}
 	if(grp == "starlark"){
-		return root ++ "\\lib\\starlark", "lib/starlark";
+		return joinPath(root, "lib/starlark"), "lib/starlark";
 	}
 	if(grp == "dit-core"){
-		if(io.exist(root ++ "\\ide\\runtime")) return root ++ "\\ide", "ide";
-		if(io.exist(root ++ "\\studio\\runtime")) return root ++ "\\studio", "studio";
-		return root ++ "\\ide", "ide";
+		if(io.exist(joinPath(root, "ide/runtime"))) return joinPath(root, "ide"), "ide";
+		if(io.exist(joinPath(root, "studio/runtime"))) return joinPath(root, "studio"), "studio";
+		return joinPath(root, "ide"), "ide";
 	}
-	if(io.exist(root ++ "\\lib\\aardio\\builtin\\_.aardio")){
-		return root ++ "\\lib\\aardio", "lib/aardio";
+	if(io.exist(joinPath(root, "lib/aardio/builtin/_.aardio"))){
+		return joinPath(root, "lib/aardio"), "lib/aardio";
 	}
-	return root ++ "\\lib", "lib";
+	return joinPath(root, "lib"), "lib";
 }
 
 var isAllowedCoreFile = function(name){
@@ -1803,52 +1855,43 @@ var listDirOneLevel = function(dirPath, relPrefix, grp, isRoot, baseDir){
 	var dirs = {};
 	var files = {};
 	if(!io.exist(dirPath)) return dirs, files;
-	var api = getFsApi();
-	var fd = raw.buffer(592);
-	var h = api.findFirstW(toWideBuf(dirPath ++ "\\*"), fd);
-	if(isInvalidFindHandle(h)) return dirs, files;
-	while(true){
-		var attr = findDataAttr(fd);
-		var isDir = ((attr & 16) != 0);
-		var name = findDataName(fd);
-		if(#name > 0 && name != "." && name != ".."){
-			var lo = string.lower(name);
-			if(isDir){
-				var skip = false;
-				if(grp == "aardio" && isRoot && (lo == "lua" || lo == "php" || lo == "js" || lo == "teal" || lo == "starlark" || lo == "aardio" || lo == "lib" || lo == "lib-x64")) skip = true;
-				if(grp == "dit-core" && isRoot && (lo != "runtime" && lo != "web" && lo != "host")) skip = true;
-				if(!skip){
-					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
-					table.push(dirs, {
-						name = name;
-						relPath = rel;
-						isDir = true;
-						group = grp;
-					});
-				}
-			} else {
-				var okFile = (grp == "dit-core") ? isAllowedCoreFile(name) : (inferScriptLang(name) != null);
-				if(okFile){
-					var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
-					var sz = findDataSize(fd);
-					var lang = inferScriptLang(name) || "js";
-					var modName = (grp == "dit-core") ? rel : relToModuleName(rel, "");
-					if(grp == "aardio") modName = unmapMountedMod(baseDir, modName);
-					table.push(files, {
-						name = name;
-						relPath = rel;
-						moduleName = modName;
-						isDir = false;
-						group = grp;
-						lang = lang;
-						size = sz;
-					});
-				}
+	var rawEnts = listDirNative(dirPath);
+	for(ei = 1; #rawEnts; 1){
+		var e = rawEnts[ei];
+		var name = e.name;
+		var lo = string.lower(name);
+		if(e.isDir){
+			var skip = false;
+			if(grp == "aardio" && isRoot && (lo == "lua" || lo == "php" || lo == "js" || lo == "teal" || lo == "starlark" || lo == "aardio" || lo == "lib" || lo == "lib-x64")) skip = true;
+			if(grp == "dit-core" && isRoot && (lo != "runtime" && lo != "web" && lo != "host")) skip = true;
+			if(!skip){
+				var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+				table.push(dirs, {
+					name = name;
+					relPath = rel;
+					isDir = true;
+					group = grp;
+				});
+			}
+		} else {
+			var okFile = (grp == "dit-core") ? isAllowedCoreFile(name) : (inferScriptLang(name) != null);
+			if(okFile){
+				var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
+				var lang = inferScriptLang(name) || "js";
+				var modName = (grp == "dit-core") ? rel : relToModuleName(rel, "");
+				if(grp == "aardio") modName = unmapMountedMod(baseDir, modName);
+				table.push(files, {
+					name = name;
+					relPath = rel;
+					moduleName = modName;
+					isDir = false;
+					group = grp;
+					lang = lang;
+					size = e.size;
+				});
 			}
 		}
-		if(!api.findNextW(h, fd)) break;
 	}
-	api.findClose(h);
 	return dirs, files;
 }
 
@@ -1912,7 +1955,7 @@ aau.stdlib_tree = function(req){
 		};
 	}
 
-	var targetDir = (#dirRel > 0) ? (baseDir ++ "\\" ++ string.replace(dirRel, "/", "\\")) : baseDir;
+	var targetDir = (#dirRel > 0) ? joinPath(baseDir, dirRel) : baseDir;
 	var dirs, files = listDirOneLevel(targetDir, dirRel, grp, #dirRel == 0, baseDir);
 	var items = {};
 	for(i = 1; #dirs; 1) table.push(items, dirs[i]);
@@ -1958,7 +2001,7 @@ aau.stdlib_read = function(req){
 	var root = findDistRoot();
 	var baseDir, baseTag = resolveStdlibBase(root, grp);
 	var actualRel = rel;
-	var full = io.fullpath(baseDir ++ "\\" ++ string.replace(rel, "/", "\\"));
+	var full = io.fullpath(joinPath(baseDir, rel));
 	if((!full || !isPathUnderRoot(full, baseDir) || !io.exist(full)) && grp == "aardio"){
 		var mFull, mRel = resolveMountedRel(baseDir, rel);
 		if(mFull){
@@ -2293,9 +2336,9 @@ aau.project_default_base = function(req){
 	var root = findDistRoot();
 	return {
 		ok = true;
-		defaultBase = root ++ "\\projects";
+		defaultBase = joinPath(root, "projects");
 		distRoot = root;
-		engine = "aardio-jit"
+		engine = "aardio"
 	};
 }
 
@@ -2329,7 +2372,7 @@ aau.project_create = function(req){
 
 	var mode = string.trim((req && req.mode) || "shared");
 	if(mode != "isolated") mode = "shared";
-	var tomlPath = fullRoot ++ "\\dit.toml";
+	var tomlPath = joinPath(fullRoot, "dit.toml");
 	var tomlText = '[project]\nname = "' ++ escapeTomlStr(name) ++ '"\nversion = "0.1.0"\nlang = "' ++ escapeTomlStr(lang) ++ '"\nentry = "' ++ escapeTomlStr(entry) ++ '"\n\n[runtime]\nmode = "' ++ mode ++ '"\njit = false\n\n[build]\nicon = ""\npublish_mode = "single"\n';
 	var tf = io.open(tomlPath, "wb");
 	if(!tf) return { ok = false; error = "无法写入 dit.toml: " ++ tomlPath };
@@ -2382,7 +2425,7 @@ aau.project_open = function(req){
 	var fmt = "folder";
 	var hasCfg = false;
 
-	var tomlPath = fullRoot ++ "\\dit.toml";
+	var tomlPath = joinPath(fullRoot, "dit.toml");
 	if(io.exist(tomlPath)){
 		var f = io.open(tomlPath, "rb");
 		if(f){
@@ -2398,14 +2441,14 @@ aau.project_open = function(req){
 			fmt = "dit.toml";
 			hasCfg = true;
 		}
-	} elseif(io.exist(fullRoot ++ "\\default.aproj")){
+	} elseif(io.exist(joinPath(fullRoot, "default.aproj"))){
 		fmt = "aproj";
 		lang = "aardio";
 		entry = "main.aardio";
 		hasCfg = true;
 	}
 
-	if(#entry > 0 && !io.exist(fullRoot ++ "\\" ++ string.replace(entry, "/", "\\"))){
+	if(#entry > 0 && !io.exist(joinPath(fullRoot, entry))){
 		entry = "";
 	}
 	return {
@@ -2473,7 +2516,7 @@ aau.project_save_props = function(req){
 		}
 	}
 
-	var tomlPath = fullRoot ++ "\\dit.toml";
+	var tomlPath = joinPath(fullRoot, "dit.toml");
 	var tomlText = '[project]\nname = "' ++ escapeTomlStr(name) ++ '"\nversion = "0.1.0"\nlang = "' ++ escapeTomlStr(lang) ++ '"\nentry = "' ++ escapeTomlStr(entry) ++ '"\n\n[runtime]\nmode = "' ++ mode ++ '"\njit = false\n\n[build]\nicon = "' ++ escapeTomlStr(icon) ++ '"\npublish_mode = "' ++ pubMode ++ '"\n';
 	var f = io.open(tomlPath, "wb");
 	if(!f) return { ok = false; error = "无法保存 dit.toml" };
@@ -2492,7 +2535,7 @@ aau.project_save_props = function(req){
 	};
 }
 
-// List directory entries strictly inside an approved user project's rootDir (Unicode FindFirstFileW)
+// List directory entries strictly inside an approved user project's rootDir
 aau.project_fs_list = function(req){
 	var root = normalizeDir(req && req.rootDir);
 	var rel = string.trim((req && req.rel) || "");
@@ -2508,32 +2551,24 @@ aau.project_fs_list = function(req){
 	if(!io.exist(target)){
 		return { ok = false; error = "目录不存在"; entries = {} };
 	}
-	var api = getFsApi();
-	var fd = raw.buffer(592);
-	var h = api.findFirstW(toWideBuf(target ++ "\\*"), fd);
-	if(isInvalidFindHandle(h)){
-		return { ok = true; path = rel; entries = {}; engine = "aardio-jit" };
-	}
+	var rawEnts = listDirNative(target);
 	var dirs = {};
 	var files = {};
-	while(true){
-		var attr = findDataAttr(fd);
-		var isDir = ((attr & 16) != 0);
-		var name = findDataName(fd);
+	for(ei = 1; #rawEnts; 1){
+		var e = rawEnts[ei];
+		var name = e.name;
 		if(#name > 0 && name != "." && name != ".." && name != ".git" && name != "node_modules"){
-			if(isDir){
+			if(e.isDir){
 				table.push(dirs, { name = name; isDir = true; size = 0 });
 			} else {
-				table.push(files, { name = name; isDir = false; size = findDataSize(fd) });
+				table.push(files, { name = name; isDir = false; size = e.size });
 			}
 		}
-		if(!api.findNextW(h, fd)) break;
 	}
-	api.findClose(h);
 	var entries = {};
 	for(i = 1; #dirs; 1) table.push(entries, dirs[i]);
 	for(i = 1; #files; 1) table.push(entries, files[i]);
-	return { ok = true; path = rel; rootDir = root; entries = entries; engine = "aardio-jit" };
+	return { ok = true; path = rel; rootDir = root; entries = entries; engine = "aardio" };
 }
 
 aau.project_fs_read = function(req){
@@ -2947,7 +2982,18 @@ aau.settings_write = function(req){
 // Full Project Explorer CRUD, File Watcher Stat, Quick Open & Global Search
 // ============================================================
 
-var deleteTreeRecursive = function(target){
+var deleteTreeRecursive;
+deleteTreeRecursive = function(target){
+	if(!isWinOs){
+		if(!io.exist(target)) return true;
+		if(io.isDir(target)){
+			var ents = listDirNative(target);
+			for(ei = 1; #ents; 1){
+				deleteTreeRecursive(joinPath(target, ents[ei].name));
+			}
+		}
+		return io.remove(target) ? true : false;
+	}
 	var api = getFsCrudApi();
 	var wTarget = toWideBuf(target);
 	var attr = api.getAttrsW(wTarget);
@@ -3007,7 +3053,9 @@ aau.project_fs_rename = function(req){
 	if(io.exist(dst)) return { ok = false; error = "目标路径已存在: " ++ newRel };
 	var pdir = pathParent(dst);
 	if(#pdir > 0 && !io.exist(pdir)) mkdirP(pdir);
-	var ok = getFsCrudApi().moveFileExW(toWideBuf(src), toWideBuf(dst), 0);
+	var ok = isWinOs
+		? getFsCrudApi().moveFileExW(toWideBuf(src), toWideBuf(dst), 0)
+		: (io.rename(src, dst) ? true : false);
 	if(!ok) return { ok = false; error = "重命名失败（可能文件被占用）" };
 	return { ok = true; oldRel = oldRel; newRel = newRel; engine = "aardio-jit" };
 }
@@ -3034,6 +3082,15 @@ aau.project_fs_reveal = function(req){
 		full = resolved;
 	}
 	if(hasControlOrQuote(full)) return { ok = false; error = "路径含非法字符" };
+	if(!isWinOs){
+		var q = "'" ++ string.replace(full, "'", "'\\''") ++ "'";
+		var cmd = (_OS == "macos")
+			? ((#rel > 0) ? ("open -R " ++ q ++ " >/dev/null 2>&1 &") : ("open " ++ q ++ " >/dev/null 2>&1 &"))
+			: ("xdg-open " ++ q ++ " >/dev/null 2>&1 &");
+		var pf = io.popen(cmd, "r");
+		if(pf) pf.close();
+		return { ok = true; fullPath = full; engine = "aardio" };
+	}
 	var cmd = (#rel > 0) ? ('explorer.exe /select,"' ++ full ++ '"') : ('explorer.exe "' ++ full ++ '"');
 	var ok, _, hProc = spawnManagedProcess(cmd, root, "gui");
 	if(ok && hProc) getProcApi().closeHandle(hProc);
@@ -3045,6 +3102,11 @@ aau.project_fs_stat = function(req){
 	var rel = string.trim((req && req.rel) || "");
 	var full = resolveSafeUnderRoot(root, rel);
 	if(!full) return { ok = false; exists = false };
+	if(!isWinOs){
+		if(!io.exist(full)) return { ok = true; exists = false; path = rel; engine = "aardio" };
+		var sz = tonumber(io.getSize(full)) || 0;
+		return { ok = true; exists = true; path = rel; size = sz; mtimeKey = "posix:" ++ tostring(sz); engine = "aardio" };
+	}
 	var info = raw.buffer(36);
 	var ok = getFsCrudApi().getAttrExW(toWideBuf(full), 0/*GetFileExInfoStandard*/, info);
 	if(!ok) return { ok = true; exists = false; path = rel; engine = "aardio-jit" };
@@ -3076,33 +3138,26 @@ var isTextExt = function(name){
 	return false;
 }
 
-var collectProjectFilesRec = function(baseDir, relPrefix, outList, maxCount, depth){
+var collectProjectFilesRec;
+collectProjectFilesRec = function(baseDir, relPrefix, outList, maxCount, depth){
 	if(#outList >= maxCount || depth > 8) return;
-	var fsApi = getFsApi();
-	var fd = raw.buffer(592);
-	var dir = (#relPrefix > 0) ? (baseDir ++ "\" ++ string.replace(relPrefix, "/", "\")) : baseDir;
-	var h = fsApi.findFirstW(toWideBuf(dir ++ "\*"), fd);
-	if(isInvalidFindHandle(h)) return;
+	var dir = (#relPrefix > 0) ? joinPath(baseDir, relPrefix) : baseDir;
+	var rawEnts = listDirNative(dir);
 	var subDirs = {};
-	while(true){
-		var attr = findDataAttr(fd);
-		var isDir = ((attr & 16) != 0);
-		var isReparse = ((attr & 0x400) != 0);
-		var name = findDataName(fd);
+	for(ei = 1; #rawEnts; 1){
+		var e = rawEnts[ei];
+		var name = e.name;
 		if(#name > 0 && !isSearchSkipDir(name)){
 			var rel = (#relPrefix > 0) ? (relPrefix ++ "/" ++ name) : name;
-			if(isDir){
-				if(!isReparse) table.push(subDirs, rel);
+			if(e.isDir){
+				if(!e.isReparse) table.push(subDirs, rel);
 			} else {
-				var sz = findDataSize(fd);
 				if(#outList < maxCount){
-					table.push(outList, { path = rel; name = name; size = sz });
+					table.push(outList, { path = rel; name = name; size = e.size });
 				}
 			}
 		}
-		if(!fsApi.findNextW(h, fd)) break;
 	}
-	fsApi.findClose(h);
 	for(i = 1; #subDirs; 1){
 		if(#outList >= maxCount) break;
 		collectProjectFilesRec(baseDir, subDirs[i], outList, maxCount, depth + 1);
@@ -3138,7 +3193,7 @@ aau.project_search = function(req){
 		if(#matches >= maxRes) break;
 		var it = files[fi];
 		if(it.size > 524288 || !isTextExt(it.name)) continue;
-		var full = root ++ "\" ++ string.replace(it.path, "/", "\");
+		var full = joinPath(root, it.path);
 		var f = io.open(full, "rb");
 		if(!f) continue;
 		var txt = f.read(-1) || "";
