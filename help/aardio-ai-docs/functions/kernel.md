@@ -8,7 +8,7 @@
 
 | 模块 / 函数 | 简介 | 平台与语言范围 |
 |---|---|---|
-| `dit.eval / dit.runFile / dit.langs` | 同虚拟机跨语言执行代码或脚本文件、查询已注册语言列表。 | 全平台 · 全 8 语言 |
+| `dit.eval / dit.runFile / dit.langs / dit.dialect` | 同虚拟机跨语言执行代码或脚本文件、查询已注册语言列表、切换/查询 aardio `aau`/`dit` 方言。 | 全平台 · 全 8 语言 |
 | `shared` | 同虚拟机跨语言零拷贝共享表（共享数据、表与函数）。 | 全平台 · 全 8 语言 |
 | `sync.atomic / sync.buffer / sync.channel / sync.stats` | 跨操作系统线程无锁原子整数、共享内存缓冲与消息通道。 | 全平台 · 全 8 语言 |
 | `aio.*` | 原生异步事件循环、纤程调度、TCP/TLS/UDP、异步文件与多核工作池。 | 全平台 · 全 8 语言 |
@@ -24,20 +24,22 @@
 在同一虚拟机实例内动态调用其他语言代码并直接共享对象与函数，无序列化开销。
 
 ```aardio
-var res = dit.eval(lang, code)
-var res = dit.runFile(lang, filePath)
+var res   = dit.eval(lang, code)
+var res   = dit.runFile(lang, filePath)
 var langs = dit.langs()
+var mode  = dit.dialect([mode])   // "aau" | "dit"；省略查询，置文件首句编译期即生效
 shared.key = value
 ```
 
 **参数与说明**
 
-| 成员 | 说明 |
-|---|---|
-| `dit.eval(lang, code)` | 使用指定语言（`"lua"`、`"lua54"`、`"aardio"`、`"aardio-jit"`、`"teal"`、`"starlark"`、`"js"`、`"php"`）在当前 VM 中求值并返回结果。 |
-| `dit.runFile(lang, filePath)` | 使用指定语言在当前 VM 中执行脚本文件。 |
-| `dit.langs()` | 返回当前运行时启用的全部语言 ID 数组。 |
-| `shared` | 跨语言零拷贝公共表；任一语言写入的标量、表、函数均可被其他语言直接读写或调用（PHP 中通过 `dit_shared()` 获取）。 |
+| 成员 | 入参 | 出参 / 副作用 | 返回值 |
+|---|---|---|---|
+| `dit.eval(lang, code)` | `lang`[必需, string]: `"aardio"`/`"lua"`/`"lua54"`/`"teal"`/`"starlark"`/`"js"`/`"php"`；`code`[必需, string] | 在当前 VM 执行目标语言代码（共享 `shared`） | 脚本返回值（失败抛异常） |
+| `dit.runFile(lang, filePath)` | `lang`[必需, string]；`filePath`[必需, string] | 读取并执行脚本文件 | 脚本返回值（失败抛异常） |
+| `dit.langs()` | 无 | 无 | 已注册语言 ID 数组 |
+| `dit.dialect([mode])` | `mode`[可选]: `"aau"`/`true` 或 `"dit"`/`"default"`/`false` | 修改当前 VM 的 `aardio_dialect_aau`（置首句同时控制当前文件编译方言） | 当前方言字符串 `"aau"` 或 `"dit"` |
+| `shared` | 键值读写 `shared.k = v` | 全 8 语言零拷贝共享表（PHP 用 `dit_shared()`） | 对应存储值 |
 
 ```aardio
 dit.eval("lua", "shared.mul = function(a, b) return a * b end");
@@ -88,6 +90,8 @@ var req, bodyOff = aio.parseHttpRequest(buf)
 var code, reason, hdrs, bodyOff, cl, chunked, ka = aio.parseHttpResponse(buf)
 var rh = aio.buildHttpResponseHead(code, reason, hdrs, contentLen, keepAlive)
 var qh = aio.buildHttpRequestHead(method, path, hdrs, defHdrs, hostPort, contentLen, keepAlive, userAgent)
+var ch = aio.parseClientHello(buf)           // 解析 TLS ClientHello -> { sni; alpn; version }
+var tc = aio.tlsContext([opts])              // 创建可复用 TLS 上下文 { cert; key; ca; alpn; verify }
 ```
 
 **注意**：在 `aio.spawn(fn)` 启动的异步纤程内调用 `aio.sleep` / `conn.recv` / `srv.accept` 会自动挂起并让出调度权，无需手写回调地狱。

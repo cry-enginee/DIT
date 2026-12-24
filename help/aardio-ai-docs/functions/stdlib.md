@@ -13,9 +13,10 @@
 | `JSON.parse / JSON.tryParse` | 将 JSON 文本解析为 aardio 表或对应基础值。 | 无。 |
 | `string.builder` | 高性能可变字符串构建器，适合大循环高频拼接（仅 Windows）。 | ⚠ `append` / `trim*` / `clear` 均原地修改内部缓冲区。 |
 | `inet.http.get / inet.http.post / inet.httpFile` | 发起 HTTP/HTTPS 请求或直接下载文件到磁盘（仅 Windows）。 | 发起网络请求；使用 `inet.httpFile(url, savePath).… |
-| `win.form（原生桌面窗口）` | 创建原生 Windows 桌面窗口、添加控件、响应点击事件并启动消息循环（仅 Windows）。 | 创建并显示原生系统桌面窗口。 |
-| `web.view（WebView2 嵌入浏览器）` | 在原生桌面窗口中嵌入 Edge WebView2 现代浏览器，并建立网页 JS 与本地 aardio 的双向调用（仅 Windows）。 | 在窗口中渲染网页并与 JS 建立异步通信桥。 |
-| `gdip（GDI+ 图像与绘图）` | 加载、缩放、保存 PNG/JPG 位图并进行抗锯齿矢量绘图（仅 Windows）。 | 在位图内存中绘制像素并占用 GDI+ 句柄；绘制完毕需调用 `brush.del… |
+| `win.form（跨平台原生桌面窗口）` | 创建原生桌面窗口、添加控件、响应点击事件并启动消息循环（Windows Win32 & macOS Cocoa）。 | 创建并显示原生系统桌面窗口。 |
+| `web.view（跨平台嵌入浏览器）` | 在原生桌面窗口中嵌入 WebView2（Windows）/ WKWebView（macOS），建立网页 JS 与本地 aardio 双向调用。 | 在窗口中渲染网页并与 JS 建立异步通信桥。 |
+| `gdip（图像与矢量绘图）` | 加载、缩放、保存 PNG/JPG 位图并进行抗锯齿矢量绘图（Windows GDI+ / macOS CoreGraphics 适配）。 | 在位图内存中绘制像素并占用绘图句柄；绘制完毕需调用 `brush.delete()` / `g.delete()` / `bmp.dispose()`。 |
+| `inet.url（跨平台 URL 解析）` | 纯 aardio 跨平台 URL 拆分、查询参数编解码与路径拼接（零外部 DLL）。 | 无。 |
 
 ---
 
@@ -167,9 +168,9 @@ if(html) io.print("字节数:", #html);
 else io.print("失败:", code, err);
 ```
 
-## `win.form（原生桌面窗口）`
+## `win.form（跨平台原生桌面窗口）`
 
-创建原生 Windows 桌面窗口、添加控件、响应点击事件并启动消息循环（仅 Windows）。
+创建原生桌面窗口、添加控件、响应点击事件并启动消息循环（Windows 走 Win32，macOS 走原生 Cocoa，一套代码跨平台运行）。
 
 ```aardio
 import win.ui;
@@ -206,9 +207,9 @@ winform.show();
 win.loopMessage();
 ```
 
-## `web.view（WebView2 嵌入浏览器）`
+## `web.view（跨平台嵌入浏览器）`
 
-在原生桌面窗口中嵌入 Edge WebView2 现代浏览器，并建立网页 JS 与本地 aardio 的双向调用（仅 Windows）。
+在原生桌面窗口中嵌入 Edge WebView2（Windows）或 WKWebView（macOS）现代浏览器，并建立网页 JS 与本地 aardio 的双向调用。
 
 ```aardio
 import win.ui;

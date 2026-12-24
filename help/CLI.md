@@ -1,10 +1,10 @@
 # DIT CLI 与协议服务参考
 
-内置 8 套语言插件：`lua`（Lua 5.5 默认）、`lua54`（Lua 5.4 兼容）、`aardio`（`.aardio`/`.aau`）、`aardio-jit`（`.aarjit` JIT）、`teal`（`.tl`/`.d.tl`）、`starlark`（`.star`/`.bzl`）、`js`（`.js`/`.mjs`）、`php`（`.php`/`.phtml`）。
+内置 7 套语言插件：`aardio`（`.aardio`/`.aau`，默认 JIT，支持 `--dialect aau|dit`）、`lua`（Lua 5.5 默认）、`lua54`（Lua 5.4 兼容）、`teal`（`.tl`/`.d.tl`）、`starlark`（`.star`/`.bzl`）、`js`（`.js`/`.mjs`）、`php`（`.php`/`.phtml`）。
 
 | 命令 | 说明 |
 |---|---|
-| `dit run <file\|-> [--lang ...] [--project id]` | 执行任意已注册语言脚本（按扩展名自动识别，支持 `--lang` 覆盖） |
+| `dit run <file\|-> [--lang ...] [--dialect aau\|dit] [--project id]` | 执行任意已注册语言脚本（按扩展名自动识别，支持 `--lang` 与 `--dialect` 覆盖） |
 | `dit eval "<code>"` / `dit -e "<code>"` | 单行求值（支持 `--lang` / `--project` / `--max-steps`） |
 | `dit repl [--lang ...]` | 交互式多语言持久会话 REPL（`.lang` 切换语言共享 `shared`） |
 | `dit debug <file> [-b [file:]<line>]` | 交互式源码调试器（断点、单步、跨语言 Python 风格调用栈） |

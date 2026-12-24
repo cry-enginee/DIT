@@ -13,7 +13,8 @@
 | `io.open / io.file` | 打开或创建文件句柄，用于大文件流式读写、逐行处理与随机定位。 | 占用系统文件句柄，写模式会创建或修改磁盘文件；用完必须 `f.close()`。 |
 | `io.file 读写与定位方法` | `io.open` 返回的文件对象支持逐行、分块、缓冲区、结构体读写与随机定位。 | 推进/移动文件指针；`readBuffer` **⚠ 原地写入 `buf`**；… |
 | `fsys.enum` | 递归遍历目录，按通配符筛选文件与子目录（仅 Windows）。 | 读取磁盘目录；常用外部表收集结果。 |
-| `fsys.copy / move / delete / createDir / getTempDir` | 批量复制、移动、递归删除文件与目录树（仅 Windows）。 | ⚠ 直接修改或删除磁盘上的文件与目录树。 |
+| `fsys.copy / move / delete / createDir / getTempDir` | 批量复制、移动、递归删除文件与目录树。 | ⚠ 直接修改或删除磁盘上的文件与目录树。 |
+| `fsys.dlg（跨平台原生文件/目录对话框）` | 弹出原生文件打开、多选、目录选择与保存对话框（Win32 & macOS Cocoa `NSOpenPanel`）。 | 模态弹出系统原生对话框。 |
 
 ---
 
@@ -194,4 +195,36 @@ fsys.copy(src, dst)  |  fsys.move(src, dst)  |  fsys.delete(path)  |  fsys.creat
 ```aardio
 import fsys;
 io.print("临时目录:", fsys.getTempDir());
+```
+
+## `fsys.dlg（跨平台原生文件/目录对话框）`
+
+弹出系统原生文件选择、目录选择与文件保存对话框（Windows 自动走 Win32，macOS 自动走 Cocoa `NSOpenPanel`/`NSSavePanel`；**严禁**外调 `osascript` 或 PowerShell）。
+
+```aardio
+import fsys.dlg;
+var path  = fsys.dlg.open([filter, title, initDir, ownerForm])
+var paths = fsys.dlg.openEx([filter, title, initDir, ownerForm])
+var dir   = fsys.dlg.openDir([initDir, ownerForm, title])
+var save  = fsys.dlg.save([filter, title, initDir, ownerForm, defFile])
+```
+
+**参数**
+
+| 参数 | 说明 |
+|---|---|
+| `filter` | [可选] 文件筛选器，如 `"脚本文件|*.aardio|所有文件|*.*||"`。 |
+| `title` | [可选] 对话框标题。 |
+| `initDir` | [可选] 初始打开目录。 |
+| `ownerForm` | [可选] 所属父窗体 `winform`（可省略或传 `null`）。 |
+| `defFile` | [可选，仅 `save`] 默认保存文件名。 |
+
+**返回值**：用户确认返回选中的完整路径字符串（`openEx` 返回路径数组）；用户取消返回 `null`。
+
+**出参 / 副作用**：弹出阻塞式原生系统对话框。
+
+```aardio
+import fsys.dlg;
+var dir = fsys.dlg.openDir(null, null, "请选择项目目录");
+if(dir) io.print("选中目录:", dir);
 ```

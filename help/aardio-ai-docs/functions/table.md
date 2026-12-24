@@ -25,6 +25,8 @@
 | `table.next` | 获取表中的下一对键值，常用于判断字典表是否为空。 | 无。 |
 | `table.isArray` | 判断表是否为数组形态（另有 `table.array()` 创建显式空数组）。 | 无。 |
 | `table.mix / table.assign` | 将源表的键值对合并到目标表中。 | ⚠ 原地修改 `dst`：`table.mix` **仅填充 `dst` 中缺失… |
+| `table.range` | 获取表内最小/最大整数索引，或生成数值范围数组。 | 无。 |
+| `table.gc` | 为对象注册 GC 析构回调（存隐藏槽，零键污染，LIFO 执行）。 | 注册终结器。 |
 
 ---
 
@@ -482,3 +484,47 @@ var cfg = { port = 9000 };
 table.mix(cfg, { host = "127.0.0.1"; port = 8080 });
 io.print(cfg.host, cfg.port); // 127.0.0.1  9000
 ```
+
+## `table.range`
+
+获取表内最小/最大连续整数键，或生成数值区间数组。
+
+```aardio
+var minIdx, maxIdx = table.range(tbl)
+var arr = table.range(start, stop [, step = 1])
+```
+
+**参数**
+
+| 参数 | 说明 |
+|---|---|
+| `tbl` | [必需，表模式] 目标表，返回该表的最小与最大整数索引。 |
+| `start, stop, step` | [数值模式] 起止值（闭区间）与步长（默认 `1`），生成顺序数组。 |
+
+**返回值**：表模式返回 `minIdx, maxIdx`；数值模式返回范围数组。
+
+**出参 / 副作用**：无。
+
+```aardio
+var minI, maxI = table.range({ [2] = "a"; [5] = "b" });
+io.print(minI, maxI); // 2  5
+```
+
+## `table.gc`
+
+为对象绑定 GC 垃圾回收析构回调（存储于隐藏 `gc_aux` 槽，不污染表键与序列化，按 LIFO 后进先出执行）。
+
+```aardio
+table.gc(obj, fnOrMethodName)
+```
+
+**参数**
+
+| 参数 | 说明 |
+|---|---|
+| `obj` | [必需] 目标表对象。 |
+| `fnOrMethodName` | [必需] 析构函数或对象上的方法名字符串（如 `"close"`）。 |
+
+**返回值**：返回 `obj` 本身。
+
+**出参 / 副作用**：注册终结器，在对象被 GC 回收时自动触发。

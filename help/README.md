@@ -24,16 +24,16 @@ distribuild/
 # 2. 运行 Lua 5.5 多线程共享与异步 IO 示例
 .\bin\dit.exe run .\example\lua\01_lua55_aio_sync.lua
 
-# 3. 剖析 aardio-jit Tier B x64 JIT 热循环
-.\bin\dit.exe profile .\example\aardio-jit\01_jit_hot_loop.aarjit
+# 3. 剖析 aardio Tier B x64 JIT 热循环
+.\bin\dit.exe profile .\example\aardio\02_jit_hot_loop.aardio
 
 # 4. 启动独立 DIT Studio（AI 对话优先 + 独立运行时管理区 + 中英双语）
 .\ide\start-studio.cmd
 
-# 5. 打包多语言零解压独立单文件 EXE（Lua 5.5 + aardio-jit + JSON 资源）
-.\bin\dit.exe build .\example\polyglot\main.aarjit \
+# 5. 打包多语言零解压独立单文件 EXE（Lua 5.5 + aardio + JSON 资源）
+.\bin\dit.exe build .\example\polyglot\main.aardio \
   --preload .\example\polyglot\helper.lua \
   --asset .\example\polyglot\config.json -o .\polyglot-demo.exe
 ```
 
-更多详细说明请查阅：[FUNCTION-REFERENCE.md](FUNCTION-REFERENCE.md) · [CLI.md](CLI.md) · [IDE.md](IDE.md) · [PACKAGING.md](PACKAGING.md) · [aardio-ai-docs/README.md](aardio-ai-docs/README.md)
+更多详细说明请查阅：[AARDIO-TUTORIAL.md](AARDIO-TUTORIAL.md) · [FUNCTION-REFERENCE.md](FUNCTION-REFERENCE.md) · [CLI.md](CLI.md) · [IDE.md](IDE.md) · [PACKAGING.md](PACKAGING.md) · [aardio-ai-docs/README.md](aardio-ai-docs/README.md)

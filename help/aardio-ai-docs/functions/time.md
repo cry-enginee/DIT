@@ -33,7 +33,7 @@ time([val [, fmt = "%Y/%m/%d %H:%M:%S"]])
 
 **出参 / 副作用**：无。
 
-**注意**：`tostring(tm)` 按模板输出字符串，`tonumber(tm)` 返回 Unix 秒时间戳。
+**注意**：`tostring(tm)` 按模板输出字符串，`tonumber(tm)` 返回 Unix 秒时间戳；`tm.format` **既是可读写的模板字符串属性（`tm.format = "%Y-%m-%d"`），也可直接作为方法调用（`tm.format("%Y-%m-%d")`）**。
 
 ```aardio
 var now = time(null, "%Y-%m-%d %H:%M:%S");

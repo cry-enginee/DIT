@@ -1,6 +1,7 @@
 # DIT 2.0 函数与标准库速查总表（内核函数 + 自研 `lib/` 标准库）
 
 > **使用说明**：
+> - **完整语法教程 + 避坑指南 + 原生优先矩阵**：请先查阅 [AARDIO-TUTORIAL.md](AARDIO-TUTORIAL.md)。
 > - **第一部分（① 内核函数）**：由 DIT 运行时直接注册到虚拟机全局环境，**无需 `import` / `require`** 即可直接调用。其中跨语言共享模块（`dit`、`shared`、`sync`、`aio`、`crypto`、`__rt_zlib`、`bundle`）在全部 8 套语言中均可直接访问。
 > - **第二部分（② 自研 `lib/` 标准库）**：全部来自 DIT 统一标准库目录（`lib/aardio/`、`lib/lua/`、`lib/php/`），运行时自动映射并省略 `<语言>/` 前缀；`win` 与 `win.ui` 按整合挂载后的规范路径与用法列出。
 
@@ -15,6 +16,7 @@
 | **`dit.eval`** | `dit.eval(lang, code)` | 在当前同一 VM 内用指定语言（`lua`/`lua54`/`aardio`/`aardio-jit`/`teal`/`starlark`/`js`/`php`）编译并执行代码，返回脚本返回值 | `var r = dit.eval("lua", "return 1 + 2")` |
 | **`dit.runFile`** | `dit.runFile(lang, path)` | 在当前同一 VM 内加载并执行指定语言脚本文件（支持同 VM 零拷贝共享 `shared`） | `dit.runFile("lua", "helper.lua")` |
 | **`dit.langs`** | `dit.langs()` | 返回当前运行时已注册语言名称数组 | `var ls = dit.langs()` |
+| **`dit.dialect`** | `dit.dialect([mode])` | 查询（无参）或切换当前 VM 的 aardio 方言（`"aau"` 官方伪三元+闭包 try/catch，`"dit"` 默认标准语义）；置于文件首句时编译期即对本文件生效 | `dit.dialect("aau")` |
 | **`shared`** | `shared.<key>` / `shared[key]` | 同 VM 内所有语言共享的零拷贝公共表，可直接存放标量、表、数组与跨语言函数（PHP 中用 `dit_shared()` 获取） | `shared.cfg = { port = 8080 }` |
 | **`sync.atomic`** | `sync.atomic(name [, init])` | 打开或创建命名 64 位无锁原子整数对象；支持 `.get()` / `.set(v)` / `.add(d)` / `.sub(d)` / `.cas(expected, desired)` | `var c = sync.atomic("hits", 0); c.add(1)` |
 | **`sync.buffer`** | `sync.buffer(name [, size])` | 打开或创建跨线程命名共享字节缓冲区；支持 `.len()` / `.read(off, n)` / `.write(off, data)` / `.readI64(off)` / `.writeI64(off, v)` / `.ptr()` | `var b = sync.buffer("shm1", 4096); b.write(0, "hi")` |
@@ -33,6 +35,7 @@
 | **`aio.cluster`** | `aio.cluster(n, host, port, lang, code [, backlog])` | 启动跨平台多 Proactor TCP 集群：单端口轮询分发新连接至 `n` 个独立 OS Worker 线程（各线程独享独立 VM 与 IOCP/epoll/kqueue，注入 `WORKER_ID`/`WORKER_COUNT`/`WORKER_PORT`/`WORKER_SRV`）；返回集群句柄支持 `.port()`/`.localAddr()`/`.workers()`/`.stop()` | `var cl = aio.cluster(6, "0.0.0.0", 8080, "aardio", workerCode)` |
 | **`aio.parseHttpRequest / Response`** | `aio.parseHttpRequest(buf)` / `aio.parseHttpResponse(buf)` | 原生 C 单遍 HTTP/1.1 请求头/响应头快速解析（零正则、小写键、提取 `contentLength`/`keepAlive`/`isUpgrade`/`isChunked` 与 1-based `bodyOffset`） | `var req, bo = aio.parseHttpRequest(buf)` |
 | **`aio.buildHttpResponseHead / RequestHead`** | `aio.buildHttpResponseHead(code, reason, hdrs, cl, ka)` / `aio.buildHttpRequestHead(m, p, hdrs, defHdrs, hostPort, cl, ka, ua)` | 原生 C 栈缓冲 HTTP/1.1 响应头/请求头快速拼装 | `var h = aio.buildHttpResponseHead(200, "OK", null, 4, true)` |
+| **`aio.parseClientHello / tlsContext`** | `aio.parseClientHello(buf)` / `aio.tlsContext([opts])` | 解析 TLS ClientHello（返回 `{sni; alpn; version}`）/ 创建可复用 TLS 上下文 | `var tc = aio.tlsContext({ verify = true })` |
 | **`crypto.randomBytes`** | `crypto.randomBytes(n)` | 生成 `n` 字节操作系统密码学安全随机串（CSPRNG） | `var iv = crypto.randomBytes(12)` |
 | **`crypto.xorMask`** | `crypto.xorMask(data, mask)` | 按字节串 `mask` 循环异或（4 字节 WebSocket 掩码走 32 位批处理快路径） | `var pt = crypto.xorMask(payload, mask4)` |
 | **`crypto.constEq`** | `crypto.constEq(a, b)` | 常量时间字节串比较，防时序侧信道攻击，返回布尔值 | `var ok = crypto.constEq(mac1, mac2)` |

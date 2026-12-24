@@ -29,8 +29,10 @@
 | `_topointer` | `function()` | 将对象传给需要指针的系统 API 或 `topointer(obj)` 时触发。 |
 
 ### 要点
+- **⚠ `ctor` 内 `var` 陷阱**：在 `ctor` 内用 `var x = 1;` 声明的局部变量对同级类方法**不可见**！所有实例状态必须挂载到 `this.x = 1;` 上。
 - 在 `class` 内部访问实例字段优先用 `this.xxx`，访问外层全局命名空间中的其他类或库请加 `..` 前缀（如 `..Animal(name)`）。
-- aardio 的元方法全部使用**单下划线**（如 `_tostring`、`_add`），切勿写成双下划线。
+- aardio 的元方法全部使用**单下划线**（如 `_tostring`、`_add`），切勿写成双下划线；表内以 `_` 或 `__` 开头的普通字段首次赋值后变为只读（设元表 `_readonly = false` 可关闭）。
+- 注册对象析构回调推荐使用 `table.gc(obj, fn)`（存在隐藏槽，零键污染，不影响 `table.count` 与序列化）。
 
 ### 示例
 ```aardio
