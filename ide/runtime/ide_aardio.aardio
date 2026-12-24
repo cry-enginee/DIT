@@ -1099,9 +1099,14 @@ aau.launch_gui = function(req){
 	}
 
 	if(_OS != "windows"){
+		var logPath = tmpDir ++ "dit_gui_log_" ++ tostring(__guiSeq) ++ ".txt";
+		table.push(tempFiles, logPath);
 		var qExe = "'" ++ string.replace(exe, "'", "'\\''") ++ "'";
 		var qScr = "'" ++ string.replace(fullScript, "'", "'\\''") ++ "'";
-		var p = io.popen(qExe ++ " run " ++ qScr ++ " >/tmp/dit_gui_child.log 2>&1 & echo $!", "r");
+		var qLog = "'" ++ string.replace(logPath, "'", "'\\''") ++ "'";
+		var runCwd = (#rootDir > 0 && isApprovedRootDir(rootDir)) ? rootDir : ((!isTemp) ? pathParent(fullScript) : "");
+		var cdPrefix = (#runCwd > 0) ? ("cd '" ++ string.replace(runCwd, "'", "'\\''") ++ "' && ") : "";
+		var p = io.popen(cdPrefix ++ qExe ++ " run " ++ qScr ++ " >" ++ qLog ++ " 2>&1 & echo $!", "r");
 		var pidStr = p ? p.read("*a") : "";
 		if(p) p.close();
 		var pidNum = tonumber(string.trim(pidStr || "")) || 0;
@@ -1109,6 +1114,19 @@ aau.launch_gui = function(req){
 			cleanupTaskFiles({ tempFiles = tempFiles });
 			return { ok = false; launched = false; error = "Failed to spawn GUI process on " ++ tostring(_OS) };
 		}
+		shared.ide = shared.ide || {};
+		shared.ide.gui_tasks = shared.ide.gui_tasks || {};
+		table.push(shared.ide.gui_tasks, {
+			pid = pidNum;
+			projectId = projId;
+			path = reqPath || "win_demo.aardio";
+			scriptPath = fullScript;
+			logFile = logPath;
+			isTemp = isTemp;
+			tempFiles = tempFiles;
+			preloaded = preloadedNames;
+			startedMs = time.tick();
+		});
 		return {
 			ok = true;
 			launched = true;
@@ -1158,19 +1176,91 @@ aau.launch_gui = function(req){
 	};
 }
 
-// Query live managed Win32 GUI child processes (reaps exited handles & temp files automatically)
+// Query live managed GUI child processes (reaps exited handles & temp files automatically)
 aau.gui_status = function(req){
-	if(_OS != "windows"){
-		return { ok = true; count = 0; totalRssBytes = 0; tasks = {}; exited = {}; engine = "aardio-jit" };
-	}
 	shared.ide = shared.ide || {};
 	var list = shared.ide.gui_tasks || {};
-	var api = getProcApi();
 	var now = time.tick();
 	var keep = {};
 	var out = {};
 	var exited = {};
 	var totalRss = 0;
+
+	if(_OS != "windows"){
+		if(#list == 0){
+			return { ok = true; count = 0; totalRssBytes = 0; tasks = {}; exited = {}; engine = "aardio" };
+		}
+		// Single lightweight `ps` call for all tracked PIDs (alive check + RSS in KB)
+		var pidParts = {};
+		for(i = 1; #list; 1){
+			if(list[i] && list[i].pid) table.push(pidParts, tostring(list[i].pid));
+		}
+		var aliveRss = {};
+		if(#pidParts > 0){
+			var pf = io.popen("ps -o pid=,rss= -p " ++ string.join(pidParts, ",") ++ " 2>/dev/null", "r");
+			var rawPs = pf ? (pf.read("*a") || "") : "";
+			if(pf) pf.close();
+			var lines = string.split(string.replace(rawPs, '\r\n', '\n'), '\n');
+			for(li = 1; #lines; 1){
+				var ln = string.trim(lines[li]);
+				if(#ln == 0) continue;
+				var pidM, rssM = string.match(ln, "^(\d+)\s+(\d+)");
+				if(pidM){
+					aliveRss[tonumber(pidM)] = (tonumber(rssM) || 0) * 1024;
+				}
+			}
+		}
+		for(i = 1; #list; 1){
+			var t = list[i];
+			if(!t) continue;
+			var rss = aliveRss[t.pid];
+			if(rss != null){
+				totalRss = totalRss + rss;
+				table.push(keep, t);
+				table.push(out, {
+					pid = t.pid;
+					hwnd = 0;
+					topmost = false;
+					projectId = t.projectId || "";
+					path = t.path || "main.aardio";
+					preloaded = t.preloaded || {};
+					rssBytes = rss;
+					uptimeMs = (now >= t.startedMs) ? (now - t.startedMs) : 0;
+				});
+			} else {
+				var upMs = (now >= t.startedMs) ? (now - t.startedMs) : 0;
+				var logTxt = "";
+				if(t.logFile && io.exist(t.logFile)){
+					var lf = io.open(t.logFile, "rb");
+					if(lf){
+						logTxt = string.trim(lf.read(4096) || "");
+						lf.close();
+					}
+				}
+				var hasErr = (#logTxt > 0) && (string.indexOf(logTxt, "Traceback") || string.indexOf(logTxt, "E_") || string.indexOf(logTxt, "Error"));
+				table.push(exited, {
+					pid = t.pid;
+					projectId = t.projectId || "";
+					path = t.path || "main.aardio";
+					exitCode = hasErr ? 1 : 0;
+					output = logTxt;
+					uptimeMs = upMs;
+				});
+				cleanupTaskFiles(t);
+			}
+		}
+		shared.ide.gui_tasks = keep;
+		return {
+			ok = true;
+			count = #out;
+			totalRssBytes = totalRss;
+			tasks = out;
+			exited = exited;
+			engine = "aardio"
+		};
+	}
+
+	var api = getProcApi();
 
 	for(i = 1; #list; 1){
 		var t = list[i];
@@ -1221,12 +1311,44 @@ aau.gui_status = function(req){
 aau.gui_kill = function(req){
 	shared.ide = shared.ide || {};
 	var list = shared.ide.gui_tasks || {};
-	var api = getProcApi();
 	var targetPid = (req && req.pid) || null;
 	var targetProj = (req && req.projectId) || null;
 	var killAll = (targetPid == "*") || (req && req.all == true);
 	var keep = {};
 	var killed = 0;
+
+	if(_OS != "windows"){
+		var toKill = {};
+		for(i = 1; #list; 1){
+			var t = list[i];
+			if(!t) continue;
+			var match = killAll
+				|| (targetPid != null && tonumber(targetPid) == t.pid)
+				|| (targetProj != null && t.projectId == targetProj);
+			if(match){
+				if(t.pid && t.pid > 0) table.push(toKill, tostring(t.pid));
+				killed = killed + 1;
+				cleanupTaskFiles(t);
+			} else {
+				table.push(keep, t);
+			}
+		}
+		if(#toKill > 0){
+			var pList = string.join(toKill, " ");
+			// Send SIGTERM first, then SIGKILL after 120ms so even unresponsive/frozen windows terminate immediately
+			var kf = io.popen("kill -TERM " ++ pList ++ " 2>/dev/null; sleep 0.12; kill -KILL " ++ pList ++ " 2>/dev/null", "r");
+			if(kf) kf.close();
+		}
+		shared.ide.gui_tasks = keep;
+		return {
+			ok = true;
+			killed = killed;
+			remaining = #keep;
+			engine = "aardio"
+		};
+	}
+
+	var api = getProcApi();
 
 	for(i = 1; #list; 1){
 		var t = list[i];
@@ -1261,12 +1383,18 @@ aau.gui_kill = function(req){
 	};
 }
 
-// Show / bring-to-front OR toggle topmost (WS_EX_TOPMOST) for a managed Win32 GUI window
+// Show / bring-to-front OR toggle topmost (WS_EX_TOPMOST) for a managed GUI window
 aau.gui_window = function(req){
 	var targetPid = req && tonumber(req.pid);
 	var op = (req && req.op) || "show";
 	if(!targetPid){
 		return { ok = false; error = "missing pid" };
+	}
+	if(_OS != "windows"){
+		if(op == "topmost"){
+			return { ok = false; error = "macOS 暂不支持外部进程置顶切换" };
+		}
+		return { ok = true; pid = targetPid; op = "show"; engine = "aardio" };
 	}
 	var api = getProcApi();
 	var hwnd = findMainHwndByPid(api, targetPid);

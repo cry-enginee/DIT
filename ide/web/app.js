@@ -1526,12 +1526,20 @@
       }
     },
     onGuiExited: (exitedList) => {
+      const guiTag = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os === 'macos')
+        ? 'macOS GUI'
+        : 'Win32 GUI';
       for (const t of exitedList) {
         const dur = window.DitUtils.fmtUptime(t.uptimeMs || 0);
         const ec = t.exitCode != null ? t.exitCode : 0;
-        const msg = `[Win32 GUI] ■ 已退出 ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec}, 运行 ${dur})`;
+        const msg = `[${guiTag}] ■ 已退出 ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec}, 运行 ${dur})`;
         appendOutput(msg, true);
-        statusLeft.textContent = `窗体已退出: ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec})`;
+        if (t.output && String(t.output).trim()) {
+          appendOutput(String(t.output).trim(), true);
+        }
+        statusLeft.textContent = ec === 0
+          ? `窗体已退出: ${t.path || 'main.aardio'} (PID ${t.pid})`
+          : `窗体异常退出: ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec})`;
         if (typeof historyMgr !== 'undefined' && historyMgr) {
           historyMgr.recordRun({ kind: 'gui', path: t.path || 'main.aardio', projectId: t.projectId || '', rootDir: activeProjectDir, lang: 'aardio', ok: ec === 0, exitCode: ec, elapsedMs: t.uptimeMs || 0, summary: `PID ${t.pid} 退出 (${dur})` });
         }
