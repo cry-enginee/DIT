@@ -1,0 +1,185 @@
+// DIT hpsocket GUI 示例 09：内置 HTTP / WebSocket 控制台 + 异步客户端测试器
+// 架构亮点：
+//   1. 使用 hpsocket.loopMessage(winform) 协同调度 Win32 GUI 与 IOCP Proactor（亚毫秒响应、空闲低 CPU）；
+//   2. 同一窗口内嵌真实 HTTP/1.1 + WebSocket 服务端，点击按钮发起异步 HTTP 请求时界面丝滑不卡顿；
+//   3. 可直接用浏览器访问窗口显示的 URL，或在窗口内一键测试 GET/POST。
+
+import win.ui;
+import JSON;
+import hpsocket.httpServer;
+import hpsocket.httpClient;
+
+var getEnv = function(name) {
+    var buf = raw.buffer(64);
+    var n = ::Kernel32.GetEnvironmentVariableW(name, buf, 32);
+    return (n > 0) ? string.fromUtf16(buf, , n) : "";
+};
+
+var getMemMB = function() {
+    var psapi = raw.loadDll("psapi.dll");
+    var getInfo = psapi.api("GetProcessMemoryInfo", "bool(addr hProc, struct& pmc, INT cb)");
+    var pmc = {
+        INT cb = 0;
+        INT PageFaultCount;
+        ADDR PeakWorkingSetSize;
+        ADDR WorkingSetSize;
+        ADDR QuotaPeakPagedPoolUsage;
+        ADDR QuotaPagedPoolUsage;
+        ADDR QuotaPeakNonPagedPoolUsage;
+        ADDR QuotaNonPagedPoolUsage;
+        ADDR PagefileUsage;
+        ADDR PeakPagefileUsage;
+    };
+    pmc.cb = raw.sizeof(pmc);
+    if(getInfo(::Kernel32.GetCurrentProcess(), pmc, pmc.cb)) {
+        return math.floor(tonumber(pmc.WorkingSetSize) / 104857.6) / 10;
+    }
+    return 0;
+};
+
+var winform = win.form(
+    text = "DIT hpsocket GUI 控制台 — HTTP/1.1 + WebSocket（单线程 Proactor 协同循环）";
+    right = 760;
+    bottom = 520;
+);
+
+winform.add(
+    lblUrl = { cls = "static"; text = "服务地址:"; left = 16; top = 18; right = 82; bottom = 38 };
+    editUrl = { cls = "edit"; text = "(未启动)"; left = 84; top = 14; right = 400; bottom = 38; readonly = true };
+    btnToggle = { cls = "button"; text = "启动 HTTP 服务"; left = 410; top = 12; right = 540; bottom = 40 };
+    btnGetStatus = { cls = "button"; text = "异步 GET /api/status"; left = 16; top = 50; right = 186; bottom = 78; disabled = true };
+    btnPostEcho = { cls = "button"; text = "异步 POST /api/echo"; left = 196; top = 50; right = 366; bottom = 78; disabled = true };
+    editBody = { cls = "edit"; text = "hello from DIT GUI!"; left = 376; top = 52; right = 744; bottom = 76 };
+
+    badge = { cls = "plus"; text = "HTTP 未启动"; left = 550; top = 13; right = 744; bottom = 39; bgcolor = 0xE6E6E6; color = 0x444444 };
+    editLog = { cls = "edit"; text = ""; left = 16; top = 90; right = 744; bottom = 472; multiline = true; readonly = true };
+    lblFoot = { cls = "static"; text = "就绪"; left = 16; top = 484; right = 744; bottom = 506 };
+);
+
+var srv = hpsocket.httpServer();
+var reqCount = 0;
+var lastGetCode = 0;
+var lastPostResp = "";
+var logs = {};
+
+var logLine = function(s) {
+    table.push(logs, s);
+    if(#logs > 200) table.remove(logs, 1);
+    winform.editLog.text = string.join(logs, '\r\n');
+    winform.lblFoot.text = string.format("累计请求: %d | 在线连接: %d | 后端: %s | 内存: %.1fMB",
+        reqCount, srv.getConnectionCount(), hpsocket.backend(), getMemMB());
+};
+
+srv.onRequest = function(hp, cid, req) {
+    reqCount += 1;
+    logLine(string.format("[HTTP #%d] %s %s (%dB)", reqCount, req.method, req.uri, #req.body));
+
+    if(req.path == "/") {
+        var html = "<!doctype html><html><meta charset='utf-8'><body>"
+            ++ "<h2>DIT hpsocket.httpServer 实时页</h2>"
+            ++ "<p>累计请求数: <b>" ++ reqCount ++ "</b> | 后端: " ++ hpsocket.backend() ++ "</p>"
+            ++ "<p><a href='/api/status'>查看 JSON /api/status</a></p></body></html>";
+        hp.sendResponse(cid, html, { ["Content-Type"] = "text/html; charset=utf-8" }, 200);
+    } elseif(req.path == "/api/status") {
+        hp.sendJson(cid, {
+            ok = true;
+            requests = reqCount;
+            backend = hpsocket.backend();
+            memMB = getMemMB();
+            online = hp.getConnectionCount();
+        });
+    } elseif(req.path == "/api/echo") {
+        hp.sendJson(cid, { echoed = req.body; length = #req.body });
+    } else {
+        hp.sendResponse(cid, "404 Not Found: " ++ req.path, null, 404);
+    }
+};
+
+srv.onWsMessage = function(hp, cid, data, opCode) {
+    logLine(string.format("[WS #%d] %s", cid, data));
+    hp.sendWsMessage(cid, "GUI-WS-ACK:" ++ data, opCode);
+};
+
+var doToggle = function() {
+    if(!srv.hasStarted()) {
+        if(srv.start("127.0.0.1", 0)) {
+            var url = srv.getUrl("/");
+            winform.editUrl.text = url;
+            winform.btnToggle.text = "停止 HTTP 服务";
+            winform.btnGetStatus.disabled = false;
+            winform.btnPostEcho.disabled = false;
+            winform.badge.bgcolor = 0xDBEAFE;
+            winform.badge.color = 0x1E40AF;
+            winform.badge.text = "HTTP 运行中";
+            logLine("[SERVER] 已启动: " ++ url ++ " (WS: " ++ srv.getWsUrl("/ws") ++ ")");
+        }
+    } else {
+        srv.stop();
+        winform.editUrl.text = "(未启动)";
+        winform.btnToggle.text = "启动 HTTP 服务";
+        winform.btnGetStatus.disabled = true;
+        winform.btnPostEcho.disabled = true;
+        winform.badge.bgcolor = 0xE6E6E6;
+        winform.badge.color = 0x444444;
+        winform.badge.text = "HTTP 未启动";
+        logLine("[SERVER] 已停止");
+    }
+};
+
+var doAsyncGet = function() {
+    if(!srv.hasStarted()) return;
+    var _, port = srv.getListenAddress();
+    // 使用协程发起异步请求，绝不阻塞 GUI 消息循环
+    hpsocket.spawn(function() {
+        var cli = hpsocket.httpClient();
+        if(cli.start("127.0.0.1", port)) {
+            var body, code = cli.get("/api/status");
+            cli.stop();
+            lastGetCode = code : 0;
+            logLine(string.format("[CLIENT GET /api/status] %d -> %s", lastGetCode, tostring(body)));
+        }
+    });
+};
+
+var doAsyncPost = function() {
+    if(!srv.hasStarted()) return;
+    var _, port = srv.getListenAddress();
+    var payload = winform.editBody.text;
+    hpsocket.spawn(function() {
+        var cli = hpsocket.httpClient();
+        if(cli.start("127.0.0.1", port)) {
+            var body, code = cli.post("/api/echo", payload, { ["Content-Type"] = "text/plain; charset=utf-8" });
+            cli.stop();
+            lastPostResp = body : "";
+            logLine(string.format("[CLIENT POST /api/echo] %d -> %s", code : 0, tostring(body)));
+        }
+    });
+};
+
+winform.btnToggle.oncommand    = doToggle;
+winform.btnGetStatus.oncommand = doAsyncGet;
+winform.btnPostEcho.oncommand  = doAsyncPost;
+
+winform.onClose = function() {
+    if(srv.hasStarted()) srv.stop();
+};
+
+if(getEnv("DIT_GUI_AUTOTEST") == "1") {
+    winform.setTimeout(function() {
+        doToggle();
+        doAsyncGet();
+        doAsyncPost();
+    }, 30);
+    winform.setTimeout(function() {
+        assert(reqCount >= 2, "expected reqCount >= 2, got " ++ reqCount);
+        assert(lastGetCode == 200, "expected GET 200, got " ++ lastGetCode);
+        assert(string.indexOf(lastPostResp, "hello from DIT GUI!") !== null, "POST echo mismatch: " ++ lastPostResp);
+        print(string.format("[PASS] 09_gui_http_monitor OK! requests=%d getCode=%d mem=%.1fMB",
+            reqCount, lastGetCode, getMemMB()));
+        winform.close();
+    }, 260);
+}
+
+winform.show();
+// 低延迟协同主循环（Win32 消息 + IOCP Proactor 同线程无锁协同）
+hpsocket.loopMessage(winform, 2);
