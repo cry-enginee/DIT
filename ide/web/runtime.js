@@ -173,7 +173,7 @@ class DitRuntimeManager {
     const btnNpBrowse = document.getElementById('btnNpBrowse');
     if (btnNpBrowse) {
       btnNpBrowse.addEventListener('click', async () => {
-        const r = await this.rpc.call('ide.runtime.call', { action: 'pick_folder' }).catch(() => null);
+        const r = await window.DitUtils.pickFolder(this.rpc, {});
         if (r && r.ok && r.path && this.inpDir) {
           const nm = (this.inpName && this.inpName.value.trim()) || '';
           const p = r.path.replace(/[\\/]+$/, '');
@@ -199,8 +199,9 @@ class DitRuntimeManager {
           win_gui: 'aardio',
           win_gui_lua: 'aardio',
           polyglot_bundle: 'aardio',
-          aarjit_jit: 'aardio-jit',
-          aaspec_jit: 'aardio-jit',
+          aardio_jit: 'aardio',
+          aarjit_jit: 'aardio',
+          aaspec_jit: 'aardio',
           lua_script: 'lua',
           teal_script: 'teal',
           starlark_script: 'starlark',
@@ -228,7 +229,7 @@ class DitRuntimeManager {
     const btnOpBrowse = document.getElementById('btnOpBrowse');
     if (btnOpBrowse) {
       btnOpBrowse.addEventListener('click', async () => {
-        const r = await this.rpc.call('ide.runtime.call', { action: 'pick_folder' }).catch(() => null);
+        const r = await window.DitUtils.pickFolder(this.rpc, {});
         if (r && r.ok && r.path && this.inpOpenDir) {
           this.inpOpenDir.value = r.path;
         }

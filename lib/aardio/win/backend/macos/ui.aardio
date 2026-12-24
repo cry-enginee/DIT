@@ -1,6 +1,7 @@
-// DIT 标准库：win.ui.macos_impl（macOS M1 高层 win.form + 事件分发实现）
+// DIT 标准库：win.ui.macos_impl（macOS 原生 AppKit 高层 win.form + 控件与事件分发实现）
 
 import win;
+import gdi;
 import win.backend;
 
 namespace win.ui;
@@ -12,6 +13,8 @@ var _app   = _drv.app;
 var _wnd   = _drv.wnd;
 var _style = _drv.style;
 var _type  = ..type;
+var _table = ..table;
+var _str   = ..string;
 
 var EV_CLOSE       = 1;
 var EV_DESTROY     = 2;
@@ -24,14 +27,25 @@ var EV_WV_MESSAGE  = 8;
 var EV_WV_NAV_DONE = 9;
 var EV_COMMAND     = 10;
 var EV_MENU        = 11;
+var EV_PAINT       = 12;
+var EV_MOUSE_MOVE  = 13;
+var EV_MOUSE_DOWN  = 14;
+var EV_MOUSE_UP    = 15;
+var EV_MOUSE_EXIT  = 16;
+var EV_MOUSE_WHEEL = 17;
+var EV_KEY_DOWN    = 18;
+var EV_KEY_UP      = 19;
+var EV_TRAY        = 20;
 
 var formByHwnd   = {};
 var ctrlByHwnd   = {};
 var menuCbs      = {};
+var trayCbs      = {};
 var timerCbs     = {};
 var dispatchCbs  = {};
 var wvHandlers   = {};
 var nextDispTok  = 1;
+var nextCmdId    = 7000;
 var evRegistered = false;
 
 _registerMenuCallback = function(itemId, fn) {
@@ -42,12 +56,57 @@ _unregisterMenuCallback = function(itemId) {
     menuCbs[itemId] = null;
 };
 
+_registerTrayCallback = function(trayId, fn) {
+    trayCbs[trayId] = fn;
+};
+
+_unregisterTrayCallback = function(trayId) {
+    trayCbs[trayId] = null;
+};
+
 _registerWebViewHandler = function(wvId, tbl) {
     wvHandlers[wvId] = tbl;
 };
 
 _unregisterWebViewHandler = function(wvId) {
     wvHandlers[wvId] = null;
+};
+
+var clsToWinClassName = {
+    listview     = "SysListView32";
+    treeview     = "SysTreeView32";
+    tab          = "SysTabControl32";
+    edit         = "Edit";
+    richedit     = "RICHEDIT50W";
+    button       = "Button";
+    checkbox     = "Button";
+    radiobutton  = "Button";
+    groupbox     = "Button";
+    static       = "Static";
+    combobox     = "ComboBox";
+    listbox      = "ListBox";
+    trackbar     = "msctls_trackbar32";
+    progress     = "msctls_progress32";
+    calendar     = "SysMonthCal32";
+    datetimepick = "SysDateTimePick32";
+    splitter     = "Static";
+    custom       = "Static";
+    picturebox   = "Static";
+    plus         = "Static";
+};
+
+var runAdjustChain = function(obj, cx, cy, wp) {
+    if(!obj) return;
+    if(_type(obj.preadjust) == "function") obj.preadjust(cx, cy, wp);
+    var chain = obj[["(adjustChain)"]];
+    if(_type(chain) == "table") {
+        for(i = 1; #chain; 1) {
+            if(_type(chain[i]) == "function") chain[i](cx, cy, wp);
+        }
+    } elseif(_type(obj[["(adjustFn)"]]) == "function") {
+        obj[["(adjustFn)"]](cx, cy, wp);
+    }
+    if(_type(obj[["_adjust"]]) == "function") obj[["_adjust"]](cx, cy, wp);
 };
 
 var ensureEventBridge = function() {
@@ -66,7 +125,12 @@ var ensureEventBridge = function() {
         if(kind == EV_DESTROY) {
             var f = formByHwnd[hid];
             if(f) {
-                f._closed = true;
+                f[["(closed)"]] = true;
+                if(_type(f.destroyHooks) == "table") {
+                    for(i = 1; #f.destroyHooks; 1) {
+                        if(_type(f.destroyHooks[i]) == "function") f.destroyHooks[i]();
+                    }
+                }
                 if(_type(f.onDestroy) == "function") f.onDestroy();
                 formByHwnd[hid] = null;
                 _win.forms[hid] = null;
@@ -76,22 +140,28 @@ var ensureEventBridge = function() {
         if(kind == EV_RESIZE) {
             var f = formByHwnd[hid];
             if(f) {
-                if(f._layoutControls) f._layoutControls(p1, p2);
-                if(_type(f.adjust) == "function") f.adjust(p1, p2, 0);
+                if(f[["(layoutControls)"]]) f[["(layoutControls)"]](p1, p2);
+                runAdjustChain(f, p1, p2, 0);
                 if(_type(f.onResize) == "function") f.onResize(p1, p2);
             }
             return true;
         }
         if(kind == EV_COMMAND) {
             var c = ctrlByHwnd[hid];
-            if(c && _type(c.oncommand) == "function") {
-                c.oncommand(c.id || 0, 0);
+            if(c) {
+                if(_type(c.oncommand) == "function") c.oncommand(c.id || 0, 0);
+                if(_type(c.onChange) == "function") c.onChange();
             }
             return true;
         }
         if(kind == EV_MENU) {
             var mfn = menuCbs[p1];
             if(_type(mfn) == "function") mfn(p1);
+            return true;
+        }
+        if(kind == EV_TRAY) {
+            var tfn = trayCbs[hid];
+            if(_type(tfn) == "function") tfn(p1, p2);
             return true;
         }
         if(kind == EV_TIMER) {
@@ -122,10 +192,88 @@ var ensureEventBridge = function() {
             if(h && _type(h.onNavDone) == "function") h.onNavDone(text);
             return true;
         }
+        if(kind == EV_PAINT) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) {
+                var gfx = _drv.plus.createPaintGfx ? _drv.plus.createPaintGfx() : null;
+                if(gfx) f[["(plusHost)"]].paint(gfx, null);
+            }
+            return true;
+        }
+        if(kind == EV_MOUSE_MOVE) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchMouseMove(p1, p2, text == "1" ? 1 : 0);
+            return true;
+        }
+        if(kind == EV_MOUSE_DOWN) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchMouseDown(p1, p2, tonumber(text) || 1);
+            return true;
+        }
+        if(kind == EV_MOUSE_UP) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchMouseUp(p1, p2, tonumber(text) || 1);
+            return true;
+        }
+        if(kind == EV_MOUSE_EXIT) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchMouseLeave();
+            return true;
+        }
+        if(kind == EV_MOUSE_WHEEL) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchMouseWheel(p1, p2, tonumber(text) || 0);
+            return true;
+        }
+        if(kind == EV_KEY_DOWN) {
+            var f = formByHwnd[hid];
+            if(f) {
+                if(_type(f[["(accelKeyHandler)"]]) == "function") {
+                    if(f[["(accelKeyHandler)"]](p1, p2)) return true;
+                }
+                if(f[["(plusHost)"]]) f[["(plusHost)"]].dispatchKeyDown(p1, p2 != 0);
+            }
+            return true;
+        }
+        if(kind == EV_KEY_UP) {
+            var f = formByHwnd[hid];
+            if(f && f[["(plusHost)"]]) f[["(plusHost)"]].dispatchKeyUp(p1);
+            return true;
+        }
         return true;
     });
 };
 
+var setDisabledTextHelper = function(ctrl, form, v) {
+    if(ctrl[["(disTextTid)"]]) {
+        form.clearInterval(ctrl[["(disTextTid)"]]);
+        ctrl[["(disTextTid)"]] = null;
+    }
+    if(v === null || v === false) {
+        if(ctrl[["(savedText)"]] !== null) {
+            ctrl.text = ctrl[["(savedText)"]];
+            ctrl[["(savedText)"]] = null;
+        }
+        ctrl.disabled = false;
+        ctrl[["(disabledText)"]] = null;
+        return;
+    }
+    if(ctrl[["(savedText)"]] === null) ctrl[["(savedText)"]] = ctrl.text;
+    ctrl[["(disabledText)"]] = v;
+    ctrl.disabled = true;
+    if(_type(v) == "table" && #v > 0) {
+        var idx = 1;
+        ctrl.text = tostring(v[1]);
+        ctrl[["(disTextTid)"]] = form.setInterval(function() {
+            idx = (idx % #v) + 1;
+            ctrl.text = tostring(v[idx]);
+        }, 150);
+    } else {
+        ctrl.text = tostring(v);
+    }
+};
+
+var formMetaProp = {};
 var formMeta = {
     _get = function(k) {
         if(k == "text")      return _wnd.getText(owner.hwnd) || "";
@@ -133,12 +281,15 @@ var formMeta = {
         if(k == "hide")      return !_wnd.isVisible(owner.hwnd);
         if(k == "disabled")  return !_wnd.isEnabled(owner.hwnd);
         if(k == "bgcolor")   return owner[["(bgcolor)"]];
-        if(k == "valid")     return (!owner._closed) && _wnd.isWindow(owner.hwnd);
+        if(k == "opacity")   return owner[["(opacity)"]];
+        if(k == "topmost")   return owner[["(topmost)"]] ? true : false;
+        if(k == "valid")     return (!owner[["(closed)"]]) && _wnd.isWindow(owner.hwnd);
+        if(k == "adjust")    return owner[["(adjustFn)"]];
         if(k == "left" || k == "top" || k == "right" || k == "bottom" || k == "width" || k == "height") {
             var rc = _wnd.getRect(owner.hwnd);
             return rc ? rc[k] : 0;
         }
-        return null;
+        return formMetaProp[k];
     };
     _set = function(k, v) {
         if(k == "text")     { _wnd.setText(owner.hwnd, v !== null ? tostring(v) : ""); return; }
@@ -146,11 +297,26 @@ var formMeta = {
         if(k == "hide")     { _wnd.showWindow(owner.hwnd, v ? 0 : 1); return; }
         if(k == "disabled") { _wnd.enableWindow(owner.hwnd, !v); return; }
         if(k == "bgcolor")  { _style.setCtrlBgColor(owner, v); return; }
+        if(k == "opacity")  { owner[["(opacity)"]] = v; _style.setAlpha(owner.hwnd, tonumber(v) || 255); return; }
+        if(k == "topmost")  { owner[["(topmost)"]] = v ? true : false; _wnd.setTopmost(owner.hwnd, v ? true : false); return; }
+        if(k == "adjust") {
+            if(v === null) {
+                owner[["(adjustChain)"]] = null;
+                owner[["(adjustFn)"]] = null;
+            } elseif(_type(v) == "function") {
+                var chain = owner[["(adjustChain)"]];
+                if(!chain) { chain = {}; owner[["(adjustChain)"]] = chain; }
+                _table.push(chain, v);
+                owner[["(adjustFn)"]] = v;
+            }
+            return;
+        }
         owner[[k]] = v;
     };
 };
 
-var createForm = function(cfg) {
+var createForm;
+createForm = function(cfg) {
     ensureEventBridge();
     cfg = cfg || {};
     var title  = (cfg.text !== null) ? tostring(cfg.text) : "DIT Form";
@@ -172,25 +338,135 @@ var createForm = function(cfg) {
     form = {
         hwnd = hwnd;
         isForm = true;
-        _closed = false;
+        className = "AARDIO_FORM";
+        ["(closed)"] = false;
+        dpiScaleX = 1;
+        dpiScaleY = 1;
+        destroyHooks = {};
+        ctrlsByHwnd = {};
+        ["(ctrls)"] = {};
+        ["(cmdProcs)"] = {};
+        ["(initW)"] = w;
+        ["(initH)"] = h;
+        dpiScale = function(x, y) {
+            if(x === null) return 1, 1;
+            if(y === null) return x;
+            return x, y;
+        };
+        enableDpiScaling = function() { return true; };
+        orphanWindow = function() { return true; };
+        setRedraw = function() {};
+        setIcon = function() {};
+        bindConfig = function() {};
+        messageOnly = function() { return form; };
+        atom = function(uid) { return uid, 0; };
+        registCommand = function(fn, id) {
+            var cid = id;
+            if(!cid) { cid = nextCmdId; nextCmdId += 1; }
+            form[["(cmdProcs)"]][cid] = fn;
+            return cid;
+        };
+        getCtrlById = function(id) {
+            for(nm, c in form[["(ctrls)"]]) {
+                if(c && c.id == id) return c;
+            }
+            return null;
+        };
+        eachControl = function(clsFilter) {
+            var list = {};
+            for(nm, c in form[["(ctrls)"]]) {
+                if(!clsFilter || (c && c.cls == clsFilter)) _table.push(list, { nm; c });
+            }
+            var idx = 0;
+            return function() {
+                idx += 1;
+                var row = list[idx];
+                if(row) return row[1], row[2];
+                return null;
+            };
+        };
+        enum = function(fn) {
+            for(nm, c in form[["(ctrls)"]]) {
+                if(fn(c, nm) === false) break;
+            }
+        };
+        loadForm = function(codeOrCfg) {
+            if(_type(codeOrCfg) == "table") return createForm(codeOrCfg);
+            if(_type(codeOrCfg) == "string") return _win.loadForm(codeOrCfg, null, form);
+            return null;
+        };
         show = function(flag) {
             if(flag === null || flag === true) flag = 1;
             elseif(flag === false) flag = 0;
             return _wnd.showWindow(hwnd, flag);
         };
+        doModal = function(parent) {
+            form[["(modalDone)"]] = false;
+            form[["(modalResult)"]] = null;
+            form.show(1);
+            while(!form[["(modalDone)"]] && !form[["(closed)"]] && !_win.closed) {
+                _app.pump(16);
+            }
+            return form[["(modalResult)"]];
+        };
+        endModal = function(res) {
+            form[["(modalResult)"]] = res;
+            form[["(modalDone)"]] = true;
+            form.close();
+        };
+        group = function() {};
+        showChildren = function() { return true; };
         close = function() { return _wnd.destroyWindow(hwnd); };
         center = function() { return _wnd.center(hwnd); };
         redraw = function() { return _wnd.invalidateNull(hwnd); };
+        invalidate = function() { return _wnd.invalidateNull(hwnd); };
+        update = function() { return _wnd.invalidateNull(hwnd); };
         getClientRect = function() { return _wnd.getClientRect(hwnd); };
         getRect = function() { return _wnd.getRect(hwnd); };
+        getPos = function() {
+            var rc = _wnd.getRect(hwnd);
+            if(!rc) return 0, 0, 0, 0;
+            return rc.left, rc.top, rc.width, rc.height;
+        };
         setPos = function(x, y, cx, cy) { return _win.setPos(hwnd, x, y, cx, cy); };
+        transparent = function(alpha) {
+            if(alpha === false || alpha === null) return _style.setAlpha(hwnd, 255);
+            if(alpha === true) return _style.setAlpha(hwnd, 0);
+            return _style.setAlpha(hwnd, tonumber(alpha) || 255);
+        };
+        hitMax = function() { return _style.hitAction ? _style.hitAction(hwnd, 1) : 0; };
+        hitMin = function() { return _style.hitAction ? _style.hitAction(hwnd, 2) : 0; };
+        hitClose = function() { return _style.hitAction ? _style.hitAction(hwnd, 3) : 0; };
+        isZoomed = function() { return _style.hitAction ? (_style.hitAction(hwnd, 4) != 0) : false; };
+        isIconic = function() { return _style.hitAction ? (_style.hitAction(hwnd, 5) != 0) : false; };
+        hitCaption = function() { return _style.hitAction ? _style.hitAction(hwnd, 6) : 0; };
+        modifyStyle = function() { return 0; };
+        modifyStyleEx = function() { return 0; };
+        reduce = function(arr, fn) {
+            if(form[["(reduceTid)"]]) {
+                form.clearTimeout(form[["(reduceTid)"]]);
+                form[["(reduceTid)"]] = null;
+            }
+            if(!arr || _type(fn) != "function" || #arr == 0) return;
+            var idx = 1;
+            var tick;
+            tick = function() {
+                var delay = fn(arr[idx], idx, #arr, 0);
+                idx = (idx % #arr) + 1;
+                if(_type(delay) == "number" && delay > 0) {
+                    form[["(reduceTid)"]] = form.setTimeout(tick, delay);
+                }
+            };
+            tick();
+        };
         msgbox = function(text, cap, st) { return _win.msgbox(text, cap || title, st, hwnd); };
+        msgboxTest = function(text, cap) { return _win.msgboxTest(text, cap || title, hwnd); };
         setTimeout = function(fn, ms, ...) {
             var args = { ... };
             var tid = _app.createTimer(hwnd, ms || 1, 0);
             timerCbs[tid] = {
                 repeat = false;
-                fn = function() { fn(..table.unpack(args)); };
+                fn = function() { fn(_table.unpack(args)); };
             };
             return tid;
         };
@@ -199,9 +475,22 @@ var createForm = function(cfg) {
             var tid = _app.createTimer(hwnd, ms || 16, 1);
             timerCbs[tid] = {
                 repeat = true;
-                fn = function() { return fn(..table.unpack(args)); };
+                fn = function() { return fn(_table.unpack(args)); };
             };
             return tid;
+        };
+        addtimer = function(ms, fn) {
+            return form.setInterval(fn, ms || 100);
+        };
+        killtimer = function(tid) {
+            return form.clearInterval(tid);
+        };
+        changeInterval = function(tid, ms) {
+            var entry = timerCbs[tid];
+            if(!entry) return false;
+            var fn = entry.fn;
+            form.clearInterval(tid);
+            return form.setInterval(fn, ms || 100);
         };
         clearInterval = function(tid) {
             timerCbs[tid] = null;
@@ -215,18 +504,15 @@ var createForm = function(cfg) {
             var args = { ... };
             var tok = nextDispTok;
             nextDispTok += 1;
-            dispatchCbs[tok] = function() { fn(..table.unpack(args)); };
+            dispatchCbs[tok] = function() { fn(_table.unpack(args)); };
             return _app.dispatchMain(tok);
         };
-        _ctrls = {};
-        _initW = w;
-        _initH = h;
-        _layoutControls = function(nw, nh) {
-            var dw = nw - form._initW;
-            var dh = nh - form._initH;
-            for(name, c in form._ctrls) {
-                var sp = c._spec;
-                if(sp && c.hwnd) {
+        ["(layoutControls)"] = function(nw, nh) {
+            var dw = nw - form[["(initW)"]];
+            var dh = nh - form[["(initH)"]];
+            for(name, c in form[["(ctrls)"]]) {
+                var sp = c[["(spec)"]];
+                if(sp && c.hwnd && !c.windowless) {
                     var nl = sp.left;
                     var nt = sp.top;
                     var nr = sp.right;
@@ -236,6 +522,7 @@ var createForm = function(cfg) {
                     if(sp.db && !sp.dt) { nt += dh; nb += dh; }
                     elseif(sp.db && sp.dt) { nb += dh; }
                     _wnd.setRect(c.hwnd, nl, nt, nr - nl, nb - nt, true);
+                    runAdjustChain(c, nr - nl, nb - nt, 0);
                 }
             }
         };
@@ -246,55 +533,535 @@ var createForm = function(cfg) {
             for(name, spec in tbl) {
                 if(_type(spec) != "table") continue;
                 var cls = spec.cls || "static";
+                if(cls == "plus") {
+                    import win.ui.plus;
+                    var ctrlObj = ..win.ui.plus(form, name, spec);
+                    created[name] = ctrlObj;
+                    form[["(ctrls)"]][name] = ctrlObj;
+                    continue;
+                }
                 var cl = spec.left || 0;
                 var ct = spec.top || 0;
                 var cw = (spec.right !== null) ? (spec.right - cl) : (spec.width || 100);
                 var ch = (spec.bottom !== null) ? (spec.bottom - ct) : (spec.height || 28);
+                if(cw < 0) cw = 0;
+                if(ch < 0) ch = 0;
                 var chnd = _wnd.createControl(hwnd, cls, spec.text ? tostring(spec.text) : "", cl, ct, cw, ch, 0);
-                var ctrlObj = {
+                var anc = spec.anchors;
+                var dl = spec.dl || (anc && anc.left);
+                var dt = spec.dt || (anc && anc.top);
+                var dr = spec.dr || (anc && anc.right);
+                var db = spec.db || (anc && anc.bottom);
+
+                var ctrlObj;
+                ctrlObj = {
                     hwnd = chnd;
+                    id = spec.id || 0;
                     cls = cls;
+                    className = clsToWinClassName[cls] || "Static";
                     parent = form;
                     _parentForm = form;
-                    _spec = {
+                    dpiScaleX = 1;
+                    dpiScaleY = 1;
+                    ["(spec)"] = {
                         left = cl; top = ct; right = cl + cw; bottom = ct + ch;
-                        dl = spec.dl; dt = spec.dt; dr = spec.dr; db = spec.db;
+                        dl = dl; dt = dt; dr = dr; db = db;
                     };
+                    ["(font)"] = spec.font || ::LOGFONT();
+                    ["(lvCols)"] = {};
+                    ["(lvRows)"] = {};
+                    ["(lvChecked)"] = {};
+                    ["(tvNodes)"] = {};
+                    ["(tabForms)"] = {};
+                    ["(tabTitles)"] = {};
+                    ["(comboItems)"] = {};
+                    ["(extended)"] = 0;
+                    ["(min)"] = spec.min !== null ? spec.min : 0;
+                    ["(max)"] = spec.max !== null ? spec.max : 100;
                     oncommand = spec.oncommand;
-                    add = function(s) { return _cops.combobox.addString(chnd, tostring(s || "")); };
-                    clear = function() { return _cops.combobox.clear(chnd); };
-                    setRange = function(lo, hi) { return _cops.progress.setRange(chnd, lo, hi); };
+
+                    dpiScale = function(x, y) {
+                        if(x === null) return 1, 1;
+                        if(y === null) return x;
+                        return x, y;
+                    };
+                    enableDpiScaling = function() { return true; };
+                    orphanWindow = function() { return true; };
+                    modifyStyle = function() { return 0; };
+                    modifyStyleEx = function() { return 0; };
+                    setRedraw = function() {};
+                    redraw = function() { return _wnd.invalidateNull(chnd); };
+                    invalidate = function() { return _wnd.invalidateNull(chnd); };
+                    update = function() { return _wnd.invalidateNull(chnd); };
+                    setFocus = function() { return _wnd.setFocus(chnd); };
+                    show = function(flag) {
+                        if(flag === null || flag === true) flag = 1;
+                        elseif(flag === false) flag = 0;
+                        return _wnd.showWindow(chnd, flag);
+                    };
+                    getFont = function() { return ctrlObj[["(font)"]]; };
+                    setFont = function(f) { ctrlObj[["(font)"]] = f; return f; };
+                    getRect = function() {
+                        var sp = ctrlObj[["(spec)"]];
+                        return ::RECT(sp.left, sp.top, sp.right, sp.bottom);
+                    };
+                    getClientRect = function() {
+                        var sp = ctrlObj[["(spec)"]];
+                        return ::RECT(0, 0, sp.right - sp.left, sp.bottom - sp.top);
+                    };
+                    getPos = function() {
+                        var sp = ctrlObj[["(spec)"]];
+                        return sp.left, sp.top, sp.right - sp.left, sp.bottom - sp.top;
+                    };
+                    setPos = function(x, y, cx, cy) {
+                        var sp = ctrlObj[["(spec)"]];
+                        var nx = (x !== null) ? x : sp.left;
+                        var ny = (y !== null) ? y : sp.top;
+                        var nw = (cx !== null) ? cx : (sp.right - sp.left);
+                        var nh = (cy !== null) ? cy : (sp.bottom - sp.top);
+                        sp.left = nx; sp.top = ny; sp.right = nx + nw; sp.bottom = ny + nh;
+                        return _wnd.setRect(chnd, nx, ny, nw, nh, true);
+                    };
+                    skin = function(st) { ctrlObj[["(skin)"]] = st; };
+                    setTimeout = function(fn, ms, ...) { return form.setTimeout(fn, ms, ...); };
+                    setInterval = function(fn, ms, ...) { return form.setInterval(fn, ms, ...); };
+                    clearTimeout = function(tid) { return form.clearTimeout(tid); };
+                    clearInterval = function(tid) { return form.clearInterval(tid); };
+
+                    // Edit / RichEdit methods
+                    print = function(...) {
+                        var args = { ... };
+                        var parts = {};
+                        for(i = 1; #args; 1) _table.push(parts, tostring(args[i]));
+                        var line = _str.join(parts, '\t') ++ '\r\n';
+                        var cur = _wnd.getText(chnd) || "";
+                        _wnd.setText(chnd, cur ++ line);
+                    };
+                    printf = function(fmt, ...) {
+                        ctrlObj.print(_str.format(fmt || "", ...));
+                    };
+                    log = function(...) { ctrlObj.print(...); };
+                    appendText = function(...) {
+                        var args = { ... };
+                        var parts = {};
+                        for(i = 1; #args; 1) _table.push(parts, tostring(args[i]));
+                        var cur = _wnd.getText(chnd) || "";
+                        _wnd.setText(chnd, cur ++ _str.join(parts, ""));
+                    };
+                    selectAll = function() {};
+                    deselect = function() {};
+                    setSel = function() {};
+                    getSel = function() { return 0, 0; };
+                    enablePopMenu = function() {};
+                    loadRtf = function(s) { _wnd.setText(chnd, tostring(s || "")); };
+                    streamIn = function(s) { _wnd.setText(chnd, tostring(s || "")); };
+                    setPadding = function() {};
+                    showInfoTip = function() {};
+                    showErrorTip = function() {};
+                    setCueBannerText = function(s) { ctrlObj[["(cue)"]] = s; };
+                    getCaretPos = function() { return 0, 0; };
+
+                    // Combobox / Listbox / Tab add
+                    add = function(s) {
+                        if(cls == "tab") {
+                            var ttitle = (_type(s) == "table" && s.text !== null) ? tostring(s.text) : tostring(s || "");
+                            var idx = _cops.tab.add(chnd, ttitle);
+                            _table.push(ctrlObj[["(tabTitles)"]], ttitle);
+                            var pageForm = (_type(s) == "table") ? createForm(s) : createForm({ text = ttitle });
+                            _table.push(ctrlObj[["(tabForms)"]], pageForm);
+                            return pageForm;
+                        }
+                        var sv = tostring(s || "");
+                        _table.push(ctrlObj[["(comboItems)"]], sv);
+                        return _cops.combobox.addString(chnd, sv);
+                    };
+                    delete = function(idx) {
+                        if(idx && idx >= 1 && idx <= #ctrlObj[["(comboItems)"]]) {
+                            _table.remove(ctrlObj[["(comboItems)"]], idx);
+                            _cops.combobox.clear(chnd);
+                            for(ii = 1; #ctrlObj[["(comboItems)"]]; 1) {
+                                _cops.combobox.addString(chnd, ctrlObj[["(comboItems)"]][ii]);
+                            }
+                        }
+                    };
+                    find = function(s) {
+                        var target = tostring(s || "");
+                        for(ii = 1; #ctrlObj[["(comboItems)"]]; 1) {
+                            if(ctrlObj[["(comboItems)"]][ii] == target) return ii;
+                        }
+                        return 0;
+                    };
+                    findEx = function(s) { return ctrlObj.find(s); };
+                    clear = function() {
+                        if(cls == "listview" || cls == "treeview") {
+                            ctrlObj[["(lvRows)"]] = {};
+                            ctrlObj[["(lvChecked)"]] = {};
+                            ctrlObj[["(tvNodes)"]] = {};
+                            return _cops.listview.clear(chnd);
+                        }
+                        ctrlObj[["(comboItems)"]] = {};
+                        return _cops.combobox.clear(chnd);
+                    };
+
+                    // Tab / Custom loadForm
+                    loadForm = function(cfgOrPath) {
+                        if(cls == "tab") {
+                            var subForm;
+                            var ttitle = "Tab";
+                            if(_type(cfgOrPath) == "table") {
+                                ttitle = cfgOrPath.text ? tostring(cfgOrPath.text) : ttitle;
+                                subForm = createForm(cfgOrPath);
+                            } else {
+                                ttitle = tostring(cfgOrPath || "Tab");
+                                subForm = _win.loadForm(ttitle, null, form) || createForm({ text = ttitle });
+                            }
+                            _cops.tab.add(chnd, ttitle);
+                            _table.push(ctrlObj[["(tabTitles)"]], ttitle);
+                            _table.push(ctrlObj[["(tabForms)"]], subForm);
+                            return subForm;
+                        }
+                        if(_type(cfgOrPath) == "table") return createForm(cfgOrPath);
+                        return _win.loadForm(tostring(cfgOrPath || ""), null, form);
+                    };
+                    remove = function(idx) {
+                        if(idx && ctrlObj[["(tabForms)"]][idx]) {
+                            _table.remove(ctrlObj[["(tabForms)"]], idx);
+                            _table.remove(ctrlObj[["(tabTitles)"]], idx);
+                        }
+                    };
+                    removeAll = function() {
+                        ctrlObj[["(tabForms)"]] = {};
+                        ctrlObj[["(tabTitles)"]] = {};
+                    };
+
+                    // ListView methods
+                    insertColumn = function(t, w, idx, fmt) {
+                        var colTitle = tostring(t || "");
+                        var colW = (w && w > 0) ? w : 100;
+                        _table.push(ctrlObj[["(lvCols)"]], { text = colTitle; width = colW; fmt = fmt || 0 });
+                        return _cops.listview.addCol(chnd, colTitle, colW);
+                    };
+                    setColumns = function(cols, widths) {
+                        ctrlObj[["(lvCols)"]] = {};
+                        if(_type(cols) != "table") return;
+                        for(ci = 1; #cols; 1) {
+                            var cdef = cols[ci];
+                            if(_type(cdef) == "table") {
+                                ctrlObj.insertColumn(cdef[1] || cdef.text || "", cdef[2] || cdef.width || 100, ci, cdef[3]);
+                            } else {
+                                var cw2 = (_type(widths) == "table" && widths[ci]) ? widths[ci] : 100;
+                                ctrlObj.insertColumn(tostring(cdef || ""), cw2, ci, 0);
+                            }
+                        }
+                    };
+                    getColumnCount = function() { return #ctrlObj[["(lvCols)"]]; };
+                    setColumnText = function(idx, txt) {
+                        if(ctrlObj[["(lvCols)"]][idx]) ctrlObj[["(lvCols)"]][idx].text = tostring(txt || "");
+                    };
+                    setColumnWidth = function(idx, w) {
+                        if(ctrlObj[["(lvCols)"]][idx]) ctrlObj[["(lvCols)"]][idx].width = w || 100;
+                    };
+                    fillParent = function() {};
+                    addItem = function(row, rowIdx) {
+                        var cells = {};
+                        if(_type(row) == "table") {
+                            var src = (_type(row.text) == "table") ? row.text : (row.text !== null ? { row.text } : row);
+                            for(ci = 1; #src; 1) _table.push(cells, tostring(src[ci] || ""));
+                        } else {
+                            _table.push(cells, tostring(row || ""));
+                        }
+                        if(#cells == 0) _table.push(cells, "");
+                        if(rowIdx && rowIdx >= 1 && rowIdx <= #ctrlObj[["(lvRows)"]]) {
+                            _table.insert(ctrlObj[["(lvRows)"]], cells, rowIdx);
+                        } else {
+                            _table.push(ctrlObj[["(lvRows)"]], cells);
+                        }
+                        _cops.listview.addRow(chnd, _str.join(cells, " | "));
+                        return #ctrlObj[["(lvRows)"]];
+                    };
+                    setItemText = function(txt, rowIdx, colIdx) {
+                        rowIdx = rowIdx || 1;
+                        var r = ctrlObj[["(lvRows)"]][rowIdx];
+                        if(!r) { r = {}; ctrlObj[["(lvRows)"]][rowIdx] = r; }
+                        if(_type(txt) == "table") {
+                            for(ci = 1; #txt; 1) r[ci] = tostring(txt[ci] || "");
+                        } else {
+                            r[colIdx || 1] = tostring(txt || "");
+                        }
+                        return true;
+                    };
+                    getItemText = function(rowIdx, colIdx) {
+                        var r = ctrlObj[["(lvRows)"]][rowIdx || 1];
+                        if(!r) return "";
+                        return r[colIdx || 1] || "";
+                    };
+                    delItem = function(rowIdx) {
+                        if(rowIdx && ctrlObj[["(lvRows)"]][rowIdx]) {
+                            _table.remove(ctrlObj[["(lvRows)"]], rowIdx);
+                        }
+                        return true;
+                    };
+                    setTable = function(data) {
+                        ctrlObj.clear();
+                        if(_type(data) != "table") return;
+                        var fields = data.fields;
+                        if(_type(fields) == "table" && #ctrlObj[["(lvCols)"]] == 0) {
+                            ctrlObj.setColumns(fields);
+                        }
+                        for(ri = 1; #data; 1) {
+                            var item = data[ri];
+                            if(_type(item) == "table") {
+                                if(_type(fields) == "table") {
+                                    var rowVals = {};
+                                    for(fi = 1; #fields; 1) _table.push(rowVals, tostring(item[fields[fi]] || ""));
+                                    ctrlObj.addItem(rowVals);
+                                } else {
+                                    ctrlObj.addItem(item);
+                                }
+                            } else {
+                                ctrlObj.addItem(tostring(item || ""));
+                            }
+                        }
+                    };
+                    getTable = function(fields) {
+                        var res = {};
+                        var rows = ctrlObj[["(lvRows)"]];
+                        for(ri = 1; #rows; 1) {
+                            var r = rows[ri];
+                            if(_type(fields) == "table") {
+                                var obj = {};
+                                for(fi = 1; #fields; 1) obj[fields[fi]] = r[fi] || "";
+                                _table.push(res, obj);
+                            } else {
+                                _table.push(res, _table.assign({}, r));
+                            }
+                        }
+                        if(fields) res.fields = fields;
+                        return res;
+                    };
+                    replaceItems = function(items) {
+                        ctrlObj.setTable(items);
+                    };
+                    setExtended = function(ex, enable) {
+                        if(enable === false) ctrlObj[["(extended)"]] = ctrlObj[["(extended)"]] & (~ex);
+                        else ctrlObj[["(extended)"]] = ctrlObj[["(extended)"]] | ex;
+                        return ctrlObj[["(extended)"]];
+                    };
+                    getExtended = function(ex) {
+                        if(ex !== null) return (ctrlObj[["(extended)"]] & ex) != 0;
+                        return ctrlObj[["(extended)"]];
+                    };
+                    setSelected = function(idx, sel) {
+                        if(sel !== false) _cops.listview.setSel(chnd, idx || 1);
+                        return true;
+                    };
+                    getSelected = function(idx) {
+                        var s = _cops.listview.getSel(chnd);
+                        if(idx !== null) return s == idx;
+                        return s;
+                    };
+                    getNextItem = function(start) {
+                        var s = _cops.listview.getSel(chnd);
+                        if(s && s > (start || 0)) return s;
+                        return 0;
+                    };
+                    getFocused = function() { return _cops.listview.getSel(chnd) || 0; };
+                    setChecked = function(idx, chk) { ctrlObj[["(lvChecked)"]][idx] = chk ? true : false; };
+                    getChecked = function(idx) { return ctrlObj[["(lvChecked)"]][idx] ? true : false; };
+                    setImageList = function() {};
+                    setColumnImageList = function() {};
+                    getItemRect = function(row, col) { return ::RECT(0, ((row || 1) - 1) * 24, 120, (row || 1) * 24); };
+                    hitTest = function() { return 0, 0; };
+                    ensureVisible = function() {};
+                    sort = function() {};
+
+                    // TreeView methods
+                    insertItem = function(node, parentH) {
+                        var id = #ctrlObj[["(tvNodes)"]] + 1;
+                        var label = "";
+                        var children = null;
+                        if(_type(node) == "table") {
+                            label = tostring(node.text || node[1] || "");
+                            children = node.children;
+                        } else {
+                            label = tostring(node || "");
+                        }
+                        ctrlObj[["(tvNodes)"]][id] = { id = id; text = label; parent = parentH || 0; data = node };
+                        _cops.treeview.addRow(chnd, label);
+                        if(_type(children) == "table") {
+                            for(ci = 1; #children; 1) ctrlObj.insertItem(children[ci], id);
+                        }
+                        return id;
+                    };
+                    insertTable = function(tbl, parentH) {
+                        if(_type(tbl) != "table") return;
+                        for(k, v in tbl) {
+                            if(_type(v) == "table") {
+                                var h = ctrlObj.insertItem(tostring(v.text || k), parentH);
+                                ctrlObj.insertTable(v.children || v, h);
+                            } else {
+                                ctrlObj.insertItem(tostring(v), parentH);
+                            }
+                        }
+                    };
+                    getSelection = function() { return _cops.listview.getSel(chnd) || 0; };
+                    expand = function() { return true; };
+                    enum = function(fn, parentH) {
+                        for(id = 1; #ctrlObj[["(tvNodes)"]]; 1) {
+                            var nd = ctrlObj[["(tvNodes)"]][id];
+                            if(nd && (parentH === null || nd.parent == parentH)) {
+                                if(fn(id, nd.parent) === false) break;
+                            }
+                        }
+                    };
+                    getChildren = function(parentH) {
+                        var out = {};
+                        for(id = 1; #ctrlObj[["(tvNodes)"]]; 1) {
+                            var nd = ctrlObj[["(tvNodes)"]][id];
+                            if(nd && nd.parent == (parentH || 0)) _table.push(out, id);
+                        }
+                        return out;
+                    };
+                    getParentItem = function(id) {
+                        var nd = ctrlObj[["(tvNodes)"]][id];
+                        return nd ? nd.parent : 0;
+                    };
+
+                    // Splitter methods
+                    split = function(lt, rb) {
+                        ctrlObj[["(splitLt)"]] = (_type(lt) == "table" && !lt.hwnd) ? lt : { lt };
+                        ctrlObj[["(splitRb)"]] = (_type(rb) == "table" && !rb.hwnd) ? rb : { rb };
+                        ctrlObj[["(splitHorz)"]] = spec.horz ? true : false;
+                    };
+                    splitMove = function(delta) {
+                        delta = tonumber(delta) || 0;
+                        var sp = ctrlObj[["(spec)"]];
+                        var horz = ctrlObj[["(splitHorz)"]];
+                        if(horz) {
+                            ctrlObj.setPos(sp.left, sp.top + delta, sp.right - sp.left, sp.bottom - sp.top);
+                        } else {
+                            ctrlObj.setPos(sp.left + delta, sp.top, sp.right - sp.left, sp.bottom - sp.top);
+                        }
+                    };
+
+                    // Picturebox / Progress / Trackbar / Calendar / Radio / Child control
+                    addCtrl = function(specOrMap) {
+                        if(_type(specOrMap) != "table") return null;
+                        if(specOrMap.cls) {
+                            var nm = "_sub_" ++ tostring(chnd) ++ "_" ++ tostring(..time.tick());
+                            var added = form.add({ [nm] = specOrMap });
+                            return added ? added[nm] : null;
+                        }
+                        return form.add(specOrMap);
+                    };
+                    setImage = function(p) { return _cops.picturebox.setImage(chnd, tostring(p || "")); };
+                    setRange = function(lo, hi) {
+                        ctrlObj[["(min)"]] = lo || 0;
+                        ctrlObj[["(max)"]] = hi || 100;
+                        return _cops.progress.setRange(chnd, lo, hi);
+                    };
+                    setFrequency = function(f) { ctrlObj[["(freq)"]] = f; };
+                    setFormat = function(fmt) { ctrlObj[["(dateFmt)"]] = fmt; };
+                    radioClick = function() { _cops.button.setChecked(chnd, 1); };
+                    radioValue = function() { return _cops.button.getChecked(chnd) ? ctrlObj.text : null; };
+
                     close = function() {
                         ctrlByHwnd[chnd] = null;
-                        form._ctrls[name] = null;
+                        form[["(ctrls)"]][name] = null;
                         return _wnd.destroyWindow(chnd);
                     };
                 };
+
                 ctrlObj@ = {
                     _get = function(k) {
                         if(k == "text")     return _wnd.getText(owner.hwnd) || "";
                         if(k == "checked")  return _cops.button.getChecked(owner.hwnd);
                         if(k == "pos")      return _cops.progress.getPos(owner.hwnd);
-                        if(k == "selIndex") return _cops.combobox.getSelIdx(owner.hwnd);
-                        if(k == "count")    return _cops.combobox.getCount(owner.hwnd);
+                        if(k == "min")      return owner[["(min)"]];
+                        if(k == "max")      return owner[["(max)"]];
+                        if(k == "selIndex") return (cls == "listview" || cls == "treeview") ? _cops.listview.getSel(owner.hwnd) : _cops.combobox.getSelIdx(owner.hwnd);
+                        if(k == "selText") {
+                            var si = _cops.combobox.getSelIdx(owner.hwnd);
+                            return (si && owner[["(comboItems)"]][si]) ? owner[["(comboItems)"]][si] : "";
+                        }
+                        if(k == "selForm") {
+                            return owner[["(tabForms)"]][owner[["(tabSel)"]] || 1];
+                        }
+                        if(k == "items") {
+                            if(cls == "listview") return owner[["(lvRows)"]];
+                            if(cls == "tab") return owner[["(tabForms)"]];
+                            return owner[["(comboItems)"]];
+                        }
+                        if(k == "count")    return (cls == "listview" || cls == "treeview") ? #owner[["(lvRows)"]] : (cls == "tab" ? #owner[["(tabForms)"]] : _cops.combobox.getCount(owner.hwnd));
                         if(k == "visible")  return _wnd.isVisible(owner.hwnd);
                         if(k == "hide")     return !_wnd.isVisible(owner.hwnd);
                         if(k == "disabled") return !_wnd.isEnabled(owner.hwnd);
+                        if(k == "disabledText") return owner[["(disabledText)"]];
+                        if(k == "bgcolor")  return owner[["(bgcolor)"]];
+                        if(k == "color")    return owner[["(color)"]];
+                        if(k == "lineCount") {
+                            var t = _wnd.getText(owner.hwnd) || "";
+                            var _, n = _str.replace(t, '\n', "");
+                            return (n || 0) + 1;
+                        }
+                        if(k == "time")     return owner[["(time)"]] || ..time();
+                        if(k == "adjust")   return owner[["(adjustFn)"]];
+                        if(k == "left")     return owner[["(spec)"]].left;
+                        if(k == "top")      return owner[["(spec)"]].top;
+                        if(k == "right")    return owner[["(spec)"]].right;
+                        if(k == "bottom")   return owner[["(spec)"]].bottom;
+                        if(k == "width")    return owner[["(spec)"]].right - owner[["(spec)"]].left;
+                        if(k == "height")   return owner[["(spec)"]].bottom - owner[["(spec)"]].top;
                         return null;
                     };
                     _set = function(k, v) {
                         if(k == "text")     { _wnd.setText(owner.hwnd, v !== null ? tostring(v) : ""); return; }
                         if(k == "checked")  { _cops.button.setChecked(owner.hwnd, v ? 1 : 0); return; }
                         if(k == "pos")      { _cops.progress.setPos(owner.hwnd, tonumber(v) || 0); return; }
-                        if(k == "selIndex") { _cops.combobox.setSelIdx(owner.hwnd, tonumber(v) || 1); return; }
+                        if(k == "min")      { owner[["(min)"]] = tonumber(v) || 0; _cops.progress.setRange(owner.hwnd, owner[["(min)"]], owner[["(max)"]]); return; }
+                        if(k == "max")      { owner[["(max)"]] = tonumber(v) || 100; _cops.progress.setRange(owner.hwnd, owner[["(min)"]], owner[["(max)"]]); return; }
+                        if(k == "selIndex") {
+                            if(cls == "listview" || cls == "treeview") _cops.listview.setSel(owner.hwnd, tonumber(v) || 1);
+                            elseif(cls == "tab") {
+                                owner[["(tabSel)"]] = tonumber(v) || 1;
+                                _cops.tab.select(owner.hwnd, owner[["(tabSel)"]]);
+                            } else _cops.combobox.setSelIdx(owner.hwnd, tonumber(v) || 1);
+                            return;
+                        }
+                        if(k == "columns" && cls == "listview") { owner.setColumns(v); return; }
+                        if(k == "items") {
+                            if(cls == "listview") { owner.setTable(v); return; }
+                            owner.clear();
+                            if(_type(v) == "table") {
+                                for(ii = 1; #v; 1) owner.add(v[ii]);
+                            }
+                            return;
+                        }
                         if(k == "visible")  { _wnd.showWindow(owner.hwnd, v ? 1 : 0); return; }
                         if(k == "hide")     { _wnd.showWindow(owner.hwnd, v ? 0 : 1); return; }
                         if(k == "disabled") { _wnd.enableWindow(owner.hwnd, !v); return; }
+                        if(k == "disabledText") { setDisabledTextHelper(owner, form, v); return; }
+                        if(k == "bgcolor")  { _style.setCtrlBgColor(owner, v); return; }
+                        if(k == "color")    { owner[["(color)"]] = v; return; }
+                        if(k == "time")     { owner[["(time)"]] = v; return; }
+                        if(k == "adjust") {
+                            if(v === null) {
+                                owner[["(adjustChain)"]] = null;
+                                owner[["(adjustFn)"]] = null;
+                            } elseif(_type(v) == "function") {
+                                var chain = owner[["(adjustChain)"]];
+                                if(!chain) { chain = {}; owner[["(adjustChain)"]] = chain; }
+                                _table.push(chain, v);
+                                owner[["(adjustFn)"]] = v;
+                            }
+                            return;
+                        }
                         owner[[k]] = v;
                     };
                 };
+
                 if(spec.items && _type(spec.items) == "table") {
-                    for(ii = 1; #spec.items; 1) _cops.combobox.addString(chnd, tostring(spec.items[ii]));
+                    for(ii = 1; #spec.items; 1) ctrlObj.add(spec.items[ii]);
                 }
                 if(spec.checked) _cops.button.setChecked(chnd, 1);
                 if(spec.min !== null || spec.max !== null) {
@@ -302,7 +1069,8 @@ var createForm = function(cfg) {
                 }
                 if(spec.pos !== null) _cops.progress.setPos(chnd, spec.pos);
                 form[[name]] = ctrlObj;
-                form._ctrls[name] = ctrlObj;
+                form[["(ctrls)"]][name] = ctrlObj;
+                form.ctrlsByHwnd[chnd] = ctrlObj;
                 ctrlByHwnd[chnd] = ctrlObj;
                 created[name] = ctrlObj;
             }
@@ -311,7 +1079,6 @@ var createForm = function(cfg) {
         onClose = null;
         onDestroy = null;
         onResize = null;
-        adjust = null;
     };
 
     if(cfg.bgcolor !== null) _style.setCtrlBgColor(form, cfg.bgcolor);
@@ -323,9 +1090,10 @@ var createForm = function(cfg) {
 
 var winFormObj = {
     _forms = formByHwnd;
+    _metaProperty = formMetaProp;
     destroyAll = function() {
         var ids = {};
-        for(h in formByHwnd) ..table.push(ids, h);
+        for(h in formByHwnd) _table.push(ids, h);
         for(i = 1; #ids; 1) _wnd.destroyWindow(ids[i]);
     };
     getForm = function(hwnd) { return formByHwnd[hwnd]; };

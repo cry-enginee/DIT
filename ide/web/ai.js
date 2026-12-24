@@ -871,10 +871,10 @@ class DitAiWorkbench {
       ].join('\n');
       summary = '已生成**可弹窗运行的 Win32 登录窗体**（含 `winform.show()` 与 `win.loopMessage()`），通过编译器校验并完成真 Win32 离屏截屏。点击下方创建并打开后，按 **▶ 运行 (F5)** 即可直接弹出真实桌面窗体。';
     } else if (low.includes('jit') || low.includes('热循环') || low.includes('aaspec') || low.includes('aardio-jit') || low.includes('计算')) {
-      targetFile = 'ai_jit_bench.aarjit';
-      targetLang = 'aardio-jit';
+      targetFile = 'ai_jit_bench.aardio';
+      targetLang = 'aardio';
       genCode = [
-        '// @lang aardio-jit',
+        '// @lang aardio',
         '// Tier B x64 Loop JIT numerical workload',
         'var t0 = time.tick();',
         'var acc = 0;',
@@ -887,7 +887,7 @@ class DitAiWorkbench {
         'return acc;',
         ''
       ].join('\n');
-      summary = '已生成 `aardio-jit` 高性能数值热循环（写入 `shared.lastJitResult`），并通过编译器检查与实机运行验证。';
+      summary = '已生成 `aardio` 高性能数值热循环（写入 `shared.lastJitResult`），并通过编译器检查与实机运行验证。';
     } else {
       targetFile = 'ai_cross_lang.lua';
       targetLang = 'lua';

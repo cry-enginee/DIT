@@ -39,7 +39,7 @@
     const low = String(p || '').toLowerCase();
     if (low.endsWith('.lua54')) return 'lua54';
     if (low.endsWith('.lua')) return 'lua';
-    if (low.endsWith('.aarjit') || low.endsWith('.aaspec')) return 'aardio-jit';
+    if (low.endsWith('.aardio') || low.endsWith('.aau') || low.endsWith('.aarjit') || low.endsWith('.aaspec')) return 'aardio';
     if (low.endsWith('.tl')) return 'teal';
     if (low.endsWith('.star') || low.endsWith('.bzl')) return 'starlark';
     if (low.endsWith('.js') || low.endsWith('.mjs')) return 'js';
@@ -101,7 +101,7 @@
   function fileLangTag(name) {
     const low = String(name || '').toLowerCase();
     if (low.endsWith('.aardio') || low.endsWith('.aau')) return { cls: 'aardio', label: 'AAU' };
-    if (low.endsWith('.aarjit') || low.endsWith('.aaspec')) return { cls: 'aardio-jit', label: 'AARJIT' };
+    if (low.endsWith('.aarjit') || low.endsWith('.aaspec')) return { cls: 'aardio', label: 'AAU' };
     if (low.endsWith('.lua54')) return { cls: 'lua54', label: 'L54' };
     if (low.endsWith('.lua')) return { cls: 'lua', label: 'LUA' };
     if (low.endsWith('.tl')) return { cls: 'teal', label: 'TL' };
@@ -188,6 +188,43 @@
     });
   }
 
+  async function pickFolder(rpc, opts) {
+    opts = opts || {};
+    if (typeof window.ditHostPickFolder === 'function') {
+      try {
+        const hr = await window.ditHostPickFolder(opts.title || '选择目录', opts.initialDir || '');
+        if (hr && (hr.ok || hr.cancelled)) return hr;
+      } catch (_) {}
+    }
+    if (rpc && rpc.connected) {
+      return await rpc.call('ide.runtime.call', {
+        action: 'pick_folder',
+        title: opts.title || '',
+        initialDir: opts.initialDir || ''
+      }).catch(() => null);
+    }
+    return null;
+  }
+
+  async function pickFile(rpc, opts) {
+    opts = opts || {};
+    if (typeof window.ditHostPickFile === 'function') {
+      try {
+        const hr = await window.ditHostPickFile(opts.title || '选择文件', opts.initialDir || '', opts.extCsv || '');
+        if (hr && (hr.ok || hr.cancelled)) return hr;
+      } catch (_) {}
+    }
+    if (rpc && rpc.connected) {
+      return await rpc.call('ide.runtime.call', {
+        action: 'pick_file',
+        title: opts.title || '',
+        filter: opts.filter || '',
+        initialDir: opts.initialDir || ''
+      }).catch(() => null);
+    }
+    return null;
+  }
+
   window.DitUtils = {
     escHtml,
     fmtBytes,
@@ -198,6 +235,8 @@
     formatDisplayFileName,
     fileLangTag,
     debounce,
-    bindSplitter
+    bindSplitter,
+    pickFolder,
+    pickFile
   };
 })();

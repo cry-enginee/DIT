@@ -110,12 +110,12 @@
         }
       ]
     }),
-    aarjit_jit: (name) => ({
-      path: 'main.aarjit',
-      lang: 'aardio-jit',
+    aardio_jit: (name) => ({
+      path: 'main.aardio',
+      lang: 'aardio',
       code: [
-        '// @lang aardio-jit',
-        `// Project: ${name} — aardio-jit Tier B x64 Loop JIT 性能测试`,
+        '// @lang aardio',
+        `// Project: ${name} — aardio Tier B x64 Loop JIT 性能测试`,
         'var t0 = time.tick();',
         'var sum = 0;',
         'for(i = 1; 5000000; 1) { sum = sum + i; }',
@@ -1991,7 +1991,7 @@
   const btnPpPickIcon = document.getElementById('btnPpPickIcon');
   if (btnPpPickIcon) {
     btnPpPickIcon.addEventListener('click', async () => {
-      const r = await rpc.call('ide.runtime.call', { action: 'pick_file', filter: 'ico', initialDir: activeProjectDir }).catch(() => null);
+      const r = await window.DitUtils.pickFile(rpc, { filter: 'ico', initialDir: activeProjectDir });
       if (r && r.ok && r.path && ppIcon) {
         let p = String(r.path);
         const normRoot = activeProjectDir.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() + '\\';
@@ -2084,22 +2084,21 @@
 
   if (btnBmBrowseOut) {
     btnBmBrowseOut.addEventListener('click', async () => {
-      const r = await rpc.call('ide.runtime.call', {
-        action: 'pick_folder',
+      const r = await window.DitUtils.pickFolder(rpc, {
         title: '选择可执行程序输出目录',
         initialDir: (bmOutDir && bmOutDir.value) || activeProjectDir || ''
-      }).catch(() => null);
+      });
       if (r && r.ok && r.path && bmOutDir) bmOutDir.value = r.path;
     });
   }
   if (btnBmPickIcon) {
     btnBmPickIcon.addEventListener('click', async () => {
-      const r = await rpc.call('ide.runtime.call', {
-        action: 'pick_file',
+      const r = await window.DitUtils.pickFile(rpc, {
         title: '选择可执行程序图标 (.ico)',
         filter: '图标文件 (*.ico)|*.ico|所有文件 (*.*)|*.*||',
+        extCsv: 'ico',
         initialDir: activeProjectDir || ''
-      }).catch(() => null);
+      });
       if (r && r.ok && r.path) {
         standaloneBuildIcon = r.path;
         if (bmIconInfo) {
@@ -2512,7 +2511,7 @@
 
   if (btnNfBrowse) {
     btnNfBrowse.addEventListener('click', async () => {
-      const r = await rpc.call('ide.runtime.call', { action: 'pick_folder' }).catch(() => null);
+      const r = await window.DitUtils.pickFolder(rpc, {});
       if (r && r.ok && r.path && nfDir) {
         nfDir.value = r.path;
       }

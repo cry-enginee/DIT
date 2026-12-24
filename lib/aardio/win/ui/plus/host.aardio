@@ -1,0 +1,784 @@
+// DIT 标准库：win.ui.plus.host（单顶层窗口 + Windowless 无窗口控件树、命中检测、焦点调度与脏矩形合成）
+
+import win.ui.plus.state;
+import win.ui.plus.render;
+
+namespace win.ui.plus;
+
+var _type = ..type;
+var _table = ..table;
+var _math = ..math;
+var _state = ..win.ui.plus.state;
+var _render = ..win.ui.plus.render;
+
+var ptInCtrl = function(ctrl, x, y) {
+    if(!ctrl || ctrl[["(hide)"]] || !ctrl[["(visible)"]]) return false;
+    var l = ctrl[["(left)"]] : 0;
+    var t = ctrl[["(top)"]] : 0;
+    var r = ctrl[["(right)"]] : 0;
+    var b = ctrl[["(bottom)"]] : 0;
+    if(x < l || x >= r || y < t || y >= b) return false;
+    var brd = ctrl.border;
+    if(_type(brd) == "table" && brd[["radius"]] && brd[["radius"]] < 0) {
+        var cx = (l + r) / 2;
+        var cy = (t + b) / 2;
+        var rx = (r - l) / 2;
+        var ry = (b - t) / 2;
+        if(rx > 0 && ry > 0) {
+            var dx = (x - cx) / rx;
+            var dy = (y - cy) / ry;
+            return (dx * dx + dy * dy) <= 1.0;
+        }
+    }
+    return true;
+};
+
+var rectIntersects = function(a, b) {
+    if(!a || !b) return true;
+    return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+};
+
+var mergeRect = function(a, b) {
+    if(!a) return { left = b.left; top = b.top; right = b.right; bottom = b.bottom };
+    return {
+        left   = _math.min(a.left, b.left);
+        top    = _math.min(a.top, b.top);
+        right  = _math.max(a.right, b.right);
+        bottom = _math.max(a.bottom, b.bottom);
+    };
+};
+
+class host {
+    ctor(form, opts) {
+        opts = opts || {};
+        this.form = form;
+        this.controls = {};
+        this.controlsByName = {};
+        this.hoverCtrl = null;
+        this.activeCtrl = null;
+        this.captureCtrl = null;
+        this.focusCtrl = null;
+        this.dirtyRect = null;
+        this.paintScheduled = false;
+        this.onInvalidateCb = opts.onInvalidate;
+        this.createOverlayEditCb = opts.createOverlayEdit;
+        this.gfxFactory = opts.gfxFactory;
+    };
+
+    eachControl = function(fn) {
+        for(i = 1; #this.controls; 1) {
+            if(fn(this.controls[i], i) === false) break;
+        }
+    };
+
+    invalidateRect = function(l, t, r, b) {
+        if(_type(l) == "table") {
+            t = l.top : 0; r = l.right : 0; b = l.bottom : 0; l = l.left : 0;
+        }
+        if(r <= l || b <= t) return;
+        this.dirtyRect = mergeRect(this.dirtyRect, { left = l; top = t; right = r; bottom = b });
+        if(!this.paintScheduled) {
+            this.paintScheduled = true;
+            if(_type(this.onInvalidateCb) == "function") {
+                this.onInvalidateCb(this.dirtyRect);
+            } elseif(this.form && _type(this.form.redraw) == "function") {
+                this.form.redraw();
+            }
+        }
+    };
+
+    invalidate = function(ctrl) {
+        if(!ctrl) {
+            this.dirtyRect = { left = 0; top = 0; right = 0x7FFFFFFF; bottom = 0x7FFFFFFF };
+            if(_type(this.onInvalidateCb) == "function") this.onInvalidateCb(this.dirtyRect);
+            elseif(this.form && _type(this.form.redraw) == "function") this.form.redraw();
+            return;
+        }
+        this.invalidateRect(ctrl[["(left)"]] : 0, ctrl[["(top)"]] : 0,
+                            ctrl[["(right)"]] : 0, ctrl[["(bottom)"]] : 0);
+    };
+
+    paint = function(gfx, dirtyRect) {
+        this.paintScheduled = false;
+        var clip = dirtyRect || this.dirtyRect;
+        this.dirtyRect = null;
+        if(!gfx) return;
+
+        var gs = gfx.save ? gfx.save() : null;
+        if(clip && gfx.setClipRect && clip.right < 0x7FFFFFFF) {
+            gfx.setClipRect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top, 1);
+        }
+
+        for(i = 1; #this.controls; 1) {
+            var c = this.controls[i];
+            if(c && c[["(visible)"]] && !c[["(hide)"]]) {
+                var rc = {
+                    left   = c[["(left)"]] : 0;
+                    top    = c[["(top)"]] : 0;
+                    right  = c[["(right)"]] : 0;
+                    bottom = c[["(bottom)"]] : 0;
+                };
+                if(!clip || rectIntersects(rc, clip)) {
+                    _render.drawControl(c, gfx, rc);
+                }
+            }
+        }
+
+        if(gs && gfx.restore) gfx.restore(gs);
+    };
+
+    hitTest = function(x, y) {
+        for(i = #this.controls; 1; -1) {
+            var c = this.controls[i];
+            if(c && c.notify !== false && !c[["(disabled)"]] && ptInCtrl(c, x, y)) {
+                return c;
+            }
+        }
+        return null;
+    };
+
+    setFocus = function(ctrl) {
+        if(ctrl === this.focusCtrl) return;
+        var prev = this.focusCtrl;
+        if(prev) {
+            if(prev.state) prev.state.focus = false;
+            this.unmountEditOverlay(prev);
+            _state.onStateChange(prev, prev.state, function(c) { this.invalidate(c); });
+            if(_type(prev.onFocusLost) == "function") prev.onFocusLost(ctrl);
+        }
+        this.focusCtrl = ctrl;
+        if(ctrl) {
+            if(!ctrl.state) ctrl.state = {};
+            ctrl.state.focus = true;
+            _state.onStateChange(ctrl, ctrl.state, function(c) { this.invalidate(c); });
+            if(_type(ctrl.onFocusGot) == "function") ctrl.onFocusGot(prev);
+            if(ctrl[["(editable)"]]) this.mountEditOverlay(ctrl);
+        }
+    };
+
+    mountEditOverlay = function(ctrl) {
+        if(!ctrl || ctrl[["(editOverlay)"]]) return;
+        var creator = this.createOverlayEditCb;
+        if(!creator && this.form && _type(this.form.add) == "function") {
+            creator = function(parentForm, spec) {
+                var added = parentForm.add({ _plusOverlayEdit = spec });
+                return added ? added._plusOverlayEdit : null;
+            };
+        }
+        if(!creator) return;
+
+        var dpiX = ctrl.dpiScaleX : 1;
+        var dpiY = ctrl.dpiScaleY : 1;
+        var tp = ctrl.textPadding : { left = 0; right = 0; top = 0; bottom = 0 };
+        var ml = ((ctrl.paddingLeft : 0) + (tp[["left"]] : 0)) * dpiX;
+        var mr = ((ctrl.paddingRight : 0) + (tp[["right"]] : 0)) * dpiX;
+        var mt = ((ctrl.paddingTop : 0) + (tp[["top"]] : 0)) * dpiY;
+        var mb = ((ctrl.paddingBottom : 0) + (tp[["bottom"]] : 0)) * dpiY;
+
+        var edSpec = {
+            cls = "edit";
+            left = _math.floor((ctrl[["(left)"]] : 0) + ml);
+            top = _math.floor((ctrl[["(top)"]] : 0) + mt);
+            right = _math.floor((ctrl[["(right)"]] : 0) - mr);
+            bottom = _math.floor((ctrl[["(bottom)"]] : 0) - mb);
+            text = ctrl[["(text)"]] : "";
+            multiline = ctrl.multiline;
+            password = ctrl.password;
+            align = ctrl.align : "left";
+        };
+        var ed = creator(this.form, edSpec);
+        if(ed) {
+            ctrl[["(editOverlay)"]] = ed;
+            if(_type(ed.setFocus) == "function") ed.setFocus();
+        }
+    };
+
+    unmountEditOverlay = function(ctrl) {
+        if(!ctrl || !ctrl[["(editOverlay)"]]) return;
+        var ed = ctrl[["(editOverlay)"]];
+        ctrl[["(editOverlay)"]] = null;
+        if(ed.text !== null) {
+            ctrl[["(text)"]] = tostring(ed.text);
+        }
+        if(_type(ed.close) == "function") ed.close();
+        this.invalidate(ctrl);
+    };
+
+    dispatchMouseMove = function(x, y, buttons) {
+        var target = this.captureCtrl || this.hitTest(x, y);
+        var prevHover = this.hoverCtrl;
+
+        if(prevHover !== target) {
+            if(prevHover) {
+                if(prevHover.state) {
+                    prevHover.state.hover = false;
+                    prevHover.state.dragging = prevHover.state.active ? true : false;
+                    prevHover.state.active = false;
+                }
+                _state.onStateChange(prevHover, prevHover.state, function(c) { this.invalidate(c); });
+                if(_type(prevHover.onMouseLeave) == "function") prevHover.onMouseLeave(x, y);
+            }
+            this.hoverCtrl = target;
+            if(target) {
+                if(!target.state) target.state = {};
+                target.state.hover = true;
+                if((buttons & 1) && target.state.dragging) target.state.active = true;
+                _state.onStateChange(target, target.state, function(c) { this.invalidate(c); });
+                if(_type(target.onMouseEnter) == "function") target.onMouseEnter(x, y);
+            }
+        }
+
+        if(target) {
+            if((buttons & 1) && target.state && target.state.dragging && _type(target.onMouseDrag) == "function") {
+                target.onMouseDrag(x - (target[["(left)"]] : 0), y - (target[["(top)"]] : 0));
+            }
+            if(_type(target.onMouseMove) == "function") {
+                target.onMouseMove(x - (target[["(left)"]] : 0), y - (target[["(top)"]] : 0));
+            }
+        }
+        return target != null;
+    };
+
+    dispatchMouseLeave = function() {
+        var prev = this.hoverCtrl;
+        if(prev) {
+            this.hoverCtrl = null;
+            if(prev.state) {
+                prev.state.hover = false;
+                prev.state.active = false;
+            }
+            _state.onStateChange(prev, prev.state, function(c) { this.invalidate(c); });
+            if(_type(prev.onMouseLeave) == "function") prev.onMouseLeave(0, 0);
+        }
+    };
+
+    dispatchMouseDown = function(x, y, button) {
+        button = button : 1;
+        var target = this.hitTest(x, y);
+        this.setFocus(target);
+        if(!target) return false;
+
+        this.activeCtrl = target;
+        if(!target.state) target.state = {};
+        if(button == 1) {
+            target.state.active = true;
+            target.state.dragging = true;
+            this.captureCtrl = target;
+        }
+        if(target.radioGroup && target.radioGroup[1] == '#'#) {
+            _state.radioClick(target);
+        }
+        _state.onStateChange(target, target.state, function(c) { this.invalidate(c); });
+        if(_type(target.onMouseDown) == "function") {
+            target.onMouseDown(x - (target[["(left)"]] : 0), y - (target[["(top)"]] : 0), button);
+        }
+        return true;
+    };
+
+    dispatchMouseUp = function(x, y, button) {
+        button = button : 1;
+        var target = this.captureCtrl || this.activeCtrl || this.hitTest(x, y);
+        this.captureCtrl = null;
+        this.activeCtrl = null;
+        if(!target) return false;
+
+        var inside = ptInCtrl(target, x, y);
+        if(target.state) {
+            target.state.dragging = false;
+            if(button == 1) target.state.active = false;
+        }
+
+        var fireClick = (button == 1) && inside;
+        if(fireClick) {
+            if(target.autoCheck || (target[["(skin-setting)"]] && target[["(skin-setting)"]].checked)) {
+                if(target.radioGroup) {
+                    _state.radioClick(target);
+                } else {
+                    target.state.checked = !target.state.checked;
+                }
+            }
+        }
+
+        _state.onStateChange(target, target.state, function(c) { this.invalidate(c); });
+        if(_type(target.onMouseUp) == "function") {
+            target.onMouseUp(x - (target[["(left)"]] : 0), y - (target[["(top)"]] : 0), button);
+        }
+        if(fireClick) {
+            if(_type(target.onMouseClick) == "function") {
+                target.onMouseClick(x - (target[["(left)"]] : 0), y - (target[["(top)"]] : 0));
+            }
+            if(_type(target.oncommand) == "function") {
+                target.oncommand(target.id || 0, 0);
+            }
+        }
+        return true;
+    };
+
+    dispatchMouseWheel = function(x, y, delta) {
+        var target = this.hitTest(x, y) || this.focusCtrl;
+        if(target && _type(target.onMouseWheel) == "function") {
+            target.onMouseWheel(0, 0, delta);
+            return true;
+        }
+        return false;
+    };
+
+    dispatchKeyDown = function(vk, repeat) {
+        if(vk == 0x09/*VK_TAB*/) {
+            if(#this.controls == 0) return false;
+            var idx = 0;
+            for(i = 1; #this.controls; 1) {
+                if(this.controls[i] === this.focusCtrl) { idx = i; break; }
+            }
+            for(step = 1; #this.controls; 1) {
+                var ni = ((idx + step - 1) % #this.controls) + 1;
+                var cand = this.controls[ni];
+                if(cand && cand.notify !== false && !cand[["(disabled)"]] && cand[["(visible)"]] && !cand[["(hide)"]]) {
+                    this.setFocus(cand);
+                    return true;
+                }
+            }
+            return false;
+        }
+        var target = this.focusCtrl;
+        if(!target) return false;
+        if(_type(target.onKeyDown) == "function") {
+            if(target.onKeyDown(vk, repeat)) return true;
+        }
+        if(vk == 0x20/*VK_SPACE*/ || vk == 0x0D/*VK_RETURN*/) {
+            if(!target.state) target.state = {};
+            target.state.active = true;
+            _state.onStateChange(target, target.state, function(c) { this.invalidate(c); });
+            return true;
+        }
+        return false;
+    };
+
+    dispatchKeyUp = function(vk) {
+        var target = this.focusCtrl;
+        if(!target) return false;
+        if(_type(target.onKeyUp) == "function") {
+            if(target.onKeyUp(vk)) return true;
+        }
+        if((vk == 0x20/*VK_SPACE*/ || vk == 0x0D/*VK_RETURN*/) && target.state && target.state.active) {
+            target.state.active = false;
+            if(target.autoCheck || (target[["(skin-setting)"]] && target[["(skin-setting)"]].checked)) {
+                if(target.radioGroup) _state.radioClick(target);
+                else target.state.checked = !target.state.checked;
+            }
+            _state.onStateChange(target, target.state, function(c) { this.invalidate(c); });
+            if(_type(target.onMouseClick) == "function") target.onMouseClick(0, 0);
+            if(_type(target.oncommand) == "function") target.oncommand(target.id || 0, 0);
+            return true;
+        }
+        return false;
+    };
+
+    add = function(name, spec) {
+        if(_type(name) == "table" && spec === null) {
+            var created = {};
+            for(k, v in name) {
+                if(_type(v) == "table") created[k] = this.add(k, v);
+            }
+            return created;
+        }
+        spec = spec || {};
+        var selfHost = this;
+        var l = spec.left : 0;
+        var t = spec.top : 0;
+        var w = spec.width !== null ? spec.width : ((spec.right !== null ? spec.right : l + 100) - l);
+        var h = spec.height !== null ? spec.height : ((spec.bottom !== null ? spec.bottom : t + 32) - t);
+        if(w < 0) w = 0;
+        if(h < 0) h = 0;
+
+        var ctrl = {
+            id = spec.id || (#this.controls + 1);
+            hwnd = this.form ? this.form.hwnd : 0;
+            cls = "plus";
+            className = "Static";
+            windowless = true;
+            parent = this.form;
+            dpiScaleX = 1;
+            dpiScaleY = 1;
+            ["(parentForm)"] = this.form;
+            ["(windowlessHost)"] = this;
+            ["(font)"] = spec.font || (::LOGFONT ? ::LOGFONT() : null);
+            state = { disabled = spec.disabled ? true : false };
+            ["(left)"] = l;
+            ["(top)"] = t;
+            ["(right)"] = l + w;
+            ["(bottom)"] = t + h;
+            ["(visible)"] = spec.hide ? false : true;
+            ["(hide)"] = spec.hide ? true : false;
+            ["(disabled)"] = spec.disabled ? true : false;
+            ["(editable)"] = spec.editable;
+            autoCheck = spec.autoCheck;
+            notify = spec.notify !== null ? spec.notify : true;
+            oncommand = spec.oncommand;
+            onMouseClick = spec.onMouseClick;
+            onMouseDown = spec.onMouseDown;
+            onMouseUp = spec.onMouseUp;
+            onMouseEnter = spec.onMouseEnter;
+            onMouseLeave = spec.onMouseLeave;
+            onMouseMove = spec.onMouseMove;
+            onMouseDrag = spec.onMouseDrag;
+            onMouseWheel = spec.onMouseWheel;
+            onStateChange = spec.onStateChange;
+            onFocusGot = spec.onFocusGot;
+            onFocusLost = spec.onFocusLost;
+            onKeyDown = spec.onKeyDown;
+            onKeyUp = spec.onKeyUp;
+            onDrawBackground = spec.onDrawBackground;
+            onDrawForeground = spec.onDrawForeground;
+            onDrawBorder = spec.onDrawBorder;
+            onDrawString = spec.onDrawString;
+            onDrawComplete = spec.onDrawComplete;
+        };
+
+        _state.initProps(ctrl, spec);
+
+        ctrl.redraw = function() { selfHost.invalidate(owner); };
+        ctrl.redrawTransparent = ctrl.redraw;
+        ctrl.invalidate = ctrl.redraw;
+        ctrl.update = ctrl.redraw;
+        ctrl.predraw = ctrl.redraw;
+        ctrl.preload = function() { return true; };
+        ctrl.fitContent = function() { return true; };
+        ctrl.directDrawBackgroundOnly = function() {};
+        ctrl.enableDpiScaling = function() { return true; };
+        ctrl.orphanWindow = function() { return true; };
+        ctrl.modifyStyle = function() { return 0; };
+        ctrl.modifyStyleEx = function() { return 0; };
+        ctrl.dpiScale = function(x, y) {
+            if(x === null) return 1, 1;
+            if(y === null) return x;
+            return x, y;
+        };
+        ctrl.getFont = function() { return owner[["(font)"]]; };
+        ctrl.setFont = function(f) { owner[["(font)"]] = f; selfHost.invalidate(owner); return f; };
+        ctrl.show = function(flag) {
+            var vis = (flag === null || flag === true || flag != 0);
+            owner[["(visible)"]] = vis;
+            owner[["(hide)"]] = !vis;
+            selfHost.invalidate(owner);
+        };
+        ctrl.getRect = function() {
+            return {
+                left = owner[["(left)"]]; top = owner[["(top)"]];
+                right = owner[["(right)"]]; bottom = owner[["(bottom)"]];
+            };
+        };
+        ctrl.getClientRect = function() {
+            return {
+                left = 0; top = 0;
+                right = (owner[["(right)"]] - owner[["(left)"]]);
+                bottom = (owner[["(bottom)"]] - owner[["(top)"]]);
+            };
+        };
+        ctrl.getPos = function() {
+            var l2 = owner[["(left)"]] : 0;
+            var t2 = owner[["(top)"]] : 0;
+            return l2, t2, (owner[["(right)"]] : 0) - l2, (owner[["(bottom)"]] : 0) - t2;
+        };
+        ctrl.setPos = function(x, y, cx, cy) {
+            selfHost.invalidate(owner);
+            if(x !== null) owner[["(left)"]] = x;
+            if(y !== null) owner[["(top)"]] = y;
+            if(cx !== null) owner[["(right)"]] = owner[["(left)"]] + cx;
+            if(cy !== null) owner[["(bottom)"]] = owner[["(top)"]] + cy;
+            selfHost.invalidate(owner);
+        };
+        ctrl.setFocus = function(text) {
+            if(text !== null) owner.text = text;
+            selfHost.setFocus(owner);
+        };
+        ctrl.skin = function(s, clone) {
+            _state.applySkin(owner, s, clone, function(c) { selfHost.invalidate(c); });
+        };
+        ctrl.setSkin = ctrl.skin;
+        ctrl.getSkin = function() { return owner[["(skin-setting)"]]; };
+        ctrl.setBackground = function(bmp, cacheName, redraw) {
+            if(redraw === null) redraw = true;
+            if(_type(bmp) == "number") {
+                owner[["(background)"]] = null;
+                owner.backgroundColor = _state.toArgb(bmp);
+            } else {
+                owner.backgroundColor = null;
+                owner[["(background)"]] = bmp;
+            }
+            if(redraw) selfHost.invalidate(owner);
+        };
+        ctrl.getBackground = function() { return owner[["(background)"]]; };
+        ctrl.setForeground = function(bmp, cacheName, redraw) {
+            if(redraw === null) redraw = true;
+            if(_type(bmp) == "number") {
+                owner[["(foreground)"]] = null;
+                owner.foregroundColor = _state.toArgb(bmp);
+            } else {
+                owner.foregroundColor = null;
+                owner[["(foreground)"]] = bmp;
+            }
+            if(redraw) selfHost.invalidate(owner);
+        };
+        ctrl.getForeground = function() { return owner[["(foreground)"]]; };
+        ctrl.setRepeat = function(r) { owner[["(repeat)"]] = r; selfHost.invalidate(owner); };
+        ctrl.setIconColor = function(c) { owner.iconColor = _state.toArgb(c); selfHost.invalidate(owner); };
+        ctrl.setImageAttributes = function(ia) { owner[["(imageAttributes)"]] = ia; selfHost.invalidate(owner); };
+        ctrl.setProgressRange = function(mn, mx) {
+            owner[["(progress-min)"]] = mn : 0;
+            owner[["(progress-max)"]] = mx : 100;
+            owner[["(progress-range)"]] = owner[["(progress-max)"]] - owner[["(progress-min)"]];
+            selfHost.invalidate(owner);
+        };
+        ctrl.setPieRange = function(mn, mx) {
+            owner[["(progress-pie)"]] = true;
+            owner.setProgressRange(mn, mx);
+        };
+        ctrl.setTrackbarRange = function(mn, mx) {
+            owner[["(progress-trackbar)"]] = true;
+            owner.setProgressRange(mn, mx);
+        };
+        ctrl.stepProgress = function(step, redraw) {
+            var cur = owner.progressPos;
+            owner.progressPos = cur + (step || 1);
+            if(redraw !== false) selfHost.invalidate(owner);
+            return owner.progressPos;
+        };
+        ctrl.startAnimation = function(interval, ...) {
+            owner.stopAnimation();
+            var args = { ... };
+            var cSelf = owner;
+            if(selfHost.form && _type(selfHost.form.setInterval) == "function") {
+                owner[["(animTid)"]] = selfHost.form.setInterval(function() {
+                    if(_type(cSelf.onAnimation) == "function") {
+                        var r = cSelf.onAnimation(cSelf[["(animState)"]], _table.unpack(args));
+                        if(r === false || r === null) { cSelf.stopAnimation(); return false; }
+                        cSelf[["(animState)"]] = r;
+                    }
+                    selfHost.invalidate(cSelf);
+                }, interval || 100);
+            }
+            return owner[["(animTid)"]];
+        };
+        ctrl.stopAnimation = function() {
+            if(owner[["(animTid)"]] && selfHost.form && _type(selfHost.form.clearInterval) == "function") {
+                selfHost.form.clearInterval(owner[["(animTid)"]]);
+            }
+            owner[["(animTid)"]] = null;
+        };
+        ctrl.radioClick = function() {
+            _state.radioClick(owner);
+            _state.onStateChange(owner, owner.state, function(c) { selfHost.invalidate(c); });
+        };
+        ctrl.radioValue = function() { return _state.radioValue(owner); };
+        ctrl[["(onStateChange)"]] = function(st) {
+            _state.onStateChange(owner, st, function(c) { selfHost.invalidate(c); });
+        };
+        ctrl.close = function() {
+            owner.stopAnimation();
+            selfHost.remove(owner);
+        };
+        ctrl.addCtrl = function(specOrMap) {
+            if(_type(specOrMap) != "table") return null;
+            if(specOrMap.cls) {
+                var sub = ..table.assign({}, specOrMap);
+                if(sub.left === null) {
+                    if(sub.marginRight !== null && sub.width !== null) {
+                        sub.left = (owner[["(right)"]] : 0) - sub.width - sub.marginRight;
+                    } else {
+                        sub.left = owner[["(left)"]] : 0;
+                    }
+                }
+                if(sub.top === null) sub.top = owner[["(top)"]] : 0;
+                if(sub.cls == "plus") {
+                    var nm = "_sub_" ++ tostring(owner.id) ++ "_" ++ tostring(#selfHost.controls + 1);
+                    return selfHost.add(nm, sub);
+                }
+                if(selfHost.form && _type(selfHost.form.add) == "function") {
+                    var nm = "_sub_" ++ tostring(owner.id) ++ "_" ++ tostring(#selfHost.controls + 1);
+                    var added = selfHost.form.add({ [nm] = sub });
+                    return added ? added[nm] : null;
+                }
+                return null;
+            }
+            if(selfHost.form && _type(selfHost.form.add) == "function") {
+                return selfHost.form.add(specOrMap);
+            }
+            return null;
+        };
+        if(spec.editable) {
+            ctrl.editBox = {
+                setCueBannerText = function(s) { ctrl[["(cue)"]] = s; };
+                showInfoTip = function() {};
+                showErrorTip = function() {};
+                setFocus = function() { ctrl.setFocus(); };
+                selectAll = function() {};
+                disableInputMethod = function() {};
+                passwordChar = spec.passwordChar;
+            };
+            ctrl.editBox@ = {
+                _get = function(k) {
+                    if(k == "text") return ctrl.text;
+                    if(k == "passwordChar") return ctrl[["(passwordChar)"]];
+                    return null;
+                };
+                _set = function(k, v) {
+                    if(k == "text") { ctrl.text = v; return; }
+                    if(k == "passwordChar") { ctrl[["(passwordChar)"]] = v; return; }
+                    owner[[k]] = v;
+                };
+            };
+        }
+
+        ctrl@ = {
+            _get = function(k) {
+                if(k == "text") return owner[["(text)"]] : "";
+                if(k == "bgcolor") return owner.backgroundColor;
+                if(k == "forecolor") return owner.foregroundColor;
+                if(k == "color") return owner.argbColor;
+                if(k == "iconText") return owner[["(iconText)"]];
+                if(k == "background") return owner[["(background)"]] || owner.backgroundColor;
+                if(k == "foreground") return owner[["(foreground)"]] || owner.foregroundColor;
+                if(k == "repeat") return owner[["(repeat)"]];
+                if(k == "foreRepeat") return owner[["(foreRepeat)"]];
+                if(k == "checked") return owner.state ? (owner.state.checked ? true : false) : false;
+                if(k == "disabled") return owner[["(disabled)"]];
+                if(k == "disabledText") return owner[["(disabledText)"]];
+                if(k == "hide") return owner[["(hide)"]];
+                if(k == "visible") return owner[["(visible)"]];
+                if(k == "editable") return owner[["(editable)"]];
+                if(k == "left") return owner[["(left)"]];
+                if(k == "top") return owner[["(top)"]];
+                if(k == "right") return owner[["(right)"]];
+                if(k == "bottom") return owner[["(bottom)"]];
+                if(k == "width") return (owner[["(right)"]] : 0) - (owner[["(left)"]] : 0);
+                if(k == "height") return (owner[["(bottom)"]] : 0) - (owner[["(top)"]] : 0);
+                if(k == "progressPos") {
+                    if(!owner[["(progress-range)"]]) return 0;
+                    return (owner[["(progress-pos)"]] : 0) + (owner[["(progress-min)"]] : 0);
+                }
+                if(k == "progressPercentage") {
+                    if(!owner[["(progress-range)"]]) return 0;
+                    return _math.round(((owner[["(progress-pos)"]] : 0) / owner[["(progress-range)"]]) * 100);
+                }
+                return null;
+            };
+            _set = function(k, v) {
+                if(k == "text") {
+                    owner[["(text)"]] = v !== null ? tostring(v) : "";
+                    if(owner[["(editOverlay)"]]) owner[["(editOverlay)"]].text = owner[["(text)"]];
+                    selfHost.invalidate(owner);
+                } elseif(k == "bgcolor") {
+                    owner.setBackground(v, null, true);
+                } elseif(k == "forecolor") {
+                    owner.setForeground(v, null, true);
+                } elseif(k == "color") {
+                    owner.argbColor = _state.toArgb(v);
+                    selfHost.invalidate(owner);
+                } elseif(k == "iconText") {
+                    owner[["(iconText)"]] = v;
+                    selfHost.invalidate(owner);
+                } elseif(k == "background") {
+                    owner.setBackground(v, null, true);
+                } elseif(k == "foreground") {
+                    owner.setForeground(v, null, true);
+                } elseif(k == "repeat") {
+                    owner[["(repeat)"]] = v;
+                    selfHost.invalidate(owner);
+                } elseif(k == "foreRepeat") {
+                    owner[["(foreRepeat)"]] = v;
+                    selfHost.invalidate(owner);
+                } elseif(k == "checked") {
+                    if(!owner.state) owner.state = {};
+                    v = v ? true : false;
+                    if(v != (owner.state.checked ? true : false)) {
+                        if(v && owner.radioGroup) _state.radioClick(owner);
+                        else owner.state.checked = v;
+                        _state.onStateChange(owner, owner.state, function(c) { selfHost.invalidate(c); });
+                    }
+                } elseif(k == "disabled") {
+                    v = v ? true : false;
+                    owner[["(disabled)"]] = v;
+                    if(!owner.state) owner.state = {};
+                    owner.state.disabled = v;
+                    _state.onStateChange(owner, owner.state, function(c) { selfHost.invalidate(c); });
+                } elseif(k == "disabledText") {
+                    if(owner[["(disTextTid)"]] && selfHost.form && _type(selfHost.form.clearInterval) == "function") {
+                        selfHost.form.clearInterval(owner[["(disTextTid)"]]);
+                        owner[["(disTextTid)"]] = null;
+                    }
+                    if(v === null || v === false) {
+                        if(owner[["(savedText)"]] !== null) {
+                            owner.text = owner[["(savedText)"]];
+                            owner[["(savedText)"]] = null;
+                        }
+                        owner.disabled = false;
+                        owner[["(disabledText)"]] = null;
+                    } else {
+                        if(owner[["(savedText)"]] === null) owner[["(savedText)"]] = owner.text;
+                        owner[["(disabledText)"]] = v;
+                        owner.disabled = true;
+                        if(_type(v) == "table" && #v > 0 && selfHost.form && _type(selfHost.form.setInterval) == "function") {
+                            var idx = 1;
+                            var cSelf = owner;
+                            cSelf.text = tostring(v[1]);
+                            cSelf[["(disTextTid)"]] = selfHost.form.setInterval(function() {
+                                idx = (idx % #v) + 1;
+                                cSelf.text = tostring(v[idx]);
+                            }, 150);
+                        } else {
+                            owner.text = tostring(v);
+                        }
+                    }
+                } elseif(k == "hide") {
+                    owner[["(hide)"]] = v ? true : false;
+                    owner[["(visible)"]] = !owner[["(hide)"]];
+                    selfHost.invalidate(owner);
+                } elseif(k == "visible") {
+                    owner[["(visible)"]] = v ? true : false;
+                    owner[["(hide)"]] = !owner[["(visible)"]];
+                    selfHost.invalidate(owner);
+                } elseif(k == "editable") {
+                    owner[["(editable)"]] = v;
+                    if(!v) selfHost.unmountEditOverlay(owner);
+                } elseif(k == "progressPos") {
+                    if(owner[["(progress-range)"]]) {
+                        owner[["(progress-pos)"]] = (tonumber(v) || 0) - (owner[["(progress-min)"]] : 0);
+                        selfHost.invalidate(owner);
+                    }
+                } elseif(k == "progressPercentage") {
+                    if(owner[["(progress-range)"]]) {
+                        owner[["(progress-pos)"]] = owner[["(progress-range)"]] * ((tonumber(v) || 0) / 100);
+                        selfHost.invalidate(owner);
+                    }
+                } else {
+                    owner[[k]] = v;
+                }
+            };
+        };
+
+        _table.push(this.controls, ctrl);
+        if(_type(name) == "string") {
+            this.controlsByName[name] = ctrl;
+            if(this.form) this.form[[name]] = ctrl;
+        }
+        this.invalidate(ctrl);
+        return ctrl;
+    };
+
+    remove = function(ctrl) {
+        if(!ctrl) return;
+        if(this.hoverCtrl === ctrl) this.hoverCtrl = null;
+        if(this.activeCtrl === ctrl) this.activeCtrl = null;
+        if(this.captureCtrl === ctrl) this.captureCtrl = null;
+        if(this.focusCtrl === ctrl) this.focusCtrl = null;
+        this.unmountEditOverlay(ctrl);
+        this.invalidate(ctrl);
+        for(i = 1; #this.controls; 1) {
+            if(this.controls[i] === ctrl) {
+                _table.remove(this.controls, i);
+                break;
+            }
+        }
+    };
+}
