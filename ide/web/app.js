@@ -1195,7 +1195,12 @@
     //   4. WinUI first -> Console (win.form before console.open/log)             -> DETACHED_PROCESS   (zero console at startup; AllocConsole pops on demand!)
     const isAardioLang = (doc.lang === 'aardio' || doc.lang === 'aardio-jit' || doc.lang === 'aardio-spec');
     const srcText = doc.text || '';
-    const hasWinUi = isAardioLang && (/\bwin\.loopMessage\s*\(/.test(srcText) || /\bwin\.form\s*\(/.test(srcText));
+    const hasWinUi = isAardioLang && (
+      /\bimport\s+win\.ui\b/.test(srcText) ||
+      /\bwin\.loopMessage\s*\(/.test(srcText) ||
+      /\bwin\.form\s*\(/.test(srcText) ||
+      /\bwin\.loadForm\s*\(/.test(srcText)
+    );
     const hasConsole = isAardioLang && (
       /\bimport\s+console\b/.test(srcText) ||
       /\bconsole\.(open|log|pause|more|getText|setTitle|setColor|writeColorText|writeText|loading|askYesNo|choice)\s*\(/.test(srcText) ||
@@ -1207,7 +1212,7 @@
         launchMode = 'console';
       } else if (hasConsole && hasWinUi) {
         const mCon = /\b(?:console\.(?:open|log|print|printf|dump|varDump|write|writeText|writeColorText|setTitle|setColor|box|loading|pause|more|getText)|io\.open)\s*\(/.exec(srcText);
-        const mWin = /\bwin\.form\s*\(/.exec(srcText);
+        const mWin = /\b(?:import\s+win\.ui|win\.form\s*\()/.exec(srcText);
         if (mCon && mWin && mCon.index < mWin.index) {
           launchMode = 'console';
         } else {
@@ -1221,7 +1226,10 @@
         if (k === (doc.tabKey || doc.path) || k === doc.path) continue;
         const sib = tabs.get(k);
         if (!sib || sib.kind !== 'code' || !sib.text) continue;
-        if (/\bwin\.loopMessage\s*\(/.test(sib.text) || /\bwin\.form\s*\(/.test(sib.text)) continue;
+        // Only preload cross-language sibling scripts (e.g. Lua/JS/PHP/Teal/Starlark);
+        // aardio project modules/pages are loaded on demand via `import` / `loadcode`.
+        if (sib.lang === 'aardio' || sib.lang === 'aardio-jit' || sib.lang === 'aardio-spec') continue;
+        if (/\bimport\s+win\.ui\b/.test(sib.text) || /\bwin\.loopMessage\s*\(/.test(sib.text) || /\bwin\.form\s*\(/.test(sib.text)) continue;
         if (/\bimport\s+console\b/.test(sib.text) || /\bconsole\.(open|log|pause|more|setTitle|writeColorText)\s*\(/.test(sib.text)) continue;
         preloads.push({ path: sib.path, lang: sib.lang, code: sib.text });
       }
