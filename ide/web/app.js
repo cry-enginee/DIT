@@ -2351,7 +2351,8 @@
     const doc = targetInfo.doc || getActiveCodeDoc();
     const publishMode = (bmPublishMode && bmPublishMode.value === 'multi') ? 'multi' : 'single';
     const payloadFormat = (bmPayloadFormat && bmPayloadFormat.value === 'source') ? 'source' : 'bytecode';
-    const target = (bmTarget && bmTarget.value) || 'auto';
+    const requestedTarget = (bmTarget && bmTarget.value) || 'auto';
+    const target = (requestedTarget === 'auto' && currentRuntimeArch === 'x86') ? 'win-x86' : requestedTarget;
     const subsystem = (bmSubsystem && bmSubsystem.value) || 'auto';
     const outDir = (bmOutDir && bmOutDir.value.trim()) || '';
     const buildRoot = targetInfo.rootDir || '';
