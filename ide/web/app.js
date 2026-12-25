@@ -1239,6 +1239,8 @@
         appendOutput(`[${modeTag}] ✓ 已启动 ${doc.path} (PID ${gr.pid})${plInfo}`, true);
         statusLeft.textContent = `已启动: ${doc.path} (PID ${gr.pid})`;
         runtimeMgr.refresh();
+        setTimeout(() => runtimeMgr.refresh(), 250);
+        setTimeout(() => runtimeMgr.refresh(), 900);
       } else {
         appendOutput(`[${modeTag}] ✗ 启动失败: ${(gr && gr.error) || 'unknown error'}`, true);
       }
@@ -1527,20 +1529,37 @@
         await refreshProjectExplorer();
       }
     },
+    onGuiOutput: (outList) => {
+      const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
+      const guiTag = (osName === 'macos') ? 'macOS GUI' : ((osName === 'linux') ? 'Linux GUI' : 'Win32 GUI');
+      for (const o of outList) {
+        const txt = String(o && o.output || '').replace(/\r\n/g, '\n').trimEnd();
+        if (!txt) continue;
+        appendOutput(`[${guiTag} · PID ${o.pid}] ${txt}`, true);
+        if (/\b(?:Traceback|E_[A-Z0-9_]+)\b/.test(txt)) {
+          switchBottomTab('output');
+          window.DitSetStatus(`运行时报错: ${o.path || 'main.aardio'} (已捕获到输出台)`, 'warn');
+        }
+      }
+    },
     onGuiExited: (exitedList) => {
       const osName = (runtimeMgr && runtimeMgr.lastStatus && runtimeMgr.lastStatus.process && runtimeMgr.lastStatus.process.os) || '';
       const guiTag = (osName === 'macos') ? 'macOS GUI' : ((osName === 'linux') ? 'Linux GUI' : 'Win32 GUI');
       for (const t of exitedList) {
         const dur = window.DitUtils.fmtUptime(t.uptimeMs || 0);
         const ec = t.exitCode != null ? t.exitCode : 0;
+        const outTxt = (t.output && String(t.output).trim()) ? String(t.output).trim() : '';
         const msg = `[${guiTag}] ■ 已退出 ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec}, 运行 ${dur})`;
         appendOutput(msg, true);
-        if (t.output && String(t.output).trim()) {
-          appendOutput(String(t.output).trim(), true);
+        if (outTxt) {
+          appendOutput(outTxt, true);
         }
-        statusLeft.textContent = ec === 0
-          ? `窗体已退出: ${t.path || 'main.aardio'} (PID ${t.pid})`
-          : `窗体异常退出: ${t.path || 'main.aardio'} (PID ${t.pid}, exit=${ec})`;
+        if (ec !== 0 || (outTxt && /\b(?:Traceback|E_[A-Z0-9_]+)\b/.test(outTxt))) {
+          switchBottomTab('output');
+          window.DitSetStatus(`运行出错退出: ${t.path || 'main.aardio'} (exit=${ec})`, 'err');
+        } else {
+          statusLeft.textContent = `窗体已退出: ${t.path || 'main.aardio'} (PID ${t.pid})`;
+        }
         if (typeof historyMgr !== 'undefined' && historyMgr) {
           historyMgr.recordRun({ kind: 'gui', path: t.path || 'main.aardio', projectId: t.projectId || '', rootDir: activeProjectDir, lang: 'aardio', ok: ec === 0, exitCode: ec, elapsedMs: t.uptimeMs || 0, summary: `PID ${t.pid} 退出 (${dur})` });
         }

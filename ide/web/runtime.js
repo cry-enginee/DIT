@@ -357,6 +357,9 @@ class DitRuntimeManager {
             tasks: Array.isArray(gui.tasks) ? gui.tasks : []
           }
         : { count: 0, totalRssBytes: 0, tasks: [] };
+      if (gui && gui.ok && Array.isArray(gui.outputs) && gui.outputs.length && this.cb.onGuiOutput) {
+        this.cb.onGuiOutput(gui.outputs);
+      }
       if (gui && gui.ok && Array.isArray(gui.exited) && gui.exited.length && this.cb.onGuiExited) {
         this.cb.onGuiExited(gui.exited);
       }

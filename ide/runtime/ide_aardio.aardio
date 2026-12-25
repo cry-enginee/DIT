@@ -701,6 +701,7 @@ var getProcApi = function(){
 		getExitCode = k32.api("GetExitCodeProcess", "bool(addr h, pointer code)");
 		terminate = k32.api("TerminateProcess", "bool(addr h, INT code)");
 		closeHandle = k32.api("CloseHandle", "bool(addr h)");
+		createFileW = k32.api("CreateFileW", "addr(pointer path, INT access, INT share, pointer sa, INT disp, INT flags, addr tmpl)");
 		getMemInfo = psapi ? psapi.api("GetProcessMemoryInfo", "bool(addr h, pointer pmc, INT cb)") : null;
 		getTopWindow = u32.api("GetTopWindow", "addr(addr h)");
 		getWindow = u32.api("GetWindow", "addr(addr h, INT cmd)");
@@ -754,10 +755,10 @@ var isHwndTopmost = function(api, hwnd){
 //     console later via console.open()/io.open() -> AllocConsole() (Scenario 4)!
 // Keep STARTUPINFOA.dwFlags = 0 so the child process's first ShowWindow displays normally!
 // Returns (ok, pid, hProcess); caller owns hProcess for live monitoring and termination.
-var spawnManagedProcess = function(cmdLine, workDir, launchMode){
+var spawnManagedProcess = function(cmdLine, workDir, launchMode, logPath){
 	var api = getProcApi();
 	var is64 = api.is64;
-	// STARTUPINFOA: x64=104B, x86=68B; only cb set (dwFlags=0 so GUI ShowWindow is NOT forced SW_HIDE!)
+	// STARTUPINFOA: x64=104B, x86=68B; keep STARTF_USESHOWWINDOW clear so GUI ShowWindow is never forced hidden
 	var siSize = is64 ? 104 : 68;
 	var si = raw.buffer(siSize, string.char(siSize, 0, 0, 0));
 	// PROCESS_INFORMATION: x64=24B (hProc@1, hThr@9, pid@17), x86=16B (hProc@1, hThr@5, pid@9)
@@ -769,8 +770,29 @@ var spawnManagedProcess = function(cmdLine, workDir, launchMode){
 		var cwdW = string.toUtf16(workDir);
 		cwdBuf = raw.buffer(#cwdW + 4, cwdW);
 	}
+	var hLog = 0;
+	var inherit = false;
+	if(launchMode != "console" && logPath && #logPath > 0 && api.createFileW){
+		var saSize = is64 ? 24 : 12;
+		var sa = raw.buffer(saSize);
+		bufWriteU32(sa, 1, saSize);
+		bufWriteU32(sa, is64 ? 17 : 9, 1); // bInheritHandle = TRUE
+		var logW = string.toUtf16(logPath);
+		var logBuf = raw.buffer(#logW + 4, logW);
+		hLog = api.createFileW(logBuf, 0x40000000/*GENERIC_WRITE*/, 3/*SHARE_RW*/, sa, 2/*CREATE_ALWAYS*/, 0x80/*NORMAL*/, 0);
+		if(hLog && hLog != -1 && hLog != 0xFFFFFFFF){
+			bufWriteU32(si, is64 ? 61 : 45, 0x00000100/*STARTF_USESTDHANDLES*/);
+			bufWritePtr(si, is64 ? 81 : 57, 0, is64);
+			bufWritePtr(si, is64 ? 89 : 61, hLog, is64);
+			bufWritePtr(si, is64 ? 97 : 65, hLog, is64);
+			inherit = true;
+		} else {
+			hLog = 0;
+		}
+	}
 	var cflags = (launchMode == "console") ? 0x00000010/*CREATE_NEW_CONSOLE*/ : 0x00000008/*DETACHED_PROCESS*/;
-	var ok = api.createProcessW(null, cmdBuf, null, null, false, cflags, null, cwdBuf, si, pi);
+	var ok = api.createProcessW(null, cmdBuf, null, null, inherit, cflags, null, cwdBuf, si, pi);
+	if(hLog) api.closeHandle(hLog);
 	if(ok){
 		var hProc = bufReadPtr(pi, 1, is64);
 		var hThr = bufReadPtr(pi, is64 ? 9 : 5, is64);
@@ -1184,7 +1206,13 @@ aau.launch_gui = function(req){
 	if((!runCwd || #runCwd == 0) && !isTemp){
 		runCwd = pathParent(fullScript);
 	}
-	var ok, pid, hProc = spawnManagedProcess(cmd, runCwd, launchMode);
+	var winLogPath = null;
+	if(launchMode != "console"){
+		__guiSeq = __guiSeq + 1;
+		winLogPath = tmpDir ++ "dit_gui_log_" ++ tag ++ "_" ++ tostring(__guiSeq) ++ ".txt";
+		table.push(tempFiles, winLogPath);
+	}
+	var ok, pid, hProc = spawnManagedProcess(cmd, runCwd, launchMode, winLogPath);
 	if(!ok){
 		cleanupTaskFiles({ tempFiles = tempFiles });
 		return { ok = false; launched = false; error = "CreateProcessW failed for: " ++ exe };
@@ -1198,6 +1226,8 @@ aau.launch_gui = function(req){
 		projectId = projId;
 		path = reqPath || "win_demo.aardio";
 		scriptPath = fullScript;
+		logFile = winLogPath;
+		logOffset = 0;
 		isTemp = isTemp;
 		tempFiles = tempFiles;
 		preloaded = preloadedNames;
@@ -1216,6 +1246,18 @@ aau.launch_gui = function(req){
 	};
 }
 
+var readGuiLogDelta = function(t){
+	if(!t || !t.logFile || !io.exist(t.logFile)) return "";
+	var lf = io.open(t.logFile, "rb");
+	if(!lf) return "";
+	var off = tonumber(t.logOffset) || 0;
+	if(off > 0) lf.seek("set", off);
+	var chunk = lf.read(32768) || "";
+	lf.close();
+	if(#chunk > 0) t.logOffset = off + #chunk;
+	return chunk;
+}
+
 // Query live managed GUI child processes (reaps exited handles & temp files automatically)
 aau.gui_status = function(req){
 	shared.ide = shared.ide || {};
@@ -1223,12 +1265,13 @@ aau.gui_status = function(req){
 	var now = time.tick();
 	var keep = {};
 	var out = {};
+	var outputs = {};
 	var exited = {};
 	var totalRss = 0;
 
 	if(_OS != "windows"){
 		if(#list == 0){
-			return { ok = true; count = 0; totalRssBytes = 0; tasks = {}; exited = {}; engine = "aardio" };
+			return { ok = true; count = 0; totalRssBytes = 0; tasks = {}; outputs = {}; exited = {}; engine = "aardio" };
 		}
 		// Single lightweight `ps` call for all tracked PIDs (alive check + RSS in KB)
 		var pidParts = {};
@@ -1254,8 +1297,18 @@ aau.gui_status = function(req){
 			var t = list[i];
 			if(!t) continue;
 			var rss = aliveRss[t.pid];
-			if(rss != null){
+			var alive = (rss != null);
+			var logDelta = readGuiLogDelta(t);
+			if(alive){
 				totalRss = totalRss + rss;
+				if(#logDelta > 0){
+					table.push(outputs, {
+						pid = t.pid;
+						projectId = t.projectId || "";
+						path = t.path || "main.aardio";
+						output = logDelta;
+					});
+				}
 				table.push(keep, t);
 				table.push(out, {
 					pid = t.pid;
@@ -1269,21 +1322,21 @@ aau.gui_status = function(req){
 				});
 			} else {
 				var upMs = (now >= t.startedMs) ? (now - t.startedMs) : 0;
-				var logTxt = "";
+				var fullLog = "";
 				if(t.logFile && io.exist(t.logFile)){
 					var lf = io.open(t.logFile, "rb");
 					if(lf){
-						logTxt = string.trim(lf.read(4096) || "");
+						fullLog = lf.read(16384) || "";
 						lf.close();
 					}
 				}
-				var hasErr = (#logTxt > 0) && (string.indexOf(logTxt, "Traceback") || string.indexOf(logTxt, "E_") || string.indexOf(logTxt, "Error"));
+				var hasErr = (#fullLog > 0) && (string.indexOf(fullLog, "Traceback") || string.indexOf(fullLog, "E_") || string.indexOf(fullLog, "Error"));
 				table.push(exited, {
 					pid = t.pid;
 					projectId = t.projectId || "";
 					path = t.path || "main.aardio";
 					exitCode = hasErr ? 1 : 0;
-					output = logTxt;
+					output = string.trim(logDelta || "");
 					uptimeMs = upMs;
 				});
 				cleanupTaskFiles(t);
@@ -1295,6 +1348,7 @@ aau.gui_status = function(req){
 			count = #out;
 			totalRssBytes = totalRss;
 			tasks = out;
+			outputs = outputs;
 			exited = exited;
 			engine = "aardio"
 		};
@@ -1306,11 +1360,20 @@ aau.gui_status = function(req){
 		var t = list[i];
 		if(t){
 			var alive, exitCode = queryProcExit(api, t.hProcess);
+			var logDelta = readGuiLogDelta(t);
 			if(alive){
 				var rss = queryProcRss(api, t.hProcess);
 				var hwnd = findMainHwndByPid(api, t.pid);
 				var topmost = isHwndTopmost(api, hwnd);
 				totalRss = totalRss + rss;
+				if(#logDelta > 0){
+					table.push(outputs, {
+						pid = t.pid;
+						projectId = t.projectId || "";
+						path = t.path || "main.aardio";
+						output = logDelta;
+					});
+				}
 				table.push(keep, t);
 				table.push(out, {
 					pid = t.pid;
@@ -1329,6 +1392,7 @@ aau.gui_status = function(req){
 					projectId = t.projectId || "";
 					path = t.path || "main.aardio";
 					exitCode = exitCode;
+					output = string.trim(logDelta || "");
 					uptimeMs = upMs;
 				});
 				if(t.hProcess) api.closeHandle(t.hProcess);
@@ -1342,6 +1406,7 @@ aau.gui_status = function(req){
 		count = #out;
 		totalRssBytes = totalRss;
 		tasks = out;
+		outputs = outputs;
 		exited = exited;
 		engine = "aardio-jit"
 	};
