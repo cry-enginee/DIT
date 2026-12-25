@@ -225,6 +225,166 @@
     return null;
   }
 
+  let _ctxMenuEl = null;
+
+  function closeContextMenu() {
+    if (_ctxMenuEl) {
+      _ctxMenuEl.remove();
+      _ctxMenuEl = null;
+    }
+  }
+
+  function showContextMenu(x, y, items) {
+    closeContextMenu();
+    if (!Array.isArray(items) || !items.length) return;
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu';
+    for (const it of items) {
+      if (!it) continue;
+      if (it.sep) {
+        const hr = document.createElement('div');
+        hr.className = 'ctx-sep';
+        menu.appendChild(hr);
+        continue;
+      }
+      const row = document.createElement('div');
+      row.className = 'ctx-item' + (it.disabled ? ' disabled' : '');
+      const lbl = document.createElement('span');
+      lbl.textContent = it.label || '';
+      row.appendChild(lbl);
+      if (it.shortcut) {
+        const sc = document.createElement('span');
+        sc.className = 'ctx-k';
+        sc.textContent = it.shortcut;
+        row.appendChild(sc);
+      }
+      if (!it.disabled && typeof it.fn === 'function') {
+        row.addEventListener('mousedown', (ev) => {
+          // Preserve textarea/input selection until click commits
+          ev.preventDefault();
+        });
+        row.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          closeContextMenu();
+          it.fn();
+        });
+      }
+      menu.appendChild(row);
+    }
+    menu.style.visibility = 'hidden';
+    document.body.appendChild(menu);
+    const mw = menu.offsetWidth || 200;
+    const mh = menu.offsetHeight || 180;
+    const left = Math.max(6, Math.min(x, window.innerWidth - mw - 6));
+    const top = Math.max(6, Math.min(y, window.innerHeight - mh - 6));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.style.visibility = 'visible';
+    _ctxMenuEl = menu;
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', closeContextMenu);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeContextMenu();
+    });
+    window.addEventListener('blur', closeContextMenu);
+    window.addEventListener('resize', closeContextMenu);
+  }
+
+  async function clipboardCopy(text) {
+    const str = String(text == null ? '' : text);
+    if (!str) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(str);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch (_) {}
+    return false;
+  }
+
+  async function clipboardReadText() {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        return await navigator.clipboard.readText();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function buildTextInputMenuItems(el, onMutate) {
+    if (!el) return [];
+    const s = el.selectionStart != null ? el.selectionStart : 0;
+    const e = el.selectionEnd != null ? el.selectionEnd : 0;
+    const hasSel = e > s;
+    const readOnly = !!el.readOnly || !!el.disabled;
+    const selText = hasSel ? String(el.value || '').slice(s, e) : '';
+    const replaceSel = (text) => {
+      el.focus();
+      if (typeof onMutate === 'function') onMutate('before', el);
+      if (typeof el.setRangeText === 'function') {
+        el.setRangeText(text, s, e, 'end');
+      } else {
+        const v = String(el.value || '');
+        el.value = v.slice(0, s) + text + v.slice(e);
+      }
+      if (typeof onMutate === 'function') onMutate('after', el);
+      else el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    return [
+      {
+        label: '✂ 剪切',
+        shortcut: 'Ctrl+X',
+        disabled: readOnly || !hasSel,
+        fn: async () => {
+          await clipboardCopy(selText);
+          replaceSel('');
+        }
+      },
+      {
+        label: '📋 复制',
+        shortcut: 'Ctrl+C',
+        disabled: !hasSel,
+        fn: () => clipboardCopy(selText)
+      },
+      {
+        label: '📥 粘贴',
+        shortcut: 'Ctrl+V',
+        disabled: readOnly,
+        fn: async () => {
+          const txt = await clipboardReadText();
+          if (txt != null) {
+            replaceSel(txt);
+          } else {
+            el.focus();
+            try { document.execCommand('paste'); } catch (_) {}
+          }
+        }
+      },
+      { sep: true },
+      {
+        label: '全选',
+        shortcut: 'Ctrl+A',
+        disabled: !String(el.value || '').length,
+        fn: () => {
+          el.focus();
+          el.select();
+        }
+      }
+    ];
+  }
+
   window.DitUtils = {
     escHtml,
     fmtBytes,
@@ -237,6 +397,10 @@
     debounce,
     bindSplitter,
     pickFolder,
-    pickFile
+    pickFile,
+    closeContextMenu,
+    showContextMenu,
+    clipboardCopy,
+    buildTextInputMenuItems
   };
 })();

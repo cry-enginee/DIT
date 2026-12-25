@@ -641,44 +641,21 @@
     if (wel) wel.classList.toggle('hidden', !!activeKey && tabs.has(activeKey));
   }
 
-  let tabCtxMenuEl = null;
   function closeTabContextMenu() {
-    if (tabCtxMenuEl) { tabCtxMenuEl.remove(); tabCtxMenuEl = null; }
+    if (window.DitUtils && window.DitUtils.closeContextMenu) window.DitUtils.closeContextMenu();
   }
-  document.addEventListener('click', closeTabContextMenu);
   function showTabContextMenu(x, y, targetKey) {
-    closeTabContextMenu();
-    const menu = document.createElement('div');
-    menu.style.cssText = `position:fixed;left:${Math.min(x, window.innerWidth - 180)}px;top:${Math.min(y, window.innerHeight - 180)}px;z-index:9999;min-width:156px;background:var(--panel);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.35);padding:4px;font-size:12px`;
-    const items = [
-      { label: '💾 保存当前文件 (Ctrl+S)', fn: () => { switchTab(targetKey); saveActive(); } },
-      { label: '💾 全部保存 (Ctrl+Shift+S)', fn: () => saveAll() },
+    const item = tabs.get(targetKey);
+    const copyPath = (item && (item.savedFullPath || item.path)) || '';
+    window.DitUtils.showContextMenu(x, y, [
+      { label: '💾 保存当前文件', shortcut: 'Ctrl+S', fn: () => { switchTab(targetKey); saveActive(); } },
+      { label: '💾 全部保存', shortcut: 'Ctrl+Shift+S', fn: () => saveAll() },
+      { label: '📋 复制文件路径', disabled: !copyPath, fn: () => window.DitUtils.clipboardCopy(copyPath) },
       { sep: true },
       { label: '关闭当前标签', fn: () => closeTab(targetKey) },
       { label: '关闭其他标签', fn: () => closeOtherTabs(targetKey) },
       { label: '关闭全部标签', fn: () => closeAllTabs() }
-    ];
-    for (const it of items) {
-      if (it.sep) {
-        const hr = document.createElement('div');
-        hr.style.cssText = 'height:1px;background:var(--border);margin:4px 2px';
-        menu.appendChild(hr);
-        continue;
-      }
-      const btn = document.createElement('div');
-      btn.textContent = it.label;
-      btn.style.cssText = 'padding:6px 10px;border-radius:5px;cursor:pointer;color:var(--text)';
-      btn.addEventListener('mouseenter', () => { btn.style.background = 'var(--hover, rgba(127,127,127,.15))'; });
-      btn.addEventListener('mouseleave', () => { btn.style.background = 'transparent'; });
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        closeTabContextMenu();
-        it.fn();
-      });
-      menu.appendChild(btn);
-    }
-    document.body.appendChild(menu);
-    tabCtxMenuEl = menu;
+    ]);
   }
 
   function closeOtherTabs(keepKey) {
@@ -2213,19 +2190,44 @@
     });
   }
 
-  async function populateBuildFiles(doc) {
+  let pendingBuildTarget = null;
+
+  async function resolveBuildTarget(doc) {
+    if (activeProjectDir) {
+      const pr = await rpc.call('ide.runtime.call', { action: 'project_get_props', rootDir: activeProjectDir }).catch(() => null);
+      let entry = (pr && pr.entry) ? String(pr.entry).trim().replace(/\\/g, '/') : '';
+      if (!entry && doc && doc.rootDir === activeProjectDir) {
+        entry = doc.path;
+      }
+      if (!entry) {
+        const fsRes = await rpc.call('ide.runtime.call', { action: 'project_fs_all_files', rootDir: activeProjectDir }).catch(() => null);
+        const all = (fsRes && fsRes.ok && Array.isArray(fsRes.files)) ? fsRes.files.map((f) => String(f).replace(/\\/g, '/')) : [];
+        const mainCand = all.find((f) => /^main\.(aardio|aarjit|aau|lua|lua54|tl|star|js|php)$/i.test(f));
+        entry = mainCand || all.find((f) => SCRIPT_EXT_RE.test(f)) || 'main.aardio';
+      }
+      const lang = (pr && pr.lang) || (doc && doc.path === entry ? doc.lang : inferLang(entry));
+      return { rootDir: activeProjectDir, entry, lang, doc: (doc && doc.rootDir === activeProjectDir) ? doc : null };
+    }
+    if (!doc) return null;
+    return { rootDir: '', entry: doc.path, lang: doc.lang, doc };
+  }
+
+  async function populateBuildFiles(targetInfo) {
     if (!bmPreloadList || !bmAssetList) return;
     if (bmInspectWrap) bmInspectWrap.classList.add('hidden');
     if (bmPayloadFormat) bmPayloadFormat.value = 'bytecode';
-    const buildRoot = (doc && doc.rootDir) || activeProjectDir || '';
+    const buildRoot = (targetInfo && targetInfo.rootDir) || '';
+    const entryPath = (targetInfo && targetInfo.entry) || '';
+    const entryLang = (targetInfo && targetInfo.lang) || 'aardio';
+    const doc = targetInfo ? targetInfo.doc : null;
 
     if (!buildRoot) {
       // Standalone single-file packaging mode (no project required!)
-      if (bmScopeHint) {
+      if (bmScopeHint && doc) {
         bmScopeHint.textContent = `单文件独立打包：${doc.path} (${doc.lang})${doc.isScratch ? ' [内存文件将自动暂存编译]' : ''} — 无需新建项目，自动按需裁剪引入必要 lib`;
       }
       if (bmPublishMode) bmPublishMode.value = 'single';
-      if (bmOutDir) {
+      if (bmOutDir && doc) {
         const savedDir = doc.savedFullPath ? doc.savedFullPath.replace(/[\\/][^\\/]+$/, '') : '';
         bmOutDir.value = '';
         bmOutDir.placeholder = savedDir ? `默认输出到：${savedDir}\\dist（或点击右侧浏览自定义）` : '默认输出到：桌面\\dit-dist（或点击右侧浏览自定义）';
@@ -2245,7 +2247,7 @@
     }
 
     if (bmScopeHint) {
-      bmScopeHint.textContent = `项目打包：${activeProjectId || buildRoot} · 入口 ${doc.path} (${doc.lang}) — 自动按需裁剪引入必要 lib（不全量打包）`;
+      bmScopeHint.textContent = `项目打包：${activeProjectId || buildRoot} · 入口 ${entryPath} (${entryLang}) — 按项目打包并自动按需裁剪引入必要 lib`;
     }
     if (bmOutDir) bmOutDir.value = `${buildRoot}\\dist`;
     if (btnBmPickIcon) btnBmPickIcon.classList.add('hidden');
@@ -2270,7 +2272,7 @@
     }
     const files = ((r && r.ok && Array.isArray(r.files)) ? r.files : [])
       .map((f) => String(f).replace(/\\/g, '/'))
-      .filter((f) => f && f !== doc.path && !SKIP_BUNDLE_RE.test(f) && !/^lib\//i.test(f) && !/\.exe$/i.test(f));
+      .filter((f) => f && f !== entryPath && !SKIP_BUNDLE_RE.test(f) && !/^lib\//i.test(f) && !/\.exe$/i.test(f));
 
     const scripts = files.filter((f) => SCRIPT_EXT_RE.test(f));
     if (!scripts.length) {
@@ -2292,23 +2294,14 @@
   }
 
   document.getElementById('btnBuild').addEventListener('click', async () => {
-    let doc = getActiveCodeDoc();
-    if (!doc && activeProjectDir) {
-      try {
-        const pr = await rpc.call('ide.runtime.call', { action: 'project_get_props', rootDir: activeProjectDir }).catch(() => null);
-        const entryRel = (pr && pr.entry) ? String(pr.entry).trim() : '';
-        if (entryRel) {
-          await openFile(entryRel).catch(() => null);
-          doc = getActiveCodeDoc();
-        }
-      } catch (_) {}
-    }
-    if (!doc) {
-      window.DitSetStatus('请先打开或新建一个代码文件后再打包（可点击标签栏 ➕ 或在右侧打开文件）', 'warn');
+    const targetInfo = await resolveBuildTarget(getActiveCodeDoc());
+    if (!targetInfo) {
+      window.DitSetStatus('未打开项目，单文件打包请先打开或新建一个代码文件（可点击标签栏 ➕）', 'warn');
       return;
     }
+    pendingBuildTarget = targetInfo;
     if (buildModal) buildModal.classList.remove('hidden');
-    populateBuildFiles(doc);
+    populateBuildFiles(targetInfo);
   });
   document.getElementById('btnBmCancel').addEventListener('click', () => buildModal.classList.add('hidden'));
   buildModal.addEventListener('click', (e) => { if (e.target === buildModal) buildModal.classList.add('hidden'); });
@@ -2316,7 +2309,7 @@
   if (btnBmInspect) {
     btnBmInspect.addEventListener('click', async () => {
       const doc = getActiveCodeDoc();
-      const buildRoot = (doc && doc.rootDir) || activeProjectDir;
+      const buildRoot = activeProjectDir || (doc && doc.rootDir) || '';
       if (bmInspectWrap) bmInspectWrap.classList.remove('hidden');
       if (bmInspectOut) bmInspectOut.textContent = '正在执行 dit build --inspect 校验内嵌清单与 CRC-32...';
       const ir = await rpc.call('ide.runtime.call', {
@@ -2334,30 +2327,37 @@
     });
   }
   document.getElementById('btnBmBuild').addEventListener('click', async () => {
-    const doc = getActiveCodeDoc();
-    if (!doc) { window.DitSetStatus('请先打开一个代码文件后再发布', 'warn'); return; }
+    const targetInfo = pendingBuildTarget || (await resolveBuildTarget(getActiveCodeDoc()));
+    if (!targetInfo) { window.DitSetStatus('未打开项目，单文件打包请先打开一个代码文件', 'warn'); return; }
+    const doc = targetInfo.doc || getActiveCodeDoc();
     const publishMode = (bmPublishMode && bmPublishMode.value === 'multi') ? 'multi' : 'single';
     const payloadFormat = (bmPayloadFormat && bmPayloadFormat.value === 'source') ? 'source' : 'bytecode';
     const target = (bmTarget && bmTarget.value) || 'auto';
     const subsystem = (bmSubsystem && bmSubsystem.value) || 'auto';
     const outDir = (bmOutDir && bmOutDir.value.trim()) || '';
-    const buildRoot = doc.rootDir || activeProjectDir || '';
+    const buildRoot = targetInfo.rootDir || '';
+    const entryPath = targetInfo.entry || (doc ? doc.path : '');
+    const entryLang = targetInfo.lang || (doc ? doc.lang : 'aardio');
     const preloads = buildRoot ? Array.from(document.querySelectorAll('.bm-preload-chk:checked')).map((el) => el.value) : [];
     const assets = buildRoot ? Array.from(document.querySelectorAll('.bm-asset-chk:checked')).map((el) => el.value) : [];
     buildModal.classList.add('hidden');
-    if (doc.dirty && !doc.isScratch && (doc.rootDir || doc.savedFullPath)) await saveActive();
+    if (buildRoot) {
+      await saveAll();
+    } else if (doc && doc.dirty && !doc.isScratch && doc.savedFullPath) {
+      await saveActive();
+    }
     switchBottomTab('output');
     const modeLbl = publishMode === 'multi' ? '多文件模式 (DITDIR01)' : '单文件模式 (DITPK01)';
     const fmtLbl = payloadFormat === 'source' ? '源码' : '编译字节码';
-    appendOutput(`▶ 正在发布 [${modeLbl} · ${fmtLbl}] (${doc.path} · target=${target} · subsys=${subsystem}${buildRoot ? '' : ' · 单文件独立打包'})...`, true);
+    appendOutput(`▶ 正在发布 [${modeLbl} · ${fmtLbl}] (${entryPath} · target=${target} · subsys=${subsystem}${buildRoot ? '' : ' · 单文件独立打包'})...`, true);
     const req = {
       action: 'project_build',
       rootDir: buildRoot,
-      entry: doc.path,
-      fullPath: doc.savedFullPath || '',
-      code: (!buildRoot && (doc.isScratch || doc.dirty || !doc.savedFullPath)) ? doc.text : null,
+      entry: entryPath,
+      fullPath: (!buildRoot && doc && doc.savedFullPath) ? doc.savedFullPath : '',
+      code: (!buildRoot && doc && (doc.isScratch || doc.dirty || !doc.savedFullPath)) ? doc.text : null,
       outDir,
-      lang: doc.lang,
+      lang: entryLang,
       target,
       subsystem,
       publishMode,
@@ -2379,12 +2379,12 @@
         true
       );
       statusLeft.textContent = `发布完成: ${r.outDir || r.outPath}`;
-      historyMgr.recordRun({ kind: 'build', path: doc.path, projectId: activeProjectId, rootDir: buildRoot, lang: doc.lang, ok: true, exitCode: 0, elapsedMs: r.elapsedMs || 0, summary: `[${publishMode}/${payloadFormat}] ${r.target} -> ${r.outDir || r.outPath}` });
+      historyMgr.recordRun({ kind: 'build', path: entryPath, projectId: activeProjectId, rootDir: buildRoot, lang: entryLang, ok: true, exitCode: 0, elapsedMs: r.elapsedMs || 0, summary: `[${publishMode}/${payloadFormat}] ${r.target} -> ${r.outDir || r.outPath}` });
       if (buildRoot) await refreshProjectExplorer();
     } else {
       appendOutput(`✗ 发布失败: ${(r && r.error) || 'unknown error'}`, true);
-      statusLeft.textContent = `发布失败: ${doc.path}`;
-      historyMgr.recordRun({ kind: 'build', path: doc.path, projectId: activeProjectId, rootDir: buildRoot, lang: doc.lang, ok: false, exitCode: 1, elapsedMs: (r && r.elapsedMs) || 0, summary: (r && r.error) || 'build failed' });
+      statusLeft.textContent = `发布失败: ${entryPath}`;
+      historyMgr.recordRun({ kind: 'build', path: entryPath, projectId: activeProjectId, rootDir: buildRoot, lang: entryLang, ok: false, exitCode: 1, elapsedMs: (r && r.elapsedMs) || 0, summary: (r && r.error) || 'build failed' });
     }
   });
 
@@ -2883,6 +2883,125 @@
   }
   function toggleWordWrapPref() { applyWordWrapPref(!editor.wordWrap, true); }
   if (btnAutoSave) btnAutoSave.addEventListener('click', () => applyAutoSavePref(!autoSaveEnabled, true));
+
+  // Custom IDE Context Menu Controller (disables browser Back/Reload/Inspect menu everywhere)
+  function getLine1AtTextareaY(ta, clientY) {
+    if (!ta) return 1;
+    const rect = ta.getBoundingClientRect();
+    const relY = clientY - rect.top + ta.scrollTop - 8;
+    const total = Math.max(1, String(ta.value || '').split('\n').length);
+    return Math.max(1, Math.min(total, Math.floor(relY / 20) + 1));
+  }
+
+  function showCodeEditorContextMenu(x, y, textareaEl, doc, line1, isSplit) {
+    const mutateHook = (phase) => {
+      if (!isSplit) {
+        if (phase === 'before') editor.pushUndoSnapshot(false);
+        else {
+          editor.pushUndoSnapshot(false);
+          editor.renderHighlight();
+          editor.renderGutter();
+          if (editor.hooks.onInput) editor.hooks.onInput(textareaEl.value);
+        }
+      } else if (phase === 'after' && doc) {
+        doc.text = textareaEl.value;
+        doc.dirty = true;
+        renderTabs();
+        notifyLspChange(doc);
+        splitEditor._renderHl();
+        if ((doc.tabKey || doc.path) === activeKey) editor.setValue(doc.text, doc.diagnostics, true);
+      }
+    };
+    const editItems = window.DitUtils.buildTextInputMenuItems(textareaEl, mutateHook);
+    const hasBp = !!(doc && line1 > 0 && debuggerUi.getBreakpointsForDoc(doc).has(line1));
+    const tabKey = (doc && (doc.tabKey || doc.path)) || activeKey;
+    const menuItems = [
+      ...editItems,
+      { sep: true },
+      {
+        label: hasBp ? `⚪ 移除断点 (第 ${line1} 行)` : `🔴 插入断点 (第 ${line1} 行)`,
+        disabled: !doc,
+        fn: () => {
+          if (!doc) return;
+          debuggerUi.toggleBreakpoint(doc, line1);
+          editor.renderGutter();
+        }
+      },
+      { sep: true },
+      {
+        label: '▶ 运行当前文件',
+        shortcut: 'F5',
+        disabled: !doc,
+        fn: () => {
+          if (isSplit && doc) switchTab(tabKey);
+          runActive();
+        }
+      },
+      {
+        label: '🔎 跳转到行...',
+        shortcut: 'Ctrl+G',
+        disabled: !doc || isSplit,
+        fn: () => {
+          if (typeof cmdPalette !== 'undefined' && cmdPalette) cmdPalette.open('line');
+        }
+      },
+      { sep: true },
+      {
+        label: '💾 保存当前文件',
+        shortcut: 'Ctrl+S',
+        disabled: !doc,
+        fn: () => (isSplit && doc ? saveDoc(doc, false) : saveActive())
+      },
+      {
+        label: '✕ 关闭当前标签',
+        disabled: !tabKey,
+        fn: () => { if (tabKey) closeTab(tabKey); }
+      },
+      {
+        label: '关闭其他标签',
+        disabled: !tabKey,
+        fn: () => { if (tabKey) closeOtherTabs(tabKey); }
+      }
+    ];
+    window.DitUtils.showContextMenu(x, y, menuItems);
+  }
+
+  document.addEventListener('contextmenu', (e) => {
+    if (e.defaultPrevented) return;
+    e.preventDefault();
+    const target = e.target;
+    if (!target) {
+      window.DitUtils.closeContextMenu();
+      return;
+    }
+    const gutterLine = target.closest && target.closest('.gline[data-line]');
+    if (target === editor.input || target === editor.gutter || gutterLine) {
+      const doc = getActiveCodeDoc();
+      const ln = gutterLine
+        ? Math.max(1, Number(gutterLine.dataset.line) || 1)
+        : getLine1AtTextareaY(editor.input, e.clientY);
+      showCodeEditorContextMenu(e.clientX, e.clientY, editor.input, doc, ln, false);
+      return;
+    }
+    if (splitEditor && splitEditor.input && target === splitEditor.input) {
+      const doc = splitEditor.docKey ? tabs.get(splitEditor.docKey) : null;
+      const ln = getLine1AtTextareaY(splitEditor.input, e.clientY);
+      showCodeEditorContextMenu(e.clientX, e.clientY, splitEditor.input, doc, ln, true);
+      return;
+    }
+    if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+      window.DitUtils.showContextMenu(e.clientX, e.clientY, window.DitUtils.buildTextInputMenuItems(target));
+      return;
+    }
+    const sel = window.getSelection ? String(window.getSelection().toString() || '') : '';
+    if (sel.trim().length > 0) {
+      window.DitUtils.showContextMenu(e.clientX, e.clientY, [
+        { label: '📋 复制', shortcut: 'Ctrl+C', fn: () => window.DitUtils.clipboardCopy(sel) }
+      ]);
+      return;
+    }
+    window.DitUtils.closeContextMenu();
+  });
   if (btnWordWrap) btnWordWrap.addEventListener('click', () => toggleWordWrapPref());
 
   // Keyboard Shortcuts Cheat Sheet Modal
