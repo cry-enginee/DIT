@@ -1926,7 +1926,7 @@
 
   document.getElementById('btnFormat').addEventListener('click', async () => {
     const doc = getActiveCodeDoc();
-    if (!doc) return;
+    if (!doc) { window.DitSetStatus('请先打开或新建一个代码文件后再格式化', 'warn'); return; }
     const res = await rpc.call('ide.runtime.call', { action: 'format', code: doc.text, lang: doc.lang });
     if (res && typeof res.formatted === 'string' && res.changed) {
       const oldText = doc.text;
@@ -1947,7 +1947,7 @@
 
   document.getElementById('btnCheck').addEventListener('click', async () => {
     const doc = getActiveCodeDoc();
-    if (!doc) return;
+    if (!doc) { window.DitSetStatus('请先打开或新建一个代码文件后再执行检查', 'warn'); return; }
     const r = await rpc.call('ide.check', { code: doc.text, path: doc.path, lang: doc.lang });
     const l = await rpc.call('ide.runtime.call', { action: 'lint', code: doc.text, lang: doc.lang });
     statusLeft.textContent = r.ok ? `编译检查通过 (${r.lang}, 警告=${(l && l.count) || 0})` : `发现 ${(r.diagnostics || []).length} 个编译错误`;
@@ -1967,7 +1967,7 @@
 
   document.getElementById('btnProfile').addEventListener('click', async () => {
     const doc = getActiveCodeDoc();
-    if (!doc) return;
+    if (!doc) { window.DitSetStatus('请先打开或新建一个代码文件后再执行性能剖析', 'warn'); return; }
     switchBottomTab('output');
     appendOutput(`▶ 正在剖析 ${doc.path} (${doc.lang})...`, true);
     const r = await rpc.call('ide.profile.jit', { code: doc.text, path: doc.path, lang: doc.lang });
@@ -2081,7 +2081,12 @@
   const btnPpPickIcon = document.getElementById('btnPpPickIcon');
   if (btnPpPickIcon) {
     btnPpPickIcon.addEventListener('click', async () => {
-      const r = await window.DitUtils.pickFile(rpc, { filter: 'ico', initialDir: activeProjectDir });
+      const r = await window.DitUtils.pickFile(rpc, {
+        title: '选择可执行程序图标 (.ico)',
+        filter: 'ico',
+        extCsv: 'ico',
+        initialDir: activeProjectDir
+      });
       if (r && r.ok && r.path && ppIcon) {
         let p = String(r.path);
         const normRoot = activeProjectDir.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() + '\\';
@@ -2185,7 +2190,7 @@
     btnBmPickIcon.addEventListener('click', async () => {
       const r = await window.DitUtils.pickFile(rpc, {
         title: '选择可执行程序图标 (.ico)',
-        filter: '图标文件 (*.ico)|*.ico|所有文件 (*.*)|*.*||',
+        filter: 'ico',
         extCsv: 'ico',
         initialDir: activeProjectDir || ''
       });
@@ -2286,9 +2291,22 @@
     }
   }
 
-  document.getElementById('btnBuild').addEventListener('click', () => {
-    const doc = getActiveCodeDoc();
-    if (!doc) return;
+  document.getElementById('btnBuild').addEventListener('click', async () => {
+    let doc = getActiveCodeDoc();
+    if (!doc && activeProjectDir) {
+      try {
+        const pr = await rpc.call('ide.runtime.call', { action: 'project_get_props', rootDir: activeProjectDir }).catch(() => null);
+        const entryRel = (pr && pr.entry) ? String(pr.entry).trim() : '';
+        if (entryRel) {
+          await openFile(entryRel).catch(() => null);
+          doc = getActiveCodeDoc();
+        }
+      } catch (_) {}
+    }
+    if (!doc) {
+      window.DitSetStatus('请先打开或新建一个代码文件后再打包（可点击标签栏 ➕ 或在右侧打开文件）', 'warn');
+      return;
+    }
     if (buildModal) buildModal.classList.remove('hidden');
     populateBuildFiles(doc);
   });
@@ -2317,7 +2335,7 @@
   }
   document.getElementById('btnBmBuild').addEventListener('click', async () => {
     const doc = getActiveCodeDoc();
-    if (!doc) return;
+    if (!doc) { window.DitSetStatus('请先打开一个代码文件后再发布', 'warn'); return; }
     const publishMode = (bmPublishMode && bmPublishMode.value === 'multi') ? 'multi' : 'single';
     const payloadFormat = (bmPayloadFormat && bmPayloadFormat.value === 'source') ? 'source' : 'bytecode';
     const target = (bmTarget && bmTarget.value) || 'auto';
