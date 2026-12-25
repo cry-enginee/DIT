@@ -103,16 +103,21 @@ class DitAgentHarness {
   }
 
   applySavedSettings(preset, disabledIds) {
-    if (preset) {
-      this.activePreset = preset;
-      if (this.elPresetSel) this.elPresetSel.value = preset;
-    }
-    if (Array.isArray(disabledIds)) {
-      const off = new Set(disabledIds);
-      for (const [id, rec] of this.localPlugins.entries()) {
-        if (off.has(id) && rec.enabled) this.disableLocalPlugin(id);
-        else if (!off.has(id) && !rec.enabled) this.enableLocalPlugin(id);
+    this._applyingSaved = true;
+    try {
+      if (preset) {
+        this.activePreset = preset;
+        if (this.elPresetSel) this.elPresetSel.value = preset;
       }
+      if (Array.isArray(disabledIds)) {
+        const off = new Set(disabledIds);
+        for (const [id, rec] of this.localPlugins.entries()) {
+          if (off.has(id) && rec.enabled) this.disableLocalPlugin(id);
+          else if (!off.has(id) && !rec.enabled) this.enableLocalPlugin(id);
+        }
+      }
+    } finally {
+      this._applyingSaved = false;
     }
   }
 
@@ -201,6 +206,9 @@ class DitAgentHarness {
       rec.enabled = true;
       rec.status = 'loaded';
       localStorage.removeItem(`dit.plugin.off.${id}`);
+      if (!this._applyingSaved && this.hooks.onPluginsChanged) {
+        this.hooks.onPluginsChanged(this.getDisabledPluginIds());
+      }
     } catch (e) {
       scope.dispose();
       rec.status = 'error';
@@ -220,6 +228,9 @@ class DitAgentHarness {
     rec.enabled = false;
     rec.status = 'disabled';
     localStorage.setItem(`dit.plugin.off.${id}`, '1');
+    if (!this._applyingSaved && this.hooks.onPluginsChanged) {
+      this.hooks.onPluginsChanged(this.getDisabledPluginIds());
+    }
   }
 
   // ==================== 5 BUILT-IN CORE PLUGINS ====================

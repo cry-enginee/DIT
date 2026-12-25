@@ -465,7 +465,14 @@
   if (window.ditI18n) {
     window.ditI18n.applyDom();
     const btnLoc = document.getElementById('btnUiLocale');
-    if (btnLoc) btnLoc.addEventListener('click', () => window.ditI18n.toggle());
+    if (btnLoc) {
+      btnLoc.addEventListener('click', () => {
+        window.ditI18n.toggle();
+        if (typeof settingsStore !== 'undefined' && settingsStore) {
+          settingsStore.set('locale', window.ditI18n.getLocale());
+        }
+      });
+    }
   }
 
   // Layout switcher (split | ai | code)
@@ -1719,6 +1726,9 @@
     onPresetChanged: (preset) => {
       if (typeof settingsStore !== 'undefined' && settingsStore) settingsStore.set('aiPreset', preset);
     },
+    onPluginsChanged: (disabledIds) => {
+      if (typeof settingsStore !== 'undefined' && settingsStore) settingsStore.set('disabledPlugins', disabledIds);
+    },
     getProjectDir: () => activeProjectDir,
     recordSnapshot: async (rel, root, content, label) => {
       if (typeof historyMgr !== 'undefined' && historyMgr) {
@@ -2661,16 +2671,24 @@
     }
 
     // Outside project or no project open: create real file at chosen path (or pop native Save As if path empty)
-    const fullTarget = rawDir ? `${rawDir}\\${name.replace(/\//g, '\\')}` : '';
+    const isPosixDir = rawDir.startsWith('/');
+    const sep = isPosixDir ? '/' : '\\';
+    const cleanName = isPosixDir ? name.replace(/\\/g, '/') : name.replace(/\//g, '\\');
+    const fullTarget = rawDir ? `${rawDir}${sep}${cleanName}` : '';
     const sr = await rpc.call('ide.runtime.call', {
       action: 'scratch_save_as',
       fullPath: fullTarget,
       suggestedName: name,
-      content: initCode
+      content: initCode,
+      createNew: true
     });
     if (sr && sr.ok) {
       const normPath = String(sr.fullPath || fullTarget || name).replace(/\\/g, '/');
-      openCodeBuffer(normPath, initCode, inferLang(normPath), false, { savedFullPath: sr.fullPath });
+      const fileLang = inferLang(normPath);
+      openCodeBuffer(normPath, initCode, fileLang, false, { savedFullPath: sr.fullPath });
+      if (typeof historyMgr !== 'undefined' && historyMgr) {
+        historyMgr.recordFile({ path: sr.name || name, rootDir: sr.dir || rawDir, projectId: '', lang: fileLang });
+      }
       statusLeft.textContent = `已创建文件: ${sr.fullPath}`;
     } else if (!sr || !sr.cancelled) {
       statusLeft.textContent = `创建文件失败: ${(sr && sr.error) || name}`;
@@ -2975,8 +2993,22 @@
     }
   });
 
-  // Unsaved-Changes Window Close Guard (P2-9)
+  // Flush pending disk-persisted history & settings on close + Unsaved-Changes Window Close Guard (P2-9)
+  const flushStudioState = () => {
+    if (typeof historyMgr !== 'undefined' && historyMgr && historyMgr.saveTimer) {
+      clearTimeout(historyMgr.saveTimer);
+      historyMgr.saveTimer = null;
+      historyMgr.persistNow();
+    }
+    if (typeof settingsStore !== 'undefined' && settingsStore && settingsStore._saveTimer) {
+      clearTimeout(settingsStore._saveTimer);
+      settingsStore._saveTimer = null;
+      settingsStore.flush();
+    }
+  };
+  window.addEventListener('pagehide', flushStudioState);
   window.addEventListener('beforeunload', (e) => {
+    flushStudioState();
     for (const [, item] of tabs.entries()) {
       if (item && item.kind === 'code' && item.dirty) {
         e.preventDefault();

@@ -18,7 +18,7 @@ class DitSettingsStore {
     this.rpc = rpc;
     this.data = {
       theme: 'dark',
-      locale: 'zh',
+      locale: 'zh-CN',
       autoSave: false,
       wordWrap: false,
       aiCfg: null,
