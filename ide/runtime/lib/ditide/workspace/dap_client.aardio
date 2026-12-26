@@ -1,0 +1,398 @@
+// lib/ditide/workspace/dap_client.aardio
+// 常驻 Debug Adapter Protocol (DAP) 客户端：通过 Win32 双匿名管道与 `dit dap` 实时交互调试
+
+import JSON;
+
+namespace ditide.workspace;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _json = ..JSON;
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _k32 = _isWin ? _raw.loadDll("kernel32.dll") : null;
+var _apiCreatePipe       = _k32 ? _k32.api("CreatePipe", "bool(addr& hRead, addr& hWrite, pointer lpAttr, INT nSize)") : null;
+var _apiSetHandleInfo    = _k32 ? _k32.api("SetHandleInformation", "bool(addr hObj, INT dwMask, INT dwFlags)") : null;
+var _apiCreateProcessW   = _k32 ? _k32.api("CreateProcessW", "bool(ustring app, pointer cmdLine, pointer pAttr, pointer tAttr, bool inherit, INT flags, pointer env, ustring cwd, pointer si, pointer pi)") : null;
+var _apiReadFile         = _k32 ? _k32.api("ReadFile", "bool(addr hFile, pointer buf, INT toRead, INT& read, pointer ov)") : null;
+var _apiWriteFile        = _k32 ? _k32.api("WriteFile", "bool(addr hFile, pointer buf, INT toWrite, INT& written, pointer ov)") : null;
+var _apiPeekNamedPipe    = _k32 ? _k32.api("PeekNamedPipe", "bool(addr hPipe, pointer buf, INT sz, pointer read, INT& avail, pointer left)") : null;
+var _apiCloseHandle      = _k32 ? _k32.api("CloseHandle", "bool(addr h)") : null;
+var _apiTerminateProcess = _k32 ? _k32.api("TerminateProcess", "bool(addr hProc, INT code)") : null;
+
+var _bufWriteU32 = function(buf, off1, v) {
+	v = tonumber(v) || 0;
+	buf[off1]     = v & 0xFF;
+	buf[off1 + 1] = (v >> 8) & 0xFF;
+	buf[off1 + 2] = (v >> 16) & 0xFF;
+	buf[off1 + 3] = (v >> 24) & 0xFF;
+};
+
+var _bufWritePtr = function(buf, off1, ptr) {
+	var v = tonumber(ptr) || 0;
+	_bufWriteU32(buf, off1, v % 4294967296);
+	if(_is64) _bufWriteU32(buf, off1 + 4, ..math.floor(v / 4294967296));
+};
+
+var _bufReadPtr = function(buf, off1) {
+	var lo = buf[off1] + buf[off1 + 1] * 256 + buf[off1 + 2] * 65536 + buf[off1 + 3] * 16777216;
+	if(!_is64) return lo;
+	var hi = buf[off1 + 4] + buf[off1 + 5] * 256 + buf[off1 + 6] * 65536 + buf[off1 + 7] * 16777216;
+	return lo + hi * 4294967296;
+};
+
+var _quoteWin = function(s) {
+	return '"' ++ _string.replace(tostring(s || ""), '"', '\\"') ++ '"';
+};
+
+class DapClient {
+	ctor(ditExe, callbacks) {
+		this.ditExe = ditExe || "dit.exe";
+		this.cb = callbacks || {};
+		this.hProc = 0;
+		this.hInWrite = 0;
+		this.hOutRead = 0;
+		this.running = false;
+		this.paused = false;
+		this.seq = 0;
+		this.readBuf = "";
+		this.pendingReqs = {};
+		this.frames = {};
+		this.variables = {};
+		this.watches = {}; // { { expr, value, ok }, ... }
+		this.pausedLine = null;
+		this.pausedFile = null;
+		this.activeFrameId = 0;
+		this.activeVarRef = 1000;
+	};
+
+	_spawnDap = function() {
+		this.stop();
+		if(!_isWin || !_apiCreatePipe) {
+			return false, "DAP interactive pipe is currently Windows-only (POSIX PTY DAP coming soon)";
+		}
+		var sa = _raw.buffer(_is64 ? 24 : 12);
+		_bufWriteU32(sa, 1, #sa);
+		_bufWriteU32(sa, _is64 ? 17 : 9, 1);
+
+		var ok1, hInR, hInW = _apiCreatePipe(0, 0, sa, 0);
+		var ok2, hOutR, hOutW = _apiCreatePipe(0, 0, sa, 0);
+		if(!ok1 || !ok2) {
+			if(hInR) _apiCloseHandle(hInR);
+			if(hInW) _apiCloseHandle(hInW);
+			if(hOutR) _apiCloseHandle(hOutR);
+			if(hOutW) _apiCloseHandle(hOutW);
+			return false, "CreatePipe failed";
+		}
+		_apiSetHandleInfo(hInW, 1, 0);
+		_apiSetHandleInfo(hOutR, 1, 0);
+
+		var si = _raw.buffer(_is64 ? 104 : 68);
+		_bufWriteU32(si, 1, #si);
+		_bufWriteU32(si, _is64 ? 61 : 45, 0x00000101); // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+		_bufWritePtr(si, _is64 ? 81 : 57, hInR);  // hStdInput
+		_bufWritePtr(si, _is64 ? 89 : 61, hOutW); // hStdOutput
+		_bufWritePtr(si, _is64 ? 97 : 65, hOutW); // hStdError
+
+		var pi = _raw.buffer(_is64 ? 24 : 16);
+		var cmdLine = _quoteWin(this.ditExe) ++ " dap";
+		var cmdW = _string.toUtf16(cmdLine) ++ '\0\0';
+		var cmdBuf = _raw.buffer(#cmdW, cmdW);
+		var created = _apiCreateProcessW(this.ditExe, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, null, si, pi);
+
+		_apiCloseHandle(hInR);
+		_apiCloseHandle(hOutW);
+		if(!created) {
+			_apiCloseHandle(hInW);
+			_apiCloseHandle(hOutR);
+			return false, "Failed to spawn dit dap";
+		}
+
+		var hThread = _bufReadPtr(pi, _is64 ? 9 : 5);
+		if(hThread) _apiCloseHandle(hThread);
+
+		this.hProc = _bufReadPtr(pi, 1);
+		this.hInWrite = hInW;
+		this.hOutRead = hOutR;
+		this.running = true;
+		this.paused = false;
+		this.seq = 0;
+		this.readBuf = "";
+		this.pendingReqs = {};
+		this.frames = {};
+		this.variables = {};
+		this.pausedLine = null;
+		return true;
+	};
+
+	sendRequest = function(command, arguments, onResp) {
+		if(!this.running || !this.hInWrite) return 0;
+		this.seq += 1;
+		var s = this.seq;
+		var payload = {
+			seq = s;
+			type = "request";
+			command = command;
+			arguments = arguments || {};
+		};
+		if(onResp) this.pendingReqs[s] = onResp;
+		var body = _json.stringify(payload);
+		var wire = "Content-Length: " ++ tostring(#body) ++ '\r\n\r\n' ++ body;
+		var wbuf = _raw.buffer(#wire, wire);
+		var ok, written = _apiWriteFile(this.hInWrite, wbuf, #wire, 0, null);
+		return ok ? s : 0;
+	};
+
+	// 启动调试会话：initialize -> launch -> setBreakpoints -> configurationDone
+	startSession = function(programPath, bpLines, stopOnEntry) {
+		var ok, err = this._spawnDap();
+		if(!ok) return false, err;
+
+		this.sendRequest("initialize", {
+			clientID = "ditide";
+			adapterID = "dit";
+			linesStartAt1 = true;
+			columnsStartAt1 = true;
+		});
+
+		this.sendRequest("launch", {
+			program = programPath;
+			stopOnEntry = stopOnEntry ? true : false;
+		});
+
+		if(bpLines && #bpLines > 0) {
+			this.syncBreakpoints(programPath, bpLines);
+		}
+		this.sendRequest("configurationDone", {});
+		return true;
+	};
+
+	syncBreakpoints = function(filePath, lines) {
+		if(!this.running || !filePath) return;
+		var bps = {};
+		for(i = 1; #(lines || {}); 1) {
+			_table.push(bps, { line = lines[i] });
+		}
+		this.sendRequest("setBreakpoints", {
+			source = { path = filePath };
+			breakpoints = bps;
+		});
+	};
+
+	continueRun = function() {
+		if(!this.running) return;
+		this.paused = false;
+		this.pausedLine = null;
+		this.sendRequest("continue", { threadId = 1 });
+	};
+
+	stepOver = function() {
+		if(!this.running) return;
+		this.paused = false;
+		this.sendRequest("next", { threadId = 1 });
+	};
+
+	stepIn = function() {
+		if(!this.running) return;
+		this.paused = false;
+		this.sendRequest("stepIn", { threadId = 1 });
+	};
+
+	stepOut = function() {
+		if(!this.running) return;
+		this.paused = false;
+		this.sendRequest("stepOut", { threadId = 1 });
+	};
+
+	// 切换调用栈帧并刷新该帧的局部变量与监视表达式
+	selectFrame = function(frameId) {
+		if(!this.running || !this.paused) return;
+		var me = this;
+		this.activeFrameId = frameId || 0;
+		this.sendRequest("scopes", { frameId = this.activeFrameId }, function(sResp) {
+			var scopes = (sResp.body && sResp.body.scopes) ? sResp.body.scopes : {};
+			if(#scopes > 0 && scopes[1].variablesReference) {
+				me.activeVarRef = scopes[1].variablesReference;
+				me.sendRequest("variables", { variablesReference = me.activeVarRef }, function(vResp) {
+					me.variables = (vResp.body && vResp.body.variables) ? vResp.body.variables : {};
+					if(me.cb.onVariables) me.cb.onVariables(me.variables);
+				});
+			}
+		});
+		this.refreshWatches();
+	};
+
+	// 表达式求值 (Watch / Hover Evaluate)
+	evaluate = function(expr, frameId, onResult) {
+		if(!this.running || !this.paused || !expr || #expr == 0) {
+			if(onResult) onResult(false, "未处于调试暂停状态");
+			return;
+		}
+		this.sendRequest("evaluate", {
+			expression = expr;
+			frameId = (frameId !== null) ? frameId : this.activeFrameId;
+			context = "watch";
+		}, function(resp) {
+			if(resp && resp.success && resp.body) {
+				if(onResult) onResult(true, tostring(resp.body.result || ""));
+			} else {
+				if(onResult) onResult(false, tostring((resp && resp.message) || "求值失败"));
+			}
+		});
+	};
+
+	addWatch = function(expr) {
+		expr = _string.trim(expr || "");
+		if(#expr == 0) return;
+		var entry = { expr = expr; value = "..."; ok = true };
+		_table.push(this.watches, entry);
+		if(this.running && this.paused) {
+			this.evaluate(expr, this.activeFrameId, function(ok, val) {
+				entry.ok = ok;
+				entry.value = val;
+			});
+		}
+	};
+
+	refreshWatches = function() {
+		if(!this.running || !this.paused) return;
+		for(i = 1; #this.watches; 1) {
+			var entry = this.watches[i];
+			this.evaluate(entry.expr, this.activeFrameId, function(ok, val) {
+				entry.ok = ok;
+				entry.value = val;
+			});
+		}
+	};
+
+	// 在线修改局部变量值 (setVariable)
+	setVariable = function(varName, newValue, onDone) {
+		if(!this.running || !this.paused || !varName) {
+			if(onDone) onDone(false, "未处于调试暂停状态");
+			return;
+		}
+		var me = this;
+		this.sendRequest("setVariable", {
+			variablesReference = this.activeVarRef || 1000;
+			name = varName;
+			value = tostring(newValue);
+		}, function(resp) {
+			var ok = (resp && resp.success) ? true : false;
+			var val = (ok && resp.body) ? tostring(resp.body.value || newValue) : tostring((resp && resp.message) || "修改失败");
+			if(ok) {
+				// 同步更新本地缓存与 Watch
+				for(i = 1; #me.variables; 1) {
+					if(me.variables[i].name == varName) me.variables[i].value = val;
+				}
+				me.refreshWatches();
+			}
+			if(onDone) onDone(ok, val);
+		});
+	};
+
+	_inspectPausedState = function() {
+		var me = this;
+		this.sendRequest("stackTrace", { threadId = 1; startFrame = 0; levels = 20 }, function(resp) {
+			var body = resp.body || {};
+			me.frames = body.stackFrames || {};
+			if(#me.frames > 0) {
+				var top = me.frames[1];
+				me.activeFrameId = top.id || 0;
+				me.pausedLine = tonumber(top.line) || null;
+				me.pausedFile = (top.source && top.source.path) ? top.source.path : null;
+				if(me.cb.onStopped) me.cb.onStopped(me.pausedFile, me.pausedLine, me.frames);
+				me.selectFrame(me.activeFrameId);
+			}
+		});
+	};
+
+	_dispatchMessage = function(msg) {
+		if(!msg || ..type(msg) != "table") return;
+		if(msg.type == "response") {
+			var reqSeq = tonumber(msg.request_seq);
+			if(reqSeq && this.pendingReqs[reqSeq]) {
+				var fn = this.pendingReqs[reqSeq];
+				this.pendingReqs[reqSeq] = null;
+				fn(msg);
+			}
+			return;
+		}
+		if(msg.type == "event") {
+			var ev = msg.event;
+			var body = msg.body || {};
+			if(ev == "stopped") {
+				this.paused = true;
+				this._inspectPausedState();
+			} elseif(ev == "output") {
+				if(body.output && this.cb.onOutput) this.cb.onOutput(tostring(body.output));
+			} elseif(ev == "terminated" || ev == "exited") {
+				this.paused = false;
+				this.pausedLine = null;
+				this.running = false;
+				if(this.cb.onTerminated) this.cb.onTerminated();
+			}
+		}
+	};
+
+	// 非阻塞轮询管道（由 Window 60ms 定时器调用，绝不阻塞 UI 线程）
+	poll = function() {
+		if(!this.hOutRead) return false;
+		var changed = false;
+
+		while(true) {
+			var okP, avail = _apiPeekNamedPipe(this.hOutRead, null, 0, null, 0, null);
+			if(!okP || !avail || avail <= 0) break;
+			var toRead = ..math.min(avail, 16384);
+			var buf = _raw.buffer(toRead);
+			var okR, nr = _apiReadFile(this.hOutRead, buf, toRead, 0, null);
+			if(!okR || !nr || nr <= 0) break;
+			this.readBuf = this.readBuf ++ _raw.tostring(buf, 1, nr);
+		}
+
+		// 按 Content-Length 帧拆包
+		while(#this.readBuf > 0) {
+			var hdrEnd = _string.indexOf(this.readBuf, '\r\n\r\n');
+			if(!hdrEnd) break;
+			var hdr = _string.slice(this.readBuf, 1, hdrEnd - 1);
+			var lenStr = _string.match(hdr, "[Cc]ontent\-[Ll]ength\:\s*(\d+)");
+			var bodyLen = tonumber(lenStr);
+			if(!bodyLen) {
+				this.readBuf = _string.slice(this.readBuf, hdrEnd + 4);
+				continue;
+			}
+			var totalNeeded = hdrEnd + 3 + bodyLen;
+			if(#this.readBuf < totalNeeded) break;
+
+			var jsonStr = _string.slice(this.readBuf, hdrEnd + 4, totalNeeded);
+			this.readBuf = _string.slice(this.readBuf, totalNeeded + 1);
+			var parsed = null;
+			try { parsed = _json.parse(jsonStr); } catch(e) {}
+			if(parsed) {
+				this._dispatchMessage(parsed);
+				changed = true;
+			}
+		}
+
+		return changed;
+	};
+
+	stop = function() {
+		if(this.running && this.hInWrite) {
+			try { this.sendRequest("disconnect", { terminateDebuggee = true }); } catch(e) {}
+		}
+		this.running = false;
+		this.paused = false;
+		this.pausedLine = null;
+		this.frames = {};
+		this.variables = {};
+		if(this.hInWrite) { _apiCloseHandle(this.hInWrite); this.hInWrite = 0; }
+		if(this.hOutRead) { _apiCloseHandle(this.hOutRead); this.hOutRead = 0; }
+		if(this.hProc) {
+			_apiTerminateProcess(this.hProc, 0);
+			_apiCloseHandle(this.hProc);
+			this.hProc = 0;
+		}
+	};
+}

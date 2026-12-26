@@ -1,4 +1,4 @@
-# DIT v2.0
+# DIT v2.1
 
 **DIT** 是一套面向多语言协作与轻量部署的跨平台脚本运行时与 AI 原生开发工具集。单个可执行程序内置 **6 大语言族 / 8 套语言环境**：
 
@@ -12,7 +12,7 @@
 .
 ├── launcher.exe   # Windows 零黑窗桌面启动入口（双击启动 DIT Studio，或静默运行 GUI 脚本；CLI 请使用 bin\dit.exe）
 ├── bin/           # 各平台 DIT 运行时（Windows / Linux / macOS）与独立打包宿主 runners/
-├── ide/           # DIT Studio 工作台（web/ + runtime/ + extensions/vscode/）
+├── ide/           # DIT Studio 纯 aardio 原生 GPUI 硬件加速 IDE（零 WebView、免编译：runtime/ + assets/ + extensions/vscode/）
 ├── plugins/       # 动态多语言 Agent 插件包（支持热重载）
 ├── lib/           # 按语言分目录的兼容 lib 库（lib/aardio/、lib/lua/、lib/php/，运行时自动省略语言前缀）
 ├── example/       # 开箱即跑示例与多语言性能基准

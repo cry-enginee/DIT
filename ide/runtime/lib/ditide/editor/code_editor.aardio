@@ -1,0 +1,1471 @@
+// lib/ditide/editor/code_editor.aardio
+// 对标 Zed Editor（Phase 2 硬件加速升级版）：
+// - 行级 IDWriteTextLayout 缓存 + SetDrawingEffect 单次多色 GPU 绘制（零重复 measureText）
+// - 诊断红黄波浪线与行号槽标记 + 括号匹配高亮 + 原生补全浮窗 + 右侧 Minimap 缩略概览条
+// - 精准 DirectWrite HitTest、剪贴板、Undo/Redo、Ctrl+F 查找、Ctrl+G 跳行、Ctrl+/ 注释
+
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.gpui.text_input;
+import ditide.d2d.com_vtable;
+import ditide.buffer.text_buffer;
+import ditide.buffer.lexer;
+import ditide.editor.completion;
+import win.clip;
+
+namespace ditide.editor;
+
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+var _string = ..string;
+var _table = ..table;
+var _cv = ..ditide.d2d.com_vtable;
+var _lexer = ..ditide.buffer.lexer;
+
+// 估算字符列偏移对应的视觉等宽列数（Tab=4, CJK 宽字符=2, ASCII=1）
+var _visualCol = function(line, targetCharCol) {
+	if(!line || targetCharCol <= 0) return 0;
+	var col = 0;
+	var chars = 0;
+	var n = #line;
+	var i = 1;
+	while(i <= n && chars < targetCharCol) {
+		var b = line[i];
+		if(b == 9/*\t*/) {
+			col += 4 - (col % 4);
+			i += 1;
+		} elseif(b < 0x80) {
+			col += 1;
+			i += 1;
+		} elseif(b < 0xE0) {
+			col += 1;
+			i += 2;
+		} elseif(b < 0xF0) {
+			col += 2;
+			i += 3;
+		} else {
+			col += 2;
+			i += 4;
+		}
+		chars += 1;
+	}
+	return col;
+};
+
+// 将 Tab 展开为空格并同步映射原始字符索引 -> 展开后 UTF-16 偏移
+var _expandTabs = function(line) {
+	if(!line || !_string.indexOf(line, '\t')) return line;
+	var out = {};
+	var col = 0;
+	for(i = 1; #line; 1) {
+		var b = line[i];
+		if(b == 9) {
+			var sp = 4 - (col % 4);
+			_table.push(out, _string.repeat(sp, " "));
+			col += sp;
+		} else {
+			_table.push(out, _string.slice(line, i, i));
+			if(b < 0x80 || b >= 0xC0) col += 1;
+		}
+	}
+	return _string.join(out, "");
+};
+
+var _openBracket  = { [40] = 41; [91] = 93; [123] = 125 }; // () [] {}
+var _closeBracket = { [41] = 40; [93] = 91; [125] = 123 };
+var _autoPairMap  = { ["("] = ")"; ["["] = "]"; ["{"] = "}"; ['"'] = '"'; ["'"] = "'" };
+var _closePairSet = { [")"] = true; ["]"] = true; ["}"] = true; ['"'] = true; ["'"] = true };
+
+class CodeEditor {
+	ctor(buffer, opts) {
+		opts = opts || {};
+		this.id = opts.id || "code-editor";
+		this.buffer = buffer || ..ditide.buffer.TextBuffer("");
+		this.fontSize = opts.fontSize || ..ditide.gpui.theme.current.fontSizeCode;
+		this.fontFamily = opts.fontFamily || ..ditide.gpui.theme.current.fontMono;
+		this.charW = 8.4;
+		this.lineH = 22.0;
+		this.gutterW = 58.0;
+		this.minimapW = opts.showMinimap === false ? 0 : 74.0;
+		this.scrollY = 0.0;
+		this.scrollX = 0.0;
+
+		this.caretRow = 1;
+		this.caretCol = 0;
+		this.selAnchorRow = null;
+		this.selAnchorCol = null;
+
+		this.bounds = { x = 0; y = 0; w = 800; h = 600 };
+		this.focused = opts.focused !== false;
+
+		// 查找栏 / 替换栏 / 跳行栏状态
+		this.findOpen = false;
+		this.replaceOpen = false;
+		this.findFocus = "find"; // "find" | "replace"
+		this.findQuery = "";
+		this.replaceQuery = "";
+		this.findCaseSens = false;
+		this.findMatches = {};
+		this.findIndex = 0;
+		this.gotoOpen = false;
+		this.gotoQuery = "";
+		this.inlineAiOpen = false;
+		this.inlineAiQuery = "";
+		this.overwriteMode = false;
+		this.barInputs = {};
+		this.wordWrap = false;
+		this.autoClosePairs = (opts.autoClosePairs !== false);
+		this.onInlineAiSubmit = opts.onInlineAiSubmit;
+
+		// Hover 浮窗（支持 F1 与鼠标悬停停留自动弹出）与函数参数签名提示 (Signature Help) 状态
+		this.hoverTip = null; // { title, returns, body, row, col, screenX, screenY }
+		this.hoverMouseX = -1;
+		this.hoverMouseY = -1;
+		this.hoverMouseRow = 0;
+		this.hoverMouseCol = 0;
+		this.hoverDwellTicks = 0;
+		this.hoverActive = false;
+		this.sigHelp = null;  // { sig = { name, params, returns, detail }, activeParam = 1 }
+
+		// 跨行块注释状态缓存（blockState[row] = 该行进入前是否处于块注释中）
+		this.blockStateVer = -1;
+		this.blockStateMaxRow = 0;
+		this.blockStates = {};
+
+		// 诊断信息 { [row] = { { col, endCol, message, severity }, ... } }
+		this.diagByLine = {};
+		this.diagnostics = {};
+
+		// 断点与调试暂停行 (DAP)
+		this.breakpoints = {};
+		this.debugPausedRow = null;
+
+		// 原生补全浮窗
+		this.workspaceRoot = opts.workspaceRoot;
+		this.completion = ..ditide.editor.CompletionPopup(opts.workspaceRoot);
+
+		// 行级多色 DirectWrite TextLayout 缓存（核心 GPU 提速）
+		this.layoutCacheVer = -1;
+		this.layoutCacheFont = "";
+		this.layoutCache = {};
+		this.layoutCacheOrder = {};
+		this.layoutCacheHits = 0;
+		this.layoutCacheMisses = 0;
+
+		// 回调
+		this.onSave = opts.onSave;
+		this.onChanged = opts.onChanged;
+		this.onFocus = opts.onFocus;
+		this.onBreakpointsChanged = opts.onBreakpointsChanged;
+		this.onGotoDefinition = opts.onGotoDefinition;
+		this.onFindReferences = opts.onFindReferences;
+		this.onContextMenu = opts.onContextMenu;
+	};
+
+	toggleBreakpoint = function(row) {
+		row = row || this.caretRow;
+		if(row < 1 || row > this.buffer.lineCount()) return;
+		if(this.breakpoints[row]) this.breakpoints[row] = null;
+		else this.breakpoints[row] = true;
+		if(this.onBreakpointsChanged) this.onBreakpointsChanged(this.getBreakpointLines());
+	};
+
+	getBreakpointLines = function() {
+		var arr = {};
+		for(r, v in this.breakpoints) {
+			if(v) _table.push(arr, r);
+		}
+		_table.sort(arr);
+		return arr;
+	};
+
+	setDebugPausedRow = function(row) {
+		this.debugPausedRow = row;
+		if(row && row >= 1) {
+			this.caretRow = _min(row, this.buffer.lineCount());
+			this.ensureCaretVisible();
+		}
+	};
+
+	// 获取光标处完整标识符（供 F12 跳转定义使用）
+	getWordAtCaret = function() {
+		var line = this.buffer.getLine(this.caretRow);
+		if(!line || #line == 0) return "";
+		var len = this.buffer.lineCharLen(this.caretRow);
+		var isId = function(ch) {
+			if(!ch || #ch != 1) return false;
+			var b = ch[1];
+			return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+		};
+		var c0 = _min(this.caretCol, len);
+		var l = c0;
+		while(l > 0 && isId(this.buffer.charSlice(line, l, l))) l -= 1;
+		var r = c0 + 1;
+		while(r <= len && isId(this.buffer.charSlice(line, r, r))) r += 1;
+		if(r - 1 < l + 1) return "";
+		return this.buffer.charSlice(line, l + 1, r - 1);
+	};
+
+	clearLayoutCache = function() {
+		if(this.layoutCache) {
+			for(k, entry in this.layoutCache) {
+				if(entry && entry.tl) entry.tl.release();
+			}
+		}
+		this.layoutCache = {};
+		this.layoutCacheOrder = {};
+	};
+
+	setBuffer = function(buf) {
+		this.buffer = buf;
+		this.caretRow = 1;
+		this.caretCol = 0;
+		this.clearSelection();
+		this.scrollY = 0;
+		this.scrollX = 0;
+		this.clearLayoutCache();
+		this.layoutCacheVer = -1;
+		this.completion.hide();
+		if(this.findOpen && #this.findQuery > 0) this.updateFind();
+	};
+
+	setDiagnostics = function(diagList, symbols) {
+		this.diagnostics = diagList || {};
+		this.diagByLine = {};
+		for(i = 1; #this.diagnostics; 1) {
+			var d = this.diagnostics[i];
+			var r = tonumber(d.line || d.row) || 1;
+			if(!this.diagByLine[r]) this.diagByLine[r] = {};
+			_table.push(this.diagByLine[r], d);
+		}
+		if(symbols) this.completion.setSymbols(symbols);
+	};
+
+	getActiveLineDiagnostic = function() {
+		var list = this.diagByLine[this.caretRow];
+		if(list && #list > 0) return list[1];
+		return null;
+	};
+
+	hasSelection = function() {
+		return this.selAnchorRow !== null && (this.selAnchorRow != this.caretRow || this.selAnchorCol != this.caretCol);
+	};
+
+	clearSelection = function() {
+		this.selAnchorRow = null;
+		this.selAnchorCol = null;
+	};
+
+	getSelectionOrdered = function() {
+		if(!this.hasSelection()) return null;
+		var r1, c1 = this.selAnchorRow, this.selAnchorCol;
+		var r2, c2 = this.caretRow, this.caretCol;
+		if(r1 > r2 || (r1 == r2 && c1 > c2)) return r2, c2, r1, c1;
+		return r1, c1, r2, c2;
+	};
+
+	_topBarHeight = function() {
+		if(this.findOpen && this.replaceOpen) return 68;
+		if(this.findOpen || this.gotoOpen) return 36;
+		return 0;
+	};
+
+	ensureCaretVisible = function() {
+		var topBarH = this._topBarHeight();
+		var viewH = _max(1, this.bounds.h - topBarH);
+		var caretTop = (this.caretRow - 1) * this.lineH;
+		var caretBot = caretTop + this.lineH;
+		if(caretTop < this.scrollY) {
+			this.scrollY = _max(0, caretTop - this.lineH);
+		} elseif(caretBot > this.scrollY + viewH) {
+			this.scrollY = caretBot - viewH + this.lineH;
+		}
+		this._clampScroll();
+	};
+
+	_clampScroll = function() {
+		var topBarH = this._topBarHeight();
+		var totalH = this.buffer.lineCount() * this.lineH;
+		var viewH = _max(1, this.bounds.h - topBarH);
+		var maxScroll = _max(0, totalH - viewH + this.lineH * 4);
+		if(this.scrollY < 0) this.scrollY = 0;
+		if(this.scrollY > maxScroll) this.scrollY = maxScroll;
+		if(this.scrollX < 0) this.scrollX = 0;
+	};
+
+	// 按需推进跨行块注释状态到 targetRow（大文件仅扫描到可见行，版本变更重置）
+	ensureBlockState = function(targetRow) {
+		if(this.blockStateVer != this.buffer.version) {
+			this.blockStateVer = this.buffer.version;
+			this.blockStateMaxRow = 0;
+			this.blockStates = {};
+		}
+		if(targetRow <= this.blockStateMaxRow) {
+			return this.blockStates[targetRow] ? true : false;
+		}
+		// 超过 5000 行大文件采用就近 200 行窗口估算，保证瞬时滚动
+		var startR = this.blockStateMaxRow + 1;
+		var inBlk = (startR > 1) ? (this.blockStates[startR] ? true : false) : false;
+		if(targetRow - startR > 1500) {
+			startR = _max(1, targetRow - 200);
+			inBlk = false;
+		}
+		var lang = this.buffer.lang;
+		for(r = startR; targetRow; 1) {
+			this.blockStates[r] = inBlk;
+			var ln = this.buffer.getLine(r);
+			inBlk = _lexer.advanceBlockState(ln, lang, inBlk);
+			this.blockStates[r + 1] = inBlk;
+		}
+		this.blockStateMaxRow = targetRow;
+		return this.blockStates[targetRow] ? true : false;
+	};
+
+	// 获取或构建单行多色 DirectWrite TextLayout（支持跨行块注释 + SetDrawingEffect 单次多色提交）
+	getOrBuildLineLayout = function(row, renderer, theme) {
+		if(!renderer || !renderer.dwrite) return null;
+		var fontKey = this.fontFamily ++ "|" ++ tostring(this.fontSize);
+		if(this.layoutCacheVer != this.buffer.version || this.layoutCacheFont != fontKey) {
+			this.clearLayoutCache();
+			this.layoutCacheVer = this.buffer.version;
+			this.layoutCacheFont = fontKey;
+		}
+
+		var entry = this.layoutCache[row];
+		if(entry) {
+			this.layoutCacheHits += 1;
+			return entry;
+		}
+
+		this.layoutCacheMisses += 1;
+		var rawLine = this.buffer.getLine(row);
+		var expanded = _expandTabs(rawLine);
+		var hasTabs = (_string.indexOf(rawLine, '\t') != null);
+		var inBlock = this.ensureBlockState(row);
+		var tf = renderer.dwrite.getTextFormat(this.fontFamily, this.fontSize, 400, 0, 1/*NO_WRAP*/, 0, 2/*Center*/);
+		var tl = null;
+		if(tf && #expanded > 0) {
+			tl = renderer.dwrite.createLayout(expanded, tf, 100000.0, this.lineH);
+			if(tl) {
+				var toks = _lexer.tokenizeLineWithState(expanded, this.buffer.lang, inBlock, theme);
+				var u16Pos = 0;
+				var defaultCol = theme.synPlain;
+				for(i = 1; #toks; 1) {
+					var tok = toks[i];
+					var segLen = _cv.utf16Len(tok.text);
+					if(segLen > 0 && tok.color != defaultCol) {
+						var br = renderer.getBrush(tok.color);
+						if(br) tl.setDrawingEffect(br, u16Pos, segLen);
+					}
+					u16Pos += segLen;
+				}
+			}
+		}
+
+		entry = { tl = tl; expanded = expanded; hasTabs = hasTabs };
+		this.layoutCache[row] = entry;
+		_table.push(this.layoutCacheOrder, row);
+
+		// 缓存上限 240 行，LRU 淘汰最旧行并释放 COM 指针
+		if(#this.layoutCacheOrder > 240) {
+			var evictRow = _table.remove(this.layoutCacheOrder, 1);
+			if(evictRow != row && this.layoutCache[evictRow]) {
+				if(this.layoutCache[evictRow].tl) this.layoutCache[evictRow].tl.release();
+				this.layoutCache[evictRow] = null;
+			}
+		}
+		return entry;
+	};
+
+	// 计算指定 (row, col) 像素 X（优先 O(1) 复用已缓存 TextLayout）
+	colToPixelX = function(row, col, renderer) {
+		var textLeft = this.bounds.x + this.gutterW + 10 - this.scrollX;
+		if(col <= 0) return textLeft;
+		var entry = this.layoutCache[row];
+		if(entry && entry.tl && !entry.hasTabs) {
+			var px = entry.tl.hitTestTextPosition(col, false);
+			return textLeft + px;
+		}
+		var line = this.buffer.getLine(row);
+		if(renderer && renderer.dwrite && !_string.indexOf(line, '\t')) {
+			var prefix = this.buffer.charSlice(line, 1, col);
+			return textLeft + renderer.dwrite.measureText(prefix, this.fontFamily, this.fontSize, 400);
+		}
+		return textLeft + _visualCol(line, col) * this.charW;
+	};
+
+	// 点击像素坐标反推 (row, col)（复用缓存 TextLayout，零临时分配）
+	hitTestPixel = function(mx, my, renderer) {
+		var topOffset = this.bounds.y + this._topBarHeight();
+		var relY = my - topOffset + this.scrollY;
+		var row = _floor(relY / this.lineH) + 1;
+		row = _max(1, _min(row, this.buffer.lineCount()));
+
+		var textLeft = this.bounds.x + this.gutterW + 10 - this.scrollX;
+		var relX = mx - textLeft;
+		if(relX <= 0) return row, 0;
+
+		var maxCol = this.buffer.lineCharLen(row);
+		if(maxCol == 0) return row, 0;
+
+		var entry = this.layoutCache[row];
+		if(entry && entry.tl && !entry.hasTabs) {
+			var hm = entry.tl.hitTestPoint(relX, this.lineH * 0.5);
+			if(hm) {
+				var pos = hm.textPosition + (hm.isTrailingHit ? 1 : 0);
+				return row, _max(0, _min(pos, maxCol));
+			}
+		}
+
+		var line = this.buffer.getLine(row);
+		var approxVis = _floor(relX / this.charW + 0.5);
+		var bestCol = 0;
+		for(c = 0; maxCol; 1) {
+			if(_visualCol(line, c) <= approxVis) bestCol = c;
+			else break;
+		}
+		return row, bestCol;
+	};
+
+	// 计算光标处配对括号位置 (r1, c1, r2, c2)
+	findMatchingBracket = function() {
+		var line = this.buffer.getLine(this.caretRow);
+		if(!line || #line == 0) return null;
+		// 仅检查 ASCII 括号，取光标右侧或左侧一字符
+		var checkCols = { this.caretCol; this.caretCol - 1 };
+		for(ci = 1; 2; 1) {
+			var col = checkCols[ci];
+			if(col < 0) continue;
+			var ch = this.buffer.charSlice(line, col + 1, col + 1);
+			if(#ch != 1) continue;
+			var b = ch[1];
+			if(_openBracket[b]) {
+				var target = _openBracket[b];
+				var depth = 0;
+				var maxRow = _min(this.buffer.lineCount(), this.caretRow + 120);
+				for(r = this.caretRow; maxRow; 1) {
+					var ln = this.buffer.getLine(r);
+					var len = this.buffer.lineCharLen(r);
+					var sc = (r == this.caretRow) ? col : 0;
+					for(c = sc; len - 1; 1) {
+						var s = this.buffer.charSlice(ln, c + 1, c + 1);
+						if(#s == 1) {
+							if(s[1] == b) depth += 1;
+							elseif(s[1] == target) {
+								depth -= 1;
+								if(depth == 0) return this.caretRow, col, r, c;
+							}
+						}
+					}
+				}
+			} elseif(_closeBracket[b]) {
+				var target = _closeBracket[b];
+				var depth = 0;
+				var minRow = _max(1, this.caretRow - 120);
+				for(r = this.caretRow; minRow; -1) {
+					var ln = this.buffer.getLine(r);
+					var len = this.buffer.lineCharLen(r);
+					var ec = (r == this.caretRow) ? col : (len - 1);
+					for(c = ec; 0; -1) {
+						var s = this.buffer.charSlice(ln, c + 1, c + 1);
+						if(#s == 1) {
+							if(s[1] == b) depth += 1;
+							elseif(s[1] == target) {
+								depth -= 1;
+								if(depth == 0) return this.caretRow, col, r, c;
+							}
+						}
+					}
+				}
+			}
+		}
+		return null;
+	};
+
+	// 获取光标左侧当前行文本与标识符前缀（供 import 上下文感知补全使用）
+	getLineLeftBeforeCaret = function() {
+		var line = this.buffer.getLine(this.caretRow);
+		if(this.caretCol <= 0) return "";
+		return this.buffer.charSlice(line, 1, this.caretCol);
+	};
+
+	getWordPrefixBeforeCaret = function() {
+		var left = this.getLineLeftBeforeCaret();
+		return _string.match(left, "([A-Za-z_][A-Za-z0-9_\.]*)$") || "";
+	};
+
+	triggerCompletionAtCaret = function() {
+		var left = this.getLineLeftBeforeCaret();
+		var pref = _string.match(left, "([A-Za-z_][A-Za-z0-9_\.]*)$") || "";
+		var inImport = (_string.match(left, "^[\t ]*import[\t ]+([A-Za-z0-9_\.]*)$") !== null);
+		if(inImport || #pref >= 2 || _string.endWith(left, ".")) {
+			return this.completion.trigger(pref, this.buffer, left);
+		}
+		this.completion.hide();
+		return false;
+	};
+
+	updateSignatureHelp = function() {
+		var left = this.getLineLeftBeforeCaret();
+		var callee, paramIdx = this.completion.analyzeCallContext(left);
+		if(callee) {
+			var sig = this.completion.resolveSignature(callee, this.buffer);
+			if(sig) {
+				this.sigHelp = { sig = sig; activeParam = paramIdx };
+				return true;
+			}
+		}
+		this.sigHelp = null;
+		return false;
+	};
+
+	acceptCompletion = function() {
+		var item = this.completion.getSelected();
+		if(!item) return false;
+		var prefix = this.completion.prefix || "";
+		var pLen = ..ditide.buffer.TextBuffer(prefix).lineCharLen(1);
+		if(pLen > 0) {
+			this.caretRow, this.caretCol = this.buffer.deleteRange(this.caretRow, this.caretCol - pLen, this.caretRow, this.caretCol);
+		}
+		var insText = item.insertText || item.label;
+		var needRetrigger = item.retrigger ? true : false;
+		var autoParens = item.autoParens ? true : false;
+		this.caretRow, this.caretCol = this.buffer.insertText(this.caretRow, this.caretCol, insText);
+		if(autoParens) {
+			var ln = this.buffer.getLine(this.caretRow);
+			var nextCh = this.buffer.charSlice(ln, this.caretCol + 1, this.caretCol + 1);
+			if(nextCh != "(") {
+				var r0, c0 = this.caretRow, this.caretCol;
+				this.caretRow, this.caretCol = this.buffer.insertText(r0, c0, "()");
+				this.caretCol = c0 + 1;
+			}
+		}
+		this.completion.hide();
+		this.ensureCaretVisible();
+		if(needRetrigger) {
+			this.triggerCompletionAtCaret();
+		}
+		this.updateSignatureHelp();
+		if(this.onChanged) this.onChanged(this.buffer);
+		return true;
+	};
+
+	copySelection = function() {
+		var txt = this.getSelectedText();
+		if(#txt == 0) txt = this.buffer.getLine(this.caretRow) ++ '\r\n';
+		..win.clip.write(txt);
+		return txt;
+	};
+
+	cutSelection = function() {
+		var txt = this.copySelection();
+		if(this.hasSelection()) {
+			this._deleteSelectionIfAny();
+			if(this.onChanged) this.onChanged(this.buffer);
+		}
+		return txt;
+	};
+
+	pasteClipboard = function() {
+		var clip = ..win.clip.read();
+		if(clip && #clip > 0) {
+			this._deleteSelectionIfAny();
+			this.caretRow, this.caretCol = this.buffer.insertText(this.caretRow, this.caretCol, clip);
+			this.ensureCaretVisible();
+			if(this.onChanged) this.onChanged(this.buffer);
+			return true;
+		}
+		return false;
+	};
+
+	selectAll = function() {
+		this.selAnchorRow = 1;
+		this.selAnchorCol = 0;
+		this.caretRow = this.buffer.lineCount();
+		this.caretCol = this.buffer.lineCharLen(this.caretRow);
+	};
+
+	toggleLineComment = function() {
+		var prefix = (this.buffer.lang == "lua") ? "-- " : ((this.buffer.lang == "toml") ? "# " : "// ");
+		var line = this.buffer.getLine(this.caretRow);
+		var trimmed = _string.trimleft(line);
+		if(_string.startWith(trimmed, _string.trim(prefix))) {
+			var idx = _string.indexOf(line, _string.trim(prefix));
+			if(idx) {
+				var delLen = _string.startWith(_string.slice(line, idx), prefix) ? #prefix : #_string.trim(prefix);
+				var c0 = ..ditide.buffer.TextBuffer(_string.slice(line, 1, idx - 1)).lineCharLen(1);
+				this.buffer.deleteRange(this.caretRow, c0, this.caretRow, c0 + delLen);
+			}
+		} else {
+			this.buffer.insertText(this.caretRow, 0, prefix);
+		}
+		if(this.onChanged) this.onChanged(this.buffer);
+	};
+
+	updateFind = function() {
+		this.findMatches = this.buffer.findAll(this.findQuery, 2000, this.findCaseSens);
+		this.findIndex = (#this.findMatches > 0) ? 1 : 0;
+		if(this.findIndex > 0) {
+			var m = this.findMatches[this.findIndex];
+			this.caretRow = m.row;
+			this.caretCol = m.col;
+			this.selAnchorRow = m.row;
+			this.selAnchorCol = m.col + m.len;
+			this.ensureCaretVisible();
+		}
+	};
+
+	replaceCurrentMatch = function() {
+		if(#this.findMatches == 0 || this.findIndex < 1 || this.findIndex > #this.findMatches) return false;
+		var m = this.findMatches[this.findIndex];
+		this.caretRow, this.caretCol = this.buffer.replaceRange(m.row, m.col, m.row, m.col + m.len, this.replaceQuery);
+		this.clearSelection();
+		this.updateFind();
+		if(this.onChanged) this.onChanged(this.buffer);
+		return true;
+	};
+
+	replaceAllMatches = function() {
+		if(!this.findQuery || #this.findQuery == 0) return 0;
+		var count = this.buffer.replaceAllMatches(this.findQuery, this.replaceQuery, this.findCaseSens);
+		this.clearSelection();
+		this.updateFind();
+		if(count > 0 && this.onChanged) this.onChanged(this.buffer);
+		return count;
+	};
+
+	// 提取指定 (row, col) 处的完整限定标识符（如鼠标悬停在 string.replace 的 replace 上返回 string.replace）
+	getDottedWordAt = function(row, col) {
+		var ln = this.buffer.getLine(row || this.caretRow);
+		if(!ln || #ln == 0) return "";
+		var len = this.buffer.lineCharLen(row || this.caretRow);
+		if(len == 0) return "";
+		var c = _max(1, _min(len, (col || 0) + 1));
+		var isId = function(s) { return s && #s == 1 && _string.find(s, "[A-Za-z0-9_]") != null; };
+		var isIdOrDot = function(s) { return s && #s == 1 && _string.find(s, "[A-Za-z0-9_\.]") != null; };
+		if(!isId(this.buffer.charSlice(ln, c, c)) && c > 1 && isId(this.buffer.charSlice(ln, c - 1, c - 1))) {
+			c -= 1;
+		}
+		if(!isId(this.buffer.charSlice(ln, c, c))) return "";
+		var l = c;
+		while(l > 1 && isIdOrDot(this.buffer.charSlice(ln, l - 1, l - 1))) l -= 1;
+		var r = c;
+		while(r < len && isId(this.buffer.charSlice(ln, r + 1, r + 1))) r += 1;
+		var w = this.buffer.charSlice(ln, l, r);
+		w = _string.replace(w, "^\.+", "");
+		return w;
+	};
+
+	triggerHoverAtPos = function(row, col, screenX, screenY) {
+		var word = this.getDottedWordAt(row, col);
+		if(!word || #word == 0) { this.hoverTip = null; return false; }
+		var info = this.completion.resolveHoverInfo(word, this.buffer);
+		if(!info) { this.hoverTip = null; return false; }
+		var desc = info.body || "";
+		var diags = this.diagByLine[row];
+		if(diags && #diags > 0 && diags[1] && diags[1].message) {
+			desc = desc ++ "  |  ⚠ " ++ tostring(diags[1].message);
+		}
+		this.hoverTip = {
+			title = info.title || word;
+			returns = info.returns;
+			body = desc;
+			row = row;
+			col = col;
+			screenX = screenX;
+			screenY = screenY;
+		};
+		return true;
+	};
+
+	triggerHoverAtCaret = function() {
+		return this.triggerHoverAtPos(this.caretRow, this.caretCol, null, null);
+	};
+
+	// 由 Workbench 60ms 心跳调用：鼠标在函数/符号上停留 ~360ms 后自动弹出 Hover 卡片（含返回值）
+	pollHover = function() {
+		if(!this.hoverActive || this.completion.open || this.inlineAiOpen) return false;
+		if(this.hoverMouseRow < 1) return false;
+		if(this.hoverTip && this.hoverTip.row == this.hoverMouseRow && this.hoverTip.col == this.hoverMouseCol) return false;
+		this.hoverDwellTicks += 1;
+		if(this.hoverDwellTicks == 6) { // ~360ms 停留触发
+			return this.triggerHoverAtPos(this.hoverMouseRow, this.hoverMouseCol, this.hoverMouseX, this.hoverMouseY);
+		}
+		return false;
+	};
+
+	findNext = function(dir) {
+		if(#this.findMatches == 0) return;
+		this.findIndex += (dir || 1);
+		if(this.findIndex > #this.findMatches) this.findIndex = 1;
+		if(this.findIndex < 1) this.findIndex = #this.findMatches;
+		var m = this.findMatches[this.findIndex];
+		this.caretRow = m.row;
+		this.caretCol = m.col;
+		this.selAnchorRow = m.row;
+		this.selAnchorCol = m.col + m.len;
+		this.ensureCaretVisible();
+	};
+
+	_deleteSelectionIfAny = function() {
+		if(!this.hasSelection()) return false;
+		var r1, c1, r2, c2 = this.getSelectionOrdered();
+		this.caretRow, this.caretCol = this.buffer.deleteRange(r1, c1, r2, c2);
+		this.clearSelection();
+		return true;
+	};
+
+	handleKeyDown = function(vk, mods) {
+		// 补全浮窗按键拦截
+		if(this.completion.open) {
+			if(vk == 27/*ESC*/) { this.completion.hide(); return true; }
+			if(vk == 38/*UP*/) { this.completion.moveSelection(-1); return true; }
+			if(vk == 40/*DOWN*/) { this.completion.moveSelection(1); return true; }
+			if(vk == 9/*TAB*/ || vk == 13/*ENTER*/) { return this.acceptCompletion(); }
+		}
+
+		// 浮动 Ctrl+K 行内 AI 改写条拦截（支持 Ctrl+A/X/C/V/覆盖模式）
+		if(this.inlineAiOpen) {
+			if(vk == 27/*ESC*/) { this.inlineAiOpen = false; return true; }
+			if(vk == 13/*ENTER*/) {
+				var q = this.inlineAiQuery;
+				this.inlineAiOpen = false;
+				this.inlineAiQuery = "";
+				if(#q > 0 && this.onInlineAiSubmit) this.onInlineAiSubmit(q);
+				return true;
+			}
+			var inp = this.barInputs.inlineAi;
+			if(!inp) { inp = ..ditide.gpui.TextInput(this.inlineAiQuery || ""); this.barInputs.inlineAi = inp; }
+			inp.syncFrom(this.inlineAiQuery || "");
+			var me = this;
+			inp.handleKeyDown(vk, mods, function(v) { me.inlineAiQuery = v; });
+			return true;
+		}
+
+		// 跳行栏拦截 (Ctrl+G)
+		if(this.gotoOpen) {
+			if(vk == 27/*ESC*/) { this.gotoOpen = false; return true; }
+			if(vk == 13/*ENTER*/) {
+				var target = tonumber(this.gotoQuery);
+				this.gotoOpen = false;
+				if(target && target >= 1) {
+					this.caretRow = _min(target, this.buffer.lineCount());
+					this.caretCol = 0;
+					this.clearSelection();
+					this.ensureCaretVisible();
+				}
+				return true;
+			}
+			var inp = this.barInputs.gotoBar;
+			if(!inp) { inp = ..ditide.gpui.TextInput(this.gotoQuery || ""); this.barInputs.gotoBar = inp; }
+			inp.syncFrom(this.gotoQuery || "");
+			var me = this;
+			inp.handleKeyDown(vk, mods, function(v) { me.gotoQuery = v; });
+			return true;
+		}
+
+		// 查找/替换栏拦截 (Ctrl+F / Ctrl+H，全支持 Ctrl+A/X/C/V/覆盖)
+		if(this.findOpen) {
+			if(vk == 27/*ESC*/) { this.findOpen = false; this.replaceOpen = false; return true; }
+			if(vk == 9/*TAB*/ && this.replaceOpen) {
+				this.findFocus = (this.findFocus == "find") ? "replace" : "find";
+				return true;
+			}
+			if(vk == 13/*ENTER*/) {
+				if(this.replaceOpen && this.findFocus == "replace") {
+					this.replaceCurrentMatch();
+				} else {
+					this.findNext(mods.shift ? -1 : 1);
+				}
+				return true;
+			}
+			var isRep = (this.replaceOpen && this.findFocus == "replace");
+			var fk = isRep ? "replace" : "find";
+			var inp = this.barInputs[fk];
+			if(!inp) { inp = ..ditide.gpui.TextInput(isRep ? this.replaceQuery : this.findQuery); this.barInputs[fk] = inp; }
+			inp.syncFrom(isRep ? this.replaceQuery : this.findQuery);
+			var me = this;
+			if(inp.handleKeyDown(vk, mods, function(v) {
+				if(isRep) me.replaceQuery = v;
+				else { me.findQuery = v; me.updateFind(); }
+			})) return true;
+		}
+
+		// Alt+Up / Alt+Down 整行上移/下移
+		if(mods.alt && !mods.ctrl) {
+			if(vk == 90/*Z*/) { this.wordWrap = !this.wordWrap; return true; }
+			if(vk == 38/*UP*/) {
+				var ok, nr = this.buffer.moveLine(this.caretRow, -1);
+				if(ok) { this.caretRow = nr; this.clearSelection(); this.ensureCaretVisible(); if(this.onChanged) this.onChanged(this.buffer); }
+				return true;
+			}
+			if(vk == 40/*DOWN*/) {
+				var ok, nr = this.buffer.moveLine(this.caretRow, 1);
+				if(ok) { this.caretRow = nr; this.clearSelection(); this.ensureCaretVisible(); if(this.onChanged) this.onChanged(this.buffer); }
+				return true;
+			}
+		}
+
+		// Ctrl 组合键
+		if(mods.ctrl) {
+			if(vk == 32/*SPACE*/) {
+				this.completion.trigger(this.getWordPrefixBeforeCaret(), this.buffer);
+				return true;
+			}
+			if(vk == 83/*S*/) { if(this.onSave) this.onSave(this.buffer); return true; }
+			if(vk == 70/*F*/) {
+				this.gotoOpen = false;
+				this.findOpen = true;
+				this.replaceOpen = false;
+				this.findFocus = "find";
+				return true;
+			}
+			if(vk == 72/*H*/) {
+				this.gotoOpen = false;
+				this.findOpen = true;
+				this.replaceOpen = true;
+				this.findFocus = "find";
+				return true;
+			}
+			if(vk == 71/*G*/) { this.findOpen = false; this.gotoOpen = !this.gotoOpen; this.gotoQuery = ""; return true; }
+			if(vk == 75/*K*/) { this.inlineAiOpen = !this.inlineAiOpen; this.inlineAiQuery = ""; return true; }
+			if(vk == 191/*/*/) { this.toggleLineComment(); return true; }
+			if(vk == 187/*=*/) { this.fontSize = _min(24, this.fontSize + 1.0); return true; }
+			if(vk == 189/*-*/) { this.fontSize = _max(10, this.fontSize - 1.0); return true; }
+			if(vk == 65/*A*/) {
+				this.selAnchorRow = 1; this.selAnchorCol = 0;
+				this.caretRow = this.buffer.lineCount();
+				this.caretCol = this.buffer.lineCharLen(this.caretRow);
+				return true;
+			}
+			if(vk == 67/*C*/) {
+				if(this.hasSelection()) {
+					var r1, c1, r2, c2 = this.getSelectionOrdered();
+					..win.clip.write(this.buffer.getRangeText(r1, c1, r2, c2));
+				}
+				return true;
+			}
+			if(vk == 88/*X*/) {
+				if(this.hasSelection()) {
+					var r1, c1, r2, c2 = this.getSelectionOrdered();
+					..win.clip.write(this.buffer.getRangeText(r1, c1, r2, c2));
+					this._deleteSelectionIfAny();
+					if(this.onChanged) this.onChanged(this.buffer);
+				}
+				return true;
+			}
+			if(vk == 86/*V*/) {
+				var txt = ..win.clip.read();
+				if(txt && #txt > 0) {
+					this._deleteSelectionIfAny();
+					this.caretRow, this.caretCol = this.buffer.insertText(this.caretRow, this.caretCol, txt);
+					this.ensureCaretVisible();
+					if(this.onChanged) this.onChanged(this.buffer);
+				}
+				return true;
+			}
+			if(vk == 90/*Z*/) {
+				var ok, r, c = this.buffer.undo(this.caretRow, this.caretCol);
+				if(ok) { this.caretRow = r; this.caretCol = c; this.clearSelection(); this.ensureCaretVisible(); }
+				return true;
+			}
+			if(vk == 89/*Y*/) {
+				var ok, r, c = this.buffer.redo(this.caretRow, this.caretCol);
+				if(ok) { this.caretRow = r; this.caretCol = c; this.clearSelection(); this.ensureCaretVisible(); }
+				return true;
+			}
+		}
+
+		// 光标导航
+		var startSelect = function() {
+			this.completion.hide();
+			if(mods.shift) {
+				if(this.selAnchorRow === null) {
+					this.selAnchorRow = this.caretRow;
+					this.selAnchorCol = this.caretCol;
+				}
+			} else {
+				this.clearSelection();
+			}
+		};
+
+		if(vk == 37/*LEFT*/) {
+			startSelect();
+			if(this.caretCol > 0) this.caretCol -= 1;
+			elseif(this.caretRow > 1) { this.caretRow -= 1; this.caretCol = this.buffer.lineCharLen(this.caretRow); }
+			this.ensureCaretVisible();
+			return true;
+		}
+		if(vk == 39/*RIGHT*/) {
+			startSelect();
+			var len = this.buffer.lineCharLen(this.caretRow);
+			if(this.caretCol < len) this.caretCol += 1;
+			elseif(this.caretRow < this.buffer.lineCount()) { this.caretRow += 1; this.caretCol = 0; }
+			this.ensureCaretVisible();
+			return true;
+		}
+		if(vk == 38/*UP*/) {
+			startSelect();
+			if(this.caretRow > 1) {
+				this.caretRow -= 1;
+				this.caretCol = _min(this.caretCol, this.buffer.lineCharLen(this.caretRow));
+			}
+			this.ensureCaretVisible();
+			return true;
+		}
+		if(vk == 40/*DOWN*/) {
+			startSelect();
+			if(this.caretRow < this.buffer.lineCount()) {
+				this.caretRow += 1;
+				this.caretCol = _min(this.caretCol, this.buffer.lineCharLen(this.caretRow));
+			}
+			this.ensureCaretVisible();
+			return true;
+		}
+		if(vk == 36/*HOME*/) { startSelect(); this.caretCol = 0; this.ensureCaretVisible(); return true; }
+		if(vk == 35/*END*/) { startSelect(); this.caretCol = this.buffer.lineCharLen(this.caretRow); this.ensureCaretVisible(); return true; }
+		if(vk == 33/*PGUP*/) {
+			startSelect();
+			var page = _max(1, _floor(this.bounds.h / this.lineH) - 2);
+			this.caretRow = _max(1, this.caretRow - page);
+			this.caretCol = _min(this.caretCol, this.buffer.lineCharLen(this.caretRow));
+			this.ensureCaretVisible();
+			return true;
+		}
+		if(vk == 34/*PGDN*/) {
+			startSelect();
+			var page = _max(1, _floor(this.bounds.h / this.lineH) - 2);
+			this.caretRow = _min(this.buffer.lineCount(), this.caretRow + page);
+			this.caretCol = _min(this.caretCol, this.buffer.lineCharLen(this.caretRow));
+			this.ensureCaretVisible();
+			return true;
+		}
+
+		if(vk == 112/*F1*/) {
+			this.triggerHoverAtCaret();
+			return true;
+		}
+		if(vk == 27/*ESC*/ && (this.hoverTip || this.sigHelp)) {
+			this.hoverTip = null;
+			this.sigHelp = null;
+			return true;
+		}
+		if(vk == 120/*F9*/) {
+			this.toggleBreakpoint(this.caretRow);
+			return true;
+		}
+		if(vk == 123/*F12*/) {
+			var word = this.getWordAtCaret();
+			if(#word > 0) {
+				if(mods.shift && this.onFindReferences) this.onFindReferences(word);
+				elseif(this.onGotoDefinition) this.onGotoDefinition(word);
+			}
+			return true;
+		}
+
+		// 编辑按键
+		this.hoverTip = null;
+		if(vk == 45/*INSERT*/ && !mods.ctrl && !mods.shift && !mods.alt) {
+			this.overwriteMode = !this.overwriteMode;
+			return true;
+		}
+		if(vk == 13/*ENTER*/) {
+			this._deleteSelectionIfAny();
+			this.caretRow, this.caretCol = this.buffer.insertNewLineAutoIndent(this.caretRow, this.caretCol);
+			this.ensureCaretVisible();
+			if(this.onChanged) this.onChanged(this.buffer);
+			return true;
+		}
+		if(vk == 8/*BACKSPACE*/) {
+			if(!this._deleteSelectionIfAny()) {
+				// 若紧邻成对空括号/引号，Backspace 一并删除右侧闭合符
+				if(this.autoClosePairs && this.caretCol > 0) {
+					var ln = this.buffer.getLine(this.caretRow);
+					var leftCh = this.buffer.charSlice(ln, this.caretCol, this.caretCol);
+					var rightCh = this.buffer.charSlice(ln, this.caretCol + 1, this.caretCol + 1);
+					if(_autoPairMap[leftCh] && _autoPairMap[leftCh] == rightCh) {
+						this.caretRow, this.caretCol = this.buffer.deleteRange(this.caretRow, this.caretCol - 1, this.caretRow, this.caretCol + 1);
+					} else {
+						this.caretRow, this.caretCol = this.buffer.backspace(this.caretRow, this.caretCol);
+					}
+				} else {
+					this.caretRow, this.caretCol = this.buffer.backspace(this.caretRow, this.caretCol);
+				}
+			}
+			if(this.completion.open) {
+				this.triggerCompletionAtCaret();
+			}
+			this.updateSignatureHelp();
+			this.ensureCaretVisible();
+			if(this.onChanged) this.onChanged(this.buffer);
+			return true;
+		}
+		if(vk == 46/*DELETE*/) {
+			if(!this._deleteSelectionIfAny()) {
+				this.caretRow, this.caretCol = this.buffer.deleteForward(this.caretRow, this.caretCol);
+			}
+			this.ensureCaretVisible();
+			if(this.onChanged) this.onChanged(this.buffer);
+			return true;
+		}
+		if(vk == 9/*TAB*/) {
+			this._deleteSelectionIfAny();
+			this.caretRow, this.caretCol = this.buffer.insertText(this.caretRow, this.caretCol, "    ");
+			this.ensureCaretVisible();
+			if(this.onChanged) this.onChanged(this.buffer);
+			return true;
+		}
+		return false;
+	};
+
+	handleChar = function(ch, mods) {
+		if(mods.ctrl || mods.alt) return false;
+		this.hoverTip = null;
+		if(this.inlineAiOpen) {
+			var inp = this.barInputs.inlineAi;
+			if(!inp) { inp = ..ditide.gpui.TextInput(this.inlineAiQuery || ""); this.barInputs.inlineAi = inp; }
+			inp.syncFrom(this.inlineAiQuery || "");
+			var me = this;
+			inp.handleChar(ch, function(v) { me.inlineAiQuery = v; });
+			return true;
+		}
+		if(this.gotoOpen) {
+			if(ch[1] >= 48 && ch[1] <= 57) {
+				var inp = this.barInputs.gotoBar;
+				if(!inp) { inp = ..ditide.gpui.TextInput(this.gotoQuery || ""); this.barInputs.gotoBar = inp; }
+				inp.syncFrom(this.gotoQuery || "");
+				var me = this;
+				inp.handleChar(ch, function(v) { me.gotoQuery = v; });
+			}
+			return true;
+		}
+		if(this.findOpen) {
+			var isRep = (this.replaceOpen && this.findFocus == "replace");
+			var fk = isRep ? "replace" : "find";
+			var inp = this.barInputs[fk];
+			if(!inp) { inp = ..ditide.gpui.TextInput(isRep ? this.replaceQuery : this.findQuery); this.barInputs[fk] = inp; }
+			inp.syncFrom(isRep ? this.replaceQuery : this.findQuery);
+			var me = this;
+			inp.handleChar(ch, function(v) {
+				if(isRep) me.replaceQuery = v;
+				else { me.findQuery = v; me.updateFind(); }
+			});
+			return true;
+		}
+		var hadSel = this._deleteSelectionIfAny();
+		if(!hadSel && this.overwriteMode && this.caretCol < this.buffer.lineCharLen(this.caretRow)) {
+			this.caretRow, this.caretCol = this.buffer.deleteForward(this.caretRow, this.caretCol);
+		}
+
+		// 成对括号与引号自动闭合（输入闭合符时若右侧已相同则跳过）
+		if(this.autoClosePairs) {
+			var ln = this.buffer.getLine(this.caretRow);
+			var nextCh = this.buffer.charSlice(ln, this.caretCol + 1, this.caretCol + 1);
+			if(_closePairSet[ch] && nextCh == ch) {
+				this.caretCol += 1;
+				this.ensureCaretVisible();
+				return true;
+			}
+			var closing = _autoPairMap[ch];
+			if(closing) {
+				var r0, c0 = this.caretRow, this.caretCol;
+				this.caretRow, this.caretCol = this.buffer.insertText(r0, c0, ch ++ closing);
+				this.caretCol = c0 + 1;
+				this.ensureCaretVisible();
+				this.updateSignatureHelp();
+				if(this.onChanged) this.onChanged(this.buffer);
+				return true;
+			}
+		}
+
+		this.caretRow, this.caretCol = this.buffer.insertText(this.caretRow, this.caretCol, ch);
+		this.ensureCaretVisible();
+
+		// 自动补全触发：输入 '.'、'import ' 后空格，或长度 >= 2 的标识符前缀；同步刷新参数签名提示
+		this.triggerCompletionAtCaret();
+		this.updateSignatureHelp();
+
+		if(this.onChanged) this.onChanged(this.buffer);
+		return true;
+	};
+
+	_scrollFromMinimapY = function(my) {
+		var topY = this.bounds.y + this._topBarHeight();
+		var viewH = _max(1, this.bounds.h - (topY - this.bounds.y));
+		var ratio = _max(0, _min(1, (my - topY) / viewH));
+		var totalH = this.buffer.lineCount() * this.lineH;
+		this.scrollY = ratio * _max(0, totalH - viewH);
+		this._clampScroll();
+	};
+
+	renderElement = function(win) {
+		var me = this;
+		var t = ..ditide.gpui.theme.current;
+		if(win && win.dwrite) {
+			var cw, ch = win.dwrite.measureMonoCell(this.fontFamily, this.fontSize);
+			this.charW = cw;
+			this.lineH = _max(20.0, _floor(ch + 5.0));
+		}
+
+		var el = ..ditide.gpui.div()
+			.setId(this.id)
+			.flex1()
+			.bg(t.bgEditor)
+			.clip()
+			.cursor("ibeam")
+			.onMouseDown(function(mx, my, mods) {
+				if(me.onFocus) me.onFocus(me);
+				me.focused = true;
+				me.completion.hide();
+				me.hoverTip = null;
+				// 点击查找/替换栏内按钮与输入框
+				var tbH = me._topBarHeight();
+				if(tbH > 0 && my >= me.bounds.y && my < me.bounds.y + tbH) {
+					if(me.findOpen) {
+						if(my < me.bounds.y + 36) {
+							me.findFocus = "find";
+							if(mx >= me.bounds.x + 318 && mx <= me.bounds.x + 346) {
+								me.findCaseSens = !me.findCaseSens;
+								me.updateFind();
+							}
+						} elseif(me.replaceOpen) {
+							me.findFocus = "replace";
+							if(mx >= me.bounds.x + 318 && mx <= me.bounds.x + 370) {
+								me.replaceCurrentMatch();
+							} elseif(mx >= me.bounds.x + 376 && mx <= me.bounds.x + 432) {
+								me.replaceAllMatches();
+							}
+						}
+					}
+					return;
+				}
+				// 判断是否点击行号槽（Gutter）切换断点
+				if(mx >= me.bounds.x && mx < me.bounds.x + me.gutterW) {
+					var topOff = me.bounds.y + tbH;
+					var clickRow = _floor((my - topOff + me.scrollY) / me.lineH) + 1;
+					if(clickRow >= 1 && clickRow <= me.buffer.lineCount()) {
+						me.toggleBreakpoint(clickRow);
+					}
+					return;
+				}
+				// 判断是否点击右侧 Minimap 区域
+				if(me.minimapW > 0 && mx >= me.bounds.x + me.bounds.w - me.minimapW) {
+					me._scrollFromMinimapY(my);
+					return;
+				}
+				var r, c = me.hitTestPixel(mx, my, win ? win.renderer : null);
+				if(mods.shift && me.selAnchorRow === null) {
+					me.selAnchorRow = me.caretRow;
+					me.selAnchorCol = me.caretCol;
+				} elseif(!mods.shift) {
+					me.selAnchorRow = r;
+					me.selAnchorCol = c;
+				}
+				me.caretRow = r;
+				me.caretCol = c;
+			})
+			.onMouseMove(function(mx, my, dragging) {
+				if(!dragging) {
+					// 记录悬停停留位置以自动弹出函数签名 + 返回值 Hover 浮窗
+					var tbH = me._topBarHeight();
+					var inCodeArea = (mx > me.bounds.x + me.gutterW)
+						&& (mx < me.bounds.x + me.bounds.w - me.minimapW)
+						&& (my > me.bounds.y + tbH);
+					if(inCodeArea) {
+						var hr, hc = me.hitTestPixel(mx, my, win ? win.renderer : null);
+						if(hr != me.hoverMouseRow || ..math.abs(hc - me.hoverMouseCol) > 1) {
+							me.hoverMouseRow = hr;
+							me.hoverMouseCol = hc;
+							me.hoverMouseX = mx;
+							me.hoverMouseY = my;
+							me.hoverDwellTicks = 0;
+							if(me.hoverTip && me.hoverTip.screenX != null) me.hoverTip = null;
+						}
+						me.hoverActive = true;
+					} else {
+						me.hoverActive = false;
+						me.hoverDwellTicks = 0;
+						if(me.hoverTip && me.hoverTip.screenX != null) me.hoverTip = null;
+					}
+					return;
+				}
+				me.hoverActive = false;
+				me.hoverTip = null;
+				if(me.minimapW > 0 && mx >= me.bounds.x + me.bounds.w - me.minimapW) {
+					me._scrollFromMinimapY(my);
+					return;
+				}
+				var r, c = me.hitTestPixel(mx, my, win ? win.renderer : null);
+				me.caretRow = r;
+				me.caretCol = c;
+			})
+			.onRightClick(function(mx, my) {
+				if(me.onFocus) me.onFocus(me);
+				if(!me.hasSelection()) {
+					var r, c = me.hitTestPixel(mx, my, win ? win.renderer : null);
+					me.caretRow = r;
+					me.caretCol = c;
+				}
+				if(me.onContextMenu) me.onContextMenu(mx, my, me);
+			})
+			.onWheel(function(delta) {
+				var step = (delta > 0 ? -1 : 1) * me.lineH * 3;
+				me.scrollY += step;
+				me._clampScroll();
+			})
+			.onPaint(function(b, scene, w) {
+				me.bounds = b;
+				me._clampScroll();
+				me._paintSurface(b, scene, w);
+			});
+
+		return el;
+	};
+
+	_paintMinimap = function(b, topY, viewH, scene, totalLines) {
+		if(this.minimapW <= 0 || b.w < 300) return;
+		var t = ..ditide.gpui.theme.current;
+		var mx = b.x + b.w - this.minimapW;
+		scene.quad(mx, topY, this.minimapW, viewH, t.bgEditor, 0, null, 0);
+		scene.line(mx + 0.5, topY, mx + 0.5, topY + viewH, t.borderSubtle, 1.0);
+
+		var stepH = 3.0;
+		var maxBars = _floor(viewH / stepH);
+		var stride = _max(1, _floor(totalLines / _max(1, maxBars)));
+		var drawn = 0;
+		for(row = 1; totalLines; stride) {
+			var y = topY + drawn * stepH;
+			if(y + 2 > topY + viewH) break;
+			var ln = this.buffer.getLine(row);
+			if(ln && #ln > 0) {
+				var lead = #(_string.match(ln, "^([\t ]*)") || "");
+				var codeLen = #ln - lead;
+				if(codeLen > 0) {
+					var bx = mx + 6 + _min(24, lead * 1.1);
+					var bw = _min(this.minimapW - 14 - _min(24, lead * 1.1), _max(4, codeLen * 0.65));
+					var barCol = (this.diagByLine[row]) ? t.error : 0x558B93A1;
+					scene.quad(bx, y + 0.5, bw, 1.8, barCol, 0, null, 0);
+				}
+			}
+			drawn += 1;
+		}
+
+		// 当前视口柔和半透明滑块
+		var totalH = _max(1, totalLines * this.lineH);
+		var sliderH = _max(22, _min(viewH, viewH * (viewH / totalH)));
+		var ratio = this.scrollY / _max(1, totalH - viewH);
+		var sliderY = topY + ratio * (viewH - sliderH);
+		scene.quad(mx + 2, sliderY, this.minimapW - 4, sliderH, 0x188B94A5, 3, 0x288B94A5, 1.0);
+	};
+
+	_paintSurface = function(b, scene, win) {
+		var t = ..ditide.gpui.theme.current;
+		var renderer = win ? win.renderer : null;
+		var topY = b.y;
+
+		// 内联查找/替换栏 (Ctrl+F / Ctrl+H) 或 跳行栏 (Ctrl+G)
+		if(this.findOpen || this.gotoOpen) {
+			var barH = this._topBarHeight();
+			scene.quad(b.x, b.y, b.w, barH, t.bgElevated, 0, null, 0);
+			scene.line(b.x, b.y + barH - 0.5, b.x + b.w, b.y + barH - 0.5, t.border, 1.0);
+			if(this.gotoOpen) {
+				scene.quad(b.x + 12, b.y + 6, 300, 24, t.bgEditor, 4, t.borderFocused, 1.0);
+				var disp = (#this.gotoQuery > 0) ? ("跳至第 " ++ this.gotoQuery ++ " 行") : "输入行号后按 Enter 跳转 (Esc 取消)";
+				scene.text(disp, b.x + 20, b.y + 6, 284, 24, (#this.gotoQuery > 0) ? t.textPrimary : t.textMuted, t.fontUi, 12.5, 400, 0, 0, 2, true);
+			} else {
+				var fBd = (this.findFocus == "find") ? t.borderFocused : t.border;
+				scene.quad(b.x + 12, b.y + 6, 300, 24, t.bgEditor, 4, fBd, 1.0);
+				var disp = (#this.findQuery > 0) ? this.findQuery : "查找文本... (Enter 下一个 / Tab 切替换 / Esc 关)";
+				scene.text(disp, b.x + 20, b.y + 6, 284, 24, (#this.findQuery > 0) ? t.textPrimary : t.textMuted, t.fontUi, 12.5, 400, 0, 0, 2, true);
+				// Aa 大小写敏感按钮
+				scene.quad(b.x + 318, b.y + 6, 28, 24, this.findCaseSens ? t.accentSoft : t.bgBadge, 4, this.findCaseSens ? t.accent : t.border, 1.0);
+				scene.text("Aa", b.x + 318, b.y + 6, 28, 24, this.findCaseSens ? t.textAccent : t.textSecondary, t.fontMono, 11.5, 600, 0, 2, 2, true);
+				var stat = tostring(this.findIndex) ++ " / " ++ tostring(#this.findMatches);
+				scene.text(stat, b.x + 354, b.y + 6, 100, 24, t.textSecondary, t.fontUi, 12.0, 400, 0, 0, 2, true);
+
+				if(this.replaceOpen) {
+					var rBd = (this.findFocus == "replace") ? t.borderFocused : t.border;
+					scene.quad(b.x + 12, b.y + 36, 300, 24, t.bgEditor, 4, rBd, 1.0);
+					var rDisp = (#this.replaceQuery > 0) ? this.replaceQuery : "替换为... (Enter 替换当前)";
+					scene.text(rDisp, b.x + 20, b.y + 36, 284, 24, (#this.replaceQuery > 0) ? t.textPrimary : t.textMuted, t.fontUi, 12.5, 400, 0, 0, 2, true);
+					scene.quad(b.x + 318, b.y + 36, 52, 24, t.bgBadge, 4, t.border, 1.0);
+					scene.text("替换", b.x + 318, b.y + 36, 52, 24, t.textPrimary, t.fontUi, 11.5, 500, 0, 2, 2, true);
+					scene.quad(b.x + 376, b.y + 36, 56, 24, 0x33528BFF, 4, t.accent, 1.0);
+					scene.text("全替", b.x + 376, b.y + 36, 56, 24, t.textAccent, t.fontUi, 11.5, 600, 0, 2, 2, true);
+				}
+			}
+			topY += barH;
+		}
+
+		var viewH = _max(1, b.y + b.h - topY);
+		var contentW = _max(100, b.w - ((this.minimapW > 0 && b.w >= 300) ? this.minimapW : 0));
+		var totalLines = this.buffer.lineCount();
+		var firstLine = _max(1, _floor(this.scrollY / this.lineH) + 1);
+		var visibleCount = _floor(viewH / this.lineH) + 2;
+		var lastLine = _min(totalLines, firstLine + visibleCount);
+
+		// 行号槽背景与细分割线
+		scene.quad(b.x, topY, this.gutterW, viewH, t.bgGutter, 0, null, 0);
+		scene.line(b.x + this.gutterW - 0.5, topY, b.x + this.gutterW - 0.5, topY + viewH, t.borderSubtle, 1.0);
+
+		var textLeft = b.x + this.gutterW + 10 - this.scrollX;
+		var selR1, selC1, selR2, selC2 = this.getSelectionOrdered();
+		var brR1, brC1, brR2, brC2 = this.findMatchingBracket();
+		var caretScreenX = textLeft;
+		var caretScreenY = topY;
+
+		// 虚拟视口：仅对可见行做一次缓存 TextLayout 提交
+		scene.pushClip(b.x, topY, contentW, viewH);
+		for(row = firstLine; lastLine; 1) {
+			var y = topY + (row - 1) * this.lineH - this.scrollY;
+			var isCur = (row == this.caretRow);
+
+			if(this.debugPausedRow && row == this.debugPausedRow) {
+				scene.quad(b.x + this.gutterW, y, contentW - this.gutterW, this.lineH, 0x3CE5C07B, 0, null, 0);
+			} elseif(isCur) {
+				scene.quad(b.x + this.gutterW, y, contentW - this.gutterW, this.lineH, t.bgLineCur, 0, null, 0);
+			}
+
+			// 行号槽断点红点 / 调试暂停箭头 / 诊断圆点
+			var diags = this.diagByLine[row];
+			if(this.breakpoints[row]) {
+				scene.circle(b.x + 11, y + this.lineH * 0.5, 4.5, t.error);
+			} elseif(diags && #diags > 0) {
+				var dc = (diags[1].severity == "warning") ? t.warn : t.error;
+				scene.circle(b.x + 11, y + this.lineH * 0.5, 3.2, dc);
+			}
+			if(this.debugPausedRow && row == this.debugPausedRow) {
+				scene.text("▶", b.x + 2, y, 16, this.lineH, t.warn, t.fontUi, 10.5, 700, 0, 2, 2, true);
+			}
+			var lnColor = isCur ? t.textPrimary : t.textMuted;
+			scene.text(tostring(row), b.x + 14, y, this.gutterW - 22, this.lineH, lnColor, this.fontFamily, this.fontSize - 1.5, 400, 0, 1/*Trailing*/, 2/*Center*/, true);
+
+			// 获取/构建缓存的多色 DirectWrite TextLayout（单次 GPU DrawTextLayout）
+			var entry = this.getOrBuildLineLayout(row, renderer, t);
+
+			// 选区高亮
+			if(selR1 !== null && row >= selR1 && row <= selR2) {
+				var lineLen = this.buffer.lineCharLen(row);
+				var sc = (row == selR1) ? selC1 : 0;
+				var ec = (row == selR2) ? selC2 : (lineLen + 1);
+				var sx0 = this.colToPixelX(row, sc, renderer);
+				var sx1 = (row < selR2) ? (this.colToPixelX(row, lineLen, renderer) + this.charW) : this.colToPixelX(row, ec, renderer);
+				if(sx1 > sx0) {
+					scene.quad(sx0, y, sx1 - sx0, this.lineH, t.bgSelection, 2, null, 0);
+				}
+			}
+
+			// 括号匹配高亮
+			if(brR1 !== null) {
+				if(row == brR1) {
+					var bx = this.colToPixelX(row, brC1, renderer);
+					scene.quad(bx, y + 1, this.charW, this.lineH - 2, 0x3361AFEF, 2, t.textAccent, 1.0);
+				}
+				if(row == brR2) {
+					var bx2 = this.colToPixelX(row, brC2, renderer);
+					scene.quad(bx2, y + 1, this.charW, this.lineH - 2, 0x3361AFEF, 2, t.textAccent, 1.0);
+				}
+			}
+
+			// 查找命中高亮
+			if(this.findOpen && #this.findMatches > 0) {
+				for(mi = 1; #this.findMatches; 1) {
+					var m = this.findMatches[mi];
+					if(m.row == row) {
+						var mx0 = this.colToPixelX(row, m.col, renderer);
+						var mx1 = this.colToPixelX(row, m.col + m.len, renderer);
+						scene.quad(mx0, y + 1, _max(4, mx1 - mx0), this.lineH - 2, t.bgMatch, 2, null, 0);
+					}
+				}
+			}
+
+			// 整行多色代码单次 GPU 绘制！
+			if(entry && entry.tl) {
+				scene.textLayout(textLeft, y, entry.tl, t.synPlain);
+			}
+
+			// 诊断波浪线绘制
+			if(diags && #diags > 0) {
+				var d0 = diags[1];
+				var dc = (d0.severity == "warning") ? t.warn : t.error;
+				var lineLen = _max(1, this.buffer.lineCharLen(row));
+				var cStart = _max(0, (tonumber(d0.col) || 1) - 1);
+				var cEnd = _min(lineLen, cStart + _max(4, tonumber(d0.len) || 8));
+				var wx0 = this.colToPixelX(row, cStart, renderer);
+				var wx1 = _max(wx0 + 24, this.colToPixelX(row, cEnd, renderer));
+				scene.squiggle(wx0, wx1, y + this.lineH - 2.5, dc);
+			}
+
+			// 光标绘制 + IME 坐标同步
+			if(isCur && this.focused) {
+				var cx = this.colToPixelX(row, this.caretCol, renderer);
+				caretScreenX = cx;
+				caretScreenY = y + this.lineH;
+				if(win) win.setImePosition(cx, caretScreenY);
+				if(!win || win.caretVisible) {
+					scene.quad(cx, y + 2, 2.0, this.lineH - 4, t.cursor, 1, null, 0);
+				}
+			}
+		}
+		scene.popClip();
+
+		// 右侧 Minimap 缩略概览条
+		this._paintMinimap(b, topY, viewH, scene, totalLines);
+
+		// 焦点高亮微边框（双栏分屏时一目了然）
+		if(this.focused) {
+			scene.quad(b.x, b.y, b.w, 2.0, t.accentSoft, 0, null, 0);
+		}
+
+		// 函数参数签名提示浮窗 (Signature Help)
+		if(this.focused && this.sigHelp && this.sigHelp.sig) {
+			this.completion.paintSignatureHelp(scene, caretScreenX, caretScreenY, b, this.sigHelp.sig, this.sigHelp.activeParam);
+		}
+
+		// 自动补全浮窗绘制
+		if(this.focused && this.completion.open) {
+			this.completion.paint(scene, caretScreenX, caretScreenY, b);
+		}
+
+		// Hover / F1 / 鼠标悬停符号信息浮窗绘制（含函数签名、返回值与说明）
+		if(this.hoverTip) {
+			var retStr = (this.hoverTip.returns && #this.hoverTip.returns > 0) ? ("→ 返回值: " ++ this.hoverTip.returns) : null;
+			var titleStr = this.hoverTip.title || "";
+			var bodyStr = this.hoverTip.body || "";
+			var maxChars = _max(#titleStr, _max(#bodyStr, retStr ? #retStr : 0));
+			var hw = _max(320, _min(560, maxChars * 8 + 32));
+			var hh = retStr ? 74 : 54;
+			var anchorX = (this.hoverTip.screenX !== null) ? this.hoverTip.screenX : caretScreenX;
+			var anchorY = (this.hoverTip.screenY !== null) ? this.hoverTip.screenY : caretScreenY;
+			var hx = _min(b.x + b.w - hw - 10, _max(b.x + this.gutterW + 6, anchorX));
+			var hy = anchorY - this.lineH - hh - 4;
+			if(hy < topY + 4) hy = anchorY + 8;
+
+			scene.shadow(hx, hy, hw, hh, 6);
+			scene.quad(hx, hy, hw, hh, t.bgElevated, 6, t.borderFocused, 1.0);
+			scene.text(titleStr, hx + 10, hy + 5, hw - 20, 20, t.textAccent, t.fontMono, 12.0, 700, 0, 0, 2, true);
+			if(retStr) {
+				scene.text(retStr, hx + 10, hy + 26, hw - 20, 19, t.success, t.fontMono, 11.5, 600, 0, 0, 2, true);
+				scene.text(bodyStr, hx + 10, hy + 47, hw - 20, 20, t.textSecondary, t.fontUi, 11.0, 400, 0, 0, 2, true);
+			} else {
+				scene.text(bodyStr, hx + 10, hy + 27, hw - 20, 22, t.textSecondary, t.fontUi, 11.5, 400, 0, 0, 2, true);
+			}
+		}
+
+		// 浮动 Ctrl+K 行内 AI 改写条 (对齐 WebView #inlineAiBar)
+		if(this.focused && this.inlineAiOpen) {
+			var iw = _min(480, _max(260, b.w - 40));
+			var ih = 36;
+			var ix = b.x + _floor((b.w - iw) * 0.5);
+			var iy = topY + 12;
+			scene.shadow(ix, iy, iw, ih, 7);
+			scene.quad(ix, iy, iw, ih, t.bgElevated, 7, t.borderFocused, 1.2);
+			scene.text("✦", ix + 10, iy, 18, ih, t.purple, t.fontUi, 13.0, 700, 0, 2, 2, true);
+			var disp = (#this.inlineAiQuery > 0) ? this.inlineAiQuery : "描述 AI 改写指令 (Enter 生成 Diff, Esc 关闭)...";
+			scene.text(disp, ix + 30, iy, iw - 94, ih, (#this.inlineAiQuery > 0) ? t.textPrimary : t.textMuted, t.fontUi, 12.0, 400, 0, 0, 2, true);
+			scene.quad(ix + iw - 58, iy + 6, 50, 24, t.accent, 4, null, 0);
+			scene.text("应用 ↵", ix + iw - 58, iy + 6, 50, 24, 0xFFFFFFFF, t.fontUi, 11.0, 600, 0, 2, 2, true);
+		}
+	};
+}

@@ -1,0 +1,264 @@
+// lib/ditide/terminal/conpty_term.aardio
+// M7 原生 Direct2D 集成终端（Win32 常驻 Shell 双管道 + ANSI 颜色解析 + 虚拟视口渲染 + 命令历史）
+
+import ditide.gpui.theme;
+import ditide.buffer.text_buffer;
+
+namespace ditide.terminal;
+
+var _raw = ..raw;
+var _string = ..string;
+var _table = ..table;
+var _max = ..math.max;
+var _min = ..math.min;
+var _is64 = (_raw.sizeof("pointer") == 8);
+
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _k32 = _isWin ? _raw.loadDll("kernel32.dll") : null;
+var _apiCreatePipe       = _k32 ? _k32.api("CreatePipe", "bool(addr& hRead, addr& hWrite, pointer lpAttr, INT nSize)") : null;
+var _apiSetHandleInfo    = _k32 ? _k32.api("SetHandleInformation", "bool(addr hObj, INT dwMask, INT dwFlags)") : null;
+var _apiCreateProcessW   = _k32 ? _k32.api("CreateProcessW", "bool(ustring app, pointer cmdLine, pointer pAttr, pointer tAttr, bool inherit, INT flags, pointer env, ustring cwd, pointer si, pointer pi)") : null;
+var _apiReadFile         = _k32 ? _k32.api("ReadFile", "bool(addr hFile, pointer buf, INT toRead, INT& read, pointer ov)") : null;
+var _apiWriteFile        = _k32 ? _k32.api("WriteFile", "bool(addr hFile, pointer buf, INT toWrite, INT& written, pointer ov)") : null;
+var _apiPeekNamedPipe    = _k32 ? _k32.api("PeekNamedPipe", "bool(addr hPipe, pointer buf, INT sz, pointer read, INT& avail, pointer left)") : null;
+var _apiCloseHandle      = _k32 ? _k32.api("CloseHandle", "bool(addr h)") : null;
+var _apiTerminateProcess = _k32 ? _k32.api("TerminateProcess", "bool(addr hProc, INT code)") : null;
+
+var _bufWriteU32 = function(buf, off1, v) {
+	v = tonumber(v) || 0;
+	buf[off1]     = v & 0xFF;
+	buf[off1 + 1] = (v >> 8) & 0xFF;
+	buf[off1 + 2] = (v >> 16) & 0xFF;
+	buf[off1 + 3] = (v >> 24) & 0xFF;
+};
+var _bufWritePtr = function(buf, off1, ptr) {
+	var v = tonumber(ptr) || 0;
+	_bufWriteU32(buf, off1, v % 4294967296);
+	if(_is64) _bufWriteU32(buf, off1 + 4, ..math.floor(v / 4294967296));
+};
+var _bufReadPtr = function(buf, off1) {
+	var lo = buf[off1] + buf[off1 + 1] * 256 + buf[off1 + 2] * 65536 + buf[off1 + 3] * 16777216;
+	if(!_is64) return lo;
+	var hi = buf[off1 + 4] + buf[off1 + 5] * 256 + buf[off1 + 6] * 65536 + buf[off1 + 7] * 16777216;
+	return lo + hi * 4294967296;
+};
+
+// 剥离 ANSI VT100 转义序列并识别基础语义颜色
+var _parseAnsiLine = function(rawLine, t) {
+	var col = t.textPrimary;
+	if(_string.indexOf(rawLine, '\x1b[31') || _string.indexOf(_string.lower(rawLine), "error")) col = t.error;
+	elseif(_string.indexOf(rawLine, '\x1b[32') || _string.indexOf(rawLine, "[PASS]")) col = t.success;
+	elseif(_string.indexOf(rawLine, '\x1b[33') || _string.indexOf(_string.lower(rawLine), "warn")) col = t.warn;
+	elseif(_string.indexOf(rawLine, '\x1b[36')) col = t.info;
+	var clean = _string.replace(rawLine, '\x1b\\[[0-9;?]*[A-Za-z]', "");
+	return clean, col;
+};
+
+class GpuTerminal {
+	ctor(cwd) {
+		this.cwd = cwd || ..io.fullpath(".");
+		this.hProc = 0;
+		this.hInWrite = 0;
+		this.hOutRead = 0;
+		this.running = false;
+		this.lines = { { text = "[DitIDE Terminal] 输入任意命令按 Enter 执行 (支持 cmd / dit / git)"; color = null } };
+		this.partial = "";
+		this.inputText = "";
+		this.inputFocused = false;
+		this.history = {};
+		this.histIdx = 0;
+		this.scrollOffset = 0;
+	};
+
+	start = function(shellCmd) {
+		this.stop();
+		if(!_isWin || !_apiCreatePipe) {
+			this.running = true;
+			return true;
+		}
+		var sa = _raw.buffer(_is64 ? 24 : 12);
+		_bufWriteU32(sa, 1, #sa);
+		_bufWriteU32(sa, _is64 ? 17 : 9, 1);
+
+		var ok1, hInR, hInW = _apiCreatePipe(0, 0, sa, 0);
+		var ok2, hOutR, hOutW = _apiCreatePipe(0, 0, sa, 0);
+		if(!ok1 || !ok2) return false;
+		_apiSetHandleInfo(hInW, 1, 0);
+		_apiSetHandleInfo(hOutR, 1, 0);
+
+		var si = _raw.buffer(_is64 ? 104 : 68);
+		_bufWriteU32(si, 1, #si);
+		_bufWriteU32(si, _is64 ? 61 : 45, 0x00000101);
+		_bufWritePtr(si, _is64 ? 81 : 57, hInR);
+		_bufWritePtr(si, _is64 ? 89 : 61, hOutW);
+		_bufWritePtr(si, _is64 ? 97 : 65, hOutW);
+
+		var pi = _raw.buffer(_is64 ? 24 : 16);
+		var cmd = shellCmd || "cmd.exe /Q /K chcp 65001>nul";
+		var cmdW = _string.toUtf16(cmd) ++ '\0\0';
+		var cmdBuf = _raw.buffer(#cmdW, cmdW);
+		var created = _apiCreateProcessW(null, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, this.cwd, si, pi);
+
+		_apiCloseHandle(hInR);
+		_apiCloseHandle(hOutW);
+		if(!created) {
+			_apiCloseHandle(hInW);
+			_apiCloseHandle(hOutR);
+			return false;
+		}
+		var hTh = _bufReadPtr(pi, _is64 ? 9 : 5);
+		if(hTh) _apiCloseHandle(hTh);
+
+		this.hProc = _bufReadPtr(pi, 1);
+		this.hInWrite = hInW;
+		this.hOutRead = hOutR;
+		this.running = true;
+		return true;
+	};
+
+	sendCommand = function(cmd) {
+		cmd = cmd || "";
+		if(!_isWin) {
+			if(#_string.trim(cmd) > 0) {
+				_table.push(this.history, cmd);
+				this.histIdx = #this.history + 1;
+				_table.push(this.lines, { text = "$ " ++ cmd; color = ..ditide.gpui.theme.current.textAccent });
+				try {
+					var fp = ..io.popen('cd "' ++ (this.cwd || ".") ++ '" && ' ++ cmd ++ ' 2>&1', "r");
+					if(fp) {
+						var out = fp.read("*a") || "";
+						try { fp.close(); } catch(e) {}
+						var lns = _string.split(_string.replace(out, '\r\n', '\n'), '\n');
+						for(i = 1; #lns; 1) {
+							if(#lns[i] > 0) {
+								var c, col = _stripAnsi(lns[i], ..ditide.gpui.theme.current);
+								_table.push(this.lines, { text = c; color = col });
+							}
+						}
+					}
+				} catch(e) {}
+			}
+			return true;
+		}
+		if(!this.running) this.start();
+		if(!this.running || !this.hInWrite) return false;
+		if(#_string.trim(cmd) > 0) {
+			_table.push(this.history, cmd);
+			this.histIdx = #this.history + 1;
+		}
+		_table.push(this.lines, { text = "> " ++ cmd; color = ..ditide.gpui.theme.current.textAccent });
+		this.scrollOffset = 0;
+		var wire = cmd ++ '\r\n';
+		var wbuf = _raw.buffer(#wire, wire);
+		_apiWriteFile(this.hInWrite, wbuf, #wire, 0, null);
+		return true;
+	};
+
+	poll = function() {
+		if(!this.hOutRead) return false;
+		var got = false;
+		var t = ..ditide.gpui.theme.current;
+		while(true) {
+			var okP, avail = _apiPeekNamedPipe(this.hOutRead, null, 0, null, 0, null);
+			if(!okP || !avail || avail <= 0) break;
+			var n = _min(avail, 8192);
+			var buf = _raw.buffer(n);
+			var okR, nr = _apiReadFile(this.hOutRead, buf, n, 0, null);
+			if(!okR || !nr || nr <= 0) break;
+			var chunk = _raw.tostring(buf, 1, nr);
+			this.partial = this.partial ++ _string.replace(chunk, '\r\n', '\n');
+			got = true;
+		}
+		if(got) {
+			var nl = _string.indexOf(this.partial, '\n');
+			while(nl) {
+				var line = _string.slice(this.partial, 1, nl - 1);
+				this.partial = _string.slice(this.partial, nl + 1);
+				var clean, col = _parseAnsiLine(line, t);
+				_table.push(this.lines, { text = clean; color = col });
+				while(#this.lines > 500) _table.remove(this.lines, 1);
+				nl = _string.indexOf(this.partial, '\n');
+			}
+		}
+		return got;
+	};
+
+	clear = function() {
+		this.lines = {};
+		this.scrollOffset = 0;
+	};
+
+	handleKeyDown = function(vk) {
+		if(!this.inputFocused) return false;
+		if(vk == 27/*ESC*/) { this.inputFocused = false; return true; }
+		if(vk == 8/*BS*/) {
+			if(#this.inputText > 0) {
+				var b = ..ditide.buffer.TextBuffer(this.inputText);
+				this.inputText = b.charSlice(this.inputText, 1, b.lineCharLen(1) - 1);
+			}
+			return true;
+		}
+		if(vk == 38/*UP*/ && #this.history > 0) {
+			this.histIdx = _max(1, this.histIdx - 1);
+			this.inputText = this.history[this.histIdx] || "";
+			return true;
+		}
+		if(vk == 40/*DOWN*/ && #this.history > 0) {
+			this.histIdx = _min(#this.history + 1, this.histIdx + 1);
+			this.inputText = this.history[this.histIdx] || "";
+			return true;
+		}
+		if(vk == 13/*ENTER*/) {
+			var cmd = this.inputText;
+			this.inputText = "";
+			if(_string.lower(_string.trim(cmd)) == "cls" || _string.lower(_string.trim(cmd)) == "clear") {
+				this.clear();
+			} else {
+				this.sendCommand(cmd);
+			}
+			return true;
+		}
+		return true;
+	};
+
+	handleChar = function(ch) {
+		if(!this.inputFocused) return false;
+		this.inputText = this.inputText ++ ch;
+		return true;
+	};
+
+	paint = function(b, scene) {
+		var t = ..ditide.gpui.theme.current;
+		var inH = 26;
+		var viewH = _max(20, b.h - inH - 4);
+		var lh = 18;
+		var maxRows = ..math.floor(viewH / lh);
+		var total = #this.lines;
+		var endIdx = _max(0, total - this.scrollOffset);
+		var startIdx = _max(1, endIdx - maxRows + 1);
+
+		var y = b.y + 4;
+		for(i = startIdx; endIdx; 1) {
+			var it = this.lines[i];
+			scene.text(it.text || "", b.x + 10, y, b.w - 20, lh, it.color || t.textSecondary, t.fontMono, 12.0, 400, 0, 0, 2, true);
+			y += lh;
+		}
+
+		// 底部命令行输入行
+		var iy = b.y + b.h - inH - 2;
+		scene.quad(b.x + 8, iy, b.w - 16, inH, t.bgEditor, 4, this.inputFocused ? t.borderFocused : t.border, 1.0);
+		var disp = (#this.inputText > 0) ? ("$ " ++ this.inputText) : "$ 输入终端命令按 Enter (Up/Down 翻历史)...";
+		scene.text(disp, b.x + 14, iy, b.w - 28, inH, (#this.inputText > 0) ? t.textPrimary : t.textMuted, t.fontMono, 12.0, 400, 0, 0, 2, true);
+	};
+
+	stop = function() {
+		this.running = false;
+		if(this.hInWrite) { _apiCloseHandle(this.hInWrite); this.hInWrite = 0; }
+		if(this.hOutRead) { _apiCloseHandle(this.hOutRead); this.hOutRead = 0; }
+		if(this.hProc) {
+			_apiTerminateProcess(this.hProc, 0);
+			_apiCloseHandle(this.hProc);
+			this.hProc = 0;
+		}
+	};
+}

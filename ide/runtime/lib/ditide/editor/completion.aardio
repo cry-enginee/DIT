@@ -1,0 +1,675 @@
+// lib/ditide/editor/completion.aardio
+// 智能上下文补全 + 函数参数签名提示 (LSP Completion + Signature Help)：
+// 1. import 自动补空格并二次触发真实包名列表 (kind="pkg")，import 后绝不混入函数
+// 2. 自动扫描 lib/aardio/ 与工作区 lib/ 获取包列表及真实函数参数列表 (p1, p2, ...)
+// 3. 输入函数或接受函数补全后自动补全 () 并将光标置入括号内，弹出参数签名提示浮窗并随逗号高亮当前参数
+
+import fsys;
+import ditide.gpui.theme;
+
+namespace ditide.editor;
+
+var _string = ..string;
+var _table = ..table;
+var _io = ..io;
+var _fsys = ..fsys;
+var _max = ..math.max;
+var _min = ..math.min;
+
+var _keywordItems = {
+	{ label = "import";    insertText = "import ";    retrigger = true;  kind = "kw"; detail = "导入标准库或模块包" };
+	{ label = "var";       insertText = "var ";       retrigger = false; kind = "kw"; detail = "声明局部变量" };
+	{ label = "function";  insertText = "function";   retrigger = false; kind = "kw"; detail = "函数声明" };
+	{ label = "class";     insertText = "class ";     retrigger = false; kind = "kw"; detail = "类定义" };
+	{ label = "namespace"; insertText = "namespace "; retrigger = false; kind = "kw"; detail = "命名空间" };
+	{ label = "return";    insertText = "return ";    retrigger = false; kind = "kw"; detail = "返回值" };
+	{ label = "elseif";    insertText = "elseif";     retrigger = false; kind = "kw"; detail = "条件分支" };
+	{ label = "while";     insertText = "while";      retrigger = false; kind = "kw"; detail = "循环语句" };
+	{ label = "for";       insertText = "for";        retrigger = false; kind = "kw"; detail = "计数/迭代循环" };
+	{ label = "try";       insertText = "try";        retrigger = false; kind = "kw"; detail = "异常捕获" };
+};
+
+var _builtinMembers = {
+	{ label = "io.print";        kind = "fn";  params = { "..." };                              returns = "void";                                     detail = "标准输出打印" };
+	{ label = "io.exist";        kind = "fn";  params = { "path" };                             returns = "string | false (完整路径或 false)";         detail = "检查路径是否存在" };
+	{ label = "io.fullpath";     kind = "fn";  params = { "path" };                             returns = "string (规范化绝对路径)";                  detail = "解析绝对路径" };
+	{ label = "io.joinpath";     kind = "fn";  params = { "dir"; "name" };                      returns = "string (拼接后的路径)";                    detail = "跨平台路径拼接" };
+	{ label = "io.splitpath";    kind = "fn";  params = { "path" };                             returns = "table ({dir, file, name, ext})";           detail = "拆分目录与文件名" };
+	{ label = "console.log";     kind = "fn";  params = { "..." };                              returns = "void";                                     detail = "控制台输出一行" };
+	{ label = "console.pause";   kind = "fn";  params = { "close"; "msg" };                     returns = "number (按键码)";                          detail = "控制台暂停等待按键" };
+	{ label = "string.format";   kind = "fn";  params = { "fmt"; "..." };                       returns = "string (格式化后的文本)";                  detail = "格式化字符串" };
+	{ label = "string.replace";  kind = "fn";  params = { "str"; "pattern"; "repl"; "count" };  returns = "string, number (新字符串, 替换次数)";      detail = "模式替换" };
+	{ label = "string.split";    kind = "fn";  params = { "str"; "sep"; "limit" };              returns = "table (字符串数组)";                       detail = "按分隔符切分" };
+	{ label = "string.slice";    kind = "fn";  params = { "str"; "start"; "endPos" };           returns = "string (切片子串)";                        detail = "字节切片" };
+	{ label = "string.indexOf";  kind = "fn";  params = { "str"; "sub"; "start" };              returns = "number | null (起始字节索引)";             detail = "查找子串位置" };
+	{ label = "string.match";    kind = "fn";  params = { "str"; "pattern"; "init" };           returns = "string... | null (捕获分组结果)";          detail = "模式匹配提取" };
+	{ label = "string.load";     kind = "fn";  params = { "path" };                             returns = "string | null (文件全部字节内容)";         detail = "读取文件全部内容" };
+	{ label = "string.save";     kind = "fn";  params = { "path"; "data"; "append" };           returns = "boolean (是否写入成功)";                   detail = "写入文件" };
+	{ label = "table.push";      kind = "fn";  params = { "arr"; "val"; "..." };                returns = "number (追加后的数组长度)";                detail = "数组尾部追加" };
+	{ label = "table.pop";       kind = "fn";  params = { "arr"; "count" };                     returns = "any (弹出的尾部元素)";                     detail = "数组尾部弹出" };
+	{ label = "table.insert";    kind = "fn";  params = { "arr"; "val"; "pos" };                returns = "void";                                     detail = "指定位置插入元素" };
+	{ label = "table.remove";    kind = "fn";  params = { "arr"; "pos" };                       returns = "any (被移除的元素)";                       detail = "移除指定位置元素" };
+	{ label = "table.sort";      kind = "fn";  params = { "arr"; "cmpFn" };                     returns = "void";                                     detail = "原地排序" };
+	{ label = "raw.loadDll";     kind = "fn";  params = { "dllPath"; "appName"; "callConv" };   returns = "raw.dll (动态库代理对象)";               detail = "加载动态库 DLL/.so" };
+	{ label = "raw.buffer";      kind = "fn";  params = { "size"; "initData" };                 returns = "buffer (可变字节缓冲区)";                detail = "分配可变字节缓冲区" };
+	{ label = "raw.convert";     kind = "fn";  params = { "src"; "structDef"; "offset" };       returns = "table (解包后的结构体表)";               detail = "结构体解包转换" };
+	{ label = "raw.sizeof";      kind = "fn";  params = { "structOrType" };                     returns = "number (结构体/类型字节数)";               detail = "计算结构体字节数" };
+	{ label = "win.form";        kind = "cls"; params = { "tParam" };                           returns = "win.form (原生 Win32 窗体实例)";         detail = "创建原生 Win32 窗体" };
+	{ label = "win.loopMessage"; kind = "fn";  params = { "handler" };                          returns = "number (退出码)";                          detail = "启动消息循环" };
+	{ label = "win.msgbox";      kind = "fn";  params = { "text"; "title"; "style"; "hwnd" };   returns = "number (用户点击的按钮 ID)";             detail = "弹出系统消息框" };
+	{ label = "win.delay";       kind = "fn";  params = { "ms" };                               returns = "boolean (窗口是否仍存活)";                 detail = "非阻塞消息延时" };
+	{ label = "fsys.enum";       kind = "fn";  params = { "dir"; "wildcard"; "proc"; "subDir" }; returns = "void";                                    detail = "枚举目录文件" };
+	{ label = "fsys.createDir";  kind = "fn";  params = { "dirPath"; "clear" };                 returns = "string | false (目录路径或 false)";        detail = "递归创建目录" };
+	{ label = "JSON.parse";      kind = "fn";  params = { "jsonStr"; "unescape" };              returns = "any (解析后的值 / 表)";                    detail = "解析 JSON 字符串" };
+	{ label = "JSON.stringify";  kind = "fn";  params = { "value"; "pretty" };                  returns = "string (序列化后的 JSON 文本)";            detail = "序列化为 JSON" };
+	{ label = "thread.create";   kind = "fn";  params = { "func"; "..." };                      returns = "pointer, number (线程句柄, 线程 ID)";      detail = "创建操作系统线程" };
+	{ label = "gdip.bitmap";     kind = "cls"; params = { "pathOrWidth"; "height" };            returns = "gdip.bitmap | null, string (位图或错误)";  detail = "创建 GDI+ 位图对象" };
+};
+
+var _pkgDescriptions = {
+	win = "Win32 窗口与消息循环包";
+	["win.ui"] = "Win32 窗体与控件库包";
+	["win.ui.ctrl"] = "Win32 标准控件包";
+	["win.clip"] = "系统剪贴板包";
+	["win.dlg"] = "系统通用对话框包";
+	console = "控制台读写与交互包";
+	fsys = "文件系统与目录遍历包";
+	["fsys.dlg"] = "文件/目录选择弹窗包";
+	gdip = "GDI+ 图形与位图处理包";
+	inet = "网络与 HTTP 请求包";
+	["inet.http"] = "HTTP 客户端包";
+	JSON = "JSON 编解码包";
+	thread = "多线程与共享通信包";
+	com = "COM / OLE 自动化包";
+	zlib = "Zlib / Gzip 压缩包";
+	string = "字符串扩展库包";
+	table = "表与数组扩展库包";
+	io = "文件与标准流包";
+	raw = "FFI 与原生内存包";
+};
+
+var _splitParams = function(paramStr) {
+	var out = {};
+	paramStr = _string.trim(paramStr || "");
+	if(#paramStr == 0) return out;
+	var parts = _string.split(paramStr, ",");
+	for(i = 1; #parts; 1) {
+		var p = _string.trim(parts[i] || "");
+		if(#p > 0) _table.push(out, p);
+	}
+	return out;
+};
+
+var _cachedStdPkgs = null;
+var _cachedLibRoots = null;
+var _pkgMemberCache = {};
+
+var _getStdLibRoots = function() {
+	if(_cachedLibRoots) return _cachedLibRoots;
+	var roots = {};
+	var cands = {
+		"D:\\project\\dit\\lib\\aardio";
+		"D:\\dit\\lib\\aardio";
+		_io.fullpath("lib\\aardio");
+		_io.fullpath("lib");
+	};
+	for(i = 1; #cands; 1) {
+		var p = cands[i];
+		if(p && _io.exist(p)) _table.push(roots, p);
+	}
+	_cachedLibRoots = roots;
+	return roots;
+};
+
+var _scanPackagesInRoot = function(rootDir, pkgMap, pkgList, maxDepth) {
+	if(!rootDir || !_io.exist(rootDir)) return;
+	var walk;
+	walk = function(dir, modPrefix, depth) {
+		if(depth > (maxDepth || 3)) return;
+		_fsys.enum(dir, "*.*", function(dname, fname, full) {
+			if(fname) {
+				var low = _string.lower(fname);
+				if(!_string.endWith(low, ".aardio")) return;
+				var stem = _string.slice(fname, 1, #fname - 7);
+				if(stem == "_" || stem == "") {
+					if(modPrefix && #modPrefix > 0 && !pkgMap[modPrefix]) {
+						pkgMap[modPrefix] = full;
+						_table.push(pkgList, { name = modPrefix; path = full; topLevel = (_string.indexOf(modPrefix, ".") == null) });
+					}
+				} else {
+					var modName = (modPrefix && #modPrefix > 0) ? (modPrefix ++ "." ++ stem) : stem;
+					if(!pkgMap[modName]) {
+						pkgMap[modName] = full;
+						_table.push(pkgList, { name = modName; path = full; topLevel = (_string.indexOf(modName, ".") == null) });
+					}
+				}
+			} elseif(dname) {
+				if(dname == "builtin" || _string.startWith(dname, ".")) return;
+				var subPrefix = (modPrefix && #modPrefix > 0) ? (modPrefix ++ "." ++ dname) : dname;
+				if(!pkgMap[subPrefix]) {
+					var initF = _io.joinpath(full, "_.aardio");
+					pkgMap[subPrefix] = _io.exist(initF) ? initF : full;
+					_table.push(pkgList, { name = subPrefix; path = pkgMap[subPrefix]; topLevel = (_string.indexOf(subPrefix, ".") == null) });
+				}
+				walk(full, subPrefix, depth + 1);
+			}
+		}, false);
+	};
+	walk(rootDir, "", 0);
+};
+
+var _getPackageCatalog = function(workspaceRoot) {
+	if(!_cachedStdPkgs) {
+		var pkgMap = {};
+		var pkgList = {};
+		var roots = _getStdLibRoots();
+		for(i = 1; #roots; 1) {
+			_scanPackagesInRoot(roots[i], pkgMap, pkgList, 3);
+		}
+		var corePkgs = { "win"; "win.ui"; "win.clip"; "console"; "fsys"; "gdip"; "inet.http"; "JSON"; "thread"; "com"; "string"; "table"; "io"; "raw" };
+		for(i = 1; #corePkgs; 1) {
+			var cp = corePkgs[i];
+			if(!pkgMap[cp]) {
+				pkgMap[cp] = "";
+				_table.push(pkgList, { name = cp; path = ""; topLevel = (_string.indexOf(cp, ".") == null) });
+			}
+		}
+		_cachedStdPkgs = { map = pkgMap; list = pkgList };
+	}
+	if(workspaceRoot && _io.exist(_io.joinpath(workspaceRoot, "lib"))) {
+		var wsLib = _io.joinpath(workspaceRoot, "lib");
+		if(!_cachedStdPkgs.scannedWs || _cachedStdPkgs.scannedWs != wsLib) {
+			_scanPackagesInRoot(wsLib, _cachedStdPkgs.map, _cachedStdPkgs.list, 3);
+			_cachedStdPkgs.scannedWs = wsLib;
+		}
+	}
+	return _cachedStdPkgs;
+};
+
+var _inferReturnFromLines = function(lines, startRow, maxScan) {
+	var lim = _min(#lines, startRow + (maxScan || 25));
+	var found = {};
+	var seen = {};
+	for(r = startRow; lim; 1) {
+		var ln = lines[r] || "";
+		if(r > startRow && (_string.find(ln, "^[\t ]*\};") || _string.find(ln, "^[\t ]*end\b"))) {
+			// 函数体结束前再检查一次当前行
+			var rEnd = _string.match(ln, "return[\t ]+([^;\r\n\}]+)");
+			if(rEnd) {
+				var expr = _string.trim(rEnd);
+				if(#expr > 0 && !seen[expr]) { seen[expr] = true; _table.push(found, expr); }
+			}
+			break;
+		}
+		var retExpr = _string.match(ln, "return[\t ]+([^;\r\n\}]+)");
+		if(retExpr) {
+			var expr = _string.trim(retExpr);
+			if(#expr > 0) {
+				var inferred = expr;
+				if(expr == "true" || expr == "false") inferred = "boolean (" ++ expr ++ ")";
+				elseif(_string.startWith(expr, '"') || _string.startWith(expr, "'") || _string.indexOf(expr, "++")) inferred = "string (" ++ _string.slice(expr, 1, 32) ++ ")";
+				elseif(_string.startWith(expr, "{")) inferred = "table";
+				elseif(_string.find(expr, "^-?\d+\.?\d*$")) inferred = "number (" ++ expr ++ ")";
+				elseif(expr == "null") inferred = "null";
+				else inferred = _string.slice(expr, 1, 36);
+				if(!seen[inferred]) { seen[inferred] = true; _table.push(found, inferred); }
+				if(#found >= 2) break;
+			}
+		}
+	}
+	if(#found == 0) return "void";
+	return _string.join(found, " | ");
+};
+
+// 从包源码文件提取导出函数/类及其真实参数与推断返回值（按需缓存）
+var _getPackageMembers = function(pkgName, catalog) {
+	if(!pkgName || #pkgName == 0) return {};
+	if(_pkgMemberCache[pkgName]) return _pkgMemberCache[pkgName];
+	var out = {};
+	var seen = {};
+	var fpath = catalog.map[pkgName];
+	if(fpath && _string.endWith(_string.lower(fpath), ".aardio") && _io.exist(fpath)) {
+		var txt = _string.load(fpath) || "";
+		var lines = _string.split(_string.replace(txt, '\r\n', '\n'), '\n');
+		var lim = _min(600, #lines);
+		for(i = 1; lim; 1) {
+			var ln = lines[i];
+			var fnName, pStr = _string.match(ln, "^[\t ]*([A-Za-z_][A-Za-z0-9_]*)\s*\=\s*function\s*\(([^)]*)\)");
+			if(fnName && !seen[fnName] && !_string.startWith(fnName, "_")) {
+				seen[fnName] = true;
+				var ps = _splitParams(pStr);
+				var ret = _inferReturnFromLines(lines, i, 24);
+				_table.push(out, {
+					label = pkgName ++ "." ++ fnName;
+					kind = "fn";
+					params = ps;
+					returns = ret;
+					detail = (#ps > 0) ? ("(" ++ _string.join(ps, ", ") ++ ")") : (pkgName ++ " 函数");
+				});
+			}
+			var clsName = _string.match(ln, "^[\t ]*class\s+([A-Za-z_][A-Za-z0-9_]*)");
+			if(clsName && !seen[clsName]) {
+				seen[clsName] = true;
+				var cParams = {};
+				for(j = i + 1; _min(lim, i + 6); 1) {
+					var cp = _string.match(lines[j], "ctor\s*\(([^)]*)\)");
+					if(cp !== null) { cParams = _splitParams(cp); break; }
+				}
+				_table.push(out, {
+					label = pkgName ++ "." ++ clsName;
+					kind = "cls";
+					params = cParams;
+					returns = pkgName ++ "." ++ clsName ++ " (类实例)";
+					detail = (#cParams > 0) ? ("(" ++ _string.join(cParams, ", ") ++ ")") : (pkgName ++ " 类");
+				});
+			}
+		}
+	}
+	_pkgMemberCache[pkgName] = out;
+	return out;
+};
+
+// 从当前缓冲区提取用户自定义函数的签名与推断返回值 (name -> { name, kind, params, returns, detail })
+var _findLocalFunctionSig = function(funcName, buffer) {
+	if(!funcName || !buffer) return null;
+	var lim = _min(400, buffer.lineCount());
+	for(r = 1; lim; 1) {
+		var ln = buffer.getLine(r);
+		var pStr = _string.match(ln, "var\s+" ++ funcName ++ "\s*\=\s*function\s*\(([^)]*)\)")
+			|| _string.match(ln, "^[\t ]*" ++ funcName ++ "\s*\=\s*function\s*\(([^)]*)\)")
+			|| _string.match(ln, "function\s+" ++ funcName ++ "\s*\(([^)]*)\)");
+		if(pStr !== null) {
+			var bodyLines = {};
+			for(k = r; _min(buffer.lineCount(), r + 26); 1) _table.push(bodyLines, buffer.getLine(k));
+			var ret = _inferReturnFromLines(bodyLines, 1, 25);
+			return {
+				name = funcName;
+				kind = "fn";
+				params = _splitParams(pStr);
+				returns = ret;
+				detail = "当前文件函数 (L" ++ tostring(r) ++ ")";
+			};
+		}
+		var clsHit = _string.match(ln, "^[\t ]*class\s+" ++ funcName ++ "\b");
+		if(clsHit) {
+			var cParams = {};
+			for(k = r + 1; _min(buffer.lineCount(), r + 6); 1) {
+				var cp = _string.match(buffer.getLine(k), "ctor\s*\(([^)]*)\)");
+				if(cp !== null) { cParams = _splitParams(cp); break; }
+			}
+			return {
+				name = funcName;
+				kind = "cls";
+				params = cParams;
+				returns = funcName ++ " (类实例)";
+				detail = "当前文件类定义 (L" ++ tostring(r) ++ ")";
+			};
+		}
+	}
+	return null;
+};
+
+var _kindColor = function(kind, t) {
+	if(kind == "pkg" || kind == "lib" || kind == "import") return t.textAccent;
+	if(kind == "cls" || kind == "class") return t.synType;
+	if(kind == "fn" || kind == "function") return t.synFunction;
+	if(kind == "kw") return t.synKeyword;
+	return t.info;
+};
+
+class CompletionPopup {
+	ctor(workspaceRoot) {
+		this.workspaceRoot = workspaceRoot;
+		this.open = false;
+		this.prefix = "";
+		this.items = {};
+		this.selected = 1;
+		this.symbols = {}; // 来自 dit check --json 的真实符号表
+		this.isImportContext = false;
+	};
+
+	setSymbols = function(syms) {
+		this.symbols = syms || {};
+	};
+
+	hide = function() {
+		this.open = false;
+		this.items = {};
+		this.prefix = "";
+		this.selected = 1;
+		this.isImportContext = false;
+	};
+
+	// 解析光标所在函数调用上下文：返回 (calleeName, activeParamIdx)
+	analyzeCallContext = function(lineLeft) {
+		if(!lineLeft || #lineLeft == 0) return null, 0;
+		var depth = 0;
+		var commas = 0;
+		var inStr = null;
+		var openParenPos = null;
+		for(i = #lineLeft; 1; -1) {
+			var b = lineLeft[i];
+			if(inStr) {
+				if(b == inStr) inStr = null;
+			} else {
+				if(b == 34 || b == 39) { inStr = b; }
+				elseif(b == 41/*)*/) { depth += 1; }
+				elseif(b == 40/*(*/) {
+					if(depth == 0) { openParenPos = i; break; }
+					depth -= 1;
+				} elseif(b == 44/*,*/ && depth == 0) {
+					commas += 1;
+				}
+			}
+		}
+		if(!openParenPos || openParenPos <= 1) return null, 0;
+		var before = _string.trimright(_string.slice(lineLeft, 1, openParenPos - 1));
+		var callee = _string.match(before, "([A-Za-z_][A-Za-z0-9_\.]*)$");
+		if(!callee || #callee == 0) return null, 0;
+		return callee, commas + 1;
+	};
+
+	// 解析函数签名（本地缓冲区定义 > 内置标准库表 > 标准库包源码实时扫描，均携带 returns 返回值提示）
+	resolveSignature = function(funcName, buffer) {
+		if(!funcName || #funcName == 0) return null;
+		var loc = _findLocalFunctionSig(funcName, buffer);
+		if(loc) return loc;
+
+		var fLow = _string.lower(funcName);
+		for(i = 1; #_builtinMembers; 1) {
+			var bi = _builtinMembers[i];
+			if(_string.lower(bi.label) == fLow) {
+				return {
+					name = bi.label;
+					kind = bi.kind || "fn";
+					params = bi.params || {};
+					returns = bi.returns || "any";
+					detail = bi.detail || "";
+				};
+			}
+		}
+
+		var dotPos = _string.indexOf(funcName, ".");
+		if(dotPos) {
+			var nsName = _string.match(funcName, "^([A-Za-z_][A-Za-z0-9_\.]*)\.[^\. ]+$");
+			if(nsName) {
+				var catalog = _getPackageCatalog(this.workspaceRoot);
+				var members = _getPackageMembers(nsName, catalog);
+				for(i = 1; #members; 1) {
+					if(_string.lower(members[i].label) == fLow) {
+						return {
+							name = members[i].label;
+							kind = members[i].kind || "fn";
+							params = members[i].params || {};
+							returns = members[i].returns || "any";
+							detail = members[i].detail || "";
+						};
+					}
+				}
+			}
+		}
+		return null;
+	};
+
+	// 解析悬停/F1 符号完整信息（函数签名 + 返回值 + 文档说明 / 标准库包 / 编译符号）
+	resolveHoverInfo = function(word, buffer) {
+		if(!word || #word == 0) return null;
+		var sig = this.resolveSignature(word, buffer);
+		if(sig) {
+			var ps = sig.params || {};
+			var header = sig.name ++ "(" ++ _string.join(ps, ", ") ++ ")";
+			return {
+				kind = sig.kind || "fn";
+				title = header;
+				returns = sig.returns || "void";
+				body = sig.detail || "函数定义";
+			};
+		}
+		var catalog = _getPackageCatalog(this.workspaceRoot);
+		if(catalog && catalog.map && catalog.map[word] !== null) {
+			return {
+				kind = "pkg";
+				title = "package " ++ word;
+				returns = "namespace (" ++ word ++ " 模块命名空间)";
+				body = _pkgDescriptions[word] || ("标准库/工作区模块包: " ++ tostring(catalog.map[word] || word));
+			};
+		}
+		for(i = 1; #this.symbols; 1) {
+			var s = this.symbols[i];
+			if(s && s.name == word) {
+				return {
+					kind = s.kind || "var";
+					title = word;
+					returns = null;
+					body = tostring(s.kind || "symbol") ++ " " ++ word ++ "  — 定义于第 " ++ tostring(s.line || 0) ++ " 行";
+				};
+			}
+		}
+		return {
+			kind = "id";
+			title = word;
+			returns = null;
+			body = "标识符: " ++ word ++ " (" ++ tostring((buffer && buffer.lang) || "aardio") ++ ")";
+		};
+	};
+
+	// 根据当前光标前前缀、当前行左侧文本与缓冲区上下文生成精准补全列表
+	trigger = function(prefix, buffer, lineLeft) {
+		var leftStr = lineLeft || "";
+		var importPref = _string.match(leftStr, "^[\t ]*import[\t ]+([A-Za-z0-9_\.]*)$");
+		var inImport = (importPref !== null);
+		this.isImportContext = inImport;
+		this.prefix = inImport ? importPref : (prefix || "");
+
+		var pLow = _string.lower(this.prefix);
+		var seen = {};
+		var cands = {};
+
+		var addCand = function(label, kind, detail, boost, insertText, retrigger, params) {
+			if(!label || #label == 0 || seen[label]) return;
+			var lLow = _string.lower(label);
+			var score = 0;
+			if(#pLow == 0) {
+				score = 40 + (boost || 0) - #label;
+			} elseif(_string.startWith(lLow, pLow)) {
+				if(lLow == pLow && !inImport) {
+					if(kind != "pkg") return;
+					score = 260 + (boost || 0);
+				} else {
+					score = 220 + (boost || 0) - #label;
+				}
+			} elseif(_string.indexOf(lLow, pLow)) {
+				score = 80 + (boost || 0) - #label;
+			}
+			if(score > 0) {
+				seen[label] = true;
+				var sigDetail = detail || "";
+				if(params && #params > 0 && !_string.indexOf(sigDetail, "(")) {
+					sigDetail = "(" ++ _string.join(params, ", ") ++ ")";
+				}
+				_table.push(cands, {
+					label = label;
+					insertText = insertText || label;
+					retrigger = retrigger ? true : false;
+					autoParens = (kind == "fn" || kind == "cls");
+					params = params;
+					kind = kind || "var";
+					detail = sigDetail;
+					score = score;
+				});
+			}
+		};
+
+		var catalog = _getPackageCatalog(this.workspaceRoot);
+
+		// A. import 上下文：严格只提示标准库与工作区真实包名 (kind="pkg")
+		if(inImport) {
+			var hasDot = (_string.indexOf(pLow, ".") != null);
+			for(i = 1; #catalog.list; 1) {
+				var pkg = catalog.list[i];
+				var desc = _pkgDescriptions[pkg.name] || "标准库 / 模块包";
+				var boost = pkg.topLevel ? 70 : 30;
+				if(hasDot && _string.startWith(_string.lower(pkg.name), pLow)) {
+					var tail = _string.slice(pkg.name, #this.prefix + 1);
+					if(!_string.indexOf(tail, ".")) boost += 60;
+				}
+				addCand(pkg.name, "pkg", desc, boost, pkg.name, false, null);
+			}
+		} else {
+			// B. 普通代码上下文
+			for(i = 1; #_keywordItems; 1) {
+				var kw = _keywordItems[i];
+				addCand(kw.label, kw.kind, kw.detail, 55, kw.insertText, kw.retrigger, null);
+			}
+
+			var dotPos = _string.indexOf(this.prefix, ".");
+			for(i = 1; #catalog.list; 1) {
+				var pkg = catalog.list[i];
+				var desc = _pkgDescriptions[pkg.name] || "模块包";
+				var boost = pkg.topLevel ? 65 : 35;
+				if(dotPos && _string.startWith(_string.lower(pkg.name), pLow)) {
+					var tail = _string.slice(pkg.name, #this.prefix + 1);
+					if(!_string.indexOf(tail, ".")) boost = 85;
+				}
+				addCand(pkg.name, "pkg", desc, boost, pkg.name, false, null);
+			}
+
+			if(dotPos) {
+				var nsName = _string.match(this.prefix, "^([A-Za-z_][A-Za-z0-9_\.]*)\.[^\. ]*$")
+					|| _string.slice(this.prefix, 1, #this.prefix - 1);
+				var members = _getPackageMembers(nsName, catalog);
+				for(i = 1; #members; 1) {
+					var m = members[i];
+					addCand(m.label, m.kind, m.detail, 50, m.label, false, m.params);
+				}
+			}
+
+			for(i = 1; #_builtinMembers; 1) {
+				var bi = _builtinMembers[i];
+				addCand(bi.label, bi.kind, bi.detail, dotPos ? 86 : 15, bi.label, false, bi.params);
+			}
+
+			// 当前缓冲区自定义函数（携带参数签名）
+			if(buffer && !dotPos) {
+				var lim = _min(300, buffer.lineCount());
+				for(r = 1; lim; 1) {
+					var ln = buffer.getLine(r);
+					var fnN, fnP = _string.match(ln, "var\s+([A-Za-z_][A-Za-z0-9_]*)\s*\=\s*function\s*\(([^)]*)\)");
+					if(!fnN) fnN, fnP = _string.match(ln, "function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)");
+					if(fnN) {
+						addCand(fnN, "fn", "L" ++ tostring(r), 48, fnN, false, _splitParams(fnP));
+					}
+				}
+			}
+
+			for(i = 1; #this.symbols; 1) {
+				var s = this.symbols[i];
+				if(s && s.name) {
+					addCand(s.name, s.kind || "var", "L" ++ tostring(s.line || 0), 40, s.name, false, null);
+				}
+			}
+
+			if(buffer && !dotPos) {
+				var lim = _min(300, buffer.lineCount());
+				for(r = 1; lim; 1) {
+					var ln = buffer.getLine(r);
+					for(w in _string.gmatch(ln, "[A-Za-z_][A-Za-z0-9_]+")) {
+						if(#w >= 3) addCand(w, "id", "buffer", 5, w, false, null);
+					}
+				}
+			}
+		}
+
+		_table.sort(cands, function(b) { return owner.score > b.score; });
+
+		this.items = {};
+		var cap = _min(10, #cands);
+		for(i = 1; cap; 1) _table.push(this.items, cands[i]);
+
+		if(#this.items > 0) {
+			this.open = true;
+			this.selected = 1;
+		} else {
+			this.hide();
+		}
+		return this.open;
+	};
+
+	moveSelection = function(delta) {
+		if(!this.open || #this.items == 0) return;
+		this.selected += delta;
+		if(this.selected < 1) this.selected = #this.items;
+		if(this.selected > #this.items) this.selected = 1;
+	};
+
+	getSelected = function() {
+		if(!this.open || #this.items == 0) return null;
+		return this.items[this.selected];
+	};
+
+	// 在光标上方绘制 LSP 函数参数签名提示浮窗 (Signature Help，含返回值提示)
+	paintSignatureHelp = function(scene, anchorX, anchorY, viewBounds, sigInfo, activeParamIdx) {
+		if(!sigInfo || !sigInfo.name) return;
+		var t = ..ditide.gpui.theme.current;
+		var ps = sigInfo.params || {};
+		var sigText = sigInfo.name ++ "(" ++ _string.join(ps, ", ") ++ ")";
+		var retText = (sigInfo.returns && #sigInfo.returns > 0) ? ("→ 返回值: " ++ sigInfo.returns) : null;
+		var actIdx = _max(1, _min(#ps, activeParamIdx || 1));
+		var actParam = (#ps > 0) ? ps[actIdx] : null;
+		var subText = (actParam ? ("▸ 当前参数 [" ++ tostring(actIdx) ++ "/" ++ tostring(#ps) ++ "]: " ++ actParam ++ "   ") : "无参数   ")
+			++ tostring(sigInfo.detail || "");
+
+		var maxLen = _max(#sigText, _max(#subText, retText ? #retText : 0));
+		var popW = _max(300, _min(560, maxLen * 8 + 36));
+		var popH = retText ? 68 : 48;
+		var x = _max(viewBounds.x + 8, _min(viewBounds.x + viewBounds.w - popW - 8, anchorX));
+		var y = anchorY - popH - 24;
+		if(y < viewBounds.y + 6) y = anchorY + 6;
+
+		scene.shadow(x, y, popW, popH, 6);
+		scene.quad(x, y, popW, popH, t.bgElevated, 6, t.accent, 1.0);
+		scene.text(sigText, x + 10, y + 5, popW - 20, 20, t.textPrimary, t.fontMono, 12.0, 600, 0, 0, 2, true);
+		scene.text(subText, x + 10, y + 25, popW - 20, 18, t.textAccent, t.fontUi, 11.0, 500, 0, 0, 2, true);
+		if(retText) {
+			scene.text(retText, x + 10, y + 45, popW - 20, 18, t.success, t.fontMono, 11.0, 500, 0, 0, 2, true);
+		}
+	};
+
+	// 在光标附近绘制带阴影的 GPUI 原生补全浮窗
+	paint = function(scene, anchorX, anchorY, viewBounds) {
+		if(!this.open || #this.items == 0) return;
+		var t = ..ditide.gpui.theme.current;
+		var rowH = 24;
+		var popW = 360;
+		var popH = #this.items * rowH + 8;
+
+		var x = anchorX;
+		var y = anchorY + 2;
+		if(x + popW > viewBounds.x + viewBounds.w - 8) {
+			x = _max(viewBounds.x + 8, viewBounds.x + viewBounds.w - popW - 8);
+		}
+		if(y + popH > viewBounds.y + viewBounds.h - 8) {
+			y = _max(viewBounds.y + 8, anchorY - popH - 22);
+		}
+
+		scene.shadow(x, y, popW, popH, 6);
+		scene.quad(x, y, popW, popH, t.bgElevated, 6, t.borderFocused, 1.0);
+
+		for(i = 1; #this.items; 1) {
+			var it = this.items[i];
+			var ry = y + 4 + (i - 1) * rowH;
+			var isSel = (i == this.selected);
+			if(isSel) {
+				scene.quad(x + 4, ry, popW - 8, rowH, t.bgSelected, 4, null, 0);
+			}
+			var kc = _kindColor(it.kind, t);
+			var tag = _string.slice(it.kind || "id", 1, 3);
+			scene.quad(x + 8, ry + 4, 30, 16, 0x33000000, 3, kc, 0.8);
+			scene.text(tag, x + 8, ry + 4, 30, 16, kc, t.fontMono, 10.0, 600, 0, 2, 2, true);
+			scene.text(it.label, x + 44, ry, 166, rowH, isSel ? t.textPrimary : t.textSecondary, t.fontMono, 12.5, isSel ? 600 : 400, 0, 0, 2, true);
+			if(it.detail && #it.detail > 0) {
+				scene.text(it.detail, x + 212, ry, 140, rowH, t.textMuted, t.fontMono, 10.5, 400, 0, 1, 2, true);
+			}
+		}
+	};
+}

@@ -1,0 +1,2564 @@
+// lib/ditide/workspace/workbench.aardio
+// UI-1..UI-5 完整总装版 — 1:1 对齐 WebView DIT Studio 布局骨架（纯 aardio + Direct2D/DirectWrite）
+// 格局：[36px 图标优先顶栏]
+//      [左 42% AI 多项目主舞台] | [垂直拖动条] | [右 58% 主编辑/欢迎/文档舞台 + 水平拖动条 + 5标签底栏]
+//      | [右侧拖动条] | [可折叠 10 合一右侧抽屉(默认收起)] | [最右 38px 竖向活动轨]
+//      [24px 状态栏 + 浮出 ToastBar]
+// 浮层：6 大模态弹窗 (Modals) > DSG 设计器 > 逐 Hunk Diff > 命令面板 > 左侧滑出资源抽屉 (RuntimeDrawer)
+
+import fsys;
+import fsys.dlg;
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.i18n;
+import ditide.gpui.element;
+import ditide.gpui.diff_view;
+import ditide.gpui.markdown_view;
+import ditide.gpui.toast;
+import ditide.gpui.context_menu;
+import ditide.buffer.text_buffer;
+import ditide.editor.code_editor;
+import ditide.terminal.conpty_term;
+import ditide.designer.dsg_designer;
+import ditide.workspace.top_bar;
+import ditide.workspace.ai_stage;
+import ditide.workspace.file_tree;
+import ditide.workspace.tab_bar;
+import ditide.workspace.bottom_console;
+import ditide.workspace.activity_rail;
+import ditide.workspace.extra_drawers;
+import ditide.workspace.runtime_drawer;
+import ditide.workspace.modals;
+import ditide.workspace.status_bar;
+import ditide.workspace.command_palette;
+import ditide.workspace.bridge_rpc;
+import ditide.workspace.dap_client;
+import ditide.workspace.async_worker;
+import ditide.workspace.settings;
+import ditide.workspace.project_search;
+import ditide.workspace.git_panel;
+import ditide.workspace.project_manager;
+import ditide.workspace.history_store;
+import ditide.workspace.catalog_panel;
+import ditide.workspace.file_assoc;
+import ditide.workspace.single_instance;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _i18n = ..ditide.gpui.i18n;
+var _table = ..table;
+var _string = ..string;
+var _io = ..io;
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+
+var _selectTabFn = function(me, idx) {
+	if(idx < 1 || idx > #me.tabs) return;
+	me.activeTabIdx = idx;
+	var tab = me.tabs[idx];
+	if(tab.kind == "doc") {
+		if(me.docMdView) me.docMdView.setMarkdown(tab.mdText || "");
+		return;
+	}
+	var ed = (me.activePane == 2 && me.splitOpen) ? me.editorRight : me.editor;
+	if(tab.buffer) ed.setBuffer(tab.buffer);
+	if(tab.path) {
+		me.fileTree.selectedPath = tab.path;
+		me.fileTree.invalidateLayer();
+	}
+};
+
+var _openWelcomeTabFn = function(me) {
+	var sample = '// Welcome to DitIDE — Pure aardio Direct2D Native IDE\r\n'
+		++ 'import console;\r\n\r\n'
+		++ 'var greet = function(name) {\r\n'
+		++ '    return "Hello from Direct2D + DirectWrite, " ++ name;\r\n'
+		++ '};\r\n\r\n'
+		++ 'console.log(greet("DitIDE"));\r\n';
+	var buf = ..ditide.buffer.TextBuffer(sample, "welcome.aardio", "aardio");
+	_table.push(me.tabs, { kind = "code"; title = "welcome.aardio"; path = null; buffer = buf });
+	_selectTabFn(me, #me.tabs);
+};
+
+var _openFileFn = function(me, path) {
+	if(!path || !_io.exist(path)) return;
+	for(i = 1; #me.tabs; 1) {
+		if(me.tabs[i].path && _string.lower(me.tabs[i].path) == _string.lower(path)) {
+			_selectTabFn(me, i);
+			return;
+		}
+	}
+	var content = _string.load(path) || "";
+	var title = _io.splitpath(path).file;
+	var buf = ..ditide.buffer.TextBuffer(content, path);
+	_table.push(me.tabs, { kind = "code"; title = title; path = path; buffer = buf });
+	_selectTabFn(me, #me.tabs);
+	if(me.settings) me.settings.recordRecent("recentFiles", path, 20);
+	me.statusMessage = "已打开 " ++ title;
+};
+
+var _raw = ..raw;
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _k32 = _isWin ? _raw.loadDll("kernel32.dll") : null;
+var _apiCreatePipe      = _k32 ? _k32.api("CreatePipe", "bool(addr& hRead, addr& hWrite, pointer lpAttr, INT nSize)") : null;
+var _apiSetHandleInfo   = _k32 ? _k32.api("SetHandleInformation", "bool(addr hObj, INT dwMask, INT dwFlags)") : null;
+var _apiPeekNamedPipe   = _k32 ? _k32.api("PeekNamedPipe", "bool(addr hPipe, pointer buf, INT sz, pointer read, INT& avail, pointer left)") : null;
+var _apiReadFile        = _k32 ? _k32.api("ReadFile", "bool(addr hFile, pointer buf, INT toRead, INT& read, pointer ov)") : null;
+var _apiCreateProcessW  = _k32 ? _k32.api("CreateProcessW", "bool(pointer app, pointer cmdBuf, pointer pa, pointer ta, bool inherit, INT flags, pointer env, ustring cwd, pointer si, struct& pi)") : null;
+var _apiTerminateProc   = _k32 ? _k32.api("TerminateProcess", "bool(addr hProc, INT code)") : null;
+var _apiWaitSingle      = _k32 ? _k32.api("WaitForSingleObject", "INT(addr h, INT ms)") : null;
+var _apiGetExitCodeProc = _k32 ? _k32.api("GetExitCodeProcess", "bool(addr hProc, INT& code)") : null;
+var _apiGetTickCount    = _k32 ? _k32.api("GetTickCount", "INT()") : function() { return (..time && ..time.tick) ? ..time.tick() : 0; };
+
+var _bufPutU32 = function(buf, off1, v) {
+	v = tonumber(v) || 0;
+	buf[off1]     = v & 0xFF;
+	buf[off1 + 1] = (v >> 8) & 0xFF;
+	buf[off1 + 2] = (v >> 16) & 0xFF;
+	buf[off1 + 3] = (v >> 24) & 0xFF;
+};
+
+var _bufPutPtr = function(buf, off1, ptr) {
+	var v = tonumber(ptr) || 0;
+	_bufPutU32(buf, off1, v % 4294967296);
+	if(_raw.sizeof("pointer") == 8) _bufPutU32(buf, off1 + 4, ..math.floor(v / 4294967296));
+};
+
+var _crashCodeExplain = function(codeStr) {
+	var c = _string.upper(tostring(codeStr || ""));
+	if(c == "0XC0000005" || c == "3221225477") return "0xC0000005 · 非法内存访问 (空指针或已释放原生句柄)";
+	if(c == "0XC00000FD" || c == "3221225725") return "0xC00000FD · 栈溢出 (无限递归或过大栈分配)";
+	if(c == "0XC0000094" || c == "3221225620") return "0xC0000094 · 整数除零异常";
+	if(c == "0XC000001D" || c == "3221225501") return "0xC000001D · 非法 CPU 指令";
+	if(c == "0XC0000409" || c == "3221226505") return "0xC0000409 · 栈缓冲区/安全检查异常";
+	if(c == "0XC0000135" || c == "3221225781") return "0xC0000135 · 缺少依赖 DLL";
+	return c;
+};
+
+var _formatExitCodeHuman = function(ec) {
+	var n = tonumber(ec) || 0;
+	if(n == 3221225477) return "0xC0000005 [内存访问冲突]";
+	if(n == 3221225725) return "0xC00000FD [栈溢出]";
+	if(n == 3221225620) return "0xC0000094 [整数除零]";
+	if(n == 3221225501) return "0xC000001D [非法指令]";
+	if(n == 3221226505) return "0xC0000409 [安全检查异常]";
+	if(n == 3221225781) return "0xC0000135 [缺少 DLL]";
+	return tostring(n);
+};
+
+// 将 DIT 原生崩溃 JSON (dit-crash-v1) 翻译为人类可直接排查的结构化中文报告
+var _formatCrashOutput = function(rawTxt) {
+	if(!rawTxt || _string.indexOf(rawTxt, "dit-crash-v1") == null) return rawTxt, null;
+	var norm = _string.replace(rawTxt, '\r\n', '\n');
+	var lines = _string.split(norm, '\n');
+	var outLines = {};
+	var crashInfo = null;
+	for(i = 1; #lines; 1) {
+		var ln = lines[i] || "";
+		var tr = _string.trim(ln);
+		if(_string.startWith(tr, "{") && _string.indexOf(tr, '"dit-crash-v1"') != null) {
+			var obj = null;
+			try { obj = ..JSON.parse(tr); } catch(e) {}
+			if(obj && obj.schema == "dit-crash-v1") {
+				var codeDesc = _crashCodeExplain(obj.code || "unknown");
+				var ctx = obj.context || {};
+				var chunk = tostring(ctx.chunk || "");
+				var lineNo = tonumber(ctx.line) || 0;
+				var ffiSym = tostring(ctx.ffi_sym || "");
+				var ffiLib = tostring(ctx.ffi_lib || "");
+				var ffiArgc = tonumber(ctx.ffi_argc);
+				var modStr = tostring(obj.module || obj.addr || "unknown");
+				var causeHint = (#ffiSym > 0)
+					? "调用原生 API `" ++ ffiSym ++ "` 时传入了 null/已释放句柄、或参数类型/结构体对齐与 DLL 声明不匹配"
+					: "脚本访问了无效指针或已销毁的原生对象";
+
+				_table.push(outLines, "[CRASH DEBUG INFO] 原生崩溃诊断 (" ++ codeDesc ++ ")");
+				if(#chunk > 0) {
+					_table.push(outLines, _string.format("  • 崩溃位置: %s%s", chunk, (lineNo > 0) ? (" : 第 " ++ tostring(lineNo) ++ " 行") : ""));
+				}
+				if(#ffiSym > 0) {
+					_table.push(outLines, _string.format("  • 原生调用: %s -> %s (参数数: %s)", (#ffiLib > 0 ? ffiLib : "FFI"), ffiSym, (ffiArgc !== null ? tostring(ffiArgc) : "?")));
+				}
+				_table.push(outLines, _string.format("  • 崩溃模块: %s (%s/%s, TID %s)", modStr, tostring(obj.os || ""), tostring(obj.arch || ""), tostring(obj.tid || "")));
+				_table.push(outLines, "  • 常见原因: " ++ causeHint);
+				_table.push(outLines, "  • 快捷修复: 已同步至「问题」面板；在左侧 AI 输入 @error 可直接分析并生成修复代码");
+
+				crashInfo = {
+					code = tostring(obj.code || "");
+					codeDesc = codeDesc;
+					file = chunk;
+					line = lineNo;
+					ffiSym = ffiSym;
+					module = modStr;
+					summary = _string.format("原生崩溃 [%s] %s%s", codeDesc, (#ffiSym > 0 ? ("调用 " ++ ffiSym ++ " ") : ""), (#chunk > 0 ? ("@ " ++ (_io.splitpath(chunk).file || chunk) ++ ":" ++ tostring(lineNo)) : modStr));
+				};
+				continue;
+			}
+		}
+		_table.push(outLines, ln);
+	}
+	return _string.join(outLines, '\n'), crashInfo;
+};
+
+var _looksLikeErrorText = function(txt) {
+	if(!txt || #txt == 0) return false;
+	if(_string.indexOf(txt, "dit-crash-v1") != null) return true;
+	if(_string.indexOf(txt, "[CRASH DEBUG INFO]") != null) return true;
+	if(_string.indexOf(txt, "Traceback") != null) return true;
+	if(_string.find(txt, "E_[A-Z_]+") != null) return true;
+	if(_string.indexOf(txt, "error [") != null) return true;
+	if(_string.indexOf(txt, "dit run:") != null) return true;
+	if(_string.find(txt, "syntax\s+error") != null) return true;
+	if(_string.indexOf(txt, "attempt to") != null) return true;
+	return false;
+};
+
+var _drainPipeNonBlocking = function(hPipe) {
+	if(!hPipe) return "";
+	var chunks = {};
+	var guard = 0;
+	while(guard < 16) {
+		guard += 1;
+		var okP, avail = _apiPeekNamedPipe(hPipe, null, 0, null, 0, null);
+		if(!okP || !avail || avail <= 0) break;
+		var toRead = ..math.min(avail, 16384);
+		var buf = _raw.buffer(toRead);
+		var okR, nr = _apiReadFile(hPipe, buf, toRead, 0, null);
+		if(!okR || !nr || nr <= 0) break;
+		_table.push(chunks, _raw.tostring(buf, 1, nr));
+	}
+	return #chunks > 0 ? _string.join(chunks, "") : "";
+};
+
+// 纯 UI (Win32 GUI) 模式：无黑窗启动但挂载 stdout/stderr 匿名管道，实时捕获所有运行时错误与打印到 IDE 输出面板
+var _spawnGuiWithPipe = function(ditExe, runPath, workDir) {
+	var is64 = (_raw.sizeof("pointer") == 8);
+	var sa = _raw.buffer(is64 ? 24 : 12);
+	_bufPutU32(sa, 1, #sa);
+	_bufPutU32(sa, is64 ? 17 : 9, 1);
+
+	var okPipe, hOutR, hOutW = _apiCreatePipe(0, 0, sa, 0);
+	if(!okPipe || !hOutR || !hOutW) return false, 0, 0, 0;
+	_apiSetHandleInfo(hOutR, 1/*HANDLE_FLAG_INHERIT*/, 0);
+
+	var siSize = is64 ? 104 : 68;
+	var si = _raw.buffer(siSize);
+	_bufPutU32(si, 1, siSize);
+	// 仅设置 STARTF_USESTDHANDLES (0x100)，不设 SW_HIDE，确保子进程 win.form 原生窗口正常显示
+	_bufPutU32(si, is64 ? 61 : 45, 0x00000100);
+	_bufPutPtr(si, is64 ? 89 : 61, hOutW); // hStdOutput
+	_bufPutPtr(si, is64 ? 97 : 65, hOutW); // hStdError
+
+	var cmd = '"' ++ tostring(ditExe) ++ '" run "' ++ tostring(runPath) ++ '"';
+	var u16 = _string.toUtf16(cmd);
+	var cmdBuf = _raw.buffer(#u16 + 4, u16);
+	var pi = { addr hProcess = 0; addr hThread = 0; INT dwProcessId = 0; INT dwThreadId = 0 };
+	var ok, outPi = _apiCreateProcessW(null, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, workDir || ".", si, pi);
+	try { _raw.closehandle(hOutW); } catch(e) {}
+	if(!ok || !outPi || !outPi.dwProcessId) {
+		try { _raw.closehandle(hOutR); } catch(e) {}
+		return false, 0, 0, 0;
+	}
+	if(outPi.hThread) try { _raw.closehandle(outPi.hThread); } catch(e) {}
+	return true, outPi.dwProcessId, outPi.hProcess, hOutR;
+};
+
+// 1:1 对齐 WebView studio/web/app.js 4 态脚本运行分类：
+// "gui" (Win32 窗体 DETACHED_PROCESS) | "console" (交互控制台 CREATE_NEW_CONSOLE) | "pipe" (标准输出回显)
+var _classifyLaunchMode = function(lang, srcText) {
+	var isAardio = (lang == "aardio" || lang == "aardio-jit" || lang == "aardio-spec");
+	if(!isAardio) return "pipe";
+	var s = srcText || "";
+	var hasWinUi = (_string.find(s, "import\s+win\.ui") != null)
+		|| (_string.find(s, "win\.loopMessage\s*\(") != null)
+		|| (_string.find(s, "win\.form\s*\(") != null)
+		|| (_string.find(s, "win\.loadForm\s*\(") != null);
+	var hasConsole = (_string.find(s, "import\s+console") != null)
+		|| (_string.find(s, "console\.\w+\s*\(") != null)
+		|| (_string.find(s, "io\.open\s*\(\s*\)") != null);
+	if(!hasWinUi && !hasConsole) return "pipe";
+	if(hasConsole && !hasWinUi) return "console";
+	if(hasWinUi && !hasConsole) return "gui";
+	var iCon = _string.find(s, "console\.\w+\s*\(") || _string.find(s, "io\.open\s*\(\s*\)");
+	var iWin = _string.find(s, "import\s+win\.ui") || _string.find(s, "win\.form\s*\(");
+	if(iCon && iWin && iCon < iWin) return "console";
+	return "gui";
+};
+
+// 以独立进程启动 Win32 GUI (DETACHED_PROCESS) 或交互控制台 (CREATE_NEW_CONSOLE)，并正确设置项目工作目录
+var _spawnDetachedOrConsole = function(ditExe, runPath, workDir, launchMode) {
+	var cmd = '"' ++ tostring(ditExe) ++ '" run "' ++ tostring(runPath) ++ '"';
+	var u16 = _string.toUtf16(cmd);
+	var cmdBuf = _raw.buffer(#u16 + 4, u16);
+	var is64 = (_raw.sizeof("pointer") == 8);
+	var siSize = is64 ? 104 : 68;
+	var si = _raw.buffer(siSize);
+	_raw.copy(si, { INT cb = siSize }, 4);
+	var flags = (launchMode == "console") ? 0x00000010/*CREATE_NEW_CONSOLE*/ : 0x00000008/*DETACHED_PROCESS*/;
+	var pi = { addr hProcess = 0; addr hThread = 0; INT dwProcessId = 0; INT dwThreadId = 0 };
+	var ok, outPi = _apiCreateProcessW(null, cmdBuf, null, null, false, flags, null, workDir || ".", si, pi);
+	if(!ok || !outPi || !outPi.dwProcessId) return false, 0, 0;
+	if(outPi.hThread) try { _raw.closehandle(outPi.hThread); } catch(e) {}
+	return true, outPi.dwProcessId, outPi.hProcess;
+};
+
+var _langExtMap = {
+	aardio = ".aardio"; lua = ".lua"; lua54 = ".lua";
+	teal = ".tl"; starlark = ".star"; js = ".js"; php = ".php";
+};
+
+// 1:1 对齐 WebView studio/web/app.js SCRATCH_LANG_INFO：新建临时源码默认填入对应语言性能测试代码
+var _scratchTemplates = {
+	aardio = {
+		ext = ".aardio";
+		code = '// aardio (Tier B x64 Loop JIT) 性能测试示例（按 F5 运行 · Ctrl+S 保存 · 切换顶栏语言可自动换后缀）\r\n'
+			++ 'var t0 = time.tick();\r\n'
+			++ 'var sum = 0;\r\n'
+			++ 'for(i = 1; 5000000; 1) { sum = sum + i; }\r\n'
+			++ 'io.print("[aardio-jit] 500万整数累加:", time.tick() - t0, "ms, sum =", sum);\r\n';
+	};
+	lua = {
+		ext = ".lua";
+		code = '-- Lua 5.5 (Tier B x64 Loop JIT) 性能测试示例（按 F5 运行 · 点 🔥 看 JIT 剖析）\r\n'
+			++ 'local t0 = os.clock()\r\n'
+			++ 'local sum = 0\r\n'
+			++ 'for i = 1, 5000000 do sum = sum + i end\r\n'
+			++ 'print(string.format("[Lua 5.5 JIT] 500万整数累加: %.2f ms (sum=%d)", (os.clock() - t0) * 1000, sum))\r\n';
+	};
+	lua54 = {
+		ext = ".lua";
+		code = '-- Lua 5.4 性能测试示例（按 F5 直接运行）\r\n'
+			++ 'local t0 = os.clock()\r\n'
+			++ 'local sum = 0\r\n'
+			++ 'for i = 1, 5000000 do sum = sum + i end\r\n'
+			++ 'print(string.format("[Lua 5.4] 500万整数累加: %.2f ms (sum=%d)", (os.clock() - t0) * 1000, sum))\r\n';
+	};
+	teal = {
+		ext = ".tl";
+		code = '-- Teal 静态类型 (Tier B JIT) 性能测试示例（按 F5 直接运行）\r\n'
+			++ 'local t0: number = os.clock()\r\n'
+			++ 'local sum: integer = 0\r\n'
+			++ 'for i = 1, 5000000 do sum = sum + i end\r\n'
+			++ 'print(string.format("[Teal JIT] 500万整数累加: %.2f ms (sum=%d)", (os.clock() - t0) * 1000, sum))\r\n';
+	};
+	starlark = {
+		ext = ".star";
+		code = '# Starlark 性能测试示例（按 F5 直接运行，底部输出显示耗时）\r\n'
+			++ 'def bench_sum(n):\r\n'
+			++ '    acc = 0\r\n'
+			++ '    for i in range(1, n + 1):\r\n'
+			++ '        acc += i\r\n'
+			++ '    return acc\r\n'
+			++ 'print("[Starlark] 10万整数累加 =", bench_sum(100000))\r\n';
+	};
+	js = {
+		ext = ".js";
+		code = '// DIT JS 性能测试示例（按 F5 直接运行）\r\n'
+			++ 'const t0 = Date.now();\r\n'
+			++ 'let sum = 0;\r\n'
+			++ 'for (let i = 1; i <= 500000; i++) sum += i;\r\n'
+			++ 'console.log("[JS] 50万整数累加:", (Date.now() - t0) + " ms, sum =", sum);\r\n';
+	};
+	php = {
+		ext = ".php";
+		code = '<?php\r\n'
+			++ '// PHP 8 (Tier B x64 Loop JIT) 性能测试示例（按 F5 直接运行）\r\n'
+			++ '$t0 = microtime(true);\r\n'
+			++ '$sum = 0;\r\n'
+			++ 'for ($i = 1; $i <= 5000000; $i++) { $sum += $i; }\r\n'
+			++ '$ms = round((microtime(true) - $t0) * 1000, 2);\r\n'
+			++ 'echo "[PHP 8 JIT] 500万整数累加: {$ms} ms (sum={$sum})\\n";\r\n';
+	};
+};
+
+var _isDefaultScratchCode = function(txt) {
+	if(!txt || #_string.trim(txt) == 0) return true;
+	var norm = _string.replace(txt, '\r\n', '\n');
+	for(k, v in _scratchTemplates) {
+		if(_string.replace(v.code, '\r\n', '\n') == norm) return true;
+	}
+	return false;
+};
+
+// 获取可执行的脚本路径：
+// - 若磁盘文件未修改，直接返回磁盘路径（零写入）
+// - 若为临时标签或磁盘文件有未保存修改，则写入 %TEMP%\DitIDE_scratch\ 影子副本运行，绝不覆盖用户原磁盘文件！
+var _materializeTempScratch = function(tab) {
+	if(!tab || !tab.buffer) return null;
+	if(tab.path && !tab.buffer.dirty) return tab.path;
+	var tmpRoot = _io.joinpath(_string.getenv("TEMP") || _string.getenv("TMPDIR") || _string.getenv("LOCALAPPDATA") || "/tmp", "DitIDE_scratch");
+	try { ..fsys.createDir(tmpRoot); } catch(e) {}
+	var ext = _langExtMap[tab.buffer.lang || "aardio"] || ".aardio";
+	var fname = tab.title || ("scratch" ++ ext);
+	if(!_string.indexOf(fname, ".")) fname = fname ++ ext;
+	var safe = _string.replace(fname, '[\\\\/:*?"<>|]', "_");
+	var tmpPath = _io.joinpath(tmpRoot, safe);
+	_string.save(tmpPath, tab.buffer.getText());
+	tab.tempPath = tmpPath;
+	return tmpPath;
+};
+
+var _detectEnclosingSymbol = function(ed) {
+	if(!ed || !ed.buffer) return null;
+	var startR = _min(ed.caretRow || 1, ed.buffer.lineCount());
+	for(r = startR; _max(1, startR - 120); -1) {
+		var ln = ed.buffer.getLine(r);
+		var m = _string.match(ln, "class\s+([A-Za-z_][A-Za-z0-9_]*)")
+			|| _string.match(ln, "var\s+([A-Za-z_][A-Za-z0-9_]*)\s*\=\s*function")
+			|| _string.match(ln, "^[\t ]*([A-Za-z_][A-Za-z0-9_]*)\s*\=\s*function")
+			|| _string.match(ln, "function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(");
+		if(m) return m;
+	}
+	return null;
+};
+
+var _isIdeSelfDir = function(dir) {
+	return ..ditide.workspace.single_instance.isIdeSelfDir(dir);
+};
+
+var _detectProjectName = function(dir) {
+	if(!dir || #dir == 0) return "未打开项目";
+	var tomlPath = _io.joinpath(dir || "", "dit.toml");
+	if(_io.exist(tomlPath)) {
+		var raw = _string.load(tomlPath) || "";
+		var m = _string.match(raw, 'name\s*\=\s*"([^"]+)"');
+		if(m && #m > 0) return m;
+	}
+	var p = _io.splitpath(dir || ".");
+	return (p && #p.file > 0) ? p.file : "Project";
+};
+
+class Workbench {
+	ctor(rootDir, opts) {
+		opts = opts || {};
+		var me = this;
+		var restoreLayout = opts.restoreLayout ? true : false;
+		// 仅在非 restoreLayout 模式且显式传入时使用 rootDir；允许 rootDir == null（干净零项目态，绝不挂载 IDE 自身源码）
+		if(rootDir && #rootDir > 0) {
+			this.rootDir = _io.fullpath(rootDir);
+		} elseif(!restoreLayout && opts.allowEmptyRoot !== true) {
+			this.rootDir = _io.fullpath(".");
+		} else {
+			this.rootDir = null;
+		}
+		this.settings = ..ditide.workspace.SettingsStore(opts.settingsPath);
+		if(this.rootDir && (!restoreLayout || !_isIdeSelfDir(this.rootDir))) {
+			this.settings.recordRecent("recentDirs", this.rootDir, 20);
+		}
+
+		var savedTheme = this.settings.get("theme", "ditDark");
+		_g.theme.setTheme(savedTheme);
+		var savedLang = this.settings.get("lang", "zh-CN");
+		_i18n.setLang(savedLang);
+
+		// WebView 对齐核心布局状态（restoreLayout 时完整恢复上次页面布局与历史项目）
+		this.viewMode = restoreLayout ? this.settings.get("viewMode", "split") : "split";
+		this.aiColRatio = restoreLayout ? this.settings.get("aiColRatio", 0.42) : 0.42;
+		this.runtimeArch = restoreLayout ? this.settings.get("runtimeArch", "x64") : "x64";
+		this.drawerOpen = (opts.drawerOpen !== null) ? opts.drawerOpen : (restoreLayout ? this.settings.get("drawerOpen", false) : false);
+		this.activeDrawer = restoreLayout ? this.settings.get("activeDrawer", "explorer") : "explorer";
+		this.drawerWidth = this.settings.get("drawerWidth", 276);
+
+		// 兼容旧字段别名（保障全部既有回归测试零破坏）
+		this.sidebarOpen = this.drawerOpen;
+		this.sidebarTab = "files";
+		this.lastSidebarTab = "files";
+		this.sidebarWidth = this.drawerWidth;
+		this.assistantOpen = (this.viewMode != "code");
+		this.assistantWidth = 420;
+
+		this.splitOpen = false;
+		this.activePane = 1;
+		this.panelOpen = this.settings.get("panelOpen", true);
+		this.panelTab = restoreLayout ? this.settings.get("panelTab", "output") : "output";
+		this.panelHeight = this.settings.get("panelHeight", 168);
+		this.autoSaveEnabled = this.settings.get("autoSaveEnabled", false);
+		this.autoSaveTicks = 0;
+		this.scratchCounter = 0;
+
+		this.panelLogs = {};
+		this.statusMessage = "就绪";
+		this.diagErrorCount = 0;
+
+		// 仅挂载真实用户磁盘项目（严禁把 IDE 自身目录挂载为用户项目）
+		this.openProjects = {};
+		if(restoreLayout) {
+			var savedProjs = this.settings.get("openProjects", {});
+			if(..type(savedProjs) == "table") {
+				for(i = 1; #savedProjs; 1) {
+					var sp = savedProjs[i];
+					if(sp && sp.rootDir && _io.exist(sp.rootDir) && !_isIdeSelfDir(sp.rootDir)) {
+						_table.push(this.openProjects, {
+							name = sp.name || _detectProjectName(sp.rootDir);
+							rootDir = _io.fullpath(sp.rootDir);
+							mode = sp.mode || "shared";
+						});
+					}
+				}
+			}
+			// 同步清理历史最近目录中残留的 IDE 自身目录
+			var rec = this.settings.get("recentDirs", {});
+			if(..type(rec) == "table") {
+				for(i = #rec; 1; -1) {
+					if(_isIdeSelfDir(tostring(rec[i] || ""))) _table.remove(rec, i);
+				}
+			}
+		}
+		if(this.rootDir) {
+			var hasRoot = false;
+			for(i = 1; #this.openProjects; 1) {
+				if(_string.lower(this.openProjects[i].rootDir) == _string.lower(this.rootDir)) { hasRoot = true; break; }
+			}
+			if(!hasRoot) {
+				_table.insert(this.openProjects, { name = _detectProjectName(this.rootDir); rootDir = this.rootDir; mode = "shared" }, 1);
+			}
+		}
+
+		this.tabs = {};
+		this.activeTabIdx = 0;
+		this.runningTasks = {}; // { { pid, hProcess, hOutRead, title, path, mode, errAccum, popupShown }, ... }
+		this.lastRunError = null;  // { file, path, lang, exitCode, output, source }
+		this.lastRunOutput = "";
+		this.lastIdeError = null;
+		this.lastErrorPopup = null;
+		this.lastPopupKey = "";
+		this.lastPopupTick = 0;
+		this.forceSilentPopup = opts.suppressErrorPopup ? true : false;
+		this.secondaryWindow = opts.secondaryWindow ? true : false;
+		this.guiErrorPopup = (this.settings && this.settings.get("guiErrorPopup", true) !== false);
+		this.suppressErrorPopup = this.forceSilentPopup || (!this.guiErrorPopup);
+		this.dapErrors = {};
+
+		this.toast = ..ditide.gpui.ToastBar(function(entry) {
+			if(entry && entry.message && #entry.message > 0) {
+				me.statusMessage = entry.message;
+			}
+		});
+		this.contextMenu = ..ditide.gpui.ContextMenu();
+		this.docMdView = ..ditide.gpui.MarkdownView("");
+		this.bridge = ..ditide.workspace.DitBridge();
+		if(restoreLayout && this.settings) {
+			var ovExe = this.settings.get("ditExeOverride", null);
+			if(ovExe && #ovExe > 0 && _io.exist(ovExe)) {
+				this.bridge.ditExe = _io.fullpath(ovExe);
+			}
+		}
+		this.fileAssoc = ..ditide.workspace.FileAssocManager(this.bridge);
+		this.worker = ..ditide.workspace.AsyncWorker();
+		this.palette = ..ditide.workspace.CommandPalette();
+		this.diffView = ..ditide.gpui.DiffView();
+		this.checkpoints = ..ditide.gpui.CheckpointManager(30);
+		this.history = ..ditide.workspace.HistoryStore(opts.historyDir);
+		this.projectMgr = ..ditide.workspace.ProjectManager(this.bridge);
+		var termStartDir = this.rootDir || _string.getenv("USERPROFILE") || _string.getenv("HOME") || ".";
+		this.terminal = ..ditide.terminal.GpuTerminal(termStartDir);
+
+		this.dsgDesigner = ..ditide.designer.DsgDesigner(this.bridge, function(path, newSrc) {
+			var tab = me.tabs[me.activeTabIdx];
+			if(tab && tab.buffer) {
+				tab.buffer.replaceAll(newSrc);
+				tab.buffer.dirty = false;
+				me.history.recordSnapshot(path, "DSG", newSrc);
+				me.toast.show("DSG 设计器改动已同步回源代码", "ok");
+			}
+		});
+
+		this.dap = ..ditide.workspace.DapClient(this.bridge.ditExe, {
+			onStopped = function(file, line, frames) {
+				me.drawerOpen = true;
+				me.activeDrawer = "debug";
+				if(file && _io.exist(file)) me.openFile(file);
+				me.getActiveEditor().setDebugPausedRow(line);
+				me.statusMessage = _string.format("调试暂停 L%d (F10 单步 / F5 继续)", tonumber(line) || 0);
+				me.log(_string.format("[DAP] Stopped at L%d (%d frames)", tonumber(line) || 0, #(frames || {})));
+			};
+			onVariables = function(vars) {
+				me.log(_string.format("[DAP] Locals updated: %d variables", #(vars || {})));
+			};
+			onOutput = function(text) {
+				var msg = tostring(text || "");
+				me.log("[DAP out] " ++ msg);
+				var low = _string.lower(msg);
+				if(_looksLikeErrorText(msg) || _string.indexOf(low, "error") || _string.indexOf(low, "exception")) {
+					_table.push(me.dapErrors, msg);
+					if(#me.dapErrors > 20) _table.remove(me.dapErrors, 1);
+					var tab = me.tabs[me.activeTabIdx];
+					var isGui = (tab && tab.buffer && _classifyLaunchMode(tab.buffer.lang || "aardio", tab.buffer.getText()) == "gui");
+					me.lastRunError = {
+						file = tab ? tab.title : (me.dap.pausedFile || "debug");
+						path = tab ? (tab.path || "") : (me.dap.pausedFile || "");
+						lang = (tab && tab.buffer) ? tab.buffer.lang : "aardio";
+						exitCode = 1;
+						output = msg;
+						source = "dap";
+					};
+					me._applyRuntimeDiagnostics(msg);
+					if(isGui) {
+						me.panelOpen = true;
+						me.panelTab = "output";
+						me.showErrorPopup("DIT 纯 UI 调试错误 — " ++ tostring(me.lastRunError.file), msg);
+					}
+				}
+			};
+			onTerminated = function() {
+				me.editor.setDebugPausedRow(null);
+				me.editorRight.setDebugPausedRow(null);
+				me.statusMessage = "调试会话已结束";
+				me.log("[DAP] Session terminated");
+			};
+		});
+
+		var edOpts = function(id, focused, showMinimap, paneIdx) {
+			return {
+				id = id; focused = focused;
+				workspaceRoot = me.rootDir;
+				fontSize = me.settings.get("fontSize", 14.5);
+				showMinimap = showMinimap;
+				autoClosePairs = me.settings.get("autoClosePairs", true);
+				onSave = function() { me.saveActiveFile(); };
+				onChanged = function() {
+					me.statusMessage = "已修改（未保存）";
+					if(me.autoSaveEnabled) me.autoSaveTicks = 25;
+				};
+				onFocus = function() { me.setActivePane(paneIdx); };
+				onBreakpointsChanged = function(lines) {
+					var tab = me.tabs[me.activeTabIdx];
+					if(me.dap.running && tab && tab.path) me.dap.syncBreakpoints(tab.path, lines);
+					me.statusMessage = _string.format("断点已更新 (%d 个)", #lines);
+				};
+				onGotoDefinition = function(word) { me.gotoDefinition(word); };
+				onFindReferences = function(word) { me.openProjectSearch(word); };
+				onInlineAiSubmit = function(instruction, curText) {
+					if(me.viewMode == "code") me.viewMode = "split";
+					me.aiStage.runDocSearch("针对当前文件执行行内改写：" ++ instruction);
+					me.toast.show("已发送 Ctrl+K 行内 AI 指令", "info");
+				};
+				onContextMenu = function(mx, my, ed) {
+					var word = ed.getWordAtCaret();
+					me.contextMenu.show(mx, my, {
+						{ label = "✂ 剪切"; shortcut = "Ctrl+X"; action = function() { ed.cutSelection(); }; };
+						{ label = "📋 复制"; shortcut = "Ctrl+C"; action = function() { ed.copySelection(); me.toast.show("已复制到剪贴板", "ok"); }; };
+						{ label = "📥 粘贴"; shortcut = "Ctrl+V"; action = function() { ed.pasteClipboard(); }; };
+						{ label = "全选"; shortcut = "Ctrl+A"; action = function() { ed.selectAll(); }; };
+						{ sep = true };
+						{ label = "✦ 行内 AI 改写"; shortcut = "Ctrl+K"; action = function() { me.toggleInlineAi(); }; };
+						{ label = "🔎 转到定义"; shortcut = "F12"; disabled = (!word || #word == 0); action = function() { me.gotoDefinition(word); }; };
+						{ label = "🔍 查找所有引用"; shortcut = "Shift+F12"; disabled = (!word || #word == 0); action = function() { me.openProjectSearch(word); }; };
+						{ sep = true };
+						{ label = "🐞 切换断点"; shortcut = "F9"; action = function() { ed.toggleBreakpoint(ed.caretRow); }; };
+						{ label = "✓ 编译诊断检查"; shortcut = "F7"; action = function() { me.runDiagnostics(); }; };
+					});
+				};
+			};
+		};
+
+		this.editor = ..ditide.editor.CodeEditor(..ditide.buffer.TextBuffer(""), edOpts("code-editor-left", true, this.settings.get("showMinimap", true), 1));
+		this.editorRight = ..ditide.editor.CodeEditor(..ditide.buffer.TextBuffer(""), edOpts("code-editor-right", false, false, 2));
+		if(restoreLayout && this.settings.get("wordWrap", false)) {
+			this.editor.wordWrap = true;
+			this.editorRight.wordWrap = true;
+		}
+
+		this.aiStage = ..ditide.workspace.AiStage(this.rootDir, this.bridge, {
+			onAnalyzeCurrent = function() { me.analyzeCurrentFileToAssistant(); };
+			onOpenDiff = function() { me.openDiffAgainstDisk(); };
+			onProposeDiff = function(title, code) { me.openDiffProposal(title, code); };
+			onRollbackCheckpoint = function() { me.rollbackLatestCheckpoint(); };
+			checkCurrent = function() { return me.runDiagnostics(); };
+			getLastRunError = function() { return me.lastRunError || me.lastIdeError; };
+			getLastRunOutput = function() { return me.lastRunOutput || ""; };
+			getDebugState = function() {
+				return {
+					running = me.dap ? me.dap.running : false;
+					paused = me.dap ? me.dap.paused : false;
+					pausedFile = me.dap ? me.dap.pausedFile : null;
+					pausedLine = me.dap ? me.dap.pausedLine : null;
+					frames = (me.dap && me.dap.frames) ? me.dap.frames : {};
+					variables = (me.dap && me.dap.variables) ? me.dap.variables : {};
+					watches = (me.dap && me.dap.watches) ? me.dap.watches : {};
+					errors = me.dapErrors || {};
+				};
+			};
+			getActiveFileInfo = function() {
+				var tab = me.tabs[me.activeTabIdx];
+				if(!tab || !tab.buffer) return null;
+				return { title = tab.title; path = tab.path; lines = tab.buffer.lineCount() };
+			};
+			getContext = function() {
+				var tab = me.tabs[me.activeTabIdx];
+				if(!tab || !tab.buffer) return null, null;
+				return tab.buffer.getText(), tab.path || tab.title;
+			};
+		});
+		// 保持 assistant 别名兼容
+		this.assistant = this.aiStage;
+
+		this.fileTree = ..ditide.workspace.FileTree(this.rootDir, function(path) { me.openFile(path); }, {
+			onProjProps = function() { me.modals.open("projProps"); };
+			onNewFile = function(dir) {
+				me.modals.open("newFile");
+				if(dir) me.modals.nfDir = dir;
+			};
+			onToast = function(msg, kind) { me.toast.show(msg, kind); };
+			onContextMenu = function(mx, my, items) { me.contextMenu.show(mx, my, items); };
+		});
+
+		this.projectSearch = ..ditide.workspace.ProjectSearch(this.fileTree, function(path, line, col) {
+			me.openFile(path);
+			var ed = me.getActiveEditor();
+			ed.caretRow = _min(line || 1, ed.buffer.lineCount());
+			ed.caretCol = _min(col || 0, ed.buffer.lineCharLen(ed.caretRow));
+			ed.clearSelection();
+			ed.ensureCaretVisible();
+			me.setActivePane(me.activePane);
+			me.statusMessage = _string.format("跳转匹配: %s:L%d", _io.splitpath(path).file, line || 1);
+		});
+
+		this.gitPanel = ..ditide.workspace.GitPanel(this.rootDir, function(item, headText) {
+			var curText = _io.exist(item.path) ? (_string.load(item.path) || "") : "";
+			me.diffView.show("Git Diff: " ++ item.rel ++ " (HEAD vs 工作区)", headText, curText, null);
+		});
+
+		this.catalogPanel = ..ditide.workspace.CatalogPanel(this.rootDir, function(path) { me.openFile(path); });
+
+		this.topBar = ..ditide.workspace.TopBar(this);
+		this.tabBar = ..ditide.workspace.TabBar(
+			function(idx) { me.selectTab(idx); },
+			function(idx) { me.closeTab(idx); },
+			function() { me.newScratchTab(); },
+			function(idx, mx, my) {
+				var tb = me.tabs[idx];
+				if(!tb) return;
+				var canSave = (tb.kind != "doc" && tb.buffer != null);
+				var hasDiskFile = (tb.path && _io.exist(tb.path)) ? true : false;
+				var si = ..ditide.workspace.single_instance;
+				var tabProjDir = (hasDiskFile && si) ? si.detectProjectDirForFile(tb.path) : null;
+				var normCurRoot = me.rootDir ? _string.trimright(_string.replace(_string.lower(_io.fullpath(me.rootDir)), '\\', "/"), "/") : "";
+				var normTabProj = tabProjDir ? _string.trimright(_string.replace(_string.lower(_io.fullpath(tabProjDir)), '\\', "/"), "/") : "";
+				var canSwitchProj = (tabProjDir != null && normTabProj != normCurRoot);
+				me.contextMenu.show(mx, my, {
+					{ label = "💾 保存"; shortcut = "Ctrl+S"; disabled = !canSave; action = function() { me.saveTabAt(idx, false); }; };
+					{ label = "📝 另存为..."; shortcut = "Ctrl+Shift+S"; disabled = !canSave; action = function() { me.saveTabAs(idx); }; };
+					{ sep = true };
+					{ label = "🔀 切换到所属项目"; disabled = !canSwitchProj; action = function() {
+						if(tabProjDir) {
+							var keepFile = tb.path;
+							me.openProjectDirectory(tabProjDir, "shared", null);
+							if(keepFile && _io.exist(keepFile)) _openFileFn(me, keepFile);
+							me.toast.show("已切换到项目: " ++ (_io.splitpath(tabProjDir).file || tabProjDir), "ok");
+						}
+					}; };
+					{ label = "🪟 在新窗口中打开"; disabled = !hasDiskFile; action = function() {
+						if(si && tb.path) {
+							var okW, errW = si.launchNewWindow(me.fileAssoc, tb.path);
+							if(!okW) me.toast.show("新窗口启动失败: " ++ tostring(errW), "error");
+						}
+					}; };
+					{ sep = true };
+					{ label = "✕ 关闭当前标签"; shortcut = "Ctrl+W"; action = function() { me.closeTab(idx); }; };
+					{ label = "⊘ 关闭其他标签"; disabled = (#me.tabs <= 1); action = function() {
+						var keep = me.tabs[idx];
+						me.tabs = { keep };
+						me.activeTabIdx = 1;
+						_selectTabFn(me, 1);
+						me.saveSettings();
+					}; };
+					{ label = "🗑 关闭全部标签"; danger = true; action = function() {
+						me.tabs = {};
+						me.activeTabIdx = 0;
+						me.saveSettings();
+					}; };
+					{ sep = true };
+					{ label = "◫ 在分屏中对照打开"; action = function() { me.selectTab(idx); if(!me.splitOpen) me.toggleSplit(); }; };
+					{ label = "📋 复制文件路径"; disabled = (!tb.path); action = function() {
+						..win.clip.write(tb.path || "");
+						me.toast.show("已复制文件路径", "ok");
+					}; };
+					{ label = "📂 在资源管理器中定位"; disabled = !hasDiskFile; action = function() {
+						me.revealPathInOs(tb.path);
+					}; };
+				}, { width = 242 });
+			}
+		);
+		this.bottomConsole = ..ditide.workspace.BottomConsole(this);
+		this.activityRail = ..ditide.workspace.ActivityRail(this);
+		this.sideDrawer = ..ditide.workspace.SideDrawer(this);
+		this.runtimeDrawer = ..ditide.workspace.RuntimeDrawer(this);
+		this.modals = ..ditide.workspace.Modals(this);
+		this.statusBar = ..ditide.workspace.StatusBar(this);
+
+		if(restoreLayout) {
+			// 严格尊重上次关闭时的标签状态：若上次关闭了所有标签（openTabs 为空），重启后保持 0 标签欢迎态，绝不强行打开文件！
+			var savedTabs = this.settings.get("openTabs", {});
+			if(..type(savedTabs) == "table" && #savedTabs > 0) {
+				for(i = 1; _min(12, #savedTabs); 1) {
+					var fp = tostring(savedTabs[i] || "");
+					if(#fp > 0 && _io.exist(fp) && (!_isIdeSelfDir(_io.splitpath(fp).dir) || opts.explicitRoot)) {
+						_openFileFn(this, fp);
+					}
+				}
+			}
+		} elseif(this.rootDir) {
+			// 非恢复模式（如测试或显式传参）：打开入口文件或欢迎示例
+			var defFile = _io.joinpath(this.rootDir, "main.aardio");
+			if(_io.exist(defFile)) _openFileFn(this, defFile);
+			else _openWelcomeTabFn(this);
+		}
+
+		// 打开通过 Windows 文件关联（双击/右键）或 CLI 传入的文件列表
+		if(opts.openFiles && ..type(opts.openFiles) == "table" && #opts.openFiles > 0) {
+			for(i = 1; #opts.openFiles; 1) {
+				var fp = tostring(opts.openFiles[i] || "");
+				if(#fp > 0 && _io.exist(fp) && !_io.isDir(fp)) {
+					_openFileFn(this, _io.fullpath(fp));
+				}
+			}
+			if(this.viewMode == "ai") this.viewMode = "split";
+		}
+	};
+
+	onTick = function() {
+		var changed = false;
+		if(this.dap && this.dap.hOutRead && this.dap.poll()) changed = true;
+		if(this.worker && this.worker.poll()) changed = true;
+		if(#this.runningTasks > 0 && this.pollRunningTasks()) changed = true;
+		if(this.aiStage && this.aiStage.poll()) changed = true;
+		if(this.terminal && this.terminal.running && this.terminal.poll()) changed = true;
+		if(this.toast && this.toast.tick()) changed = true;
+		if(this.runtimeDrawer && this.runtimeDrawer.tick()) changed = true;
+		if(.._OS == "macos" && ..ditide.workspace.single_instance && ..ditide.workspace.single_instance.pollMacInbox) {
+			var inboxList = ..ditide.workspace.single_instance.pollMacInbox();
+			if(inboxList) {
+				for(ii = 1; #inboxList; 1) this.handleExternalOpen(inboxList[ii]);
+				changed = true;
+			}
+		}
+		var actEd = this.getActiveEditor();
+		if(actEd && actEd.pollHover && actEd.pollHover()) changed = true;
+		if(this.autoSaveEnabled && this.autoSaveTicks > 0) {
+			this.autoSaveTicks -= 1;
+			if(this.autoSaveTicks == 0) {
+				var tab = this.tabs[this.activeTabIdx];
+				if(tab && tab.path && tab.buffer && tab.buffer.dirty) {
+					this.saveActiveFile();
+					changed = true;
+				}
+			}
+		}
+		return changed;
+	};
+
+	saveSettings = function() {
+		if(!this.settings) return;
+		this.settings.set("fontSize", this.editor.fontSize);
+		this.settings.set("viewMode", this.viewMode);
+		this.settings.set("aiColRatio", this.aiColRatio);
+		this.settings.set("drawerOpen", this.drawerOpen);
+		this.settings.set("activeDrawer", this.activeDrawer);
+		this.settings.set("drawerWidth", this.drawerWidth);
+		this.settings.set("panelOpen", this.panelOpen);
+		this.settings.set("panelTab", this.panelTab);
+		this.settings.set("panelHeight", this.panelHeight);
+		this.settings.set("autoSaveEnabled", this.autoSaveEnabled);
+		this.settings.set("wordWrap", this.editor.wordWrap ? true : false);
+		this.settings.set("showMinimap", (this.editor.minimapW && this.editor.minimapW > 0) ? true : false);
+		this.settings.set("autoClosePairs", this.editor.autoClosePairs ? true : false);
+		this.settings.set("guiErrorPopup", this.guiErrorPopup ? true : false);
+		this.settings.set("runtimeArch", this.runtimeArch);
+		this.settings.set("theme", _g.theme.current.id);
+		this.settings.set("lang", _i18n.lang);
+		if(!this.secondaryWindow) {
+			this.settings.set("activeProjectDir", this.rootDir);
+			this.settings.set("openProjects", this.openProjects);
+			var tabPaths = {};
+			for(i = 1; #this.tabs; 1) {
+				if(this.tabs[i].kind != "doc" && this.tabs[i].path && _io.exist(this.tabs[i].path)) {
+					_table.push(tabPaths, this.tabs[i].path);
+				}
+			}
+			this.settings.set("openTabs", tabPaths);
+		}
+		this.settings.save();
+	};
+
+	setViewMode = function(mode) {
+		if(mode != "split" && mode != "ai" && mode != "code") return;
+		this.viewMode = mode;
+		this.assistantOpen = (mode != "code");
+		var labels = { split = "◫ AI + 代码双栏"; ai = "✦ 纯 AI 对话模式"; code = "⌨ 纯代码编辑模式" };
+		this.statusMessage = labels[mode] || mode;
+		this.toast.show("已切换布局: " ++ (labels[mode] || mode), "info");
+		this.saveSettings();
+	};
+
+	setRuntimeArch = function(arch) {
+		if(arch != "x64" && arch != "x86") return;
+		this.runtimeArch = arch;
+		var curExe = this.bridge.ditExe || "";
+		var dir = _io.splitpath(curExe).dir || "";
+		var cand = (arch == "x86")
+			? _io.joinpath(dir, "dit-win-x86.exe")
+			: _io.joinpath(dir, "dit-win-x64-jit.exe");
+		if(_io.exist(cand)) {
+			this.bridge.ditExe = cand;
+			if(this.dap) this.dap.ditExe = cand;
+		}
+		this.statusMessage = "运行架构: " ++ arch;
+		this.toast.show("运行引擎切换为 Windows " ++ arch, "info");
+		this.saveSettings();
+	};
+
+	setFontSize = function(sz) {
+		var v = _max(11.0, _min(24.0, tonumber(sz) || 14.5));
+		this.editor.fontSize = v;
+		this.editorRight.fontSize = v;
+		this.editor.lineH = _floor(v * 1.52 + 0.5);
+		this.editorRight.lineH = this.editor.lineH;
+		this.editor.clearLayoutCache();
+		this.editorRight.clearLayoutCache();
+		this.saveSettings();
+		return v;
+	};
+
+	setWordWrap = function(on) {
+		var v = on ? true : false;
+		this.editor.wordWrap = v;
+		this.editorRight.wordWrap = v;
+		this.saveSettings();
+	};
+
+	setShowMinimap = function(on) {
+		this.editor.minimapW = on ? 74.0 : 0;
+		this.saveSettings();
+	};
+
+	setAutoClosePairs = function(on) {
+		var v = on ? true : false;
+		this.editor.autoClosePairs = v;
+		this.editorRight.autoClosePairs = v;
+		this.saveSettings();
+	};
+
+	setGuiErrorPopup = function(on) {
+		this.guiErrorPopup = on ? true : false;
+		this.suppressErrorPopup = this.forceSilentPopup || (!this.guiErrorPopup);
+		this.saveSettings();
+	};
+
+	setDitExePath = function(p) {
+		p = _string.trim(tostring(p || ""));
+		if(#p == 0) {
+			this.bridge = ..ditide.workspace.DitBridge();
+			if(this.dap) this.dap.ditExe = this.bridge.ditExe;
+			if(this.settings) { this.settings.set("ditExeOverride", null); this.settings.save(); }
+			this.toast.show("已重置为自动探测 DIT 引擎", "info");
+			return true;
+		}
+		if(!_io.exist(p)) {
+			this.toast.show("引擎文件不存在: " ++ p, "error");
+			return false;
+		}
+		var full = _io.fullpath(p);
+		this.bridge.ditExe = full;
+		if(this.dap) this.dap.ditExe = full;
+		if(this.settings) { this.settings.set("ditExeOverride", full); this.settings.save(); }
+		this.toast.show("已更新 DIT 引擎路径", "ok");
+		return true;
+	};
+
+	// 真实代码格式化（智能块缩进整理 + 清理行尾空白 + 写入 Undo/Checkpoint 快照）
+	formatActiveDocument = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) { this.toast.show("当前没有可格式化的代码标签", "warn"); return false; }
+		var oldText = tab.buffer.getText();
+		var lang = tab.buffer.lang || "aardio";
+		var isLua = (lang == "lua" || lang == "lua54" || lang == "teal");
+		var norm = _string.replace(_string.replace(oldText, '\r\n', '\n'), '\r', '\n');
+		var lines = _string.split(norm, '\n');
+		var indent = 0;
+		var outLines = {};
+		var changed = 0;
+
+		var stripStringsAndComments = function(s) {
+			var res = {};
+			var i = 1; var n = #s;
+			while(i <= n) {
+				var b = s[i];
+				if(!isLua && b == 47 && i < n && s[i + 1] == 47) break;
+				if(isLua && b == 45 && i < n && s[i + 1] == 45) break;
+				if(b == 34 || b == 39) {
+					var q = b; i += 1;
+					while(i <= n) {
+						if(s[i] == 92 && i < n && !(lang == "aardio" && q == 34)) { i += 2; continue; }
+						if(s[i] == q) { i += 1; break; }
+						i += 1;
+					}
+					continue;
+				}
+				_table.push(res, _string.slice(s, i, i));
+				i += 1;
+			}
+			return _string.join(res, "");
+		};
+
+		for(idx = 1; #lines; 1) {
+			var rawLn = lines[idx] || "";
+			var trimmed = _string.trim(rawLn);
+			if(#trimmed == 0) {
+				_table.push(outLines, "");
+				if(#rawLn > 0) changed += 1;
+				continue;
+			}
+			var codeOnly = _string.trim(stripStringsAndComments(trimmed));
+			var dedentBefore = 0;
+			if(isLua) {
+				if(_string.find(codeOnly, "^(end|else|elseif|until)\b")) dedentBefore = 1;
+			} else {
+				if(_string.startWith(codeOnly, "}") || _string.startWith(codeOnly, "]") || _string.startWith(codeOnly, ")")) dedentBefore = 1;
+			}
+			var curInd = _max(0, indent - dedentBefore);
+			var formatted = (curInd > 0 ? _string.repeat(curInd, '\t') : "") ++ trimmed;
+			if(formatted != rawLn) changed += 1;
+			_table.push(outLines, formatted);
+
+			// 计算下一行缩进增量
+			var opens = 0; var closes = 0;
+			if(isLua) {
+				if(_string.find(codeOnly, "\b(function|then|do|repeat)\b")) opens += 1;
+				if(_string.find(codeOnly, "\b(end|until)\b")) closes += 1;
+			}
+			for(k = 1; #codeOnly; 1) {
+				var c = codeOnly[k];
+				if(c == 123/*{*/ || c == 91/*[*/) opens += 1;
+				elseif(c == 125/*}*/ || c == 93/*]*/) closes += 1;
+			}
+			indent = _max(0, curInd + opens - closes + dedentBefore);
+			if(dedentBefore > 0 && closes > 0) indent = _max(0, curInd + opens - _max(0, closes - dedentBefore));
+		}
+
+		var newText = _string.join(outLines, '\r\n');
+		if(changed == 0 || newText == oldText) {
+			this.toast.show("代码格式已规范，无需调整", "info");
+			return true;
+		}
+		this.checkpoints.push("Before Format: " ++ tab.title, tab.path, oldText);
+		tab.buffer.replaceAll(newText);
+		this.getActiveEditor().clearLayoutCache();
+		this.statusMessage = _string.format("已格式化 %s（调整 %d 行）", tab.title, changed);
+		this.toast.show(this.statusMessage, "ok");
+		return true;
+	};
+
+	toggleDrawer = function(key) {
+		if(this.drawerOpen && this.activeDrawer == key) {
+			this.drawerOpen = false;
+			this.sidebarOpen = false;
+			this.saveSettings();
+			return;
+		}
+		this.drawerOpen = true;
+		this.sidebarOpen = true;
+		this.activeDrawer = key;
+		if(key == "git") this.gitPanel.refresh();
+		elseif(key == "outline") this.sideDrawer.refreshOutline();
+		elseif(key == "docs") this.sideDrawer.refreshDocs();
+		elseif(key == "plugins") this.sideDrawer.refreshPlugins();
+		elseif(key == "search") {
+			this.aiStage.blur();
+			this.bottomConsole.blur();
+			this.projectSearch.inputFocused = true;
+		}
+		this.saveSettings();
+	};
+
+	openProjectDirectory = function(dir, mode, customName) {
+		if(!dir || !_io.exist(dir)) return false;
+		var full = _io.fullpath(dir);
+		var found = false;
+		for(i = 1; #this.openProjects; 1) {
+			if(_string.lower(this.openProjects[i].rootDir) == _string.lower(full)) {
+				found = true;
+				break;
+			}
+		}
+		if(!found) {
+			_table.push(this.openProjects, {
+				name = customName || _detectProjectName(full);
+				rootDir = full;
+				mode = mode || "shared";
+			});
+		}
+		return this.switchProject(full);
+	};
+
+	switchProject = function(dir) {
+		if(!dir || !_io.exist(dir)) return false;
+		var full = _io.fullpath(dir);
+		this.rootDir = full;
+		if(this.settings) this.settings.recordRecent("recentDirs", full, 20);
+		this.fileTree.setRoot(full);
+		this.editor.completion.workspaceRoot = full;
+		this.editorRight.completion.workspaceRoot = full;
+		this.gitPanel.rootDir = full;
+		if(this.catalogPanel) { this.catalogPanel.rootDir = full; this.catalogPanel.items = {}; }
+		this.terminal.cwd = full;
+		this.statusMessage = "当前项目: " ++ _detectProjectName(full);
+		this.saveSettings();
+		return true;
+	};
+
+	closeProject = function(dir) {
+		if(!dir) return false;
+		var low = _string.lower(dir);
+		for(i = #this.openProjects; 1; -1) {
+			if(_string.lower(this.openProjects[i].rootDir) == low) {
+				_table.remove(this.openProjects, i);
+			}
+		}
+		// 关闭属于该项目的已打开标签
+		for(i = #this.tabs; 1; -1) {
+			var tp = this.tabs[i].path;
+			if(tp && _string.startWith(_string.lower(tp), low)) {
+				_table.remove(this.tabs, i);
+			}
+		}
+		if(this.activeTabIdx > #this.tabs) this.activeTabIdx = #this.tabs;
+		if(this.activeTabIdx >= 1) _selectTabFn(this, this.activeTabIdx);
+
+		if(this.rootDir && _string.lower(this.rootDir) == low) {
+			if(#this.openProjects > 0) {
+				this.switchProject(this.openProjects[1].rootDir);
+			} else {
+				this.rootDir = null;
+				this.fileTree.setRoot(null);
+				if(this.gitPanel) { this.gitPanel.rootDir = null; this.gitPanel.changes = {}; this.gitPanel.branch = "(未打开项目)"; }
+				if(this.catalogPanel) { this.catalogPanel.rootDir = null; this.catalogPanel.items = {}; }
+				this.editor.completion.workspaceRoot = null;
+				this.editorRight.completion.workspaceRoot = null;
+				this.statusMessage = "已关闭所有项目";
+				this.saveSettings();
+			}
+		} else {
+			this.saveSettings();
+		}
+		return true;
+	};
+
+	newScratchTab = function(lang) {
+		var curEd = this.getActiveEditor();
+		var chosen = lang || (curEd && curEd.buffer && curEd.buffer.lang) || "aardio";
+		var tpl = _scratchTemplates[chosen] || _scratchTemplates["aardio"];
+		this.scratchCounter += 1;
+		var name = "New" ++ tostring(this.scratchCounter) ++ tpl.ext;
+		var buf = ..ditide.buffer.TextBuffer(tpl.code, name, chosen);
+		_table.push(this.tabs, { kind = "code"; isScratch = true; title = name; path = null; buffer = buf });
+		_selectTabFn(this, #this.tabs);
+		if(this.viewMode == "ai") this.viewMode = "split";
+		this.statusMessage = "已新建临时性能测试文件 " ++ name ++ " (" ++ chosen ++ ")";
+	};
+
+	switchActiveLang = function(newLang) {
+		var tab = this.tabs[this.activeTabIdx];
+		var ed = this.getActiveEditor();
+		if(!ed || !ed.buffer) return;
+		var oldTxt = ed.buffer.getText();
+		ed.buffer.lang = newLang;
+		if(tab && !tab.path) {
+			var tpl = _scratchTemplates[newLang] || _scratchTemplates["aardio"];
+			var stem = _string.match(tab.title || "New1", "^([^\.]+)") || "New1";
+			tab.title = stem ++ tpl.ext;
+			if(_isDefaultScratchCode(oldTxt)) {
+				ed.buffer.replaceAll(tpl.code);
+				ed.buffer.dirty = false;
+			}
+		}
+		ed.clearLayoutCache();
+	};
+
+	materializeActiveScript = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) return null;
+		return _materializeTempScratch(tab);
+	};
+
+	// 接收来自单实例 IPC 转发的外部文件/目录：
+	// 普通源码默认以「单文件标签」附加编辑（绝不强行切走当前项目），仅目录或 .aproj 工程文件才切换项目
+	handleExternalOpen = function(payload) {
+		if(!payload) return 0;
+		var opened = 0;
+		var lastName = null;
+		if(payload.dirs && ..type(payload.dirs) == "table") {
+			for(i = 1; #payload.dirs; 1) {
+				var d = tostring(payload.dirs[i] || "");
+				if(#d > 0 && _io.exist(d) && _io.isDir(d) && !_isIdeSelfDir(d)) {
+					this.openProjectDirectory(_io.fullpath(d), "shared", null);
+					opened += 1;
+				}
+			}
+		}
+		if(payload.files && ..type(payload.files) == "table") {
+			for(i = 1; #payload.files; 1) {
+				var fp = tostring(payload.files[i] || "");
+				if(#fp == 0 || !_io.exist(fp) || _io.isDir(fp)) continue;
+				var full = _io.fullpath(fp);
+				var low = _string.lower(full);
+				if(_string.endWith(low, ".aproj")) {
+					var pDir = _io.splitpath(full).dir || "";
+					if(#pDir > 0 && !_isIdeSelfDir(pDir)) {
+						this.openProjectDirectory(_io.fullpath(pDir), "shared", null);
+						opened += 1;
+						continue;
+					}
+				}
+				_openFileFn(this, full);
+				lastName = _io.splitpath(full).file || full;
+				opened += 1;
+			}
+		}
+		if(opened > 0) {
+			if(this.viewMode == "ai") this.viewMode = "split";
+			this.saveSettings();
+			if(lastName) {
+				this.toast.show("已附加打开单文件: " ++ lastName ++ "（右键标签可切换项目 / 新窗口）", "info");
+			}
+		}
+		return opened;
+	};
+
+	// 支持从资源管理器拖拽文件或目录直接进入 DitIDE 打开
+	openDroppedPaths = function(paths) {
+		if(!paths || #paths == 0) return 0;
+		var opened = 0;
+		for(i = 1; #paths; 1) {
+			var p = tostring(paths[i] || "");
+			if(#p == 0 || !_io.exist(p)) continue;
+			var full = _io.fullpath(p);
+			if(_io.isDir(full)) {
+				if(!_isIdeSelfDir(full)) {
+					this.openProjectDirectory(full, "shared", null);
+					opened += 1;
+				}
+			} else {
+				var lowF = _string.lower(full);
+				if(_string.endWith(lowF, ".aproj")) {
+					var pDir = _io.splitpath(full).dir || "";
+					if(#pDir > 0 && !_isIdeSelfDir(pDir)) {
+						this.openProjectDirectory(_io.fullpath(pDir), "shared", null);
+						opened += 1;
+						continue;
+					}
+				}
+				_openFileFn(this, full);
+				opened += 1;
+			}
+		}
+		if(opened > 0) {
+			if(this.viewMode == "ai") this.viewMode = "split";
+			this.saveSettings();
+			this.toast.show(_string.format("已打开拖入的 %d 个目标", opened), "ok");
+		}
+		return opened;
+	};
+
+	openMarkdownDocTab = function(title, filePath) {
+		if(!filePath || !_io.exist(filePath)) return false;
+		for(i = 1; #this.tabs; 1) {
+			if(this.tabs[i].kind == "doc" && this.tabs[i].path == filePath) {
+				_selectTabFn(this, i);
+				return true;
+			}
+		}
+		var md = _string.load(filePath) || ("# " ++ tostring(title));
+		_table.push(this.tabs, { kind = "doc"; title = title || _io.splitpath(filePath).file; path = filePath; mdText = md });
+		_selectTabFn(this, #this.tabs);
+		if(this.viewMode == "ai") this.viewMode = "split";
+		this.statusMessage = "正在阅读文档: " ++ tostring(title);
+		return true;
+	};
+
+	toggleInlineAi = function() {
+		if(this.viewMode == "ai") this.viewMode = "split";
+		var ed = this.getActiveEditor();
+		ed.inlineAiOpen = !ed.inlineAiOpen;
+		if(ed.inlineAiOpen) {
+			this.aiStage.blur();
+			this.bottomConsole.blur();
+			this.sideDrawer.blur();
+			ed.findOpen = false;
+			ed.focused = true;
+		}
+	};
+
+	setThemeById = function(themeId) {
+		var th = _g.theme.setTheme(themeId);
+		this.editor.clearLayoutCache();
+		this.editorRight.clearLayoutCache();
+		this.fileTree.invalidateLayer();
+		this.aiStage.mdView.version += 1;
+		this.docMdView.version += 1;
+		this.statusMessage = "已切换主题: " ++ th.name;
+		this.toast.show("主题: " ++ th.name, "info");
+		this.saveSettings();
+		return th;
+	};
+
+	cycleTheme = function() {
+		var th = _g.theme.cycleTheme();
+		this.editor.clearLayoutCache();
+		this.editorRight.clearLayoutCache();
+		this.fileTree.invalidateLayer();
+		this.aiStage.mdView.version += 1;
+		this.docMdView.version += 1;
+		this.statusMessage = "已切换主题: " ++ th.name;
+		this.toast.show("主题: " ++ th.name, "info");
+		return th;
+	};
+
+	toggleLanguage = function() {
+		var l = _i18n.toggleLang();
+		this.statusMessage = "Language: " ++ l;
+		this.toast.show("Language: " ++ l, "info");
+		return l;
+	};
+
+	openProjectSearch = function(initialWord) {
+		this.drawerOpen = true;
+		this.sidebarOpen = true;
+		this.activeDrawer = "search";
+		this.sidebarTab = "search";
+		this.lastSidebarTab = "search";
+		this.aiStage.blur();
+		this.bottomConsole.blur();
+		this.sideDrawer.blur();
+		this.projectSearch.inputFocused = true;
+		if(initialWord && #initialWord > 0) this.projectSearch.runSearch(initialWord);
+	};
+
+	openDsgDesigner = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.path) {
+			this.statusMessage = "请先打开包含 /*DSG{{*/ 的窗体文件";
+			this.toast.show(this.statusMessage, "warn");
+			return false;
+		}
+		this.saveActiveFile();
+		return this.dsgDesigner.openForFile(tab.path);
+	};
+
+	runProfileCurrent = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) return false;
+		var runPath = _materializeTempScratch(tab);
+		if(!runPath) return false;
+		var ok, raw = this.projectMgr.runProfile(runPath);
+		this.panelOpen = true;
+		this.panelTab = "profile";
+		this.log("[dit profile] " ++ tab.title);
+		this.statusMessage = "JIT 剖析完成: " ++ tab.title;
+		return ok;
+	};
+
+	rollbackLatestCheckpoint = function() {
+		var cp = this.checkpoints.pop();
+		if(!cp) {
+			this.statusMessage = "没有可回滚的 Checkpoint 快照";
+			this.toast.show(this.statusMessage, "warn");
+			return false;
+		}
+		var tab = this.tabs[this.activeTabIdx];
+		if(tab && tab.buffer) {
+			tab.buffer.replaceAll(cp.text);
+			this.statusMessage = "已回滚 Checkpoint #" ++ tostring(cp.id) ++ " (" ++ cp.label ++ ")";
+			this.toast.show(this.statusMessage, "ok");
+			this.log("[Checkpoint] Rolled back #" ++ tostring(cp.id));
+			return true;
+		}
+		return false;
+	};
+
+	shutdown = function() {
+		this.saveSettings();
+		if(this.dap) this.dap.stop();
+		if(this.terminal) this.terminal.stop();
+		if(this.fileTree) this.fileTree.releaseLayer();
+		if(this.editor) this.editor.clearLayoutCache();
+		if(this.editorRight) this.editorRight.clearLayoutCache();
+		if(this.aiStage && this.aiStage.mdView) this.aiStage.mdView.clearCache();
+		if(this.docMdView) this.docMdView.clearCache();
+	};
+
+	getActiveEditor = function() {
+		return (this.splitOpen && this.activePane == 2) ? this.editorRight : this.editor;
+	};
+
+	setActivePane = function(paneIdx) {
+		this.aiStage.blur();
+		this.bottomConsole.blur();
+		this.sideDrawer.blur();
+		this.activePane = (paneIdx == 2 && this.splitOpen) ? 2 : 1;
+		this.editor.focused = (this.activePane == 1);
+		this.editorRight.focused = (this.activePane == 2);
+	};
+
+	toggleSplit = function() {
+		if(this.viewMode == "ai") this.viewMode = "split";
+		this.splitOpen = !this.splitOpen;
+		if(this.splitOpen) {
+			this.editorRight.setBuffer(this.editor.buffer);
+			this.setActivePane(2);
+			this.statusMessage = "已开启双栏分屏 (Ctrl+\\ 切换)";
+		} else {
+			this.setActivePane(1);
+			this.statusMessage = "已关闭分屏";
+		}
+	};
+
+	log = function(msg) {
+		var lines = _string.split(_string.replace(tostring(msg || ""), '\r\n', '\n'), '\n');
+		for(i = 1; #lines; 1) {
+			if(#lines[i] > 0) _table.push(this.panelLogs, lines[i]);
+		}
+		while(#this.panelLogs > 200) _table.remove(this.panelLogs, 1);
+	};
+
+	openWelcomeTab = function() { _openWelcomeTabFn(this); };
+	openFile = function(path) { _openFileFn(this, path); };
+	selectTab = function(idx) { _selectTabFn(this, idx); };
+
+	closeTab = function(idx, force) {
+		if(idx < 1 || idx > #this.tabs) return;
+		var tab = this.tabs[idx];
+		if(!force && tab && tab.buffer && tab.buffer.dirty) {
+			var me = this;
+			var capIdx = idx;
+			this.modals.openConfirmClose(
+				"关闭未保存的文件",
+				"文件 「" ++ tostring(tab.title || "untitled") ++ "」 存在未保存的修改，是否先保存再关闭？",
+				function() {
+					me.selectTab(capIdx);
+					me.saveActiveFile(false);
+					me.closeTab(capIdx, true);
+				},
+				function() {
+					me.closeTab(capIdx, true);
+				}
+			);
+			return;
+		}
+		_table.remove(this.tabs, idx);
+		if(#this.tabs == 0) {
+			this.activeTabIdx = 0;
+			this.statusMessage = "所有标签已关闭";
+			this.saveSettings();
+			return;
+		}
+		if(this.activeTabIdx > #this.tabs) this.activeTabIdx = #this.tabs;
+		_selectTabFn(this, this.activeTabIdx);
+		this.saveSettings();
+	};
+
+	getDirtyTabs = function() {
+		var dirty = {};
+		for(i = 1; #this.tabs; 1) {
+			var tb = this.tabs[i];
+			if(tb && tb.buffer && tb.buffer.dirty) _table.push(dirty, tb);
+		}
+		return dirty;
+	};
+
+	canCloseWindow = function(win) {
+		var dirty = this.getDirtyTabs();
+		if(#dirty == 0) return true;
+		var names = {};
+		for(i = 1; _min(4, #dirty); 1) _table.push(names, tostring(dirty[i].title || "untitled"));
+		var msg = "以下 " ++ tostring(#dirty) ++ " 个文件有未保存的修改：" ++ _string.join(names, "、") ++ "。是否保存后再退出？";
+		var me = this;
+		this.modals.openConfirmClose(
+			"退出前保存修改",
+			msg,
+			function() {
+				for(i = 1; #me.tabs; 1) {
+					var tb = me.tabs[i];
+					if(tb && tb.path && tb.buffer && tb.buffer.dirty) {
+						_string.save(tb.path, tb.buffer.getText());
+						tb.buffer.dirty = false;
+					}
+				}
+				if(win && win.close) win.close();
+			},
+			function() {
+				if(win && win.close) win.close();
+			}
+		);
+		return false;
+	};
+
+	requestCloseWindow = function(win) {
+		if(this.canCloseWindow(win)) {
+			if(win && win.close) win.close();
+		}
+	};
+
+	revealPathInOs = function(targetPath) {
+		if(!targetPath || !_io.exist(targetPath)) return false;
+		var full = _io.fullpath(targetPath);
+		if(.._OS == "macos") {
+			try { var fp = _io.popen('open -R "' ++ full ++ '" >/dev/null 2>&1 &', "r"); if(fp) fp.close(); } catch(e) {}
+			return true;
+		}
+		try {
+			var s32 = ..raw.loadDll("shell32.dll");
+			var shEx = s32.api("ShellExecuteW", "addr(addr hwnd, ustring op, ustring file, ustring params, ustring dir, int show)");
+			if(_io.isDir(full)) shEx(0, "open", "explorer.exe", '"' ++ full ++ '"', null, 1);
+			else shEx(0, "open", "explorer.exe", '/select,"' ++ full ++ '"', null, 1);
+		} catch(e) {}
+		return true;
+	};
+
+	_pickSaveFilePath = function(tab, dialogTitle) {
+		var initDir = (tab && tab.path) ? (_io.splitpath(tab.path).dir || this.rootDir) : (this.rootDir || _string.getenv("USERPROFILE") || _string.getenv("HOME") || ".");
+		var defName = (tab && tab.title) ? tab.title : "untitled.aardio";
+		var picked = null;
+		if(.._OS == "macos" && ..macos && ..macos.dlg && ..macos.dlg.saveFile) {
+			try { picked = ..macos.dlg.saveFile(dialogTitle || "另存为", initDir, defName); } catch(e) {}
+		} else {
+			try {
+				picked = ..fsys.dlg.save("DIT 脚本源码|*.aardio;*.lua;*.tl;*.star;*.js;*.php;*.dproj;*.aproj|所有文件 (*.*)|*.*||", dialogTitle || "保存文件", initDir, null, 0, defName);
+			} catch(e) {}
+		}
+		if(!picked || #picked == 0) return null;
+		return _io.fullpath(picked);
+	};
+
+	saveTabAs = function(idx) {
+		idx = idx || this.activeTabIdx;
+		var tab = this.tabs[idx];
+		if(!tab || !tab.buffer || tab.kind == "doc") return false;
+		var picked = this._pickSaveFilePath(tab, "另存为磁盘文件");
+		if(!picked) {
+			this.statusMessage = "已取消另存为";
+			return false;
+		}
+		tab.path = picked;
+		tab.title = _io.splitpath(tab.path).file || tab.title;
+		tab.buffer.filePath = tab.path;
+		tab.buffer.path = tab.path;
+		// 若另存为更换了后缀，同步刷新语法高亮语言
+		var low = _string.lower(tab.path);
+		var newLang = null;
+		if(_string.endWith(low, ".aardio")) newLang = "aardio";
+		elseif(_string.endWith(low, ".tl")) newLang = "teal";
+		elseif(_string.endWith(low, ".lua")) newLang = "lua";
+		elseif(_string.endWith(low, ".star")) newLang = "starlark";
+		elseif(_string.endWith(low, ".php")) newLang = "php";
+		elseif(_string.endWith(low, ".js") || _string.endWith(low, ".ts")) newLang = "js";
+		elseif(_string.endWith(low, ".json")) newLang = "json";
+		elseif(_string.endWith(low, ".toml") || _string.endWith(low, ".dproj")) newLang = "toml";
+		elseif(_string.endWith(low, ".md")) newLang = "md";
+		if(newLang && tab.buffer.lang != newLang) {
+			tab.buffer.lang = newLang;
+			if(this.editor && this.editor.buffer == tab.buffer) this.editor.clearLayoutCache();
+			if(this.editorRight && this.editorRight.buffer == tab.buffer) this.editorRight.clearLayoutCache();
+		}
+		var txt = tab.buffer.getText();
+		_string.save(tab.path, txt);
+		tab.buffer.dirty = false;
+		this.history.recordSnapshot(tab.path, "SaveAs", txt);
+		if(this.fileTree && this.rootDir && _string.startWith(_string.lower(tab.path), _string.lower(this.rootDir))) {
+			this.fileTree.refresh();
+		}
+		this.saveSettings();
+		this.statusMessage = "已另存为 " ++ tab.title;
+		this.toast.show("已另存为: " ++ tab.title, "ok");
+		return true;
+	};
+
+	saveTabAt = function(idx, silent) {
+		idx = idx || this.activeTabIdx;
+		var tab = this.tabs[idx];
+		if(!tab || !tab.buffer || tab.kind == "doc") return false;
+		if(!tab.path) {
+			if(silent) return false;
+			return this.saveTabAs(idx);
+		}
+		var txt = tab.buffer.getText();
+		_string.save(tab.path, txt);
+		tab.buffer.dirty = false;
+		this.history.recordSnapshot(tab.path, "Save", txt);
+		if(this.fileTree && this.rootDir && _string.startWith(_string.lower(tab.path), _string.lower(this.rootDir))) {
+			this.fileTree.refresh();
+		}
+		this.saveSettings();
+		if(!silent) {
+			this.statusMessage = "已保存 " ++ tab.title;
+			this.toast.show("已保存: " ++ tab.title, "ok");
+		}
+		return true;
+	};
+
+	saveActiveFile = function(silent) {
+		return this.saveTabAt(this.activeTabIdx, silent);
+	};
+
+	saveActiveFileAs = function() {
+		return this.saveTabAs(this.activeTabIdx);
+	};
+
+	startOrContinueDebug = function(stopOnEntry) {
+		if(this.dap.running && this.dap.paused) {
+			this.dap.continueRun();
+			this.statusMessage = "继续运行...";
+			return true;
+		}
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) { this.log("[DAP] 请先打开或新建一个脚本标签再调试"); return false; }
+		var runPath = _materializeTempScratch(tab);
+		if(!runPath) return false;
+		var bps = this.getActiveEditor().getBreakpointLines();
+		var entryStop = (stopOnEntry !== null) ? stopOnEntry : (#bps == 0);
+		var ok, err = this.dap.startSession(runPath, bps, entryStop);
+		if(!ok) { this.log("[DAP Error] " ++ tostring(err)); return false; }
+		this.drawerOpen = true;
+		this.activeDrawer = "debug";
+		this.statusMessage = "DAP 调试已启动: " ++ tab.title;
+		return true;
+	};
+
+	stopDebug = function() {
+		if(!this.dap.running) return;
+		this.dap.stop();
+		this.editor.setDebugPausedRow(null);
+		this.editorRight.setDebugPausedRow(null);
+		this.statusMessage = "已停止调试";
+	};
+
+	gotoDefinition = function(word) {
+		if(!word || #word == 0) return false;
+		var matchLine = function(ln, w) {
+			if(_string.find(ln, "class\s+" ++ w ++ "\s*\{") || _string.find(ln, "class\s+" ++ w ++ "$")) return true;
+			if(_string.find(ln, "var\s+" ++ w ++ "\s*\=\s*function")) return true;
+			if(_string.find(ln, "^[\t ]*" ++ w ++ "\s*\=\s*function")) return true;
+			if(_string.find(ln, "function\s+" ++ w ++ "\s*\(")) return true;
+			return false;
+		};
+		var ed = this.getActiveEditor();
+		for(r = 1; ed.buffer.lineCount(); 1) {
+			if(matchLine(ed.buffer.getLine(r), word)) {
+				ed.caretRow = r; ed.caretCol = 0; ed.clearSelection(); ed.ensureCaretVisible();
+				this.statusMessage = _string.format("已跳转定义: %s (L%d)", word, r);
+				return true;
+			}
+		}
+		for(i = 1; #this.fileTree.allFiles; 1) {
+			var f = this.fileTree.allFiles[i];
+			var low = _string.lower(f.name);
+			if(!(_string.endWith(low, ".aardio") || _string.endWith(low, ".lua") || _string.endWith(low, ".c") || _string.endWith(low, ".js"))) continue;
+			var txt = _string.load(f.path);
+			if(!txt || !_string.indexOf(txt, word)) continue;
+			var lines = _string.split(_string.replace(txt, '\r\n', '\n'), '\n');
+			for(r = 1; #lines; 1) {
+				if(matchLine(lines[r], word)) {
+					this.openFile(f.path);
+					var curEd = this.getActiveEditor();
+					curEd.caretRow = r; curEd.caretCol = 0; curEd.clearSelection(); curEd.ensureCaretVisible();
+					this.statusMessage = _string.format("跨文件定义: %s -> %s:L%d", word, f.name, r);
+					return true;
+				}
+			}
+		}
+		this.statusMessage = "未找到符号定义: " ++ word;
+		return false;
+	};
+
+	openDiffAgainstDisk = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) return;
+		var curText = tab.buffer.getText();
+		var diskText = (tab.path && _io.exist(tab.path)) ? (_string.load(tab.path) || "") : "";
+		var me = this;
+		this.diffView.show("Diff: " ++ tab.title ++ " (磁盘原版 vs 当前编辑区)", diskText, curText, function(applied) {
+			me.checkpoints.push("Before Diff: " ++ tab.title, tab.path, curText);
+			tab.buffer.replaceAll(applied);
+			me.saveActiveFile();
+		});
+	};
+
+	openDiffProposal = function(title, proposedText) {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) return;
+		var me = this;
+		var oldText = tab.buffer.getText();
+		this.diffView.show(title || ("提案 Diff: " ++ tab.title), oldText, proposedText, function(applied) {
+			me.checkpoints.push(title || "AI Diff", tab.path, oldText);
+			tab.buffer.replaceAll(applied);
+			me.statusMessage = "已应用已选 Hunk (已保存 Checkpoint)";
+			me.toast.show(me.statusMessage, "ok");
+		});
+	};
+
+	classifyLaunchMode = function(lang, srcText) {
+		return _classifyLaunchMode(lang, srcText);
+	};
+
+	// 非阻塞错误弹窗（在独立线程弹原生 MessageBoxW，既不阻塞 IDE 渲染/复制输出，也能在纯 UI 子窗体上方醒目提示）
+	showErrorPopup = function(title, message) {
+		var t = tostring(title || "DIT 运行时错误");
+		var m = tostring(message || "");
+		if(#m > 2200) m = _string.slice(m, 1, 2200) ++ '\n...(完整堆栈已记录至底部「输出」面板)';
+		var now = _apiGetTickCount();
+		var dedupKey = t ++ "|" ++ _string.slice(m, 1, 160);
+		if(dedupKey == this.lastPopupKey && (now - this.lastPopupTick) < 1500) return false;
+		this.lastPopupKey = dedupKey;
+		this.lastPopupTick = now;
+		this.lastErrorPopup = { title = t; message = m; tick = now };
+		if(this.suppressErrorPopup) return true;
+		if(.._OS == "macos") {
+			if(..macos && ..macos.dlg && ..macos.dlg.alert) {
+				try { ..macos.dlg.alert(0, m, t, 0x10); } catch(e) {}
+			}
+			return true;
+		}
+		try {
+			..thread.create(function(capTitle, capMsg) {
+				var u32 = raw.loadDll("user32.dll");
+				var mb = u32.api("MessageBoxW", "int(addr hwnd, ustring text, ustring caption, INT flags)");
+				// MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST
+				mb(0, capMsg, capTitle, 0x00050010);
+			}, t, m);
+		} catch(e) {}
+		return true;
+	};
+
+	pollRunningTasks = function() {
+		var changed = false;
+		for(i = #this.runningTasks; 1; -1) {
+			var tsk = this.runningTasks[i];
+			// 1. 实时非阻塞拉取纯 UI 子进程的 stdout/stderr 管道内容到输出面板（自动将 dit-crash-v1 JSON 翻译为人可读崩溃报告）
+			if(tsk.hOutRead) {
+				var chunk = _drainPipeNonBlocking(tsk.hOutRead);
+				if(#chunk > 0) {
+					changed = true;
+					var prettyChunk, crashInfo = _formatCrashOutput(chunk);
+					this.lastRunOutput = (this.lastRunOutput || "") ++ prettyChunk;
+					this.log(prettyChunk);
+					if(crashInfo || _looksLikeErrorText(chunk)) {
+						tsk.errAccum = (tsk.errAccum || "") ++ prettyChunk;
+						this.panelOpen = true;
+						this.panelTab = "output";
+						this.lastRunError = {
+							file = (crashInfo && #crashInfo.file > 0) ? (_io.splitpath(crashInfo.file).file || tostring(tsk.title || "")) : tostring(tsk.title || "");
+							path = (crashInfo && #crashInfo.file > 0) ? crashInfo.file : tostring(tsk.path || "");
+							lang = "aardio";
+							exitCode = 1;
+							output = tsk.errAccum;
+							source = "gui";
+						};
+						this._applyRuntimeDiagnostics(tsk.errAccum, crashInfo);
+						this.statusMessage = crashInfo ? crashInfo.summary : ("纯 UI 运行报错: " ++ tostring(tsk.title || ""));
+						if(this.toast) this.toast.show(crashInfo ? "检测到原生崩溃 · 已生成诊断报告，可发 @error 修复" : "纯 UI 运行报错 · 输出面板与弹窗已同步提示", "error");
+						this.showErrorPopup(crashInfo ? ("DIT 原生崩溃诊断 — " ++ tostring(tsk.title || "")) : ("DIT 纯 UI 运行时错误 — " ++ tostring(tsk.title || "")), _string.trim(prettyChunk));
+						tsk.popupShown = true;
+					}
+				}
+			}
+
+			// 2. 检测进程退出（先排空最后残余管道数据，再校验真实退出码）
+			if(!tsk.hProcess || _apiWaitSingle(tsk.hProcess, 0) == 0/*WAIT_OBJECT_0*/) {
+				changed = true;
+				var tailCrash = null;
+				if(tsk.hOutRead) {
+					var tail = _drainPipeNonBlocking(tsk.hOutRead);
+					if(#tail > 0) {
+						var prettyTail, cInfo = _formatCrashOutput(tail);
+						if(cInfo) tailCrash = cInfo;
+						this.lastRunOutput = (this.lastRunOutput || "") ++ prettyTail;
+						this.log(prettyTail);
+						if(cInfo || _looksLikeErrorText(tail)) {
+							tsk.errAccum = (tsk.errAccum || "") ++ prettyTail;
+							this._applyRuntimeDiagnostics(tsk.errAccum, cInfo);
+						}
+					}
+					try { _raw.closehandle(tsk.hOutRead); } catch(e) {}
+					tsk.hOutRead = 0;
+				}
+				var exitCode = 0;
+				if(tsk.hProcess) {
+					var okCode, cVal = _apiGetExitCodeProc(tsk.hProcess, 0);
+					if(okCode && cVal) exitCode = cVal;
+					try { _raw.closehandle(tsk.hProcess); } catch(e) {}
+				}
+				var durMs = (tsk.startTick && tsk.startTick > 0) ? _max(0, _apiGetTickCount() - tsk.startTick) : 0;
+				var durTxt = (durMs >= 60000)
+					? _string.format("%dm%ds", _floor(durMs / 60000), _floor((durMs % 60000) / 1000))
+					: ((durMs >= 1000) ? _string.format("%.1fs", durMs / 1000.0) : _string.format("%dms", durMs));
+				var modeTag = tsk.modeTag || ((.._OS == "macos")
+					? ((tsk.mode == "console") ? "macOS 终端" : "macOS GUI")
+					: ((tsk.mode == "console") ? "Win32 控制台" : "Win32 GUI"));
+				var titleStr = tostring(tsk.title || "main.aardio");
+				var pidNum = tonumber(tsk.pid) || 0;
+				var isErrExit = (exitCode != 0 && exitCode != 259/*STILL_ACTIVE*/)
+					|| (tsk.errAccum && #_string.trim(tsk.errAccum) > 0);
+				if(isErrExit && exitCode == 0) exitCode = 1;
+				var ecDisp = _formatExitCodeHuman(exitCode);
+
+				// 1:1 对齐 WebView studio/web/app.js onGuiExited 退出日志格式（异常码同步翻译为可读名称）
+				this.log(_string.format("[%s] ■ 已退出 %s (PID %d, exit=%s, 运行 %s)", modeTag, titleStr, pidNum, ecDisp, durTxt));
+				if(isErrExit) {
+					var errDetail = (tsk.errAccum && #_string.trim(tsk.errAccum) > 0)
+						? _string.trim(tsk.errAccum)
+						: _string.format("[%s] ■ 已退出 %s (PID %d, exit=%s, 运行 %s)", modeTag, titleStr, pidNum, ecDisp, durTxt);
+					this.panelOpen = true;
+					this.panelTab = "output";
+					this.lastRunError = {
+						file = (tailCrash && #tailCrash.file > 0) ? (_io.splitpath(tailCrash.file).file || titleStr) : titleStr;
+						path = (tailCrash && #tailCrash.file > 0) ? tailCrash.file : tostring(tsk.path || "");
+						lang = "aardio";
+						exitCode = exitCode;
+						output = errDetail;
+						source = (tsk.mode == "gui") ? "gui" : "process";
+					};
+					this._applyRuntimeDiagnostics(errDetail, tailCrash);
+					this.statusMessage = _string.format("运行出错退出: %s (exit=%s)", titleStr, ecDisp);
+					if(this.toast) this.toast.show(this.statusMessage, "error");
+					if(tsk.mode == "gui" && !tsk.popupShown) {
+						this.showErrorPopup(tailCrash ? ("DIT 原生崩溃诊断 — " ++ titleStr) : ("DIT 纯 UI 运行时错误 — " ++ titleStr), errDetail);
+						tsk.popupShown = true;
+					}
+					this.history.recordRun(tsk.path || titleStr, "error", durMs);
+				} else {
+					this.statusMessage = (tsk.mode == "gui")
+						? _string.format("窗体已退出: %s (PID %d)", titleStr, pidNum)
+						: _string.format("进程已退出: %s (PID %d)", titleStr, pidNum);
+					if(this.toast) this.toast.show(this.statusMessage, "info");
+					this.history.recordRun(tsk.path || titleStr, "ok", durMs);
+				}
+				_table.remove(this.runningTasks, i);
+			}
+		}
+		return changed;
+	};
+
+	pruneRunningTasks = function() {
+		this.pollRunningTasks();
+		return #this.runningTasks;
+	};
+
+	// 全局截获 IDE UI 回调异常：同时写入底部「输出」面板 + 弹非阻塞错误窗，并记入 AI 错误上下文
+	reportIdeError = function(source, errMsg) {
+		var msg = tostring(errMsg || "unknown error");
+		var line = _string.format("[IDE 异常截获:%s] %s", tostring(source || "ui"), msg);
+		this.log(line);
+		this.panelOpen = true;
+		this.panelTab = "output";
+		this.lastIdeError = {
+			file = "DitIDE (" ++ tostring(source || "ui") ++ ")";
+			path = "";
+			lang = "aardio";
+			exitCode = -1;
+			output = msg;
+			source = "ide";
+		};
+		this.statusMessage = "IDE 回调异常已截获至输出面板";
+		if(this.toast) this.toast.show("已截获运行异常，详情见底部「输出」面板", "error");
+		this.showErrorPopup("DIT 回调运行时错误 (" ++ tostring(source || "ui") ++ ")", msg);
+	};
+
+	jumpToFileLine = function(filePath, lineNo) {
+		var ln = _max(1, tonumber(lineNo) || 1);
+		if(filePath && #filePath > 0 && _io.exist(filePath) && !_io.isDir(filePath)) {
+			this.openFile(_io.fullpath(filePath));
+		}
+		var ed = this.getActiveEditor();
+		if(!ed || !ed.buffer) return false;
+		var maxRow = _max(1, ed.buffer.lineCount());
+		if(ln > maxRow) ln = maxRow;
+		ed.caretRow = ln;
+		ed.caretCol = 0;
+		ed.clearSelection();
+		if(ed.ensureCaretVisible) ed.ensureCaretVisible();
+		ed.focused = true;
+		if(this.viewMode == "ai") this.viewMode = "split";
+		var fname = (filePath && #filePath > 0) ? (_io.splitpath(filePath).file || filePath)
+			: ((this.tabs[this.activeTabIdx] && this.tabs[this.activeTabIdx].title) || "当前文件");
+		this.statusMessage = _string.format("已定位到 %s : 第 %d 行", fname, ln);
+		if(this.toast) this.toast.show(this.statusMessage, "info");
+		return true;
+	};
+
+	_applyRuntimeDiagnostics = function(outText, crashInfo) {
+		if(crashInfo) {
+			var diags = { {
+				line = (crashInfo.line && crashInfo.line > 0) ? crashInfo.line : 1;
+				col = 1;
+				file = (crashInfo.file && #crashInfo.file > 0) ? crashInfo.file : null;
+				severity = "error";
+				message = crashInfo.summary || "原生崩溃异常";
+			} };
+			var ed = this.getActiveEditor();
+			if(ed) ed.setDiagnostics(diags, ed.symbols || {});
+			this.diagErrorCount = #diags;
+			return #diags;
+		}
+		if(!outText || #outText == 0) return 0;
+		var norm = _string.replace(_string.replace(outText, '\r\n', '\n'), '\r', '\n');
+		var lines = _string.split(norm, '\n');
+		var diags = {};
+		var errSummary = null;
+		var errLine = null;
+		for(i = 1; #lines; 1) {
+			var ln = _string.trim(lines[i] || "");
+			if(#ln == 0) continue;
+			var l1 = _string.match(ln, "line\s+(\d+)");
+			var l2 = (!l1) ? _string.match(ln, "\.[\w]+\:(\d+)\:") : null;
+			var l3 = (!l1 && !l2) ? _string.match(ln, "^\s*\[?L?(\d+)\]?\:") : null;
+			var num = tonumber(l1 || l2 || l3);
+			if(num && num >= 1) errLine = num;
+			if(_string.find(ln, "E_[A-Z_]+") || _string.find(ln, "[Ee]rror") || _string.find(ln, "syntax") || _string.find(ln, "attempt to")) {
+				errSummary = ln;
+			}
+		}
+		if(errLine || errSummary) {
+			_table.push(diags, {
+				line = errLine || 1;
+				col = 1;
+				severity = "error";
+				message = errSummary || _string.slice(_string.trim(norm), 1, 200);
+			});
+			var ed = this.getActiveEditor();
+			if(ed) ed.setDiagnostics(diags, ed.symbols || {});
+			this.diagErrorCount = #diags;
+		}
+		return #diags;
+	};
+
+	killRunningTask = function(pid) {
+		for(i = #this.runningTasks; 1; -1) {
+			var tsk = this.runningTasks[i];
+			if(!pid || tsk.pid == pid) {
+				if(tsk.hOutRead) {
+					try { _raw.closehandle(tsk.hOutRead); } catch(e) {}
+				}
+				if(tsk.hProcess) {
+					try { _apiTerminateProc(tsk.hProcess, 0); } catch(e) {}
+					try { _raw.closehandle(tsk.hProcess); } catch(e) {}
+				}
+				var mTag = tsk.modeTag || ((.._OS == "macos")
+					? ((tsk.mode == "console") ? "macOS 终端" : "macOS GUI")
+					: ((tsk.mode == "console") ? "Win32 控制台" : "Win32 GUI"));
+				this.log(_string.format("[%s] ■ 已手动停止 %s (PID %d)", mTag, tostring(tsk.title || ""), tonumber(tsk.pid) || 0));
+				_table.remove(this.runningTasks, i);
+			}
+		}
+	};
+
+	// 统计当前运行中子进程的真实顶层可见窗口数（Windows 通过零回调 FindWindowExW 枚举）
+	countRunningTaskWindows = function() {
+		this.pollRunningTasks();
+		var taskCnt = #this.runningTasks;
+		var perPid = {};
+		if(taskCnt == 0) return 0, 0, perPid;
+		var pidWanted = {};
+		for(i = 1; taskCnt; 1) {
+			var p = tonumber(this.runningTasks[i].pid) || 0;
+			if(p > 0) { pidWanted[p] = true; perPid[p] = 0; }
+		}
+		var visTotal = 0;
+		if(.._OS != "macos" && .._OS != "linux") {
+			try {
+				var u32 = ..raw.loadDll("user32.dll");
+				var fnFind = u32.api("FindWindowExW", "addr(addr hParent, addr hAfter, pointer cls, pointer title)");
+				var fnVis  = u32.api("IsWindowVisible", "bool(addr hwnd)");
+				var fnPid  = u32.api("GetWindowThreadProcessId", "INT(addr hwnd, INT& pid)");
+				var fnExSt = u32.api("GetWindowLongW", "INT(addr hwnd, int idx)");
+				var fnRect = u32.api("GetWindowRect", "bool(addr hwnd, struct& rc)");
+				var cur = 0;
+				for(step = 1; 2048; 1) {
+					cur = fnFind(0, cur, null, null);
+					if(!cur || cur == 0) break;
+					if(fnVis(cur)) {
+						var tid, wpid = fnPid(cur, 0);
+						if(wpid && pidWanted[wpid]) {
+							var ex = fnExSt(cur, -20/*GWL_EXSTYLE*/) || 0;
+							if((ex & 0x00000080/*WS_EX_TOOLWINDOW*/) == 0) {
+								var okR, rc = fnRect(cur, { int l = 0; int t = 0; int r = 0; int b = 0 });
+								if(okR && (rc.r - rc.l) > 10 && (rc.b - rc.t) > 10) {
+									perPid[wpid] = (perPid[wpid] || 0) + 1;
+									visTotal += 1;
+								}
+							}
+						}
+					}
+				}
+			} catch(e) {}
+		}
+		// 若刚启动的子进程尚未完成首个窗口显示，窗口数至少反映其活跃窗体进程数
+		var effectiveWins = (visTotal > 0) ? visTotal : taskCnt;
+		return taskCnt, effectiveWins, perPid;
+	};
+
+	// 对指定子进程 PID 的顶层窗口执行「显示/前置」或「置顶切换」
+	controlTaskWindow = function(targetPid, op) {
+		targetPid = tonumber(targetPid) || 0;
+		if(targetPid <= 0 || .._OS == "macos" || .._OS == "linux") return false;
+		var tsk = null;
+		for(i = 1; #this.runningTasks; 1) {
+			if(tonumber(this.runningTasks[i].pid) == targetPid) { tsk = this.runningTasks[i]; break; }
+		}
+		var hitHwnd = 0;
+		try {
+			var u32 = ..raw.loadDll("user32.dll");
+			var fnFind = u32.api("FindWindowExW", "addr(addr hParent, addr hAfter, pointer cls, pointer title)");
+			var fnVis  = u32.api("IsWindowVisible", "bool(addr hwnd)");
+			var fnPid  = u32.api("GetWindowThreadProcessId", "INT(addr hwnd, INT& pid)");
+			var cur = 0;
+			for(step = 1; 2048; 1) {
+				cur = fnFind(0, cur, null, null);
+				if(!cur || cur == 0) break;
+				if(fnVis(cur)) {
+					var tid, wpid = fnPid(cur, 0);
+					if(wpid == targetPid) { hitHwnd = cur; break; }
+				}
+			}
+			if(hitHwnd && hitHwnd != 0) {
+				if(op == "show") {
+					var fnShow = u32.api("ShowWindow", "bool(addr hwnd, int cmd)");
+					var fnFg   = u32.api("SetForegroundWindow", "bool(addr hwnd)");
+					fnShow(hitHwnd, 9/*SW_RESTORE*/);
+					fnFg(hitHwnd);
+					return true;
+				} elseif(op == "topmost") {
+					var fnPos = u32.api("SetWindowPos", "bool(addr hwnd, addr after, int x, int y, int cx, int cy, INT flags)");
+					var newTop = !(tsk && tsk.topmost);
+					if(tsk) tsk.topmost = newTop;
+					fnPos(hitHwnd, newTop ? -1/*HWND_TOPMOST*/ : -2/*HWND_NOTOPMOST*/, 0, 0, 0, 0, 0x0001 | 0x0002/*SWP_NOSIZE|SWP_NOMOVE*/);
+					return true, newTop;
+				}
+			}
+		} catch(e) {}
+		return false;
+	};
+
+	runCurrentScriptAsync = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) { this.log("请先打开或新建一个代码标签"); return; }
+		if(!this.bridge || !this.bridge.ditExe || #this.bridge.ditExe == 0) {
+			this.reportIdeError("run", "未找到 dit 运行时可执行文件 (dit-win-x64-jit.exe / dit.exe)");
+			return;
+		}
+		// 严禁运行前偷偷保存用户磁盘文件：有未保存修改时自动运行内存影子副本，除非用户手动 Ctrl+S 保存
+		var runPath = _materializeTempScratch(tab);
+		if(!runPath) { this.log("无法准备运行脚本路径"); return; }
+
+		var lang = tab.buffer.lang || "aardio";
+		var srcText = tab.buffer.getText();
+		var runDir = _io.splitpath(runPath).dir;
+		var workDir = tab.path
+			? (_io.splitpath(tab.path).dir || this.rootDir || runDir)
+			: (this.rootDir || runDir || _string.getenv("TEMP") || ".");
+		if(!workDir || #workDir == 0) workDir = ".";
+		if(_string.endWith(workDir, "\\") && #workDir > 3) workDir = _string.slice(workDir, 1, #workDir - 1);
+		var launchMode = _classifyLaunchMode(lang, srcText);
+
+		this.panelOpen = true;
+		this.panelTab = "output";
+
+		// 1. 原生 GUI / 交互控制台：独立进程启动（Windows 走 CreateProcessW + 管道；macOS 统一走异步管道执行并完整捕获 stderr/exitCode）
+		if(_isWin && (launchMode == "gui" || launchMode == "console")) {
+			if(launchMode == "gui") {
+				var pre = this.bridge.checkFileJson(runPath);
+				var preDiags = (pre && pre.diagnostics) ? pre.diagnostics : {};
+				if(#preDiags > 0) {
+					this.getActiveEditor().setDiagnostics(preDiags, (pre && pre.symbols) || {});
+					this.diagErrorCount = #preDiags;
+					var lines = {};
+					for(i = 1; #preDiags; 1) {
+						var d = preDiags[i];
+						var m = _string.format("L%d: %s", tonumber(d.line) || 0, tostring(d.message || ""));
+						_table.push(lines, m);
+						this.log("[编译错误] " ++ m);
+					}
+					this.lastRunError = {
+						file = tab.title;
+						path = tab.path || runPath;
+						lang = lang;
+						exitCode = 1;
+						output = _string.join(lines, '\n');
+						source = "check";
+					};
+					this.panelTab = "output";
+					this.statusMessage = _string.format("启动中止: 发现 %d 个语法/编译错误", #preDiags);
+					this.toast.show(this.statusMessage ++ " · 可用 AI @error 修复", "error");
+					this.showErrorPopup("DIT 纯 UI 编译错误 — " ++ tab.title, this.lastRunError.output);
+					return;
+				}
+			}
+			var modeTag = (launchMode == "console") ? "Win32 控制台" : "Win32 GUI";
+			this.log(_string.format("[%s] ▶ 正在独立窗口启动 %s ...", modeTag, tab.title));
+			var ok, pid, hProc, hOutRead = false, 0, 0, 0;
+			if(launchMode == "gui") {
+				ok, pid, hProc, hOutRead = _spawnGuiWithPipe(this.bridge.ditExe, runPath, workDir);
+			} else {
+				ok, pid, hProc = _spawnDetachedOrConsole(this.bridge.ditExe, runPath, workDir, launchMode);
+			}
+			if(ok) {
+				_table.push(this.runningTasks, {
+					pid = pid; hProcess = hProc; hOutRead = hOutRead;
+					title = tab.title; path = runPath; mode = launchMode; modeTag = modeTag;
+					startTick = _apiGetTickCount(); topmost = false;
+					errAccum = ""; popupShown = false;
+				});
+				this.log(_string.format("[%s] ✓ 已启动 %s (PID %d)", modeTag, tab.title, pid));
+				this.statusMessage = _string.format("已启动: %s (PID %d)", tab.title, pid);
+				this.lastRunError = null;
+				this.history.recordRun(runPath, "ok", 0);
+			} else {
+				var failMsg = _string.format("[%s] ✗ 启动失败: %s (cwd=%s)", modeTag, tab.title, workDir);
+				this.log(failMsg);
+				this.lastRunError = { file = tab.title; path = tab.path || runPath; lang = lang; exitCode = -1; output = failMsg; source = "spawn" };
+				this.statusMessage = "启动失败: " ++ tab.title;
+				this.toast.show(this.statusMessage, "error");
+				if(launchMode == "gui") this.showErrorPopup("DIT 纯 UI 启动失败 — " ++ tab.title, failMsg);
+			}
+			return;
+		}
+
+		// 2. 普通无界面脚本：后台管道执行并完整捕获 stdout + stderr + 真实退出码（1:1 对齐 WebView studio/web/app.js）
+		var t0 = _apiGetTickCount();
+		var projTag = (this.rootDir && tab.path)
+			? (" @ " ++ (_io.splitpath(this.rootDir).file || this.rootDir))
+			: " [临时隔离 VM]";
+		this.statusMessage = "运行中: " ++ tab.title ++ " ...";
+		this.log(_string.format("▶ 运行 %s (%s)%s ...", tab.title, lang, projTag));
+		var me = this;
+		var title = tab.title;
+		var origPath = tab.path || runPath;
+		var cmd = _isWin
+			? ('cd /d "' ++ workDir ++ '" && "' ++ this.bridge.ditExe ++ '" run "' ++ runPath ++ '" 2>&1')
+			: ('cd "' ++ workDir ++ '" && "' ++ this.bridge.ditExe ++ '" run "' ++ runPath ++ '" 2>&1');
+		this.worker.runCommand(cmd, function(out, exitCode) {
+			var elapsed = _apiGetTickCount() - t0;
+			var code = tonumber(exitCode) || 0;
+			var rawOut = out || "";
+			var cleanOut, cInfo = _formatCrashOutput(rawOut);
+			me.lastRunOutput = cleanOut;
+			if(#_string.trim(cleanOut) > 0) me.log(cleanOut);
+
+			var hasErrText = (cInfo != null) || (code != 0)
+				|| (_string.indexOf(rawOut, "Traceback") != null)
+				|| (_string.find(rawOut, "E_[A-Z_]+") != null)
+				|| (_string.indexOf(rawOut, "dit run:") != null);
+
+			if(hasErrText) {
+				if(code == 0) code = 1;
+				var ecDisp = _formatExitCodeHuman(code);
+				me.lastRunError = {
+					file = (cInfo && #cInfo.file > 0) ? (_io.splitpath(cInfo.file).file || title) : title;
+					path = (cInfo && #cInfo.file > 0) ? cInfo.file : origPath;
+					lang = lang;
+					exitCode = code;
+					output = cleanOut;
+					source = "run";
+				};
+				me._applyRuntimeDiagnostics(cleanOut, cInfo);
+				me.log(_string.format("■ 异常退出 %s (exit=%s, %dms)", title, ecDisp, elapsed));
+				me.history.recordRun(runPath, "error", elapsed);
+				me.statusMessage = _string.format("运行失败: %s", title);
+				if(me.toast) me.toast.show(_string.format("运行报错 (exit=%s) · 可在 AI 发送 @error 诊断", ecDisp), "error");
+			} else {
+				me.lastRunError = null;
+				me.log(_string.format("■ 运行结束 %s (exit=0, %dms)", title, elapsed));
+				me.history.recordRun(runPath, "ok", elapsed);
+				me.statusMessage = _string.format("运行完成: %s (%dms)", title, elapsed);
+			}
+		});
+	};
+
+	runDiagnostics = function() {
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) { this.log("[Check] 当前没有可检查的代码标签"); return null; }
+		var runPath = _materializeTempScratch(tab);
+		if(!runPath) return null;
+		var res = this.bridge.checkFileJson(runPath);
+		var diags = res.diagnostics || {};
+		var syms = res.symbols || {};
+		this.getActiveEditor().setDiagnostics(diags, syms);
+		this.diagErrorCount = #diags;
+		this.sideDrawer.outlineItems = syms;
+		this.panelOpen = true;
+		this.panelTab = (#diags > 0) ? "problems" : "output";
+		this.log(_string.format("[dit check] %s -> %d diagnostics, %d symbols", tab.title, #diags, #syms));
+		this.statusMessage = (#diags > 0)
+			? _string.format("发现 %d 个诊断问题", #diags)
+			: _string.format("诊断通过 (0 errors, %d symbols)", #syms);
+		return res;
+	};
+
+	analyzeCurrentFileToAssistant = function() {
+		if(this.viewMode == "code") this.viewMode = "split";
+		this.assistantOpen = true;
+		var tab = this.tabs[this.activeTabIdx];
+		if(!tab || !tab.buffer) { this.aiStage.showMarkdown('# 当前文件分析\n> 请先打开或新建一个代码标签。'); return; }
+		var res = this.runDiagnostics();
+		var out = {
+			"# 文件分析：" ++ tab.title;
+			"> 语言：" ++ tostring((res && res.lang) || tab.buffer.lang) ++ " · 行数：" ++ tostring(tab.buffer.lineCount());
+		};
+		var syms = (res && res.symbols) ? res.symbols : {};
+		var diags = (res && res.diagnostics) ? res.diagnostics : {};
+		if(#diags > 0) {
+			_table.push(out, "## 静态编译诊断 (" ++ tostring(#diags) ++ ")");
+			for(i = 1; _min(12, #diags); 1) {
+				var d = diags[i];
+				_table.push(out, "- L" ++ tostring(d.line || 0) ++ ": " ++ tostring(d.message || ""));
+			}
+		}
+		var runErr = this.lastRunError || this.lastIdeError;
+		if(runErr && runErr.output && #runErr.output > 0) {
+			_table.push(out, "## 最近运行报错 (`" ++ tostring(runErr.source || "run") ++ "`, exit=" ++ tostring(runErr.exitCode || 1) ++ ")");
+			_table.push(out, '```\n' ++ _string.slice(runErr.output, 1, 1500) ++ '\n```');
+		}
+		if(this.dap && this.dap.running) {
+			_table.push(out, "## 实时 DAP 调试状态");
+			_table.push(out, "- 状态：" ++ (this.dap.paused ? ("暂停于 L" ++ tostring(this.dap.pausedLine || 0)) : "运行中"));
+			if(this.dap.variables && #this.dap.variables > 0) {
+				for(i = 1; _min(10, #this.dap.variables); 1) {
+					var v = this.dap.variables[i];
+					_table.push(out, "- `" ++ tostring(v.name) ++ "` = `" ++ tostring(v.value) ++ "`");
+				}
+			}
+		}
+		_table.push(out, "## 符号大纲 (" ++ tostring(#syms) ++ ")");
+		for(i = 1; _min(20, #syms); 1) {
+			var s = syms[i];
+			_table.push(out, "- **" ++ tostring(s.name) ++ "** (`" ++ tostring(s.kind) ++ "`, L" ++ tostring(s.line || 0) ++ ")");
+		}
+		this.aiStage.showMarkdown(_string.join(out, '\n'));
+	};
+
+	openPalette = function(mode) {
+		var me = this;
+		if(mode == "files") {
+			var fItems = {};
+			for(i = 1; #this.fileTree.allFiles; 1) {
+				var f = this.fileTree.allFiles[i];
+				var fp = f.path;
+				_table.push(fItems, { title = f.name; subtitle = f.rel; action = function() { me.openFile(fp); }; });
+			}
+			this.palette.show("files", fItems);
+			return;
+		}
+		var cmds = {
+			{ title = "项目: + 新建 DIT 项目（10 套多语言模板）"; subtitle = ""; action = function() { me.modals.open("newProj"); }; };
+			{ title = "项目: 打开真实磁盘项目目录"; subtitle = ""; action = function() { me.modals.open("openProj"); }; };
+			{ title = "项目: 项目属性 (dit.toml)"; subtitle = ""; action = function() { me.modals.open("projProps"); }; };
+			{ title = "发布: 打开独立打包向导 (dit build)"; subtitle = ""; action = function() { me.modals.open("build"); }; };
+			{ title = "系统: 打开 IDE 设置中心 (编辑器 / 外观 / 运行调试 / 文件关联)"; subtitle = "Ctrl+,"; action = function() { me.modals.open("settings"); }; };
+			{ title = "系统: 管理 Windows 文件关联与右键菜单 (支持纯源码免编译 / EXE)"; subtitle = ""; action = function() { me.modals.open("fileAssoc"); }; };
+			{ title = "编辑: 格式化当前代码缩进"; subtitle = ""; action = function() { me.formatActiveDocument(); }; };
+			{ title = "文件: 新建磁盘文件"; subtitle = ""; action = function() { me.modals.open("newFile"); }; };
+			{ title = "文件: 快速打开工作区文件"; subtitle = "Ctrl+P"; action = function() { me.openPalette("files"); }; };
+			{ title = "视图: 切换双栏 / 纯AI / 纯代码布局"; subtitle = ""; action = function() {
+				if(me.viewMode == "split") me.setViewMode("ai");
+				elseif(me.viewMode == "ai") me.setViewMode("code");
+				else me.setViewMode("split");
+			}; };
+			{ title = "视图: 任务与资源管理抽屉"; subtitle = ""; action = function() { me.runtimeDrawer.toggle(); }; };
+			{ title = "视图: 切换配色主题 (DIT Dark / Light / Tokyo)"; subtitle = ""; action = function() { me.cycleTheme(); }; };
+			{ title = "视图: 切换中英双语 (zh-CN / en-US)"; subtitle = ""; action = function() { me.toggleLanguage(); }; };
+			{ title = "AI: 唤起 Ctrl+K 行内改写浮条"; subtitle = "Ctrl+K"; action = function() { me.toggleInlineAi(); }; };
+			{ title = "搜索: 全工作区跨文件搜索"; subtitle = "Ctrl+Shift+F"; action = function() { me.openProjectSearch(""); }; };
+			{ title = "编辑: 行内查找与替换"; subtitle = "Ctrl+H"; action = function() { var ed = me.getActiveEditor(); ed.findOpen = true; ed.replaceOpen = true; }; };
+			{ title = "设计器: 打开原生 DSG 窗体可视化设计器"; subtitle = ""; action = function() { me.openDsgDesigner(); }; };
+			{ title = "终端: 打开原生 GPU 集成终端"; subtitle = "Ctrl+`"; action = function() { me.panelOpen = true; me.panelTab = "terminal"; me.terminal.inputFocused = true; }; };
+			{ title = "抽屉: 打开 L1 权威文档索引"; subtitle = ""; action = function() { me.toggleDrawer("docs"); }; };
+			{ title = "抽屉: 打开符号大纲"; subtitle = ""; action = function() { me.toggleDrawer("outline"); }; };
+			{ title = "帮助: 快捷键速查表"; subtitle = ""; action = function() { me.modals.open("shortcuts"); }; };
+			{ title = "历史: 回滚最新 Checkpoint 快照"; subtitle = ""; action = function() { me.rollbackLatestCheckpoint(); }; };
+			{ title = "剖析: 运行 dit profile JIT 热点分析"; subtitle = ""; action = function() { me.runProfileCurrent(); }; };
+			{ title = "调试: 启动 / 继续 DAP 调试"; subtitle = "F5"; action = function() { me.startOrContinueDebug(null); }; };
+			{ title = "DIT: 编译诊断与波浪线标记"; subtitle = "F7"; action = function() { me.runDiagnostics(); }; };
+		};
+		this.palette.show("commands", cmds);
+	};
+
+	handleKeyDown = function(vk, mods) {
+		if(this.contextMenu.open) return this.contextMenu.handleKeyDown(vk);
+		if(this.modals.isOpen()) return this.modals.handleKeyDown(vk, mods);
+		if(this.dsgDesigner.open) { if(vk == 27/*ESC*/) this.dsgDesigner.hide(); return true; }
+		if(this.diffView.open) { if(vk == 27/*ESC*/) this.diffView.hide(); return true; }
+		if(this.palette.open) return this.palette.handleKeyDown(vk, mods);
+		if(this.runtimeDrawer.open && vk == 27/*ESC*/) { this.runtimeDrawer.hide(); return true; }
+
+		if(this.panelOpen && this.bottomConsole.hasFocus()) {
+			if(this.bottomConsole.handleKeyDown(vk, mods)) return true;
+		}
+		if(this.drawerOpen && this.sideDrawer.hasFocus()) {
+			if(!(mods.ctrl && mods.shift && vk == 70)) {
+				if(this.sideDrawer.handleKeyDown(vk, mods)) return true;
+			}
+		}
+		if(this.viewMode != "code" && this.aiStage.hasFocus()) {
+			if(this.aiStage.handleKeyDown(vk, mods)) return true;
+		}
+
+		if(mods.ctrl && mods.shift && vk == 83/*S*/) { this.saveActiveFileAs(); return true; }
+		if(mods.ctrl && mods.shift && vk == 70/*F*/) { this.openProjectSearch(this.getActiveEditor().getWordAtCaret()); return true; }
+		if(mods.ctrl && mods.shift && vk == 80/*P*/) { this.openPalette("commands"); return true; }
+		if(mods.ctrl && mods.shift && vk == 65/*A*/) { this.setViewMode((this.viewMode == "code") ? "split" : "code"); return true; }
+		if(mods.ctrl && !mods.shift && vk == 80/*P*/) { this.openPalette("files"); return true; }
+		if(mods.ctrl && vk == 75/*K*/) { this.toggleInlineAi(); return true; }
+		if(mods.ctrl && vk == 192/*`*/) { this.panelOpen = true; this.panelTab = "terminal"; this.terminal.inputFocused = true; return true; }
+		if(mods.ctrl && vk == 220/*\*/) { this.toggleSplit(); return true; }
+		if(mods.ctrl && vk == 66/*B*/) { this.drawerOpen = !this.drawerOpen; this.sidebarOpen = this.drawerOpen; return true; }
+		if(mods.ctrl && vk == 74/*J*/) { this.panelOpen = !this.panelOpen; return true; }
+		if(mods.ctrl && vk == 87/*W*/) { this.closeTab(this.activeTabIdx); return true; }
+		if(mods.ctrl && vk == 188/*,*/) { this.modals.open("settings"); return true; }
+		if(mods.ctrl && vk == 78/*N*/) { this.newScratchTab(); return true; }
+		if(vk == 116/*F5*/) {
+			if(mods.shift) { this.stopDebug(); return true; }
+			if(mods.ctrl) { this.runCurrentScriptAsync(); return true; }
+			if(this.dap.running || #this.getActiveEditor().getBreakpointLines() > 0) this.startOrContinueDebug(null);
+			else this.runCurrentScriptAsync();
+			return true;
+		}
+		if(vk == 121/*F10*/ && this.dap.running) { this.dap.stepOver(); return true; }
+		if(vk == 122/*F11*/ && this.dap.running) {
+			if(mods.shift) this.dap.stepOut(); else this.dap.stepIn();
+			return true;
+		}
+		if(vk == 118/*F7*/) { this.runDiagnostics(); return true; }
+		return this.getActiveEditor().handleKeyDown(vk, mods);
+	};
+
+	handleChar = function(ch, mods) {
+		if(this.modals.isOpen()) return this.modals.handleChar(ch);
+		if(this.dsgDesigner.open || this.diffView.open) return true;
+		if(this.palette.open) return this.palette.handleChar(ch);
+		if(this.panelOpen && this.bottomConsole.hasFocus()) {
+			if(this.bottomConsole.handleChar(ch)) return true;
+		}
+		if(this.drawerOpen && this.sideDrawer.hasFocus()) {
+			if(this.sideDrawer.handleChar(ch)) return true;
+		}
+		if(this.viewMode != "code" && this.aiStage.hasFocus()) {
+			if(this.aiStage.handleChar(ch)) return true;
+		}
+		return this.getActiveEditor().handleChar(ch, mods);
+	};
+
+	_buildEmptyWelcomeStage = function() {
+		var me = this;
+		var t = _g.theme.current;
+		var actCard = function(id, icon, label, onClick) {
+			return _g.div().setId(id).size(144, 58).px(10).rounded(8)
+				.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText(icon ++ "  " ++ label, t.textPrimary, 12.5, 600).textAlign(2, 2)
+				.onClick(onClick);
+		};
+		return _g.vStack().flex1().bg(t.bgEditor).alignCenter().justifyCenter().gap(16)
+			.child(_g.label(_i18n.t("wel.title"), t.textPrimary, 20.0, 700).h(28))
+			.child(_g.label(_i18n.t("wel.sub"), t.textMuted, 12.5, 400).h(20))
+			.child(
+				_g.hStack().h(60).gap(10).alignCenter()
+					.child(actCard("wel-nf",  "+",  _i18n.t("wel.scratch"),   function() { me.newScratchTab(); }))
+					.child(actCard("wel-np",  "✨", _i18n.t("wel.newProj"),   function() { me.modals.open("newProj"); }))
+					.child(actCard("wel-op",  "📂", _i18n.t("wel.openDir"),   function() { me.modals.open("openProj"); }))
+					.child(actCard("wel-set", "⚙",  _i18n.t("wel.settings"),  function() { me.modals.open("settings"); }))
+					.child(actCard("wel-fa",  "🔗", _i18n.t("wel.fileAssoc"), function() { me.modals.open("fileAssoc"); }))
+					.child(actCard("wel-cmd", "⌘",  _i18n.t("wel.palette"),   function() { me.openPalette("commands"); }))
+			);
+	};
+
+	_buildDocStage = function(win, tab) {
+		var me = this;
+		var t = _g.theme.current;
+		return _g.vStack().flex1().bg(t.bgEditor)
+			.child(
+				_g.hStack().h(30).px(12).gap(8).alignCenter().justifyBetween()
+					.bg(t.bgPanel2).borderBottom(t.borderSubtle)
+					.child(_g.label("📖 L1 权威文档 — " ++ tostring(tab.title), t.textAccent, 12.0, 600))
+					.child(
+						_g.div().setId("doc-stage-close").h(20).px(8).rounded(4)
+							.bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+							.setText("关闭文档", t.textSecondary, 11.0, 500)
+							.onClick(function() { me.closeTab(me.activeTabIdx); })
+					)
+			)
+			.child(this.docMdView.renderElement(win, "doc-stage-md"));
+	};
+
+	_buildDapFloatBar = function() {
+		var me = this;
+		var t = _g.theme.current;
+		var dbtn = function(id, txt, col, onClick) {
+			return _g.div().setId(id).h(22).px(8).rounded(4)
+				.bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText(txt, col, 11.0, 600).textAlign(2, 2)
+				.onClick(onClick);
+		};
+		return _g.hStack().h(30).px(10).gap(6).alignCenter().justifyBetween()
+			.bg(t.bgPanel2).borderBottom(t.border)
+			.child(_g.label("🐞 DAP 调试会话运行中", t.warn, 11.5, 600))
+			.child(
+				_g.hStack().gap(5).alignCenter()
+					.child(dbtn("fdap-cont", "▶ 继续 F5", t.success, function() { me.dap.continueRun(); }))
+					.child(dbtn("fdap-over", "⏭ 单步 F10", t.warn,   function() { me.dap.stepOver(); }))
+					.child(dbtn("fdap-in",   "⬇ 步入 F11", t.info,   function() { me.dap.stepIn(); }))
+					.child(dbtn("fdap-out",  "⬆ 步出",     t.info,   function() { me.dap.stepOut(); }))
+					.child(dbtn("fdap-stop", "■ 停止",     t.error,  function() { me.stopDebug(); }))
+			);
+	};
+
+	_buildBreadcrumbBar = function(tab) {
+		var me = this;
+		var t = _g.theme.current;
+		var ed = this.getActiveEditor();
+		var projName = this.rootDir ? _detectProjectName(this.rootDir) : "无项目";
+		var relPath = tab.title || "untitled";
+		if(tab.path && this.rootDir && _string.startWith(tab.path, this.rootDir, true)) {
+			relPath = _string.slice(tab.path, #this.rootDir + 2);
+		} elseif(!tab.path) {
+			relPath = (tab.title || "scratch") ++ " (临时内存源码 · 可直接 F5 运行)";
+		}
+		var sym = _detectEnclosingSymbol(ed);
+		var crumbTxt = projName ++ "  ›  " ++ _string.replace(relPath, "\\", "  ›  ") ++ (sym ? ("  ›  ƒ " ++ sym) : "");
+		var langTag = (tab.buffer && tab.buffer.lang) ? tab.buffer.lang : "aardio";
+
+		return _g.hStack().h(22).px(10).gap(6).alignCenter().justifyBetween()
+			.bg(t.bgEditor).borderBottom(t.borderSubtle)
+			.child(_g.label(crumbTxt, t.textMuted, 11.0, 400))
+			.child(
+				_g.hStack().h(18).gap(5).alignCenter()
+					.child(_g.div().h(16).px(5).rounded(3).bg(t.bgPanel2).setText(langTag, t.textAccent, 10.0, 600, t.fontMono).textAlign(2, 2))
+					.child(
+						_g.div().setId("crumb-outline").h(16).px(5).rounded(3).hoverBg(t.bgHover).cursor("hand")
+							.setText("🧭 大纲", t.textMuted, 10.0, 400).textAlign(2, 2)
+							.onClick(function() { me.toggleDrawer("outline"); })
+					)
+			);
+	};
+
+	buildView = function(win) {
+		var me = this;
+		var t = _g.theme.current;
+
+		// 兼容测试脚本直接修改 sidebarTab / assistantOpen 的情况
+		if(this.sidebarTab != this.lastSidebarTab) {
+			var mapped = (this.sidebarTab == "files") ? "explorer"
+				: ((this.sidebarTab == "catalog") ? "stdlib" : this.sidebarTab);
+			this.activeDrawer = mapped;
+			this.drawerOpen = true;
+			this.sidebarOpen = true;
+			this.lastSidebarTab = this.sidebarTab;
+		}
+		if(this.assistantOpen && this.viewMode == "code") this.viewMode = "split";
+
+		var body = _g.hStack().flex1();
+
+		// 1. 左侧 AI 多项目主舞台 (42% 默认，纯 AI 模式占满 100%)
+		if(this.viewMode == "split" || this.viewMode == "ai") {
+			var aiW = (this.viewMode == "ai") ? null : _max(280, _min(720, _floor(win.width * this.aiColRatio)));
+			body.child(this.aiStage.renderElement(win, this, aiW));
+			if(this.viewMode == "split") {
+				body.child(
+					_g.div().setId("ai-splitter").w(4).bg(t.bgBase).hoverBg(t.accent).cursor("sizewe")
+						.onPaint(function(b, scene, w) {
+							if(!w || w.hoveredId != "ai-splitter") {
+								scene.line(b.x + 1.5, b.y, b.x + 1.5, b.y + b.h, t.border, 1.0);
+							}
+						})
+						.onMouseDown(function() {})
+						.onMouseMove(function(mx, my, dragging) {
+							if(dragging && win.width > 400) {
+								me.aiColRatio = _max(0.24, _min(0.65, mx / win.width));
+							}
+						})
+				);
+			}
+		}
+
+		// 2. 右侧主工作列 (标签栏 + 编辑器/欢迎/文档舞台 + 水平拖动条 + 5 标签底栏)
+		if(this.viewMode == "split" || this.viewMode == "code") {
+			var activeTab = this.tabs[this.activeTabIdx];
+			var stageEl;
+			if(!activeTab) {
+				stageEl = this._buildEmptyWelcomeStage();
+			} elseif(activeTab.kind == "doc") {
+				stageEl = this._buildDocStage(win, activeTab);
+			} else {
+				var editorRow = _g.hStack().flex1().child(this.editor.renderElement(win));
+				if(this.splitOpen) {
+					editorRow.child(_g.div().w(1).bg(t.border));
+					editorRow.child(this.editorRight.renderElement(win));
+				}
+				var codeStage = _g.vStack().flex1().child(this._buildBreadcrumbBar(activeTab));
+				if(this.dap.running) codeStage.child(this._buildDapFloatBar());
+				codeStage.child(editorRow);
+				stageEl = codeStage;
+			}
+
+			var workCol = _g.vStack().flex1()
+				.child(this.tabBar.renderElement(this.tabs, this.activeTabIdx))
+				.child(stageEl);
+
+			if(this.panelOpen) {
+				workCol.child(
+					_g.div().setId("bottom-splitter").h(4).bg(t.bgEditor).hoverBg(t.accent).cursor("sizens")
+						.onPaint(function(b, scene, w) {
+							if(!w || w.hoveredId != "bottom-splitter") {
+								scene.line(b.x, b.y + 1.5, b.x + b.w, b.y + 1.5, t.border, 1.0);
+							}
+						})
+						.onMouseDown(function() {})
+						.onMouseMove(function(mx, my, dragging) {
+							if(dragging) {
+								me.panelHeight = _max(110, _min(460, win.height - 24 - my));
+							}
+						})
+				);
+				workCol.child(this.bottomConsole.renderElement(win));
+			}
+			body.child(workCol);
+		}
+
+		// 3. 最右侧可折叠 10 合一抽屉（带拖动条，默认收起）
+		if(this.drawerOpen) {
+			body.child(
+				_g.div().setId("drawer-splitter").w(4).bg(t.bgBase).hoverBg(t.accent).cursor("sizewe")
+					.onPaint(function(b, scene, w) {
+						if(!w || w.hoveredId != "drawer-splitter") {
+							scene.line(b.x + 1.5, b.y, b.x + 1.5, b.y + b.h, t.border, 1.0);
+						}
+					})
+					.onMouseDown(function() {})
+					.onMouseMove(function(mx, my, dragging) {
+						if(dragging) {
+							me.drawerWidth = _max(220, _min(480, win.width - 38 - mx));
+							me.sidebarWidth = me.drawerWidth;
+						}
+					})
+			);
+			body.child(this.sideDrawer.renderElement(win, this.drawerWidth));
+		}
+
+		// 4. 最右侧 38px 竖向图标活动轨
+		body.child(this.activityRail.renderElement());
+
+		return _g.vStack().bg(t.bgBase)
+			.child(this.topBar.renderElement(win))
+			.child(body)
+			.child(this.statusBar.renderElement(this, win));
+	};
+
+	buildOverlay = function(win) {
+		if(this.contextMenu.open) return this.contextMenu.renderOverlay(win);
+		if(this.modals.isOpen()) return this.modals.renderOverlay(win);
+		if(this.dsgDesigner.open) return this.dsgDesigner.renderOverlay(win);
+		if(this.diffView.open) return this.diffView.renderOverlay(win);
+		if(this.palette.open) return this.palette.renderOverlay(win);
+		if(this.runtimeDrawer.open) return this.runtimeDrawer.renderOverlay(win);
+		return null;
+	};
+}

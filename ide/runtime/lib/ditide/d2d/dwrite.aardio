@@ -1,0 +1,210 @@
+// lib/ditide/d2d/dwrite.aardio
+// DirectWrite (dwrite.dll) 纯 aardio 硬件文字排版与精准 HitTest 封装
+// 所有 vtable 槽位均已按 Windows SDK dwrite.h 实测校准
+
+import ditide.d2d.com_vtable;
+
+namespace ditide.d2d;
+
+var _cv = ..ditide.d2d.com_vtable;
+var _raw = ..raw;
+var _string = ..string;
+
+var _dwriteDll = _raw.loadDll("dwrite.dll");
+var _apiDWriteCreateFactory = _dwriteDll.api("DWriteCreateFactory", "int(INT factoryType, struct iid, pointer& ppFactory)");
+
+// IID_IDWriteFactory = {b859ee5a-d838-4b5b-a2e8-1adc7d93db48}
+var _IID_IDWriteFactory = {
+	INT Data1 = 0xb859ee5a;
+	WORD Data2 = 0xd838;
+	WORD Data3 = 0x4b5b;
+	BYTE Data4[8] = { 0xa2; 0xe8; 0x1a; 0xdc; 0x7d; 0x93; 0xdb; 0x48 };
+};
+
+class DWriteEngine {
+	ctor() {
+		var hr, pFactory = _apiDWriteCreateFactory(0/*DWRITE_FACTORY_TYPE_SHARED*/, _IID_IDWriteFactory, null);
+		if(hr != 0 || !pFactory) {
+			return null, "DWriteCreateFactory failed: " ++ tostring(hr);
+		}
+		this.pFactory = pFactory;
+		this._fnCreateTextFormat = _cv.bindSlot(pFactory, 15, "int(ustring family, pointer fontColl, INT weight, INT style, INT stretch, float fontSize, ustring locale, pointer& outTF)");
+		this._fnCreateTextLayout = _cv.bindSlot(pFactory, 18, "int(ustring text, INT len, pointer tf, float maxW, float maxH, pointer& outTL)");
+		this.formatCache = {};
+		this.charWidthCache = {};
+		this.uiLayoutCache = {};
+		this.uiLayoutCount = 0;
+		this._metricsBuf = _raw.buffer(36);
+		this._hitBuf = _raw.buffer(36);
+	};
+
+	// 获取或创建缓存的 IDWriteTextFormat
+	getTextFormat = function(family, size, weight, style, wordWrap, align, valign) {
+		family = family || "Segoe UI";
+		size = size || 13.0;
+		weight = weight || 400; // 400=Regular, 500=Medium, 600=SemiBold, 700=Bold
+		style = style || 0;     // 0=Normal, 2=Italic
+		wordWrap = (wordWrap !== null) ? wordWrap : 1; // 1=DWRITE_WORD_WRAPPING_NO_WRAP
+		align = align || 0;     // 0=Leading, 1=Trailing, 2=Center
+		valign = valign || 0;   // 0=Near, 1=Far, 2=Center
+
+		var key = family ++ "|" ++ tostring(size) ++ "|" ++ tostring(weight) ++ "|" ++ tostring(style)
+			++ "|" ++ tostring(wordWrap) ++ "|" ++ tostring(align) ++ "|" ++ tostring(valign);
+		var cached = this.formatCache[key];
+		if(cached) return cached;
+
+		var hr, pTF = this._fnCreateTextFormat(family, null, weight, style, 5/*NORMAL*/, size, "zh-cn", null);
+		if(hr != 0 || !pTF) return null;
+
+		var fnAlign = _cv.bindSlot(pTF, 3, "int(INT a)");
+		var fnVAlign = _cv.bindSlot(pTF, 4, "int(INT a)");
+		var fnWrap = _cv.bindSlot(pTF, 5, "int(INT w)");
+		if(fnAlign) fnAlign(align);
+		if(fnVAlign) fnVAlign(valign);
+		if(fnWrap) fnWrap(wordWrap);
+
+		this.formatCache[key] = pTF;
+		return pTF;
+	};
+
+	// 创建一次性或可缓存的 TextLayout 封装对象（用于精准测量与 HitTest）
+	createLayout = function(text, textFormat, maxW, maxH) {
+		text = text || "";
+		var u16Len = _cv.utf16Len(text);
+		var hr, pTL = this._fnCreateTextLayout(text, u16Len, textFormat, maxW || 100000.0, maxH || 100000.0, null);
+		if(hr != 0 || !pTL) return null;
+		var fnSetEffect = _cv.is64
+			? _cv.bindSlot(pTL, 38, "int(pointer effect, LONG64 range)")
+			: _cv.bindSlot(pTL, 38, "int(pointer effect, INT startPos, INT len)");
+		var fnSetWeight = _cv.is64
+			? _cv.bindSlot(pTL, 32, "int(INT weight, LONG64 range)")
+			: _cv.bindSlot(pTL, 32, "int(INT weight, INT startPos, INT len)");
+		var fnSetStyle = _cv.is64
+			? _cv.bindSlot(pTL, 33, "int(INT style, LONG64 range)")
+			: _cv.bindSlot(pTL, 33, "int(INT style, INT startPos, INT len)");
+		var fnGetMetrics = _cv.bindSlot(pTL, 60, "int(pointer buf)");
+		var fnHitPoint   = _cv.bindSlot(pTL, 64, "int(float x, float y, int& isTrailing, int& isInside, pointer htBuf)");
+		var fnHitPos     = _cv.bindSlot(pTL, 65, "int(INT pos, int isTrail, float& x, float& y, pointer htBuf)");
+
+		return {
+			ptr = pTL;
+			u16Len = u16Len;
+			_engine = this;
+			setDrawingEffect = function(brushPtr, startPos, length) {
+				if(!brushPtr || !length || length <= 0) return 0;
+				if(_cv.is64) return fnSetEffect(brushPtr, _cv.packTextRange(startPos, length));
+				return fnSetEffect(brushPtr, startPos, length);
+			};
+			setFontWeight = function(weight, startPos, length) {
+				if(!length || length <= 0) return 0;
+				if(_cv.is64) return fnSetWeight(weight, _cv.packTextRange(startPos, length));
+				return fnSetWeight(weight, startPos, length);
+			};
+			setFontStyle = function(style, startPos, length) {
+				if(!length || length <= 0) return 0;
+				if(_cv.is64) return fnSetStyle(style, _cv.packTextRange(startPos, length));
+				return fnSetStyle(style, startPos, length);
+			};
+			getMetrics = function() {
+				var hrM = fnGetMetrics(owner._engine._metricsBuf);
+				if(hrM != 0) return null;
+				return _raw.convert(owner._engine._metricsBuf, {
+					float left; float top; float width; float widthIncludingTrailingWhitespace;
+					float height; float layoutWidth; float layoutHeight;
+					INT maxBidiReorderingDepth; INT lineCount;
+				});
+			};
+			hitTestPoint = function(x, y) {
+				var hrH, isTrail, isIn = fnHitPoint(x, y, 0, 0, owner._engine._hitBuf);
+				if(hrH != 0) return null;
+				var hm = _raw.convert(owner._engine._hitBuf, {
+					INT textPosition; INT length;
+					float left; float top; float width; float height;
+					INT bidiLevel; int isText; int isTrimmed;
+				});
+				hm.isTrailingHit = (isTrail != 0);
+				hm.isInside = (isIn != 0);
+				return hm;
+			};
+			hitTestTextPosition = function(pos, isTrailing) {
+				var hrH, px, py = fnHitPos(pos, isTrailing ? 1 : 0, 0, 0, owner._engine._hitBuf);
+				if(hrH != 0) return 0, 0;
+				return px, py;
+			};
+			release = function() {
+				if(owner.ptr) {
+					_cv.release(owner.ptr);
+					owner.ptr = null;
+				}
+			};
+		};
+	};
+
+	// 快速测量单行文本精确宽高（像素）
+	measureText = function(text, family, size, weight) {
+		if(!text || #text == 0) return 0, size || 13.0;
+		var tf = this.getTextFormat(family, size, weight, 0, 1, 0, 0);
+		if(!tf) return #text * ((size || 13.0) * 0.6), (size || 13.0) * 1.35;
+		var tl = this.createLayout(text, tf, 100000.0, 10000.0);
+		if(!tl) return #text * ((size || 13.0) * 0.6), (size || 13.0) * 1.35;
+		var m = tl.getMetrics();
+		tl.release();
+		if(!m) return 0, (size || 13.0) * 1.35;
+		return m.widthIncludingTrailingWhitespace, m.height;
+	};
+
+	// 标定等宽字体单个 ASCII 字符宽度与推荐行高（用于代码编辑器 O(1) 坐标换算 + DirectWrite 精确兜底）
+	measureMonoCell = function(family, size) {
+		var key = (family || "Consolas") ++ "|" ++ tostring(size || 14.0);
+		var c = this.charWidthCache[key];
+		if(c) return c.w, c.h;
+		var w, h = this.measureText("MMMMMMMMMM", family || "Consolas", size || 14.0, 400);
+		var cw = (w > 0) ? (w / 10.0) : ((size || 14.0) * 0.6);
+		var ch = (h > 0) ? h : ((size || 14.0) * 1.4);
+		this.charWidthCache[key] = { w = cw; h = ch };
+		return cw, ch;
+	};
+
+	// 缓存静态/高频 UI 文本的 IDWriteTextLayout，避免每帧 DrawTextW 重复字体回退与字形整形
+	getCachedUiLayout = function(text, family, size, weight, style, align, valign, w, h) {
+		var iw = ..math.floor((w || 4000) + 0.5);
+		var ih = ..math.floor((h || 100) + 0.5);
+		var key = (family || "Segoe UI") ++ "|" ++ tostring(size || 13.0) ++ "|" ++ tostring(weight || 400)
+			++ "|" ++ tostring(style || 0) ++ "|" ++ tostring(align || 0) ++ "|" ++ tostring(valign || 0)
+			++ "|" ++ tostring(iw) ++ "x" ++ tostring(ih) ++ "|" ++ text;
+		var cached = this.uiLayoutCache[key];
+		if(cached) return cached;
+
+		if(this.uiLayoutCount >= 512) {
+			for(k, pOld in this.uiLayoutCache) _cv.release(pOld);
+			this.uiLayoutCache = {};
+			this.uiLayoutCount = 0;
+		}
+		var tf = this.getTextFormat(family, size, weight, style, 1/*NO_WRAP*/, align || 0, valign || 0);
+		if(!tf) return null;
+		var u16Len = _cv.utf16Len(text);
+		var hr, pTL = this._fnCreateTextLayout(text, u16Len, tf, iw * 1.0, ih * 1.0, null);
+		if(hr != 0 || !pTL) return null;
+		this.uiLayoutCache[key] = pTL;
+		this.uiLayoutCount += 1;
+		return pTL;
+	};
+
+	release = function() {
+		if(this.uiLayoutCache) {
+			for(k, pTL in this.uiLayoutCache) _cv.release(pTL);
+			this.uiLayoutCache = {};
+			this.uiLayoutCount = 0;
+		}
+		if(this.formatCache) {
+			for(k, pTF in this.formatCache) {
+				_cv.release(pTF);
+			}
+			this.formatCache = {};
+		}
+		if(this.pFactory) {
+			_cv.release(this.pFactory);
+			this.pFactory = null;
+		}
+	};
+}

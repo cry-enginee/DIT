@@ -1,0 +1,282 @@
+// lib/ditide/workspace/single_instance.aardio
+// 单实例热附加路由 + 新窗口启动 (--new-window) + 同目录有效 dit.toml 严格校验（绝不向上枚举）
+
+import JSON;
+import fsys;
+
+namespace ditide.workspace.single_instance;
+
+var _raw = ..raw;
+var _string = ..string;
+var _io = ..io;
+var _table = ..table;
+
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _u32  = _isWin ? _raw.loadDll("user32.dll") : null;
+var _sh32 = _isWin ? _raw.loadDll("shell32.dll") : null;
+
+var _apiSetPropW        = _u32 ? _u32.api("SetPropW", "bool(addr hwnd, ustring name, addr val)") : null;
+var _apiGetPropW        = _u32 ? _u32.api("GetPropW", "addr(addr hwnd, ustring name)") : null;
+var _apiRemovePropW     = _u32 ? _u32.api("RemovePropW", "addr(addr hwnd, ustring name)") : null;
+var _apiIsWindow        = _u32 ? _u32.api("IsWindow", "bool(addr hwnd)") : null;
+var _apiIsIconic        = _u32 ? _u32.api("IsIconic", "bool(addr hwnd)") : null;
+var _apiShowWindow      = _u32 ? _u32.api("ShowWindow", "bool(addr hwnd, int cmd)") : null;
+var _apiSetForeground   = _u32 ? _u32.api("SetForegroundWindow", "bool(addr hwnd)") : null;
+var _apiSendMsgTimeoutW = _u32 ? _u32.api("SendMessageTimeoutW", "addr(addr hwnd, INT msg, addr wp, struct lp, INT flags, INT timeout, addr& res)") : null;
+var _apiShellExecW      = _sh32 ? _sh32.api("ShellExecuteW", "addr(addr hwnd, ustring op, ustring file, ustring params, ustring dir, int show)") : null;
+
+IPC_MAGIC = 0x44495431; // "DIT1"
+PROP_NAME = "DitIDE_MainHost_v1";
+
+var _getStateDir = function() {
+	var base = _isWin
+		? (_string.getenv("LOCALAPPDATA") || _string.getenv("TEMP") || ".")
+		: ((_string.getenv("HOME") || "/tmp") ++ "/.ditide");
+	var dir = _isWin ? _io.joinpath(base, "DitIDE") : base;
+	if(!_io.exist(dir)) try { ..fsys.createDir(dir); } catch(e) {}
+	return dir;
+};
+
+var _getHostFile = function() {
+	return _io.joinpath(_getStateDir(), _isWin ? "instance.hwnd" : "instance.pid");
+};
+
+var _getMacInboxFile = function() {
+	return _io.joinpath(_getStateDir(), "ipc_inbox.jsonl");
+};
+
+// 严格排除 DIT Studio / DitIDE 自身源码、发行根与 dist 目录，绝不当作用户项目
+isIdeSelfDir = function(dir) {
+	if(!dir || #dir == 0) return false;
+	var full = _io.fullpath(dir);
+	if(_io.exist(_io.joinpath(full, "lib/ditide/app.aardio"))) return true;
+	if(_io.exist(_io.joinpath(full, "studio/runtime/lib/ditide/app.aardio"))) return true;
+	if(_io.exist(_io.joinpath(full, "ide/runtime/lib/ditide/app.aardio"))) return true;
+	if(_io.exist(_io.joinpath(full, "runtime/lib/ditide/app.aardio"))) return true;
+	var low = _string.replace(_string.lower(full), '\\', "/");
+	if(_string.endWith(low, "/dist") && _io.exist(_io.joinpath(full, "../lib/ditide/app.aardio"))) return true;
+	return false;
+};
+
+// 校验 dit.toml 内容是否符合 DIT [project] 规范（必须含 [project] 段且至少定义 name / entry / lang 之一）
+isValidDitToml = function(tomlPath) {
+	if(!tomlPath || !_io.exist(tomlPath)) return false;
+	var rawTxt = _string.load(tomlPath);
+	if(!rawTxt || #rawTxt == 0) return false;
+	var norm = _string.replace(rawTxt, '\r\n', '\n');
+	var lines = _string.split(norm, '\n');
+	var inProject = false;
+	var hasHeader = false;
+	var hasValidKey = false;
+	for(i = 1; #lines; 1) {
+		var ln = _string.trim(lines[i] || "");
+		if(#ln == 0 || _string.startWith(ln, "#")) continue;
+		if(_string.startWith(ln, "[")) {
+			var sec = _string.match(ln, "^\[([A-Za-z0-9_\.\-]+)\]");
+			if(sec == "project") {
+				inProject = true;
+				hasHeader = true;
+			} else {
+				inProject = false;
+			}
+			continue;
+		}
+		if(inProject) {
+			var k, v = _string.match(ln, "^([A-Za-z0-9_\-]+)\s*=\s*(.+)$");
+			if(k && v) {
+				var kl = _string.lower(k);
+				var vt = _string.trim(v);
+				if((kl == "name" || kl == "entry" || kl == "lang") && #vt >= 2 && vt != '""' && vt != "''") {
+					hasValidKey = true;
+				}
+			}
+		}
+	}
+	return (hasHeader && hasValidKey);
+};
+
+// 仅在文件所在同级目录检测有效项目（绝不向上级父目录枚举！）
+// 支持所有 DIT 多语言项目（aardio / lua / teal / starlark / js / php 共用 dit.toml）及历史 default.aproj / *.aproj
+detectProjectDirForFile = function(filePath) {
+	if(!filePath || #filePath == 0) return null;
+	var fullFile = _io.fullpath(filePath);
+	var dir = _io.splitpath(fullFile).dir || "";
+	if(#dir == 0) return null;
+	var fullDir = _io.fullpath(dir);
+	if(#fullDir > 3) fullDir = _string.trimright(fullDir, '\\/');
+	if(isIdeSelfDir(fullDir)) return null;
+	var low = _string.lower(fullFile);
+	if(_string.endWith(low, ".aproj")) return fullDir;
+	if(isValidDitToml(_io.joinpath(fullDir, "dit.toml"))) return fullDir;
+	if(_io.exist(_io.joinpath(fullDir, "default.aproj"))) return fullDir;
+	return null;
+};
+
+// 注册当前窗口为单实例主宿主
+registerHost = function(hwnd) {
+	if(_isWin) {
+		if(!hwnd || hwnd == 0) return false;
+		if(_apiSetPropW) _apiSetPropW(hwnd, PROP_NAME, IPC_MAGIC);
+		_string.save(_getHostFile(), tostring(hwnd));
+		return true;
+	}
+	if(.._OS == "macos") {
+		try {
+			var fp = _io.popen("echo $$", "r");
+			var pid = fp ? _string.trim(fp.read("*a") || "") : "";
+			if(fp) fp.close();
+			if(#pid > 0) _string.save(_getHostFile(), pid);
+		} catch(e) {}
+		return true;
+	}
+	return false;
+};
+
+// 窗口退出时清理主宿主标记
+unregisterHost = function(hwnd) {
+	var hf = _getHostFile();
+	if(_isWin) {
+		if(hwnd && _apiRemovePropW) _apiRemovePropW(hwnd, PROP_NAME);
+		var saved = _string.trim(_string.load(hf) || "");
+		if(saved == tostring(hwnd)) _io.remove(hf);
+		return true;
+	}
+	if(.._OS == "macos") {
+		_io.remove(hf);
+		return true;
+	}
+	return false;
+};
+
+// 将外部双击的文件/目录转发给已运行的 DitIDE 主窗口（成功返回 true，调用方直接退出）
+tryForwardToExisting = function(payload) {
+	if(!payload) return false;
+	var jsonStr = "";
+	try { jsonStr = ..JSON.stringify(payload) || ""; } catch(e) { return false; }
+	if(#jsonStr == 0) return false;
+
+	if(_isWin) {
+		var saved = _string.trim(_string.load(_getHostFile()) || "");
+		var targetHwnd = tonumber(saved) || 0;
+		if(targetHwnd == 0 || !_apiIsWindow || !_apiIsWindow(targetHwnd)) return false;
+		if(!_apiGetPropW || _apiGetPropW(targetHwnd, PROP_NAME) != IPC_MAGIC) return false;
+
+		var rawBytes = jsonStr ++ '\0';
+		var buf = _raw.buffer(#rawBytes, rawBytes);
+		var cds = {
+			addr dwData = IPC_MAGIC;
+			INT cbData = #rawBytes;
+			pointer lpData = buf;
+		};
+		var ok, res = _apiSendMsgTimeoutW(targetHwnd, 0x004A/*WM_COPYDATA*/, 0, cds, 0x0002/*SMTO_ABORTIFHUNG*/, 2500, 0);
+		if(ok && ok != 0 && res == 1) {
+			if(_apiIsIconic && _apiIsIconic(targetHwnd) && _apiShowWindow) _apiShowWindow(targetHwnd, 9/*SW_RESTORE*/);
+			if(_apiSetForeground) _apiSetForeground(targetHwnd);
+			return true;
+		}
+		return false;
+	}
+
+	if(.._OS == "macos") {
+		var savedPid = _string.trim(_string.load(_getHostFile()) || "");
+		if(#savedPid == 0) return false;
+		var alive = false;
+		try {
+			var fp = _io.popen('kill -0 ' ++ savedPid ++ ' 2>/dev/null && echo OK', "r");
+			var out = fp ? _string.trim(fp.read("*a") || "") : "";
+			if(fp) fp.close();
+			alive = (out == "OK");
+		} catch(e) {}
+		if(!alive) return false;
+		var inbox = _getMacInboxFile();
+		var prev = _string.load(inbox) || "";
+		_string.save(inbox, prev ++ jsonStr ++ '\n');
+		return true;
+	}
+
+	return false;
+};
+
+// 主窗口 WM_COPYDATA 解码
+decodeCopyData = function(lParam) {
+	if(!_isWin || !lParam || lParam == 0) return null;
+	var cds = _raw.convert(topointer(lParam), {
+		addr dwData;
+		INT cbData;
+		pointer lpData;
+	});
+	if(!cds || cds.dwData != IPC_MAGIC || !cds.lpData || cds.cbData <= 0 || cds.cbData > 1048576) return null;
+	var txt = _raw.tostring(cds.lpData, 1, cds.cbData);
+	txt = _string.trimright(txt || "", '\0');
+	if(#txt == 0) return null;
+	var obj = null;
+	try { obj = ..JSON.parse(txt); } catch(e) {}
+	return obj;
+};
+
+// macOS 主窗口轮询本地信箱
+pollMacInbox = function() {
+	if(.._OS != "macos") return null;
+	var inbox = _getMacInboxFile();
+	if(!_io.exist(inbox)) return null;
+	var txt = _string.load(inbox) || "";
+	_io.remove(inbox);
+	if(#_string.trim(txt) == 0) return null;
+	var out = {};
+	var lines = _string.split(_string.replace(txt, '\r\n', '\n'), '\n');
+	for(i = 1; #lines; 1) {
+		var ln = _string.trim(lines[i] || "");
+		if(#ln > 0) {
+			try {
+				var obj = ..JSON.parse(ln);
+				if(obj) _table.push(out, obj);
+			} catch(e) {}
+		}
+	}
+	return (#out > 0) ? out : null;
+};
+
+// 启动独立新窗口（强制带 --new-window，绕过单实例附加；自动适配编译 EXE 与纯源码免编译双模式）
+launchNewWindow = function(fileAssoc, targetPath) {
+	if(!targetPath || !_io.exist(targetPath)) return false, "目标文件不存在";
+	var full = _io.fullpath(targetPath);
+	var tgt = fileAssoc ? fileAssoc.detectTargets() : {};
+
+	if(.._OS == "macos") {
+		var cmd;
+		if(tgt.mainScript && _io.exist(tgt.mainScript) && tgt.ditExe) {
+			cmd = '"' ++ tostring(tgt.ditExe) ++ '" run "' ++ tostring(tgt.mainScript) ++ '" --new-window "' ++ full ++ '" >/dev/null 2>&1 &';
+		} elseif(tgt.compiledExe && _io.exist(tgt.compiledExe)) {
+			cmd = '"' ++ tostring(tgt.compiledExe) ++ '" --new-window "' ++ full ++ '" >/dev/null 2>&1 &';
+		} else {
+			return false, "未找到可用的 DitIDE 启动入口";
+		}
+		try { var fp = _io.popen(cmd, "r"); if(fp) fp.close(); } catch(e) {}
+		return true;
+	}
+
+	if(!_apiShellExecW) return false, "ShellExecuteW 不可用";
+	var curExe = _io.fullpath(..io._exepath || "");
+	var curFile = _string.lower(_io.splitpath(curExe).file || "");
+	if((curFile == "ditide.exe" || _string.startWith(curFile, "ditide")) && _io.exist(curExe)) {
+		_apiShellExecW(0, "open", curExe, '--new-window "' ++ full ++ '"', null, 1);
+		return true;
+	}
+	if(tgt.compiledExe && _io.exist(tgt.compiledExe) && tgt.recommendedMode == "compiled") {
+		_apiShellExecW(0, "open", tgt.compiledExe, '--new-window "' ++ full ++ '"', null, 1);
+		return true;
+	}
+	if(tgt.launcherExe && tgt.mainScript && _io.exist(tgt.launcherExe) && _string.endWith(_string.lower(tgt.mainScript), "studio_host.aardio")) {
+		_apiShellExecW(0, "open", tgt.launcherExe, '--ide --new-window "' ++ full ++ '"', null, 1);
+		return true;
+	}
+	if(tgt.launcherExe && tgt.mainScript && _io.exist(tgt.launcherExe) && _io.exist(tgt.mainScript)) {
+		_apiShellExecW(0, "open", tgt.launcherExe, '"' ++ tgt.mainScript ++ '" --new-window "' ++ full ++ '"', null, 1);
+		return true;
+	}
+	if(tgt.ditExe && tgt.mainScript && _io.exist(tgt.mainScript)) {
+		_apiShellExecW(0, "open", tgt.ditExe, 'run "' ++ tgt.mainScript ++ '" --new-window "' ++ full ++ '"', null, 1);
+		return true;
+	}
+	return false, "未找到可用的 DitIDE 启动入口";
+};

@@ -1,0 +1,686 @@
+// lib/ditide/gpui/window.aardio
+// 对标 Zed GPUI Window：跨平台原生 GPU 窗口宿主
+// - Windows: Win32 + Direct2D + DirectWrite 硬件加速渲染循环
+// - macOS:   AppKit (NSWindow + Flipped NSView) + CoreGraphics + CoreText 原生后端
+
+if(.._OS == "macos") {
+	import ditide.macos.mac_window;
+	namespace ditide.gpui;
+	Window = ..ditide.macos.MacWindow;
+	return;
+}
+
+import win.ui;
+import ditide.d2d.d2d1;
+import ditide.gpui.theme;
+import ditide.gpui.scene;
+import ditide.gpui.layout;
+import ditide.gpui.input;
+
+namespace ditide.gpui;
+
+var _raw = ..raw;
+var _u32 = _raw.loadDll("user32.dll");
+var _k32 = _raw.loadDll("kernel32.dll");
+var _imm = _raw.loadDll("imm32.dll");
+
+var _apiBeginPaint       = _u32.api("BeginPaint", "addr(addr hwnd, pointer ps)");
+var _apiEndPaint         = _u32.api("EndPaint", "bool(addr hwnd, pointer ps)");
+var _apiInvalidateRect   = _u32.api("InvalidateRect", "bool(addr hwnd, pointer rc, bool erase)");
+var _apiGetClientRect    = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+var _apiGetKeyState      = _u32.api("GetKeyState", "word(int vk)");
+var _apiLoadCursorW      = _u32.api("LoadCursorW", "addr(addr hInst, addr id)");
+var _apiSetCursor        = _u32.api("SetCursor", "addr(addr hCur)");
+var _apiSetTimer         = _u32.api("SetTimer", "addr(addr hwnd, addr id, INT ms, pointer fn)");
+var _apiKillTimer        = _u32.api("KillTimer", "bool(addr hwnd, addr id)");
+var _apiSetCapture       = _u32.api("SetCapture", "addr(addr hwnd)");
+var _apiReleaseCapture   = _u32.api("ReleaseCapture", "bool()");
+var _apiSysParamsInfoW   = _u32.api("SystemParametersInfoW", "bool(INT act, INT param, struct& rc, INT winIni)");
+var _apiSetWindowPos     = _u32.api("SetWindowPos", "bool(addr hwnd, addr after, int x, int y, int cx, int cy, INT flags)");
+var _apiGetWindowRect    = _u32.api("GetWindowRect", "bool(addr hwnd, struct& rc)");
+var _apiShowWindow       = _u32.api("ShowWindow", "bool(addr hwnd, int cmd)");
+var _apiIsZoomed         = _u32.api("IsZoomed", "bool(addr hwnd)");
+var _apiIsIconic         = _u32.api("IsIconic", "bool(addr hwnd)");
+var _apiSetForeground    = _u32.api("SetForegroundWindow", "bool(addr hwnd)");
+var _apiGetSysMetrics    = _u32.api("GetSystemMetrics", "int(int idx)");
+var _apiPostMessageW     = _u32.api("PostMessageW", "bool(addr hwnd, INT msg, addr wp, addr lp)");
+var _apiGetWindowLongW   = _u32.api("GetWindowLongW", "INT(addr hwnd, int idx)");
+var _apiSetWindowLongW   = _u32.api("SetWindowLongW", "INT(addr hwnd, int idx, INT val)");
+var _apiScreenToClient   = _u32.api("ScreenToClient", "bool(addr hwnd, struct& pt)");
+var _apiLoadImageW       = _u32.api("LoadImageW", "addr(addr hInst, ustring name, INT type, int cx, int cy, INT loadFlags)");
+var _apiSendMessageW     = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, addr wp, addr lp)");
+var _s32                 = _raw.loadDll("shell32.dll");
+var _apiExtractIconW     = _s32.api("ExtractIconW", "addr(addr hInst, ustring exePath, INT idx)");
+var _apiDragAcceptFiles  = _s32.api("DragAcceptFiles", "void(addr hwnd, bool accept)");
+var _apiDragQueryFileW   = _s32.api("DragQueryFileW", "INT(addr hDrop, INT idx, pointer buf, INT cch)");
+var _apiDragFinish       = _s32.api("DragFinish", "void(addr hDrop)");
+var _apiDwmExtendFrame   = null;
+try {
+	var dwm = _raw.loadDll("dwmapi.dll");
+	_apiDwmExtendFrame = dwm.api("DwmExtendFrameIntoClientArea", "int(addr hwnd, struct margins)");
+} catch(e) {}
+var _apiGetDpiForWindow  = null;
+try {
+	var apiSetDpiCtx = _u32.api("SetProcessDpiAwarenessContext", "bool(addr ctx)");
+	if(apiSetDpiCtx) apiSetDpiCtx(-4/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
+	_apiGetDpiForWindow = _u32.api("GetDpiForWindow", "INT(addr hwnd)");
+} catch(e) {}
+
+var _apiQpc              = _k32.api("QueryPerformanceCounter", "bool(LONG64& v)");
+var _apiQpf              = _k32.api("QueryPerformanceFrequency", "bool(LONG64& v)");
+
+var _apiImmGetContext    = _imm.api("ImmGetContext", "addr(addr hwnd)");
+var _apiImmSetCompWindow = _imm.api("ImmSetCompositionWindow", "bool(addr himc, struct cf)");
+var _apiImmReleaseCtx    = _imm.api("ImmReleaseContext", "bool(addr hwnd, addr himc)");
+
+var _, _qpfVal = _apiQpf(0);
+var _qpf = (_qpfVal && _qpfVal > 0) ? _qpfVal : 10000000;
+
+var _nowMs = function() {
+	var _, c = _apiQpc(0);
+	return (c / _qpf) * 1000.0;
+};
+
+var _signedLo16 = function(v) {
+	var x = v & 0xFFFF;
+	if(x >= 0x8000) x -= 0x10000;
+	return x;
+};
+
+var _signedHi16 = function(v) {
+	var x = (v >> 16) & 0xFFFF;
+	if(x >= 0x8000) x -= 0x10000;
+	return x;
+};
+
+var _cursors = {
+	arrow  = _apiLoadCursorW(0, 32512/*IDC_ARROW*/);
+	ibeam  = _apiLoadCursorW(0, 32513/*IDC_IBEAM*/);
+	hand   = _apiLoadCursorW(0, 32649/*IDC_HAND*/);
+	sizewe = _apiLoadCursorW(0, 32644/*IDC_SIZEWE*/);
+	sizens = _apiLoadCursorW(0, 32645/*IDC_SIZENS*/);
+};
+
+class Window {
+	ctor(opts) {
+		opts = opts || {};
+		var w = opts.width || 1360;
+		var h = opts.height || 840;
+		var title = opts.title || "DitIDE — Zed/GPUI Direct2D";
+		this.frameless = (opts.frameless !== false);
+		this.captionH = opts.captionH || 36;
+		this.startMaximized = opts.maximized ? true : false;
+
+		// 查询桌面可用工作区，避免窗口底部被 Windows 任务栏遮挡
+		var okWa, wa = _apiSysParamsInfoW(0x0030/*SPI_GETWORKAREA*/, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+		var winX = opts.x;
+		var winY = opts.y;
+		if(okWa && wa.r > wa.l && wa.b > wa.t) {
+			var maxW = (wa.r - wa.l) - 24;
+			var maxH = (wa.b - wa.t) - 24;
+			if(w > maxW) w = ..math.max(960, maxW);
+			if(h > maxH) h = ..math.max(620, maxH);
+			if(winX === null || winX < wa.l - 100 || winX > wa.r - 120) {
+				winX = wa.l + ..math.max(0, ..math.floor(((wa.r - wa.l) - w) * 0.5));
+			}
+			if(winY === null || winY < wa.t - 20 || winY > wa.b - 120) {
+				winY = wa.t + ..math.max(0, ..math.floor(((wa.b - wa.t) - h) * 0.5));
+			}
+		} else {
+			if(winX === null) winX = 40;
+			if(winY === null) winY = 20;
+		}
+
+		this.form = ..win.form(
+			text = title;
+			right = w;
+			bottom = h;
+			border = "resizable";
+			bgcolor = 0x14171D;
+		);
+		this.hwnd = this.form.hwnd;
+		// 复用官方 DIT 图标（任务栏 / Alt+Tab）：优先从已嵌入图标的自身 EXE 提取，其次加载 assets\dit.ico
+		var hIconBig = 0;
+		var hIconSmall = 0;
+		var icoPaths = {
+			..io.fullpath("studio/assets/dit.ico");
+			..io.fullpath("ide/assets/dit.ico");
+			..io.fullpath("assets/icons/dit.ico");
+			..io.fullpath("assets/dit.ico");
+			..io.joinpath(..io.splitpath(..io._exepath || ".").dir || ".", "../ide/assets/dit.ico");
+			..io.joinpath(..io.splitpath(..io._exepath || ".").dir || ".", "../studio/assets/dit.ico");
+			..io.joinpath(..io.splitpath(..io._exepath || ".").dir || ".", "../assets/icons/dit.ico");
+			..io.joinpath(..io.splitpath(..io._exepath || ".").dir || ".", "../assets/dit.ico");
+		};
+		for(i = 1; #icoPaths; 1) {
+			var ip = icoPaths[i];
+			if(ip && ..io.exist(ip)) {
+				hIconBig = _apiLoadImageW(0, ip, 1/*IMAGE_ICON*/, 32, 32, 0x0010/*LR_LOADFROMFILE*/);
+				hIconSmall = _apiLoadImageW(0, ip, 1/*IMAGE_ICON*/, 16, 16, 0x0010/*LR_LOADFROMFILE*/);
+				if(hIconBig && hIconBig != 0) break;
+			}
+		}
+		if((!hIconBig || hIconBig == 0) && ..io._exepath && ..io.exist(..io._exepath)) {
+			var exIc = _apiExtractIconW(0, ..io._exepath, 0);
+			if(exIc && exIc > 1) { hIconBig = exIc; hIconSmall = exIc; }
+		}
+		if(hIconBig && hIconBig != 0) _apiSendMessageW(this.hwnd, 0x0080/*WM_SETICON*/, 1/*ICON_BIG*/, hIconBig);
+		if(hIconSmall && hIconSmall != 0) _apiSendMessageW(this.hwnd, 0x0080/*WM_SETICON*/, 0/*ICON_SMALL*/, hIconSmall);
+
+		if(this.frameless) {
+			// 保留 WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU，配合 WM_NCCALCSIZE 去除系统标题栏并保留原生阴影/Aero Snap
+			var stNow = _apiGetWindowLongW(this.hwnd, -16/*GWL_STYLE*/);
+			_apiSetWindowLongW(this.hwnd, -16/*GWL_STYLE*/, stNow | 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000);
+			if(_apiDwmExtendFrame) {
+				_apiDwmExtendFrame(this.hwnd, { int l = 0; int r = 0; int t = 1; int b = 0 });
+			}
+		}
+		_apiSetWindowPos(this.hwnd, 0, winX, winY, w, h, 0x0020/*SWP_FRAMECHANGED*/ | 0x0004/*SWP_NOZORDER*/);
+		this.normalBounds = { x = winX; y = winY; w = w; h = h };
+
+		var okRc, rc = _apiGetClientRect(this.hwnd, { int l = 0; int t = 0; int r = w; int b = h });
+		var physW = (okRc && rc.r > 0) ? rc.r : w;
+		var physH = (okRc && rc.b > 0) ? rc.b : h;
+
+		var winDpi = 96.0;
+		if(_apiGetDpiForWindow) {
+			var d = _apiGetDpiForWindow(this.hwnd);
+			if(d && d >= 72) winDpi = d * 1.0;
+		}
+		this.dpi = winDpi;
+		this.dpiScale = winDpi / 96.0;
+		this.width = ..math.max(1, ..math.floor(physW / this.dpiScale));
+		this.height = ..math.max(1, ..math.floor(physH / this.dpiScale));
+
+		var renderer, err = ..ditide.d2d.D2DRenderer(this.hwnd, physW, physH);
+		if(!renderer) {
+			this.form.close();
+			return null, err;
+		}
+		renderer.setDpi(this.dpi);
+		this.renderer = renderer;
+		this.dwrite = renderer.dwrite;
+		this.scene = ..ditide.gpui.Scene();
+		this.hitboxes = ..ditide.gpui.HitboxTree();
+
+		this._paintStruct = _raw.buffer(72);
+		this.hoveredId = null;
+		this.cursorKind = "arrow";
+		this.mouseDown = false;
+		this.activeDragHandler = null;
+		this.imeX = 120;
+		this.imeY = 120;
+		this.caretVisible = true;
+		this.dirty = true;
+		this.layoutDirty = true;
+		this.cachedRoot = null;
+		this.cachedOverlay = null;
+		this.retainedLayoutHits = 0;
+
+		// 性能遥测（对齐 Zed 帧统计）
+		this.frameCount = 0;
+		this.lastFrameMs = 0.0;
+		this.lastLayoutMs = 0.0;
+		this.lastPaintMs = 0.0;
+		this.lastFlushMs = 0.0;
+		this.lastPrimCount = 0;
+		this.fps = 60;
+
+		// 应用级回调
+		this.onBuildView = opts.onBuildView;
+		this.onBuildOverlay = opts.onBuildOverlay;
+		this.onKeyDown = opts.onKeyDown;
+		this.onChar = opts.onChar;
+		this.onError = opts.onError;
+		this.onDropFiles = opts.onDropFiles;
+		this.onExternalOpen = opts.onExternalOpen;
+		this.lastCallbackError = null;
+		this.onBeforeClose = opts.onBeforeClose;
+		this.onClose = opts.onClose;
+		this.onFrame = opts.onFrame;
+		this.onTick = opts.onTick;
+		this.forceClosing = false;
+
+		var me = this;
+		this.form.wndproc = function(hwnd, msg, wParam, lParam) {
+			if(msg == 0x0083/*WM_NCCALCSIZE*/ && me.frameless && wParam != 0) {
+				if(_apiIsZoomed(hwnd)) {
+					// 最大化时内缩系统不可见边框，防止顶栏/底栏被屏幕边缘裁切
+					var pad = (_apiGetSysMetrics(32/*SM_CXSIZEFRAME*/) || 4) + (_apiGetSysMetrics(92/*SM_CXPADDEDBORDER*/) || 4);
+					var rcp = _raw.convert(..topointer(lParam), { int l; int t; int r; int b });
+					rcp.l += pad; rcp.t += pad; rcp.r -= pad; rcp.b -= pad;
+					_raw.copy(..topointer(lParam), rcp, 16);
+				}
+				return 0;
+			}
+			if(msg == 0x0084/*WM_NCHITTEST*/ && me.frameless) {
+				var sx = _signedLo16(lParam);
+				var sy = _signedHi16(lParam);
+				var okW, wrc = _apiGetWindowRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+				if(okW && !_apiIsZoomed(hwnd)) {
+					var bw = 6;
+					var onL = (sx >= wrc.l && sx < wrc.l + bw);
+					var onR = (sx <= wrc.r && sx > wrc.r - bw);
+					var onT = (sy >= wrc.t && sy < wrc.t + bw);
+					var onB = (sy <= wrc.b && sy > wrc.b - bw);
+					if(onT && onL) return 13/*HTTOPLEFT*/;
+					if(onT && onR) return 14/*HTTOPRIGHT*/;
+					if(onB && onL) return 16/*HTBOTTOMLEFT*/;
+					if(onB && onR) return 17/*HTBOTTOMRIGHT*/;
+					if(onL) return 10/*HTLEFT*/;
+					if(onR) return 11/*HTRIGHT*/;
+					if(onT) return 12/*HTTOP*/;
+					if(onB) return 15/*HTBOTTOM*/;
+				}
+				var okC, cpt = _apiScreenToClient(hwnd, { int x = sx; int y = sy });
+				if(okC) {
+					var cx = cpt.x / me.dpiScale;
+					var cy = cpt.y / me.dpiScale;
+					if(cy >= 0 && cy < me.captionH) {
+						var btn = me.hitboxes.hitTest(cx, cy, "onClick");
+						if(!btn) return 2/*HTCAPTION*/;
+					}
+				}
+				return 1/*HTCLIENT*/;
+			}
+			if(msg == 0x0014/*WM_ERASEBKGND*/) {
+				return 1;
+			}
+			if(msg == 0x000F/*WM_PAINT*/) {
+				_apiBeginPaint(hwnd, me._paintStruct);
+				me.renderFrame();
+				_apiEndPaint(hwnd, me._paintStruct);
+				return 0;
+			}
+			if(msg == 0x0003/*WM_MOVE*/ || msg == 0x0005/*WM_SIZE*/) {
+				if(!_apiIsZoomed(hwnd)) {
+					var okW, wrc = _apiGetWindowRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+					if(okW && (wrc.r - wrc.l) >= 400 && (wrc.b - wrc.t) >= 300) {
+						me.normalBounds = { x = wrc.l; y = wrc.t; w = wrc.r - wrc.l; h = wrc.b - wrc.t };
+					}
+				}
+				if(msg == 0x0005/*WM_SIZE*/) {
+					var nw = lParam & 0xFFFF;
+					var nh = (lParam >> 16) & 0xFFFF;
+					if(nw > 0 && nh > 0) {
+						me.width = ..math.max(1, ..math.floor(nw / me.dpiScale));
+						me.height = ..math.max(1, ..math.floor(nh / me.dpiScale));
+						me.renderer.resize(nw, nh);
+						me.requestFrame();
+					}
+				}
+				return 0;
+			}
+			if(msg == 0x02E0/*WM_DPICHANGED*/) {
+				var newDpi = wParam & 0xFFFF;
+				if(newDpi >= 72) {
+					me.dpi = newDpi * 1.0;
+					me.dpiScale = me.dpi / 96.0;
+					me.renderer.setDpi(me.dpi);
+					var okR, rNow = _apiGetClientRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+					if(okR && rNow.r > 0 && rNow.b > 0) {
+						me.width = ..math.max(1, ..math.floor(rNow.r / me.dpiScale));
+						me.height = ..math.max(1, ..math.floor(rNow.b / me.dpiScale));
+						me.renderer.resize(rNow.r, rNow.b);
+					}
+					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x0200/*WM_MOUSEMOVE*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				if(me.mouseDown && me.activeDragHandler) {
+					me.activeDragHandler(mx, my, true);
+					me.requestFrame();
+					return 0;
+				}
+				var box = me.hitboxes.hitTest(mx, my, null);
+				var newHover = box ? box.id : null;
+				var newCur = (box && box.cursor) ? box.cursor : "arrow";
+				me.cursorKind = newCur;
+				if(box && box.handlers && box.handlers.onMouseMove) {
+					try { box.handlers.onMouseMove(mx, my, false); } catch(e) { me._reportCallbackError("onMouseMove", e); }
+				}
+				if(newHover != me.hoveredId) {
+					me.hoveredId = newHover;
+					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x0201/*WM_LBUTTONDOWN*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				me.mouseDown = true;
+				me.caretVisible = true;
+				_apiSetCapture(hwnd);
+				var boxDown = me.hitboxes.hitTest(mx, my, "onMouseDown");
+				if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
+					try { boxDown.handlers.onMouseDown(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onMouseDown", e); }
+					if(boxDown.handlers.onMouseMove) {
+						me.activeDragHandler = boxDown.handlers.onMouseMove;
+					}
+					me.requestFrame();
+					return 0;
+				}
+				var boxClick = me.hitboxes.hitTest(mx, my, "onClick");
+				if(boxClick && boxClick.handlers && boxClick.handlers.onClick) {
+					try { boxClick.handlers.onClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onClick", e); }
+					me.requestFrame();
+					return 0;
+				}
+				return 0;
+			}
+			if(msg == 0x0202/*WM_LBUTTONUP*/) {
+				me.mouseDown = false;
+				me.activeDragHandler = null;
+				_apiReleaseCapture();
+				return 0;
+			}
+			if(msg == 0x0205/*WM_RBUTTONUP*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				var boxR = me.hitboxes.hitTest(mx, my, "onRightClick");
+				if(boxR && boxR.handlers && boxR.handlers.onRightClick) {
+					try { boxR.handlers.onRightClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onRightClick", e); }
+					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x020A/*WM_MOUSEWHEEL*/) {
+				var delta = _signedHi16(wParam);
+				var sx = _signedLo16(lParam);
+				var sy = _signedHi16(lParam);
+				var pt = { int x = sx; int y = sy };
+				var apiS2C = _u32.api("ScreenToClient", "bool(addr hwnd, struct& pt)");
+				var okPt, cpt = apiS2C(hwnd, pt);
+				var mx = okPt ? (cpt.x / me.dpiScale) : (me.width * 0.5);
+				var my = okPt ? (cpt.y / me.dpiScale) : (me.height * 0.5);
+				var box = me.hitboxes.hitTest(mx, my, "onWheel");
+				if(box && box.handlers && box.handlers.onWheel) {
+					try { box.handlers.onWheel(delta, mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onWheel", e); }
+					// 滚轮只改滚动偏移，复用保留布局树，0ms Layout！
+					me.requestRepaint();
+				}
+				return 0;
+			}
+			if(msg == 0x0020/*WM_SETCURSOR*/) {
+				if((lParam & 0xFFFF) == 1/*HTCLIENT*/) {
+					var hCur = _cursors[me.cursorKind] || _cursors.arrow;
+					if(hCur) {
+						_apiSetCursor(hCur);
+						return 1;
+					}
+				}
+			}
+			if(msg == 0x0100/*WM_KEYDOWN*/) {
+				me.caretVisible = true;
+				if(me.onKeyDown) {
+					var handled = false;
+					try { handled = me.onKeyDown(wParam & 0xFFFF, me.getModifiers()); } catch(e) { me._reportCallbackError("onKeyDown", e); }
+					if(handled) {
+						me.requestFrame();
+						return 0;
+					}
+				}
+			}
+			if(msg == 0x0102/*WM_CHAR*/) {
+				var code = wParam & 0xFFFF;
+				if(code >= 32 && me.onChar) {
+					me.caretVisible = true;
+					var ch = me._codepointToUtf8(code);
+					var handledC = false;
+					if(ch) {
+						try { handledC = me.onChar(ch, me.getModifiers()); } catch(e) { me._reportCallbackError("onChar", e); }
+					}
+					if(handledC) {
+						me.requestFrame();
+						return 0;
+					}
+				}
+			}
+			if(msg == 0x010D/*WM_IME_STARTCOMPOSITION*/) {
+				me.syncImePosition();
+			}
+			if(msg == 0x0113/*WM_TIMER*/) {
+				if(wParam == 1) {
+					me.caretVisible = !me.caretVisible;
+					// 光标闪烁走极速 Repaint 通道：复用保留布局树，跳过 Flexbox 重排
+					me.requestRepaint();
+					return 0;
+				}
+				if(wParam == 2 && me.onTick) {
+					var tickChanged = false;
+					try { tickChanged = me.onTick(me); } catch(e) { me._reportCallbackError("onTick", e); }
+					if(tickChanged) me.requestFrame();
+					return 0;
+				}
+			}
+			if(msg == 0x0233/*WM_DROPFILES*/) {
+				var hDrop = wParam;
+				var cnt = _apiDragQueryFileW(hDrop, 0xFFFFFFFF, null, 0);
+				var paths = {};
+				for(di = 0; cnt - 1; 1) {
+					var cch = _apiDragQueryFileW(hDrop, di, null, 0);
+					if(cch && cch > 0) {
+						var buf = _raw.buffer((cch + 2) * 2);
+						var got = _apiDragQueryFileW(hDrop, di, buf, cch + 1);
+						if(got && got > 0) {
+							var u16 = _raw.tostring(buf, 1, got * 2);
+							var pUtf8 = ..string.fromUtf16(u16);
+							if(pUtf8 && #pUtf8 > 0) ..table.push(paths, pUtf8);
+						}
+					}
+				}
+				_apiDragFinish(hDrop);
+				if(#paths > 0 && me.onDropFiles) {
+					try { me.onDropFiles(paths); } catch(e) { me._reportCallbackError("onDropFiles", e); }
+					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x004A/*WM_COPYDATA*/) {
+				if(me.onExternalOpen && lParam && lParam != 0) {
+					var si = ..ditide.workspace && ..ditide.workspace.single_instance;
+					if(si && si.decodeCopyData) {
+						var payload = si.decodeCopyData(lParam);
+						if(payload) {
+							try {
+								if(_apiIsIconic && _apiIsIconic(hwnd)) _apiShowWindow(hwnd, 9/*SW_RESTORE*/);
+								if(_apiSetForeground) _apiSetForeground(hwnd);
+								me.onExternalOpen(payload);
+							} catch(e) { me._reportCallbackError("onExternalOpen", e); }
+							me.requestFrame();
+							return 1;
+						}
+					}
+				}
+				return 0;
+			}
+			if(msg == 0x0010/*WM_CLOSE*/) {
+				if(!me.forceClosing && me.onBeforeClose) {
+					var allowClose = true;
+					try { allowClose = me.onBeforeClose(me); } catch(e) { me._reportCallbackError("onBeforeClose", e); allowClose = true; }
+					if(allowClose === false) {
+						me.requestFrame();
+						return 0;
+					}
+				}
+			}
+			if(msg == 0x0002/*WM_DESTROY*/) {
+				_apiKillTimer(hwnd, 1);
+				_apiKillTimer(hwnd, 2);
+				if(me.onClose) me.onClose();
+				me.renderer.release();
+			}
+		};
+
+		// 启用文件/目录拖拽进窗口直接打开，并启动 530ms 光标闪烁 + 60ms 事件轮询定时器
+		try { _apiDragAcceptFiles(this.hwnd, true); } catch(e) {}
+		_apiSetTimer(this.hwnd, 1, 530, null);
+		_apiSetTimer(this.hwnd, 2, 60, null);
+	};
+
+	_reportCallbackError = function(source, err) {
+		var msg = tostring(err || "unknown error");
+		this.lastCallbackError = "[" ++ tostring(source) ++ "] " ++ msg;
+		if(this.onError) {
+			try { this.onError(source, msg); } catch(e2) {}
+		}
+		this.requestFrame();
+	};
+
+	_codepointToUtf8 = function(cp) {
+		if(cp < 0x80) return ..string.pack(cp);
+		if(cp < 0x800) {
+			return ..string.pack(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+		}
+		return ..string.pack(
+			0xE0 | (cp >> 12),
+			0x80 | ((cp >> 6) & 0x3F),
+			0x80 | (cp & 0x3F)
+		);
+	};
+
+	getModifiers = function() {
+		return {
+			ctrl  = (_apiGetKeyState(0x11/*VK_CONTROL*/) & 0x8000) != 0;
+			shift = (_apiGetKeyState(0x10/*VK_SHIFT*/) & 0x8000) != 0;
+			alt   = (_apiGetKeyState(0x12/*VK_MENU*/) & 0x8000) != 0;
+		};
+	};
+
+	setImePosition = function(x, y) {
+		this.imeX = ..math.floor(x || 0);
+		this.imeY = ..math.floor(y || 0);
+	};
+
+	syncImePosition = function() {
+		var himc = _apiImmGetContext(this.hwnd);
+		if(!himc) return;
+		var cf = {
+			INT dwStyle = 0x0002/*CFS_POINT*/;
+			int ptX = this.imeX;
+			int ptY = this.imeY;
+			int rcL = 0; int rcT = 0; int rcR = 0; int rcB = 0;
+		};
+		_apiImmSetCompWindow(himc, cf);
+		_apiImmReleaseCtx(this.hwnd, himc);
+	};
+
+	setTitle = function(t) {
+		this.form.text = t;
+	};
+
+	// 全量重排 + 重绘（结构/尺寸/hover/状态变更）
+	requestFrame = function() {
+		this.layoutDirty = true;
+		this.dirty = true;
+		_apiInvalidateRect(this.hwnd, null, false);
+	};
+
+	// 极速仅重绘（复用上一帧保留 Element 树与 bounds，Layout 耗时 0.00ms！）
+	requestRepaint = function() {
+		this.dirty = true;
+		_apiInvalidateRect(this.hwnd, null, false);
+	};
+
+	// 执行完整 Zed GPUI 三阶段渲染管线（支持 Retained Layout 快速通道）
+	renderFrame = function() {
+		var t0 = _nowMs();
+		var th = ..ditide.gpui.theme.current;
+		this.scene.reset(th.bgEditor);
+
+		var root = this.cachedRoot;
+		var ov = this.cachedOverlay;
+		var tLayoutStart = _nowMs();
+		var tPaintStart = tLayoutStart;
+
+		if(this.layoutDirty || !root) {
+			this.hitboxes.reset();
+			try { root = this.onBuildView ? this.onBuildView(this) : null; } catch(e) { this._reportCallbackError("onBuildView", e); root = null; }
+			this.cachedRoot = root;
+			tLayoutStart = _nowMs();
+			if(root) {
+				..ditide.gpui.layout.compute(root, 0, 0, this.width, this.height, this.dwrite);
+				root.prepaint(this.hitboxes);
+			}
+			try { ov = this.onBuildOverlay ? this.onBuildOverlay(this) : null; } catch(e) { this._reportCallbackError("onBuildOverlay", e); ov = null; }
+			this.cachedOverlay = ov;
+			if(ov) {
+				this.hitboxes.beginOverlay();
+				..ditide.gpui.layout.compute(ov, 0, 0, this.width, this.height, this.dwrite);
+				ov.prepaint(this.hitboxes);
+				this.hitboxes.endOverlay();
+			}
+			tPaintStart = _nowMs();
+			this.layoutDirty = false;
+		} else {
+			this.retainedLayoutHits += 1;
+		}
+
+		// Phase 3: Paint
+		if(root) {
+			root.paint(this.scene, this);
+		}
+		if(ov) {
+			this.scene.beginOverlay();
+			ov.paint(this.scene, this);
+			this.scene.endOverlay();
+		}
+
+		// 3. 批量提交至 Direct2D GPU 管线
+		var tFlushStart = _nowMs();
+		this.scene.flush(this.renderer);
+		var tEnd = _nowMs();
+
+		this.frameCount += 1;
+		this.lastLayoutMs = tPaintStart - tLayoutStart;
+		this.lastPaintMs = tFlushStart - tPaintStart;
+		this.lastFlushMs = tEnd - tFlushStart;
+		this.lastFrameMs = tEnd - t0;
+		this.lastPrimCount = this.scene.primCount;
+		this.fps = (this.lastFrameMs > 0.1) ? ..math.min(240, ..math.floor(1000.0 / this.lastFrameMs)) : 240;
+		this.dirty = false;
+
+		if(this.onFrame) this.onFrame(this);
+	};
+
+	minimize = function() {
+		_apiShowWindow(this.hwnd, 6/*SW_MINIMIZE*/);
+	};
+
+	isMaximized = function() {
+		return _apiIsZoomed(this.hwnd) ? true : false;
+	};
+
+	toggleMaximize = function() {
+		if(_apiIsZoomed(this.hwnd)) _apiShowWindow(this.hwnd, 9/*SW_RESTORE*/);
+		else _apiShowWindow(this.hwnd, 3/*SW_MAXIMIZE*/);
+		this.requestFrame();
+	};
+
+	getWindowBounds = function() {
+		var b = this.normalBounds || { x = 40; y = 20; w = 1360; h = 840 };
+		return { x = b.x; y = b.y; w = b.w; h = b.h; maximized = this.isMaximized() };
+	};
+
+	show = function() {
+		if(this.frameless) {
+			_apiSetWindowPos(this.hwnd, 0, 0, 0, 0, 0, 0x0020/*SWP_FRAMECHANGED*/ | 0x0002/*SWP_NOMOVE*/ | 0x0001/*SWP_NOSIZE*/ | 0x0004/*SWP_NOZORDER*/);
+		}
+		this.form.show();
+		if(this.startMaximized) _apiShowWindow(this.hwnd, 3/*SW_MAXIMIZE*/);
+		this.requestFrame();
+	};
+
+	runLoop = function() {
+		this.show();
+		..win.loopMessage();
+	};
+
+	close = function() {
+		this.forceClosing = true;
+		this.form.close();
+	};
+}

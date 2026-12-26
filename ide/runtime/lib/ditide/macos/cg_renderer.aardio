@@ -1,0 +1,372 @@
+// lib/ditide/macos/cg_renderer.aardio
+// macOS 原生 CoreGraphics + CoreText 硬件 2D 渲染与排版后端（100% 同构于 D2DRenderer + DWriteEngine）
+// 直接调用 DIT 引擎内置 `..macos.gfx` (mod_macos_ui.m Flipped NSView 坐标系)，零第三方依赖
+
+namespace ditide.macos;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _floor = _math.floor;
+var _max = _math.max;
+var _min = _math.min;
+
+// D2D align(0=Left,1=Right,2=Center) -> macOS gfx align(0=Left,1=Center,2=Right)
+var _mapAlign = function(a) {
+	if(a == 1) return 2;
+	if(a == 2) return 1;
+	return 0;
+};
+
+// D2D valign(0=Top,1=Bottom,2=Center) -> macOS gfx valign(0=Top,1=Center,2=Bottom)
+var _mapValign = function(v) {
+	if(v == 1) return 2;
+	if(v == 2) return 1;
+	return 0;
+};
+
+// 将 UTF-16 码元偏移映射为 UTF-8 字节区间（与 CodeEditor/DirectWrite 偏移语义 1:1 一致）
+var _utf8SliceByU16 = function(str, startU16, lenU16) {
+	if(!str || #str == 0 || lenU16 <= 0) return "";
+	var targetEnd = startU16 + lenU16;
+	var u16 = 0;
+	var i = 1;
+	var n = #str;
+	var bStart = null;
+	var bEnd = n;
+	while(i <= n) {
+		if(bStart == null && u16 >= startU16) bStart = i;
+		if(u16 >= targetEnd) { bEnd = i - 1; break; }
+		var b = str[i];
+		if(b < 0x80) { i += 1; u16 += 1; }
+		elseif(b < 0xE0) { i += 2; u16 += 1; }
+		elseif(b < 0xF0) { i += 3; u16 += 1; }
+		else { i += 4; u16 += 2; }
+	}
+	if(bStart == null) return "";
+	if(bEnd < bStart) return "";
+	return _string.slice(str, bStart, bEnd);
+};
+
+// 字符索引切片（1-based 字符数）
+var _utf8PrefixChars = function(str, charCount) {
+	if(!str || #str == 0 || charCount <= 0) return "";
+	var i = 1;
+	var n = #str;
+	var c = 0;
+	while(i <= n && c < charCount) {
+		var b = str[i];
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+		c += 1;
+	}
+	return _string.slice(str, 1, i - 1);
+};
+
+var _utf8CharCount = function(str) {
+	if(!str || #str == 0) return 0;
+	var i = 1; var n = #str; var c = 0;
+	while(i <= n) {
+		var b = str[i];
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+		c += 1;
+	}
+	return c;
+};
+
+class CgTextLayout {
+	ctor(text, tf, maxW, maxH, dwrite) {
+		this.ptr = true;
+		this.isCgLayout = true;
+		this.text = text || "";
+		this.tf = tf || { family = "Menlo"; size = 14.0; weight = 400; style = 0; align = 0; valign = 2 };
+		this.maxW = maxW || 100000.0;
+		this.maxH = maxH || 24.0;
+		this.dwrite = dwrite;
+		this.runs = {}; // { { start, len, color }, ... }
+		this.charLen = _utf8CharCount(this.text);
+	};
+
+	setDrawingEffect = function(colorOrBrush, startU16, lenU16) {
+		if(colorOrBrush === null || !lenU16 || lenU16 <= 0) return;
+		var col = tonumber(colorOrBrush) || 0xFFE6EDF3;
+		_table.push(this.runs, { start = startU16 || 0; len = lenU16; color = col });
+	};
+
+	hitTestTextPosition = function(charCol, isTrailing) {
+		var idx = _max(0, _min(this.charLen, tonumber(charCol) || 0));
+		if(isTrailing && idx < this.charLen) idx += 1;
+		if(idx <= 0) return 0.0;
+		var prefix = _utf8PrefixChars(this.text, idx);
+		var w = this.dwrite.measureText(prefix, this.tf.family, this.tf.size, this.tf.weight, this.tf.style);
+		return w || 0.0;
+	};
+
+	hitTestPoint = function(px, py) {
+		if(px <= 0 || this.charLen == 0) return 0, false;
+		var lo = 0;
+		var hi = this.charLen;
+		while(lo < hi) {
+			var mid = _floor((lo + hi + 1) * 0.5);
+			var mx = this.hitTestTextPosition(mid, false);
+			if(mx <= px) lo = mid;
+			else hi = mid - 1;
+		}
+		var x0 = this.hitTestTextPosition(lo, false);
+		var x1 = (lo < this.charLen) ? this.hitTestTextPosition(lo + 1, false) : x0;
+		var trailing = (lo < this.charLen && (px - x0) > (x1 - x0) * 0.5);
+		return lo, trailing;
+	};
+
+	release = function() {
+		this.runs = {};
+	};
+}
+
+class CgDWriteAdapter {
+	ctor(gfx) {
+		this.gfx = gfx;
+		this.measureCache = {};
+		this.measureCount = 0;
+		this.monoCache = {};
+	};
+
+	getTextFormat = function(family, size, weight, style, wordWrap, align, valign) {
+		return {
+			family = family || "PingFang SC";
+			size = size || 13.0;
+			weight = weight || 400;
+			style = style || 0;
+			wordWrap = (wordWrap !== null) ? wordWrap : 1;
+			align = align || 0;
+			valign = valign || 0;
+		};
+	};
+
+	measureText = function(text, family, size, weight, style, maxW) {
+		if(!text || #text == 0) return 0.0, (size || 13.0) * 1.35;
+		family = family || "PingFang SC";
+		size = size || 13.0;
+		weight = weight || 400;
+		style = style || 0;
+		var key = null;
+		if(#text <= 96 && !maxW) {
+			key = family ++ "|" ++ tostring(size) ++ "|" ++ tostring(weight) ++ "|" ++ text;
+			var cached = this.measureCache[key];
+			if(cached) return cached.w, cached.h;
+		}
+		var w, h = null, null;
+		if(this.gfx && this.gfx.measureText) {
+			w, h = this.gfx.measureText(text, family, size, (weight >= 600) ? 1 : 0, (style != 0) ? 1 : 0, maxW || 0, 0);
+		}
+		if(!w || w <= 0) {
+			// 兜底等宽/CJK 估算
+			var cols = 0;
+			var i = 1; var n = #text;
+			while(i <= n) {
+				var b = text[i];
+				if(b < 0x80) { cols += 1; i += 1; }
+				elseif(b < 0xE0) { cols += 1; i += 2; }
+				elseif(b < 0xF0) { cols += 1.85; i += 3; }
+				else { cols += 2.0; i += 4; }
+			}
+			w = cols * (size * 0.6);
+		}
+		if(!h || h <= 0) h = size * 1.38;
+		if(key) {
+			if(this.measureCount > 1024) { this.measureCache = {}; this.measureCount = 0; }
+			this.measureCache[key] = { w = w; h = h };
+			this.measureCount += 1;
+		}
+		return w, h;
+	};
+
+	measureMonoCell = function(family, size) {
+		family = family || "Menlo";
+		size = size || 14.0;
+		var key = family ++ "|" ++ tostring(size);
+		var c = this.monoCache[key];
+		if(c) return c.w, c.h;
+		var w, h = this.measureText("M", family, size, 400, 0);
+		if(!w || w < 4) w = size * 0.6;
+		if(!h || h < 8) h = size * 1.45;
+		this.monoCache[key] = { w = w; h = h };
+		return w, h;
+	};
+
+	createLayout = function(text, tf, maxW, maxH) {
+		return ..ditide.macos.CgTextLayout(text, tf, maxW, maxH, this);
+	};
+
+	release = function() {
+		this.measureCache = {};
+		this.measureCount = 0;
+		this.monoCache = {};
+	};
+}
+
+class CgRenderer {
+	ctor(hwnd, width, height, gfxOpt) {
+		this.hwnd = hwnd;
+		this.width = _max(1, width || 1360);
+		this.height = _max(1, height || 840);
+		this.dpi = 96.0;
+		this.targetEpoch = 1;
+		this.gfx = gfxOpt || (..macos ? ..macos.gfx : null);
+		if(!this.gfx) return null, "macOS CoreGraphics backend (..macos.gfx) is not available";
+		this.dwrite = ..ditide.macos.CgDWriteAdapter(this.gfx);
+		this.clipDepth = 0;
+	};
+
+	setDpi = function(dpi) {
+		this.dpi = dpi || 96.0;
+	};
+
+	resize = function(w, h) {
+		this.width = _max(1, w || 1);
+		this.height = _max(1, h || 1);
+		this.targetEpoch += 1;
+	};
+
+	getBrush = function(argb) {
+		return tonumber(argb) || 0xFFE6EDF3;
+	};
+
+	beginDraw = function() {
+		this.clipDepth = 0;
+		return true;
+	};
+
+	endDraw = function() {
+		while(this.clipDepth > 0) {
+			if(this.gfx && this.gfx.restore) this.gfx.restore();
+			this.clipDepth -= 1;
+		}
+		return true;
+	};
+
+	clear = function(argb) {
+		if(this.gfx && this.gfx.fillRect) {
+			this.gfx.fillRect(0, 0, this.width, this.height, argb || 0xFF14171D);
+		}
+	};
+
+	fillRect = function(x, y, w, h, argb) {
+		if(w <= 0 || h <= 0) return;
+		this.gfx.fillRect(x, y, w, h, argb);
+	};
+
+	fillRoundedRect = function(x, y, w, h, r, argb) {
+		if(w <= 0 || h <= 0) return;
+		if(!r || r <= 0) this.gfx.fillRect(x, y, w, h, argb);
+		else this.gfx.fillRoundRect(x, y, w, h, r, argb);
+	};
+
+	drawRect = function(x, y, w, h, argb, sw) {
+		if(w <= 0 || h <= 0) return;
+		this.gfx.drawRect(x, y, w, h, argb, sw || 1.0);
+	};
+
+	drawRoundedRect = function(x, y, w, h, r, argb, sw) {
+		if(w <= 0 || h <= 0) return;
+		if(!r || r <= 0) this.gfx.drawRect(x, y, w, h, argb, sw || 1.0);
+		else this.gfx.drawRoundRect(x, y, w, h, r, argb, sw || 1.0);
+	};
+
+	drawLine = function(x1, y1, x2, y2, argb, sw) {
+		this.gfx.drawLine(x1, y1, x2, y2, argb, sw || 1.0);
+	};
+
+	fillCircle = function(cx, cy, r, argb) {
+		if(!r || r <= 0) return;
+		if(this.gfx.fillEllipse) this.gfx.fillEllipse(cx - r, cy - r, r * 2, r * 2, argb);
+		else this.gfx.fillRoundRect(cx - r, cy - r, r * 2, r * 2, r, argb);
+	};
+
+	drawBitmap = function(bmp, x, y, w, h, opacity) {
+		if(!bmp || !this.gfx.drawImage) return;
+		this.gfx.drawImage(bmp, x || 0, y || 0, w || 0, h || 0, 0, 0, 0, 0, 0, opacity !== null ? opacity : 1.0, 0, 0, 0);
+	};
+
+	pushClip = function(x, y, w, h) {
+		if(this.gfx.save) this.gfx.save();
+		if(this.gfx.clipRect) this.gfx.clipRect(x, y, _max(0, w), _max(0, h), 1);
+		this.clipDepth += 1;
+	};
+
+	popClip = function() {
+		if(this.clipDepth > 0) {
+			if(this.gfx.restore) this.gfx.restore();
+			this.clipDepth -= 1;
+		}
+	};
+
+	drawText = function(text, x, y, w, h, argb, family, size, weight, style, align, valign, ellipsis) {
+		if(!text || #text == 0) return;
+		var bold = (weight && weight >= 600) ? 1 : 0;
+		var italic = (style && style != 0) ? 1 : 0;
+		this.gfx.drawText(
+			text, family || "PingFang SC", size || 13.0, bold, italic,
+			x, y, _max(1, w || 1000), _max(1, h || 24),
+			argb || 0xFFE6EDF3, _mapAlign(align || 0), _mapValign(valign || 0),
+			0, 0
+		);
+	};
+
+	// 渲染带多色语法高亮 spans 的 TextLayout（单行逐段 CoreText 精确绘制）
+	drawTextLayout = function(x, y, tl, defaultArgb) {
+		if(!tl || !tl.text || #tl.text == 0) return;
+		var tf = tl.tf || {};
+		var defCol = defaultArgb || 0xFFE6EDF3;
+		if(!tl.runs || #tl.runs == 0) {
+			this.drawText(tl.text, x, y, tl.maxW, tl.maxH, defCol, tf.family, tf.size, tf.weight, tf.style, tf.align, tf.valign, false);
+			return;
+		}
+		// 按起始位置顺序填补默认色与彩色 token 段
+		var curU16 = 0;
+		var curX = x;
+		var totalU16 = 0;
+		var i = 1; var n = #tl.text;
+		while(i <= n) {
+			var b = tl.text[i];
+			if(b < 0x80) { i += 1; totalU16 += 1; }
+			elseif(b < 0xE0) { i += 2; totalU16 += 1; }
+			elseif(b < 0xF0) { i += 3; totalU16 += 1; }
+			else { i += 4; totalU16 += 2; }
+		}
+
+		var drawSeg = function(segStart, segLen, col) {
+			if(segLen <= 0) return;
+			var seg = _utf8SliceByU16(tl.text, segStart, segLen);
+			if(#seg == 0) return;
+			var sw = this.dwrite.measureText(seg, tf.family, tf.size, tf.weight, tf.style);
+			this.drawText(seg, curX, y, (sw || 8) + 8, tl.maxH, col, tf.family, tf.size, tf.weight, tf.style, 0, tf.valign, false);
+			curX += (sw || 0);
+		};
+
+		for(ri = 1; #tl.runs; 1) {
+			var r = tl.runs[ri];
+			if(r.start > curU16) {
+				drawSeg(curU16, r.start - curU16, defCol);
+			}
+			drawSeg(r.start, r.len, r.color);
+			curU16 = r.start + r.len;
+		}
+		if(curU16 < totalU16) {
+			drawSeg(curU16, totalU16 - curU16, defCol);
+		}
+	};
+
+	// CoreGraphics 后端直接按帧绘制，保留图层接口兼容返回 null（调用方自动平滑直绘）
+	createLayer = function(w, h) { return null; };
+	drawLayer = function(layer, x, y, w, h) {};
+
+	release = function() {
+		if(this.dwrite) this.dwrite.release();
+	};
+}

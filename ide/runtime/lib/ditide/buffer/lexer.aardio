@@ -1,0 +1,309 @@
+// lib/ditide/buffer/lexer.aardio
+// 多语言轻量词法高亮器（M5 升级：支持跨多行块注释 /* ... */ 与 --[[ ... ]] 增量状态机）
+
+import ditide.gpui.theme;
+
+namespace ditide.buffer.lexer;
+
+var _string = ..string;
+var _table = ..table;
+
+var _makeSet = function(list) {
+	var s = {};
+	for(i = 1; #list; 1) s[list[i]] = true;
+	return s;
+};
+
+var _kwAardio = _makeSet({
+	"var"; "function"; "return"; "if"; "else"; "elseif"; "for"; "in"; "while"; "do"; "break"; "continue";
+	"class"; "ctor"; "namespace"; "import"; "select"; "case"; "try"; "catch"; "this"; "owner"; "null";
+	"true"; "false"; "and"; "or"; "not"; "begin"; "end"; "struct"; "pointer"; "INT"; "int"; "WORD"; "BYTE";
+	"float"; "double"; "addr"; "ustring"; "string"; "bool"; "LONG64"; "void"; "self";
+});
+
+var _kwLua = _makeSet({
+	"local"; "function"; "return"; "if"; "then"; "else"; "elseif"; "end"; "for"; "in"; "while"; "do";
+	"repeat"; "until"; "break"; "and"; "or"; "not"; "nil"; "true"; "false"; "require"; "global";
+});
+
+var _kwTeal = _makeSet({
+	"local"; "global"; "record"; "enum"; "interface"; "type"; "function"; "return"; "if"; "then";
+	"else"; "elseif"; "end"; "for"; "in"; "while"; "do"; "repeat"; "until"; "break"; "and"; "or";
+	"not"; "nil"; "true"; "false"; "require"; "as"; "is"; "number"; "string"; "boolean"; "integer"; "any";
+});
+
+var _kwStarlark = _makeSet({
+	"def"; "return"; "if"; "elif"; "else"; "for"; "in"; "while"; "pass"; "break"; "continue";
+	"and"; "or"; "not"; "True"; "False"; "None"; "load"; "lambda";
+});
+
+var _kwPhp = _makeSet({
+	"function"; "return"; "if"; "else"; "elseif"; "for"; "foreach"; "as"; "while"; "do"; "switch";
+	"case"; "default"; "break"; "continue"; "class"; "interface"; "trait"; "extends"; "implements";
+	"public"; "private"; "protected"; "static"; "final"; "const"; "new"; "try"; "catch"; "finally";
+	"throw"; "echo"; "print"; "include"; "require"; "namespace"; "use"; "true"; "false"; "null"; "array"; "match";
+});
+
+var _kwC = _makeSet({
+	"if"; "else"; "for"; "while"; "do"; "switch"; "case"; "default"; "break"; "continue"; "return";
+	"struct"; "typedef"; "enum"; "union"; "const"; "static"; "extern"; "inline"; "sizeof"; "void";
+	"int"; "char"; "float"; "double"; "long"; "short"; "unsigned"; "signed"; "uint32_t"; "uint64_t";
+	"int32_t"; "int64_t"; "size_t"; "bool"; "true"; "false"; "NULL"; "#include"; "#define"; "#if"; "#endif";
+});
+
+var _kwJs = _makeSet({
+	"const"; "let"; "var"; "function"; "return"; "if"; "else"; "for"; "while"; "do"; "switch"; "case";
+	"break"; "continue"; "class"; "constructor"; "extends"; "new"; "this"; "super"; "import"; "export";
+	"from"; "async"; "await"; "try"; "catch"; "finally"; "throw"; "null"; "undefined"; "true"; "false";
+});
+
+var _kwByLang = {
+	aardio   = _kwAardio;
+	lua      = _kwLua;
+	lua54    = _kwLua;
+	teal     = _kwTeal;
+	starlark = _kwStarlark;
+	php      = _kwPhp;
+	c        = _kwC;
+	js       = _kwJs;
+};
+
+var _isIdentStart = function(b) {
+	return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 35 || b >= 128;
+};
+
+var _isIdentCont = function(b) {
+	return _isIdentStart(b) || (b >= 48 && b <= 57);
+};
+
+var _isDigit = function(b) {
+	return b >= 48 && b <= 57;
+};
+
+// 零分配增量推进单行块注释状态：严格跳过单行注释 (// / -- / #) 与字符串字面量 ("..." / '...')，
+// 防止 // lib/ui/* 或 "a/*b" 被误判为跨行块注释起点！
+advanceBlockState = function(line, lang, inBlockComment) {
+	var inBlock = inBlockComment ? true : false;
+	if(!line || #line == 0) return inBlock;
+	var n = #line;
+	var i = 1;
+	var isLua = (lang == "lua" || lang == "lua54" || lang == "teal");
+	var isHashOnly = (lang == "toml" || lang == "md" || lang == "starlark");
+	var isAardio = (lang == "aardio" || !lang);
+	var closeMark = isLua ? "]]" : "*/";
+
+	while(i <= n) {
+		if(inBlock) {
+			var endIdx = _string.indexOf(line, closeMark, i);
+			if(endIdx) {
+				i = endIdx + #closeMark;
+				inBlock = false;
+				continue;
+			}
+			return true;
+		}
+		var b = line[i];
+		if(isHashOnly) {
+			if(b == 35/*#*/) return false;
+		} elseif(isLua) {
+			if(b == 45 && i + 3 <= n && _string.slice(line, i, i + 3) == "--[[") {
+				var endIdx = _string.indexOf(line, "]]", i + 4);
+				if(endIdx) { i = endIdx + 2; continue; }
+				return true;
+			}
+			if(b == 45 && i < n && line[i + 1] == 45) return false;
+		} else {
+			// 单行注释 // 必须先于 /* 或同位置按扫描顺序生效：遇到 // 整行剩余部分均非块注释
+			if(b == 47 && i < n && line[i + 1] == 47) return false;
+			if(b == 47 && i < n && line[i + 1] == 42) {
+				var endIdx = _string.indexOf(line, "*/", i + 2);
+				if(endIdx) { i = endIdx + 2; continue; }
+				return true;
+			}
+			if(lang == "php" && b == 35/*#*/) return false;
+		}
+		// 跳过字符串字面量（避免 "lib/ui/*" 等误触发块注释）
+		if(b == 34 || b == 39) {
+			var q = b;
+			var j = i + 1;
+			while(j <= n) {
+				var c = line[j];
+				if(isAardio && q == 34) {
+					if(c == 34) {
+						if(j < n && line[j + 1] == 34) { j += 2; continue; }
+						j += 1;
+						break;
+					}
+				} else {
+					if(c == 92 && j < n) { j += 2; continue; }
+					if(c == q) { j += 1; break; }
+				}
+				j += 1;
+			}
+			i = j;
+			continue;
+		}
+		i += 1;
+	}
+	return inBlock;
+};
+
+// 带跨行块注释状态机的单行令牌化：返回 tokens, endInBlockComment
+tokenizeLineWithState = function(line, lang, inBlockComment, theme) {
+	var t = theme || ..ditide.gpui.theme.current;
+	var inBlock = inBlockComment ? true : false;
+	if(!line || #line == 0) return {}, inBlock;
+
+	var tokens = {};
+	var n = #line;
+	var i = 1;
+	var kws = _kwByLang[lang] || _kwAardio;
+	var isLua = (lang == "lua" || lang == "lua54" || lang == "teal");
+	var isAardio = (lang == "aardio" || !lang);
+	var isHashComment = (lang == "toml" || lang == "md" || lang == "starlark" || lang == "php");
+	var closeMark = isLua ? "]]" : "*/";
+
+	var pushTok = function(s, col) {
+		if(!s || #s == 0) return;
+		var prev = tokens[#tokens];
+		if(prev && prev.color == col) {
+			prev.text = prev.text ++ s;
+		} else {
+			_table.push(tokens, { text = s; color = col });
+		}
+	};
+
+	while(i <= n) {
+		// 延续上一行未闭合的块注释
+		if(inBlock) {
+			var endIdx = _string.indexOf(line, closeMark, i);
+			if(endIdx) {
+				pushTok(_string.slice(line, i, endIdx + #closeMark - 1), t.synComment);
+				i = endIdx + #closeMark;
+				inBlock = false;
+				continue;
+			} else {
+				pushTok(_string.slice(line, i, n), t.synComment);
+				break;
+			}
+		}
+
+		var b = line[i];
+
+		// Lua 跨行块注释 --[[ ... ]]
+		if(isLua && b == 45 && i + 3 <= n && _string.slice(line, i, i + 3) == "--[[") {
+			var endIdx = _string.indexOf(line, "]]", i + 4);
+			if(endIdx) {
+				pushTok(_string.slice(line, i, endIdx + 1), t.synComment);
+				i = endIdx + 2;
+				continue;
+			} else {
+				pushTok(_string.slice(line, i, n), t.synComment);
+				inBlock = true;
+				break;
+			}
+		}
+
+		// C/aardio/JS 跨行块注释 /* ... */
+		if(!isLua && b == 47 && i < n && line[i + 1] == 42) {
+			var endIdx = _string.indexOf(line, "*/", i + 2);
+			if(endIdx) {
+				pushTok(_string.slice(line, i, endIdx + 1), t.synComment);
+				i = endIdx + 2;
+				continue;
+			} else {
+				pushTok(_string.slice(line, i, n), t.synComment);
+				inBlock = true;
+				break;
+			}
+		}
+
+		// 单行注释: // or -- or #
+		if((!isLua && b == 47 && i < n && line[i + 1] == 47)
+			|| (isLua && b == 45 && i < n && line[i + 1] == 45)
+			|| (isHashComment && b == 35)) {
+			pushTok(_string.slice(line, i, n), t.synComment);
+			break;
+		}
+
+		// 字符串 "..." / '...'（aardio 双引号为原始字符串，"" 转义引号而非 \）
+		if(b == 34 || b == 39) {
+			var q = b;
+			var j = i + 1;
+			while(j <= n) {
+				var c = line[j];
+				if(isAardio && q == 34) {
+					if(c == 34) {
+						if(j < n && line[j + 1] == 34) { j += 2; continue; }
+						j += 1;
+						break;
+					}
+				} else {
+					if(c == 92 && j < n) { j += 2; continue; }
+					if(c == q) { j += 1; break; }
+				}
+				j += 1;
+			}
+			pushTok(_string.slice(line, i, j - 1), t.synString);
+			i = j;
+			continue;
+		}
+
+		// 数字（含 0x... 十六进制）
+		if(_isDigit(b)) {
+			var j = i + 1;
+			if(b == 48 && j <= n && (line[j] == 120 || line[j] == 88)) {
+				j += 1;
+				while(j <= n) {
+					var c = line[j];
+					if(_isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) j += 1;
+					else break;
+				}
+			} else {
+				while(j <= n && (_isDigit(line[j]) || line[j] == 46)) j += 1;
+			}
+			pushTok(_string.slice(line, i, j - 1), t.synNumber);
+			i = j;
+			continue;
+		}
+
+		// 标识符 / 关键字 / 函数名 / 类型名
+		if(_isIdentStart(b)) {
+			var j = i + 1;
+			while(j <= n && _isIdentCont(line[j])) j += 1;
+			var word = _string.slice(line, i, j - 1);
+			var col = t.synPlain;
+			if(kws[word]) {
+				col = t.synKeyword;
+			} elseif(j <= n && line[j] == 40/*(*/) {
+				col = t.synFunction;
+			} elseif(b >= 65 && b <= 90) {
+				col = t.synType;
+			}
+			pushTok(word, col);
+			i = j;
+			continue;
+		}
+
+		// 运算符与标点
+		if(b == 61 || b == 43 || b == 45 || b == 42 || b == 47 || b == 60 || b == 62 || b == 33 || b == 38 || b == 124 || b == 58) {
+			pushTok(_string.slice(line, i, i), t.synOperator);
+			i += 1;
+			continue;
+		}
+
+		// 空白及其他字符
+		var j = i + 1;
+		while(j <= n && (line[j] == 32 || line[j] == 9)) j += 1;
+		pushTok(_string.slice(line, i, j - 1), t.synPlain);
+		i = j;
+	}
+
+	return tokens, inBlock;
+};
+
+// 兼容单行无状态调用
+tokenizeLine = function(line, lang, theme) {
+	var toks = tokenizeLineWithState(line, lang, false, theme);
+	return toks;
+};

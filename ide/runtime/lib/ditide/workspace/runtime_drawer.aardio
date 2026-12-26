@@ -1,0 +1,248 @@
+// lib/ditide/workspace/runtime_drawer.aardio
+// 1:1 对齐 WebView #rtAccordion：左侧滑出式「⚙ 任务与资源管理」覆盖浮层（绝不挤压 AI 栏）
+// 包含：头栏 [GC / ↻ / ✕] + 4 KPI 卡片 + 运行中任务/调试进程 + 进程内项目卡片（切换/属性/关闭）+ 活跃会话胶囊 + 2s 自动刷新
+
+import ditide.gpui.theme;
+import ditide.gpui.element;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _string = ..string;
+var _table = ..table;
+var _min = ..math.min;
+var _max = ..math.max;
+
+class RuntimeDrawer {
+	ctor(wb) {
+		this.wb = wb;
+		this.open = false;
+		this.gcCount = 0;
+		this.autoRefresh = true;
+		this.refreshTicks = 0;
+		this.memKb = 0;
+	};
+
+	refreshMetrics = function() {
+		var kb = 0;
+		try { kb = collectgarbage("count") || 0; } catch(e) {}
+		this.memKb = ..math.floor(kb + 0.5);
+	};
+
+	toggle = function() {
+		this.open = !this.open;
+		if(this.open) this.refreshMetrics();
+	};
+
+	hide = function() {
+		this.open = false;
+	};
+
+	tick = function() {
+		if(!this.open || !this.autoRefresh) return false;
+		this.refreshTicks += 1;
+		if(this.refreshTicks >= 33) { // ~2 秒 (60ms tick)
+			this.refreshTicks = 0;
+			this.refreshMetrics();
+			return true;
+		}
+		return false;
+	};
+
+	renderOverlay = function(win) {
+		if(!this.open) return null;
+		var me = this;
+		var wb = this.wb;
+		var t = _g.theme.current;
+		var dw = _min(350, win.width - 60);
+		var topY = 36;
+		var dh = win.height - 36 - 24;
+
+		var projs = wb.openProjects || {};
+		var memStr = (this.memKb >= 1024)
+			? _string.format("%.1fMB", this.memKb / 1024.0)
+			: _string.format("%dKB", this.memKb);
+
+		// 活跃会话列表（DAP / Terminal / AI Stream）
+		var sessions = {};
+		if(wb.dap && wb.dap.running) _table.push(sessions, { id = "dap"; label = "🐞 DAP 调试"; onStop = function() { wb.stopDebug(); }; });
+		if(wb.terminal && wb.terminal.running) _table.push(sessions, { id = "term"; label = "⌨ 终端进程"; onStop = function() { wb.terminal.stop(); }; });
+		if(wb.aiStage && wb.aiStage.ai && wb.aiStage.ai.isStreaming()) _table.push(sessions, { id = "ai"; label = "✦ AI 流式"; onStop = null; });
+		if(#sessions == 0) _table.push(sessions, { id = "idle"; label = "● 本地引擎就绪"; onStop = null; });
+
+		var qbtn = function(id, txt, col, onClick) {
+			return _g.div().setId(id).h(20).px(7).rounded(4)
+				.bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText(txt, col || t.textPrimary, 10.5, 600).textAlign(2, 2)
+				.onClick(onClick);
+		};
+
+		var head = _g.hStack().h(36).px(10).gap(6).alignCenter().justifyBetween()
+			.bg(t.bgPanel2).borderBottom(t.border)
+			.child(_g.label("⚙ 任务与资源管理", t.textPrimary, 12.0, 700))
+			.child(
+				_g.hStack().h(22).gap(4).alignCenter()
+					.child(qbtn("rt-gc", "GC", t.success, function() {
+						collectgarbage("collect");
+						me.gcCount += 1;
+						me.refreshMetrics();
+						wb.toast.show("已触发全量 GC 回收 (" ++ memStr ++ ")", "ok");
+					}))
+					.child(qbtn("rt-ref", "↻", t.textSecondary, function() {
+						me.refreshMetrics();
+						wb.toast.show("运行时资源指标已刷新", "info");
+					}))
+					.child(qbtn("rt-close", "✕", t.textMuted, function() { me.hide(); }))
+			);
+
+		// 4 KPI 卡片（1:1 对齐 WebView：项目数 / 窗口数 / VM 内存 / 异步任务）
+		var taskCnt, winCnt, perPidWins = 0, 0, {};
+		if(wb.countRunningTaskWindows) {
+			taskCnt, winCnt, perPidWins = wb.countRunningTaskWindows();
+		} elseif(wb.pruneRunningTasks) {
+			taskCnt = wb.pruneRunningTasks();
+			winCnt = taskCnt;
+		}
+		var tasks = wb.runningTasks || {};
+
+		var kpiCard = function(label, val, col) {
+			return _g.vStack().flex1().h(52).px(7).py(6).gap(2).rounded(6).bg(t.bgPanel).border(t.border, 1.0).clip()
+				.child(_g.label(label, t.textMuted, 9.5, 400).h(14))
+				.child(_g.label(val, col, 11.5, 700, t.fontMono).h(20));
+		};
+		var kpiRow = _g.hStack().h(52).gap(6)
+			.child(kpiCard("项目数", tostring(#projs), t.textAccent))
+			.child(kpiCard("窗口数", tostring(winCnt) ++ " 窗体", (winCnt > 0) ? t.success : t.textSecondary))
+			.child(kpiCard("VM 内存", memStr, t.info))
+			.child(kpiCard("异步任务", tostring(wb.worker ? wb.worker.pendingCount() : 0), t.warn));
+
+		// 运行中 Win32 窗体 / 控制台进程区（支持多窗口逐条展示 + 显示 / 顶置 / 停止）
+		var procSec = _g.vStack().p(8).gap(6).rounded(6).bg(t.bgPanel).border(t.border, 1.0).clip()
+			.child(
+				_g.hStack().h(20).alignCenter().justifyBetween()
+					.child(_g.label(_string.format("运行中窗体 / 进程 (%d 窗口 · %d 进程)", winCnt, taskCnt), t.textMuted, 10.5, 500))
+					.child(qbtn("rt-stop-all", "停止全部", t.error, function() {
+						if(wb.killRunningTask) wb.killRunningTask(null);
+						if(wb.dap && wb.dap.running) wb.stopDebug();
+						if(wb.terminal && wb.terminal.running) wb.terminal.stop();
+						wb.toast.show("已停止所有运行中的窗体与调试进程", "warn");
+					}))
+			);
+
+		if(taskCnt > 0) {
+			var showN = _min(4, taskCnt);
+			procSec.h(38 + showN * 54);
+			for(ti = 1; showN; 1) {
+				var tk = tasks[ti];
+				var capPid = tonumber(tk.pid) || 0;
+				var wNum = perPidWins[capPid] || 1;
+				var isGui = (tk.mode == "gui");
+				var upMs = (tk.startTick && ..time && ..time.tick) ? _max(0, ..time.tick() - tk.startTick) : 0;
+				var upTxt = (upMs >= 60000) ? _string.format("%dm%ds", ..math.floor(upMs / 60000), ..math.floor((upMs % 60000) / 1000)) : _string.format("%.1fs", upMs / 1000.0);
+				var rowCard = _g.vStack().h(48).px(8).py(5).gap(4).rounded(5).bg(t.bgEditor).border(t.borderSubtle, 1.0).clip()
+					.child(
+						_g.hStack().h(16).gap(5).alignCenter().justifyBetween()
+							.child(_g.label(tostring(tk.title || "gui.aardio"), t.textPrimary, 11.0, 600).flex1().clip())
+							.child(_g.label(_string.format("PID %d · %d窗 · %s", capPid, wNum, upTxt), t.textMuted, 9.5, 400, t.fontMono))
+					)
+					.child(
+						_g.hStack().h(20).gap(5).alignCenter()
+							.child(_g.div().h(16).px(5).rounded(3).bg(isGui ? t.accentSoft : t.bgPanel2).setText(isGui ? "窗体" : "控制台", isGui ? t.textAccent : t.textSecondary, 9.5, 600).textAlign(2, 2))
+							.child(_g.spacer())
+							.child(qbtn("rt-wshow-" ++ tostring(ti), "显示", t.textPrimary, function() {
+								var okS = wb.controlTaskWindow && wb.controlTaskWindow(capPid, "show");
+								wb.toast.show(okS ? ("已前置窗体 PID " ++ tostring(capPid)) : "未找到可见窗体", okS ? "ok" : "warn");
+							}))
+							.child(qbtn("rt-wtop-" ++ tostring(ti), tk.topmost ? "📌 已顶置" : "顶置", tk.topmost ? t.textAccent : t.textSecondary, function() {
+								var okT, stTop = wb.controlTaskWindow(capPid, "topmost");
+								wb.toast.show(okT ? (stTop ? ("已顶置窗体 PID " ++ tostring(capPid)) : ("已取消顶置 PID " ++ tostring(capPid))) : "未找到可见窗体", okT ? "ok" : "warn");
+							}))
+							.child(qbtn("rt-wkill-" ++ tostring(ti), "停止", t.error, function() {
+								if(wb.killRunningTask) wb.killRunningTask(capPid);
+								wb.toast.show("已停止进程 PID " ++ tostring(capPid), "warn");
+							}))
+					);
+				procSec.child(rowCard);
+			}
+		} else {
+			procSec.h(58).child(
+				_g.label((wb.dap && wb.dap.running) ? "● DAP 调试会话运行中" : "暂无运行中 Win32 窗体 / 控制台进程", (wb.dap && wb.dap.running) ? t.success : t.textMuted, 11.0, 400).h(18)
+			);
+		}
+
+		// 进程内项目卡片列表 + 2s 自动刷新开关
+		var projHdr = _g.hStack().h(24).alignCenter().justifyBetween()
+			.child(_g.label("进程内 VM 项目 (" ++ tostring(#projs) ++ ")", t.textMuted, 10.5, 500))
+			.child(
+				_g.div().setId("rt-auto-chk").h(20).px(6).rounded(4).hoverBg(t.bgHover).cursor("hand")
+					.setText((this.autoRefresh ? "☑" : "☐") ++ " 2s 自动刷新", this.autoRefresh ? t.textAccent : t.textMuted, 10.5, 400)
+					.onClick(function() { me.autoRefresh = !me.autoRefresh; })
+			);
+
+		var projList = _g.vStack().flex1().gap(8).clip();
+		for(i = 1; _min(6, #projs); 1) {
+			var p = projs[i];
+			var capDir = p.rootDir;
+			var isAct = (p.rootDir == wb.rootDir);
+			var isIso = (p.mode == "isolated");
+			var card = _g.vStack().h(80).px(10).py(8).gap(4).rounded(6).clip()
+				.bg(t.bgPanel).border(isAct ? t.accent : t.border, 1.0)
+				.child(
+					_g.hStack().h(18).gap(6).alignCenter().justifyBetween()
+						.child(_g.label(tostring(p.name || "Project"), t.textPrimary, 11.5, 600).flex1().clip())
+						.child(
+							_g.div().h(16).px(6).rounded(3).bg(isIso ? 0x33A855F7 : t.accentSoft)
+								.setText(isIso ? "独立 VM" : "共享 VM", isIso ? t.purple : t.textAccent, 9.5, 600).textAlign(2, 2)
+						)
+				)
+				.child(_g.label(tostring(p.rootDir || ""), t.textMuted, 10.0, 400, t.fontMono).h(16).clip())
+				.child(
+					_g.hStack().h(22).gap(6).alignCenter()
+						.child(qbtn("rt-sw-" ++ tostring(i), isAct ? "当前激活" : "切换", isAct ? t.success : t.textPrimary, function() {
+							wb.switchProject(capDir);
+						}))
+						.child(qbtn("rt-pr-" ++ tostring(i), "属性", t.textSecondary, function() {
+							wb.switchProject(capDir);
+							me.hide();
+							wb.modals.open("projProps");
+						}))
+						.child(qbtn("rt-rm-" ++ tostring(i), "关闭", t.error, function() {
+							wb.closeProject(capDir);
+						}))
+				);
+			projList.child(card);
+		}
+
+		// 活跃会话行
+		var sessRow = _g.hStack().h(26).gap(6).alignCenter()
+			.child(_g.label("会话:", t.textMuted, 10.5, 500));
+		for(i = 1; #sessions; 1) {
+			var s = sessions[i];
+			var capStop = s.onStop;
+			sessRow.child(
+				_g.div().setId("rt-sess-" ++ s.id).h(22).px(8).rounded(11)
+					.bg(t.bgPanel).border(t.border, 1.0).hoverBg(t.bgHover).cursor("hand")
+					.setText(s.label ++ (capStop ? " ×" : ""), t.textSecondary, 10.5, 400).textAlign(2, 2)
+					.onClick(function() { if(capStop) capStop(); })
+			);
+		}
+
+		var drawer = _g.vStack().size(dw, dh).bg(t.bgBase).borderRight(t.border).shadow(true)
+			.child(head)
+			.child(
+				_g.vStack().flex1().p(10).gap(10).clip()
+					.child(kpiRow)
+					.child(procSec)
+					.child(projHdr)
+					.child(projList)
+					.child(sessRow)
+			);
+
+		return _g.vStack().setId("rt-drawer-backdrop").bg(0x44000000)
+			.onClick(function(mx, my) {
+				if(mx > dw || my < topY || my > topY + dh) me.hide();
+			})
+			.child(_g.div().h(topY))
+			.child(_g.hStack().h(dh).child(drawer).child(_g.spacer()));
+	};
+}

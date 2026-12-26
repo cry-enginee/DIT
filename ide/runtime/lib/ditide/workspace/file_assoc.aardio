@@ -1,0 +1,833 @@
+// lib/ditide/workspace/file_assoc.aardio
+// Windows 文件关联与右键菜单管理（纯 aardio + advapi32/shell32，仅写 HKCU\Software\Classes，零管理员权限！）
+// 同时支持两种加载方式：
+//   1. 编译后独立 EXE 模式："D:\...\DitIDE.exe" "%1"
+//   2. 不编译纯源码模式："D:\...\launcher.exe" "D:\...\main.aardio" "%1"（或 "dit-win-x64-jit.exe" run "D:\...\main.aardio" "%1"）
+
+namespace ditide.workspace;
+
+var _raw = ..raw;
+var _string = ..string;
+var _io = ..io;
+var _table = ..table;
+
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _adv  = _isWin ? _raw.loadDll("advapi32.dll") : null;
+var _sh32 = _isWin ? _raw.loadDll("shell32.dll") : null;
+var _shlw = _isWin ? _raw.loadDll("shlwapi.dll") : null;
+var _k32  = _isWin ? _raw.loadDll("kernel32.dll") : null;
+
+var _apiRegCreateKeyExW = _adv ? _adv.api("RegCreateKeyExW", "int(addr hKey, ustring subKey, INT res, pointer cls, INT opts, INT sam, pointer sa, addr& outKey, INT& disp)") : null;
+var _apiRegOpenKeyExW   = _adv ? _adv.api("RegOpenKeyExW", "int(addr hKey, ustring subKey, INT opts, INT sam, addr& outKey)") : null;
+var _apiRegSetValueExW  = _adv ? _adv.api("RegSetValueExW", "int(addr hKey, ustring valName, INT res, INT typ, pointer data, INT cbData)") : null;
+var _apiRegQueryValueW  = _adv ? _adv.api("RegQueryValueExW", "int(addr hKey, ustring valName, pointer res, INT& typ, pointer data, INT& cbData)") : null;
+var _apiRegDeleteTreeW  = _adv ? _adv.api("RegDeleteTreeW", "int(addr hKey, ustring subKey)") : null;
+var _apiRegDeleteValW   = _adv ? _adv.api("RegDeleteValueW", "int(addr hKey, ustring valName)") : null;
+var _apiRegCloseKey     = _adv ? _adv.api("RegCloseKey", "int(addr hKey)") : null;
+var _apiSHChangeNotify  = _sh32 ? _sh32.api("SHChangeNotify", "void(int wEventId, INT uFlags, pointer dwItem1, pointer dwItem2)") : null;
+var _apiShellExecW      = _sh32 ? _sh32.api("ShellExecuteW", "addr(addr hwnd, ustring op, ustring file, ustring params, ustring dir, int show)") : null;
+var _apiAssocQueryW     = _shlw ? _shlw.api("AssocQueryStringW", "int(INT flags, INT strType, ustring assoc, ustring extra, pointer outBuf, INT& pcch)") : null;
+var _apiGetCmdLineW     = _k32 ? _k32.api("GetCommandLineW", "ustring()") : null;
+
+var _HKCU = 0x80000001;
+var _KEY_READ  = 0x20019;
+var _KEY_WRITE = 0x20006;
+var _REG_SZ    = 1;
+
+var _ALL_EXTS = { ".aardio"; ".lua"; ".tl"; ".star"; ".js"; ".php"; ".aproj" };
+var _PROJECT_EXTS = { [".aproj"] = true };
+
+var _normalizeExt = function(rawExt) {
+	var s = _string.lower(_string.trim(tostring(rawExt || "")));
+	s = _string.replace(s, "^\*+", "");
+	s = _string.replace(s, "^\.+", "");
+	if(#s == 0) return null;
+	if(!_string.match(s, "^[a-z0-9_\-\+]+$")) return null;
+	return "." ++ s;
+};
+
+var _regSetSz = function(subKey, valName, strVal) {
+	var rc, hKey, disp = _apiRegCreateKeyExW(_HKCU, subKey, 0, null, 0, _KEY_WRITE, null, 0, 0);
+	if(rc != 0 || !hKey) return false, "RegCreateKeyExW failed (" ++ tostring(rc) ++ "): " ++ subKey;
+	var u16 = _string.toUtf16(tostring(strVal || "")) ++ '\0\0';
+	var buf = _raw.buffer(#u16, u16);
+	var rc2 = _apiRegSetValueExW(hKey, valName || "", 0, _REG_SZ, buf, #u16);
+	_apiRegCloseKey(hKey);
+	if(rc2 != 0) return false, "RegSetValueExW failed (" ++ tostring(rc2) ++ "): " ++ subKey;
+	return true;
+};
+
+var _regGetSz = function(subKey, valName) {
+	var rc, hKey = _apiRegOpenKeyExW(_HKCU, subKey, 0, _KEY_READ, 0);
+	if(rc != 0 || !hKey) return null;
+	var rc1, typ, cb = _apiRegQueryValueW(hKey, valName || "", null, 0, null, 0);
+	if(rc1 != 0 || !cb || cb <= 0) {
+		_apiRegCloseKey(hKey);
+		return null;
+	}
+	var buf = _raw.buffer(cb + 4);
+	var rc2, typ2, cb2 = _apiRegQueryValueW(hKey, valName || "", null, 0, buf, cb);
+	_apiRegCloseKey(hKey);
+	if(rc2 != 0) return null;
+	var rawU16 = _raw.tostring(buf, 1, cb2);
+	var utf8 = _string.fromUtf16(rawU16) || "";
+	return _string.trimright(utf8, '\0');
+};
+
+var _regDeleteTree = function(subKey) {
+	var rc = _apiRegDeleteTreeW(_HKCU, subKey);
+	return (rc == 0 || rc == 2/*ERROR_FILE_NOT_FOUND*/);
+};
+
+var _regDeleteVal = function(subKey, valName) {
+	var rc, hKey = _apiRegOpenKeyExW(_HKCU, subKey, 0, _KEY_WRITE, 0);
+	if(rc != 0 || !hKey) return true;
+	_apiRegDeleteValW(hKey, valName || "");
+	_apiRegCloseKey(hKey);
+	return true;
+};
+
+var _assocQueryStr = function(strType, ext, extra) {
+	if(!_apiAssocQueryW) return null;
+	var cch = 512;
+	var buf = _raw.buffer(cch * 2 + 4);
+	var hr, outCch = _apiAssocQueryW(0, strType, ext, extra, buf, cch);
+	if(hr != 0 || !outCch || outCch <= 0) return null;
+	var rawU16 = _raw.tostring(buf, 1, outCch * 2);
+	var utf8 = _string.fromUtf16(rawU16) || "";
+	return _string.trimright(utf8, '\0');
+};
+
+var _getUserChoiceProgId = function(ext) {
+	if(!_isWin) return null;
+	var fe = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" ++ ext;
+	var p1 = _regGetSz(fe ++ "\UserChoiceLatest\ProgId", "ProgId");
+	if(p1 && #p1 > 0) return p1;
+	var p2 = _regGetSz(fe ++ "\UserChoice", "ProgId");
+	if(p2 && #p2 > 0) return p2;
+	return null;
+};
+
+// 清理阻碍 HKCU\Software\Classes\<ext> 生效的历史直写覆写项：
+// 1. 直接写在 .ext\shell 与 .ext\DefaultIcon 下的旧键（如官方 aardio 写入的 .aardio\shell\open\command，优先级高于 ProgID）
+// 2. 无 UserChoice 锁定时，清理 Explorer\FileExts\<ext> 下的历史 OpenWithProgids / OpenWithList 残留（避免 Windows 10/11 优先命中旧 ProgID）
+var _clearLegacyExtOverrides = function(base, ext) {
+	if(!_isWin) return null;
+	_regDeleteTree(base ++ "\" ++ ext ++ "\shell");
+	_regDeleteTree(base ++ "\" ++ ext ++ "\DefaultIcon");
+	if(_string.lower(base) != "software\classes") return null;
+	var uc = _getUserChoiceProgId(ext);
+	if(uc && #uc > 0) {
+		return uc; // 存在 Windows 系统 UserChoice 保护锁，绝不强行篡改，返回给上层提示
+	}
+	var fe = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" ++ ext;
+	_regDeleteTree(fe ++ "\OpenWithProgids");
+	_regDeleteTree(fe ++ "\OpenWithList");
+	return null;
+};
+
+// 注册 HKCU\Software\Classes\Applications\DitIDE.exe（供 Windows 打开方式与默认应用识别）
+var _registerAppEntry = function(base, editCmd, iconVal, exts) {
+	var appKey = base ++ "\Applications\DitIDE.exe";
+	_regSetSz(appKey, "FriendlyAppName", "DitIDE");
+	if(#iconVal > 0) _regSetSz(appKey ++ "\DefaultIcon", "", iconVal);
+	_regSetSz(appKey ++ "\shell\open", "", "用 DitIDE 打开");
+	if(#iconVal > 0) _regSetSz(appKey ++ "\shell\open", "Icon", iconVal);
+	_regSetSz(appKey ++ "\shell\open\command", "", editCmd);
+	if(exts) {
+		for(i = 1; #exts; 1) {
+			var e = _normalizeExt(exts[i]);
+			if(e) _regSetSz(appKey ++ "\SupportedTypes", e, "");
+		}
+	}
+};
+
+// 解析 Windows Unicode 命令行（支持带空格的引号路径，同时兼容编译版 EXE 与未编译 dit run / launcher 模式）
+var _tokenizeCmdLine = function(cmd) {
+	var tokens = {};
+	if(!cmd || #cmd == 0) return tokens;
+	var i = 1;
+	var n = #cmd;
+	while(i <= n) {
+		while(i <= n && (cmd[i] == 0x20 || cmd[i] == 0x09)) i += 1;
+		if(i > n) break;
+		var chars = {};
+		var inQ = false;
+		while(i <= n) {
+			var b = cmd[i];
+			if(b == 0x22/*"*/) {
+				inQ = !inQ;
+				i += 1;
+			} elseif(!inQ && (b == 0x20 || b == 0x09)) {
+				break;
+			} else {
+				_table.push(chars, _string.slice(cmd, i, i));
+				i += 1;
+			}
+		}
+		var tok = _string.join(chars, "");
+		if(#tok > 0) _table.push(tokens, tok);
+	}
+	return tokens;
+};
+
+var _isSelfEntryScript = function(tok) {
+	if(!tok || #tok == 0) return false;
+	var low = _string.lower(_string.replace(tok, "/", '\\'));
+	if(low == "studio_host.aardio" || _string.endWith(low, "\studio_host.aardio")
+		|| low == "main.aardio" || _string.endWith(low, "\main.aardio")) {
+		var full = _io.fullpath(tok);
+		var dir = _io.splitpath(full).dir || "";
+		if(_io.exist(_io.joinpath(dir, "lib/ditide/app.aardio"))) return true;
+	}
+	return false;
+};
+
+// 从真实命令行中提取要打开的外部文件与项目目录（同时支持 Windows GetCommandLineW 与 macOS/POSIX shared._argv）
+var _parseLaunchPaths = function(cmdLineOpt) {
+	var toks;
+	if(cmdLineOpt !== null) {
+		toks = _tokenizeCmdLine(tostring(cmdLineOpt));
+	} elseif(_apiGetCmdLineW) {
+		toks = _tokenizeCmdLine(_apiGetCmdLineW() || "");
+	} elseif(..shared && ..shared._argv) {
+		toks = {};
+		for(i = 1; #..shared._argv; 1) _table.push(toks, tostring(..shared._argv[i] || ""));
+	} elseif(.._ARGV) {
+		toks = { "ditide" };
+		for(i = 1; #.._ARGV; 1) _table.push(toks, tostring(.._ARGV[i] || ""));
+	} else {
+		toks = {};
+	}
+	var dirs = {};
+	var files = {};
+	var newWindow = false;
+	var idx = 2; // 跳过 argv[0]（DitIDE.exe / dit-win-x64-jit.exe / launcher.exe）
+	while(idx <= #toks) {
+		var tk = toks[idx];
+		var low = _string.lower(tk);
+		if(idx == 2 && (low == "run" || low == "exec")) {
+			idx += 1;
+			continue;
+		}
+		if(low == "--ide") {
+			idx += 1;
+			continue;
+		}
+		if(low == "--new-window" || low == "-n") {
+			newWindow = true;
+			idx += 1;
+			continue;
+		}
+		if(_string.startWith(tk, "-")) {
+			idx += 1;
+			continue;
+		}
+		if(_isSelfEntryScript(tk)) {
+			idx += 1;
+			continue;
+		}
+		if(_io.exist(tk)) {
+			var full = _io.fullpath(tk);
+			if(_io.isDir(full)) {
+				_table.push(dirs, full);
+			} else {
+				_table.push(files, full);
+			}
+		}
+		idx += 1;
+	}
+	return { dirs = dirs; files = files; newWindow = newWindow; rawTokens = toks };
+};
+
+var _findLauncherExe = function(ditExe) {
+	var exeDir = _io.splitpath(..io._exepath || ".").dir || ".";
+	var ditDir = ditExe ? (_io.splitpath(ditExe).dir || ".") : ".";
+	var cands = {
+		_io.joinpath(exeDir, "..\launcher.exe");
+		_io.joinpath(exeDir, "launcher.exe");
+		_io.joinpath(ditDir, "..\launcher.exe");
+		_io.joinpath(ditDir, "launcher.exe");
+		_io.joinpath(ditDir, "..\distribuild\launcher.exe");
+		_io.joinpath(_io.fullpath("."), "launcher.exe");
+		_io.joinpath(_io.fullpath("."), "runtime\distribuild\launcher.exe");
+		_io.joinpath(_io.fullpath("."), "runtime\build\dit-launcher.exe");
+		_io.joinpath(exeDir, "..\..\dit\runtime\distribuild\launcher.exe");
+		"D:\project\dit\runtime\distribuild\launcher.exe";
+		"D:\dit\runtime\distribuild\launcher.exe";
+	};
+	for(i = 1; #cands; 1) {
+		if(_io.exist(cands[i])) return _io.fullpath(cands[i]);
+	}
+	return null;
+};
+
+var _findIdeSourceEntry = function() {
+	var exeDir = _io.splitpath(..io._exepath || ".").dir || ".";
+	var cwd = _io.fullpath(".");
+	var cands = {
+		_io.joinpath(exeDir, "..\ide\runtime\studio_host.aardio");
+		_io.joinpath(exeDir, "..\studio\runtime\studio_host.aardio");
+		_io.joinpath(exeDir, "..\..\studio\runtime\studio_host.aardio");
+		_io.joinpath(cwd, "ide\runtime\studio_host.aardio");
+		_io.joinpath(cwd, "studio\runtime\studio_host.aardio");
+		_io.joinpath(cwd, "main.aardio");
+		_io.joinpath(exeDir, "main.aardio");
+		_io.joinpath(exeDir, "..\main.aardio");
+	};
+	for(i = 1; #cands; 1) {
+		var p = _io.fullpath(cands[i]);
+		if(_io.exist(p)) {
+			var d = _io.splitpath(p).dir || "";
+			if(_io.exist(_io.joinpath(d, "lib/ditide/app.aardio"))) {
+				return p, _io.fullpath(d);
+			}
+		}
+	}
+	return null, null;
+};
+
+class FileAssocManager {
+	ctor(bridge) {
+		this.bridge = bridge;
+	};
+
+	parseCommandLine = function(cmdLineOpt) {
+		return _parseLaunchPaths(cmdLineOpt);
+	};
+
+	// 探测当前可用的两种文件关联启动命令：纯源码免编译 (launcher.exe --ide "%1") 与 独立编译 EXE 模式
+	detectTargets = function() {
+		var curExe = _io.fullpath(..io._exepath || "");
+		var curExeFile = _string.lower(_io.splitpath(curExe).file || "");
+		var isCompiled = (curExeFile == "ditide.exe" || _string.startWith(curExeFile, "ditide"));
+
+		var mainScript, srcDir = _findIdeSourceEntry();
+
+		var compiledExe = null;
+		if(isCompiled && _io.exist(curExe)) {
+			compiledExe = curExe;
+		} elseif(srcDir && _io.exist(_io.joinpath(srcDir, "dist\DitIDE.exe"))) {
+			compiledExe = _io.fullpath(_io.joinpath(srcDir, "dist\DitIDE.exe"));
+		}
+
+		var ditExe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "dit.exe";
+		var launcherExe = _findLauncherExe(ditExe);
+
+		var compiledCmd = compiledExe ? ('"' ++ compiledExe ++ '" "%1"') : null;
+		var runCmd = null;
+		if(.._OS == "macos") {
+			runCmd = '"' ++ ditExe ++ '" run "$1"';
+		} elseif(launcherExe) {
+			runCmd = '"' ++ launcherExe ++ '" "%1"';
+		} else {
+			runCmd = '"' ++ ditExe ++ '" run "%1"';
+		}
+		var sourceCmd = null;
+		var sourceUsesLauncher = false;
+		if(launcherExe && mainScript && _string.endWith(_string.lower(mainScript), "studio_host.aardio")) {
+			// 根目录极薄 PE GUI launcher.exe --ide "%1"：不编译 IDE、零黑窗直接以纯源码启动 DIT Studio 并透传文件路径！
+			sourceCmd = '"' ++ launcherExe ++ '" --ide "%1"';
+			sourceUsesLauncher = true;
+		} elseif(mainScript && _io.exist(mainScript)) {
+			if(launcherExe) {
+				sourceCmd = '"' ++ launcherExe ++ '" "' ++ mainScript ++ '" "%1"';
+				sourceUsesLauncher = true;
+			} else {
+				sourceCmd = '"' ++ ditExe ++ '" run "' ++ mainScript ++ '" "%1"';
+			}
+		}
+
+		var iconPath = null;
+		if(compiledExe) {
+			iconPath = compiledExe ++ ",0";
+		} elseif(launcherExe) {
+			iconPath = launcherExe ++ ",0";
+		} elseif(srcDir && _io.exist(_io.joinpath(srcDir, "..\assets\dit.ico"))) {
+			iconPath = _io.fullpath(_io.joinpath(srcDir, "..\assets\dit.ico"));
+		} elseif(srcDir && _io.exist(_io.joinpath(srcDir, "assets\dit.ico"))) {
+			iconPath = _io.fullpath(_io.joinpath(srcDir, "assets\dit.ico"));
+		}
+
+		return {
+			isCompiled = isCompiled;
+			compiledExe = compiledExe;
+			compiledCmd = compiledCmd;
+			runCmd = runCmd;
+			mainScript = mainScript;
+			launcherExe = launcherExe;
+			ditExe = ditExe;
+			sourceCmd = sourceCmd;
+			sourceUsesLauncher = sourceUsesLauncher;
+			iconPath = iconPath;
+			recommendedMode = (isCompiled && compiledCmd) ? "compiled" : (sourceCmd ? "source" : "compiled");
+		};
+	};
+
+	getDefaultExts = function() {
+		var out = {};
+		for(i = 1; #_ALL_EXTS; 1) _table.push(out, _ALL_EXTS[i]);
+		return out;
+	};
+
+	isProjectExt = function(ext) {
+		var n = _normalizeExt(ext);
+		return (n && _PROJECT_EXTS[n]) ? true : false;
+	};
+
+	queryEffectiveAssoc = function(ext) {
+		var n = _normalizeExt(ext);
+		if(!n || !_isWin) return null;
+		return {
+			ext = n;
+			command = _assocQueryStr(1/*ASSOCSTR_COMMAND*/, n, "open") || "";
+			icon = _assocQueryStr(15/*ASSOCSTR_DEFAULTICON*/, n, "open") || "";
+			progId = _assocQueryStr(20/*ASSOCSTR_PROGID*/, n, "open") || "";
+			userChoice = _getUserChoiceProgId(n);
+		};
+	};
+
+	openWindowsDefaultApps = function() {
+		if(_isWin && _apiShellExecW) {
+			_apiShellExecW(0, "open", "ms-settings:defaultapps", null, null, 1);
+			return true;
+		}
+		return false;
+	};
+
+	normalizeExt = function(rawExt) {
+		return _normalizeExt(rawExt);
+	};
+
+	// 读取每个后缀当前实际的关联动作："none"（不关联）| "edit"（编辑/打开项目）| "run"（运行）
+	// 同时核验目标 ProgID 的 shell\open\command 确实存在，杜绝悬空 ProgID 误报为“已关联”
+	getExtActions = function(exts, regBase) {
+		exts = exts || _ALL_EXTS;
+		var out = {};
+		if(.._OS == "macos") {
+			var st = this.getStatus(regBase);
+			for(i = 1; #exts; 1) out[exts[i]] = st.registered ? "edit" : "none";
+			return out;
+		}
+		var base = regBase || "Software\Classes";
+		var hasEdit = (_regGetSz(base ++ "\DitIDE.SourceEdit\shell\open\command", "") != null);
+		var hasRun  = (_regGetSz(base ++ "\DitIDE.SourceRun\shell\open\command", "") != null);
+		var hasProj = (_regGetSz(base ++ "\DitIDE.ProjectFile\shell\open\command", "") != null);
+		var hasLeg  = (_regGetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "") != null);
+		for(i = 1; #exts; 1) {
+			var ext = exts[i];
+			var pid = _regGetSz(base ++ "\" ++ ext, "") || "";
+			if(pid == "DitIDE.SourceRun" && hasRun) out[ext] = "run";
+			elseif(pid == "DitIDE.SourceEdit" && hasEdit) out[ext] = "edit";
+			elseif(pid == "DitIDE.ProjectFile" && hasProj) out[ext] = "edit";
+			elseif(pid == "DitIDE.SourceFile" && hasLeg) out[ext] = "edit";
+			else out[ext] = "none";
+		}
+		return out;
+	};
+
+	// 仅清除单个后缀的关联项，绝不误删共享 ProgID（防止影响其它已关联后缀）
+	clearSingleExt = function(rawExt, opts) {
+		opts = opts || {};
+		var ext = _normalizeExt(rawExt);
+		if(!ext || .._OS == "macos") return true;
+		var base = opts.regBase || "Software\Classes";
+		_regDeleteTree(base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE");
+		_regDeleteTree(base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE_Run");
+		_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceEdit");
+		_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceRun");
+		_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceFile");
+		_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.ProjectFile");
+		var curP = _regGetSz(base ++ "\" ++ ext, "");
+		if(curP == "DitIDE.SourceEdit" || curP == "DitIDE.SourceRun" || curP == "DitIDE.SourceFile" || curP == "DitIDE.ProjectFile") {
+			_regDeleteVal(base ++ "\" ++ ext, "");
+		}
+		if(opts.notifyShell !== false && _apiSHChangeNotify) {
+			try { _apiSHChangeNotify(0x08000000/*SHCNE_ASSOCCHANGED*/, 0x1000/*SHCNF_FLUSH*/, null, null); } catch(e) {}
+		}
+		return true;
+	};
+
+	// 按后缀精细化应用关联动作：extActions = { [".aardio"] = "edit", [".lua"] = "run", [".js"] = "none", ... }
+	applyExtActions = function(extActions, opts) {
+		opts = opts || {};
+		extActions = extActions || {};
+		if(.._OS == "macos") {
+			var activeExts = {};
+			for(ext, act in extActions) {
+				if(act == "edit" || act == "run") _table.push(activeExts, ext);
+			}
+			if(#activeExts == 0) return this.unregister(opts);
+			opts.exts = activeExts;
+			return this.registerMacAppBundle(opts);
+		}
+
+		var base = opts.regBase || "Software\Classes";
+		var tgt = this.detectTargets();
+		var mode = opts.mode || tgt.recommendedMode;
+		var editCmd = (mode == "source") ? (tgt.sourceCmd || tgt.compiledCmd) : (tgt.compiledCmd || tgt.sourceCmd);
+		var runCmd = tgt.runCmd;
+		if(!editCmd || #editCmd == 0) return false, "未找到可用的 DitIDE.exe 或 main.aardio 入口路径";
+		var iconVal = tgt.iconPath || "";
+
+		var editCount = 0;
+		var runCount = 0;
+		var projCount = 0;
+		for(ext, act in extActions) {
+			var ne = _normalizeExt(ext);
+			if(ne && _PROJECT_EXTS[ne]) {
+				if(act == "edit" || act == "run") projCount += 1;
+			} elseif(act == "edit") {
+				editCount += 1;
+			} elseif(act == "run") {
+				runCount += 1;
+			}
+		}
+
+		// 1. 注册 ProgID：DitIDE.SourceEdit（脚本编辑）、DitIDE.SourceRun（脚本直接运行）、DitIDE.ProjectFile（项目打开）
+		// 仅在显式全量保存（opts.pruneUnusedProgIds == true）时清理未使用的共享 ProgID，局部调用绝不误删其它后缀正在用的 ProgID！
+		var pruneUnused = (opts.pruneUnusedProgIds === true);
+		if(projCount > 0) {
+			_regSetSz(base ++ "\DitIDE.ProjectFile", "", "DIT / aardio 项目工程文件");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.ProjectFile\DefaultIcon", "", iconVal);
+			_regSetSz(base ++ "\DitIDE.ProjectFile\shell\open", "", "用 DitIDE 打开项目");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.ProjectFile\shell\open", "Icon", iconVal);
+			_regSetSz(base ++ "\DitIDE.ProjectFile\shell\open\command", "", editCmd);
+			if(editCount == 0 && runCount == 0) {
+				_regSetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "", editCmd);
+			}
+		} elseif(pruneUnused) {
+			_regDeleteTree(base ++ "\DitIDE.ProjectFile");
+		}
+		if(editCount > 0) {
+			_regSetSz(base ++ "\DitIDE.SourceEdit", "", "DIT 源码文件 (编辑)");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceEdit\DefaultIcon", "", iconVal);
+			_regSetSz(base ++ "\DitIDE.SourceEdit\shell\open", "", "用 DitIDE 编辑");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceEdit\shell\open", "Icon", iconVal);
+			_regSetSz(base ++ "\DitIDE.SourceEdit\shell\open\command", "", editCmd);
+			if(runCmd) {
+				_regSetSz(base ++ "\DitIDE.SourceEdit\shell\run", "", "用 DIT 直接运行");
+				if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceEdit\shell\run", "Icon", iconVal);
+				_regSetSz(base ++ "\DitIDE.SourceEdit\shell\run\command", "", runCmd);
+			}
+			// 兼容旧状态查询键
+			_regSetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "", editCmd);
+		} elseif(pruneUnused) {
+			_regDeleteTree(base ++ "\DitIDE.SourceEdit");
+		}
+
+		if(runCount > 0 && runCmd) {
+			_regSetSz(base ++ "\DitIDE.SourceRun", "", "DIT 可执行脚本 (运行)");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceRun\DefaultIcon", "", iconVal);
+			_regSetSz(base ++ "\DitIDE.SourceRun\shell\open", "", "用 DIT 直接运行");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceRun\shell\open", "Icon", iconVal);
+			_regSetSz(base ++ "\DitIDE.SourceRun\shell\open\command", "", runCmd);
+			_regSetSz(base ++ "\DitIDE.SourceRun\shell\edit", "", "用 DitIDE 编辑");
+			if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceRun\shell\edit", "Icon", iconVal);
+			_regSetSz(base ++ "\DitIDE.SourceRun\shell\edit\command", "", editCmd);
+			if(editCount == 0) {
+				_regSetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "", runCmd);
+			}
+		} elseif(pruneUnused) {
+			_regDeleteTree(base ++ "\DitIDE.SourceRun");
+		}
+
+		if(pruneUnused && editCount == 0 && runCount == 0 && projCount == 0) {
+			_regDeleteTree(base ++ "\DitIDE.SourceFile");
+		}
+
+		// 2. 逐个后缀应用「不关联 / 编辑(打开项目) / 运行」
+		var lockedByUserChoice = {};
+		var activeExts = {};
+		for(rawExt, act in extActions) {
+			var ext = _normalizeExt(rawExt);
+			if(!ext) continue;
+			var isProj = _PROJECT_EXTS[ext] ? true : false;
+			var sfaEdit = base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE";
+			var sfaRun  = base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE_Run";
+			if(act == "none") {
+				_regDeleteTree(sfaEdit);
+				_regDeleteTree(sfaRun);
+				_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceEdit");
+				_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceRun");
+				_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceFile");
+				_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.ProjectFile");
+				var curP = _regGetSz(base ++ "\" ++ ext, "");
+				if(curP == "DitIDE.SourceEdit" || curP == "DitIDE.SourceRun" || curP == "DitIDE.SourceFile" || curP == "DitIDE.ProjectFile") {
+					_regDeleteVal(base ++ "\" ++ ext, "");
+				}
+			} elseif(isProj) {
+				_table.push(activeExts, ext);
+				var uc = _clearLegacyExtOverrides(base, ext);
+				if(uc && uc != "DitIDE.ProjectFile") _table.push(lockedByUserChoice, ext ++ "(" ++ uc ++ ")");
+				_regDeleteTree(sfaRun);
+				_regSetSz(base ++ "\" ++ ext, "", "DitIDE.ProjectFile");
+				_regSetSz(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.ProjectFile", "");
+				_regSetSz(sfaEdit, "", "用 DitIDE 打开项目");
+				if(#iconVal > 0) _regSetSz(sfaEdit, "Icon", iconVal);
+				_regSetSz(sfaEdit ++ "\command", "", editCmd);
+			} elseif(act == "edit") {
+				_table.push(activeExts, ext);
+				var uc = _clearLegacyExtOverrides(base, ext);
+				if(uc && uc != "DitIDE.SourceEdit") _table.push(lockedByUserChoice, ext ++ "(" ++ uc ++ ")");
+				_regSetSz(base ++ "\" ++ ext, "", "DitIDE.SourceEdit");
+				_regSetSz(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceEdit", "");
+				_regSetSz(sfaEdit, "", "用 DitIDE 编辑");
+				if(#iconVal > 0) _regSetSz(sfaEdit, "Icon", iconVal);
+				_regSetSz(sfaEdit ++ "\command", "", editCmd);
+				if(runCmd) {
+					_regSetSz(sfaRun, "", "用 DIT 运行");
+					if(#iconVal > 0) _regSetSz(sfaRun, "Icon", iconVal);
+					_regSetSz(sfaRun ++ "\command", "", runCmd);
+				}
+			} elseif(act == "run") {
+				_table.push(activeExts, ext);
+				var uc = _clearLegacyExtOverrides(base, ext);
+				if(uc && uc != "DitIDE.SourceRun") _table.push(lockedByUserChoice, ext ++ "(" ++ uc ++ ")");
+				_regSetSz(base ++ "\" ++ ext, "", "DitIDE.SourceRun");
+				_regSetSz(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceRun", "");
+				_regSetSz(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceEdit", "");
+				if(runCmd) {
+					_regSetSz(sfaRun, "", "用 DIT 运行");
+					if(#iconVal > 0) _regSetSz(sfaRun, "Icon", iconVal);
+					_regSetSz(sfaRun ++ "\command", "", runCmd);
+				}
+				_regSetSz(sfaEdit, "", "用 DitIDE 编辑");
+				if(#iconVal > 0) _regSetSz(sfaEdit, "Icon", iconVal);
+				_regSetSz(sfaEdit ++ "\command", "", editCmd);
+			}
+		}
+
+		if(#activeExts > 0) {
+			_registerAppEntry(base, editCmd, iconVal, activeExts);
+		}
+
+		// 3. 文件夹右键菜单开关
+		if(opts.includeFolderMenu !== false && (editCount > 0 || runCount > 0 || projCount > 0 || opts.includeFolderMenu === true)) {
+			var dirCmd = _string.replace(editCmd, '"%1"', '"%1"');
+			var bgCmd  = _string.replace(editCmd, '"%1"', '"%V"');
+			_regSetSz(base ++ "\Directory\shell\DitIDE", "", "用 DitIDE 打开项目目录");
+			if(#iconVal > 0) _regSetSz(base ++ "\Directory\shell\DitIDE", "Icon", iconVal);
+			_regSetSz(base ++ "\Directory\shell\DitIDE\command", "", dirCmd);
+
+			_regSetSz(base ++ "\Directory\Background\shell\DitIDE", "", "用 DitIDE 打开项目目录");
+			if(#iconVal > 0) _regSetSz(base ++ "\Directory\Background\shell\DitIDE", "Icon", iconVal);
+			_regSetSz(base ++ "\Directory\Background\shell\DitIDE\command", "", bgCmd);
+		} elseif(opts.includeFolderMenu === false) {
+			_regDeleteTree(base ++ "\Directory\shell\DitIDE");
+			_regDeleteTree(base ++ "\Directory\Background\shell\DitIDE");
+		}
+
+		if(opts.notifyShell !== false && _apiSHChangeNotify) {
+			try { _apiSHChangeNotify(0x08000000/*SHCNE_ASSOCCHANGED*/, 0x1000/*SHCNF_FLUSH*/, null, null); } catch(e) {}
+		}
+		return true, { editCount = editCount + projCount; runCount = runCount; projCount = projCount; editCmd = editCmd; runCmd = runCmd; lockedByUserChoice = lockedByUserChoice };
+	};
+
+	// 生成 macOS .app Bundle Info.plist（含 7 语言 CFBundleDocumentTypes 文件关联声明，供 macOS LaunchServices 注册）
+	generateMacInfoPlist = function(opts) {
+		opts = opts || {};
+		var exts = opts.exts || _ALL_EXTS;
+		var extLines = {};
+		for(i = 1; #exts; 1) {
+			var e = _string.replace(exts[i], "^\.", "");
+			_table.push(extLines, '        <string>' ++ e ++ '</string>');
+		}
+		var parts = {
+			'<?xml version="1.0" encoding="UTF-8"?>';
+			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">';
+			'<plist version="1.0">';
+			'<dict>';
+			'  <key>CFBundleName</key><string>DitIDE</string>';
+			'  <key>CFBundleDisplayName</key><string>DitIDE</string>';
+			'  <key>CFBundleIdentifier</key><string>dev.dit.ditide</string>';
+			'  <key>CFBundleVersion</key><string>1.0.0</string>';
+			'  <key>CFBundleShortVersionString</key><string>1.0.0</string>';
+			'  <key>CFBundleExecutable</key><string>DitIDE</string>';
+			'  <key>CFBundlePackageType</key><string>APPL</string>';
+			'  <key>NSHighResolutionCapable</key><true/>';
+			'  <key>CFBundleDocumentTypes</key>';
+			'  <array>';
+			'    <dict>';
+			'      <key>CFBundleTypeName</key><string>DIT Source Script</string>';
+			'      <key>CFBundleTypeRole</key><string>Editor</string>';
+			'      <key>LSHandlerRank</key><string>Alternate</string>';
+			'      <key>CFBundleTypeExtensions</key>';
+			'      <array>';
+			_string.join(extLines, '\n');
+			'      </array>';
+			'    </dict>';
+			'  </array>';
+			'</dict>';
+			'</plist>';
+		};
+		return _string.join(parts, '\n') ++ '\n';
+	};
+
+	// macOS 用户态文件关联注册：在 ~/Applications/DitIDE.app 写入 Info.plist + 启动脚本并调用 lsregister 生效
+	registerMacAppBundle = function(opts) {
+		opts = opts || {};
+		var home = _string.getenv("HOME") || ".";
+		var appDir = opts.appBundleDir || _io.joinpath(home, "Applications/DitIDE.app");
+		var macDir = _io.joinpath(appDir, "Contents/MacOS");
+		try { ..fsys.createDir(macDir); } catch(e) {}
+		var plistPath = _io.joinpath(appDir, "Contents/Info.plist");
+		_string.save(plistPath, this.generateMacInfoPlist(opts));
+
+		var tgt = this.detectTargets();
+		var mode = opts.mode || tgt.recommendedMode;
+		var launchLine = (mode == "source" && tgt.mainScript)
+			? ('exec "' ++ tostring(tgt.ditExe) ++ '" run "' ++ tostring(tgt.mainScript) ++ '" "$@"')
+			: ('exec "' ++ tostring(tgt.compiledExe || tgt.ditExe) ++ '" "$@"');
+		var shText = '#!/bin/sh\n' ++ launchLine ++ '\n';
+		var binPath = _io.joinpath(macDir, "DitIDE");
+		_string.save(binPath, shText);
+		if(.._OS == "macos") {
+			try {
+				var fp = _io.popen('chmod +x "' ++ binPath ++ '" && /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "' ++ appDir ++ '" 2>&1', "r");
+				if(fp) fp.close();
+			} catch(e) {}
+		}
+		return true, appDir;
+	};
+
+	getStatus = function(regBase) {
+		if(.._OS == "macos") {
+			var home = _string.getenv("HOME") || ".";
+			var appDir = _io.joinpath(home, "Applications/DitIDE.app");
+			var plist = _io.joinpath(appDir, "Contents/Info.plist");
+			var bin = _io.joinpath(appDir, "Contents/MacOS/DitIDE");
+			var exists = _io.exist(plist) ? true : false;
+			var binTxt = exists ? (_string.load(bin) || "") : "";
+			return {
+				registered = exists;
+				command = exists ? appDir : "";
+				folderRegistered = exists;
+				aardioDefault = exists;
+				activeMode = exists ? (_string.indexOf(binTxt, "main.aardio") ? "source" : "compiled") : "none";
+			};
+		}
+		var base = regBase || "Software\Classes";
+		var cmd = _regGetSz(base ++ "\DitIDE.SourceEdit\shell\open\command", "")
+			|| _regGetSz(base ++ "\DitIDE.SourceRun\shell\open\command", "")
+			|| _regGetSz(base ++ "\DitIDE.ProjectFile\shell\open\command", "")
+			|| _regGetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "");
+		var folderCmd = _regGetSz(base ++ "\Directory\shell\DitIDE\command", "");
+		var aardioProgId = _regGetSz(base ++ "\.aardio", "");
+		var registered = (cmd != null && #cmd > 0);
+		var activeMode = "none";
+		if(registered) {
+			var lowCmd = _string.lower(cmd);
+			activeMode = (_string.indexOf(lowCmd, "main.aardio") || _string.indexOf(lowCmd, "studio_host.aardio") || _string.indexOf(lowCmd, "launcher.exe")) ? "source" : "compiled";
+		}
+		return {
+			registered = registered;
+			command = cmd || "";
+			folderRegistered = (folderCmd != null && #folderCmd > 0);
+			aardioDefault = (aardioProgId == "DitIDE.SourceFile" || aardioProgId == "DitIDE.SourceEdit" || aardioProgId == "DitIDE.SourceRun");
+			activeMode = activeMode;
+		};
+	};
+
+	// 注册 Windows 文件关联与右键菜单（仅 HKCU，无需管理员权限）
+	// opts = { mode = "compiled"|"source", defaultAllExts = false, includeFolderMenu = true, regBase = null, notifyShell = true }
+	register = function(opts) {
+		opts = opts || {};
+		if(.._OS == "macos") return this.registerMacAppBundle(opts);
+		var base = opts.regBase || "Software\Classes";
+		var tgt = this.detectTargets();
+		var mode = opts.mode || tgt.recommendedMode;
+		var cmd = (mode == "source") ? (tgt.sourceCmd || tgt.compiledCmd) : (tgt.compiledCmd || tgt.sourceCmd);
+		if(!cmd || #cmd == 0) {
+			return false, "未找到可用的 DitIDE.exe 或 main.aardio 入口路径";
+		}
+		var iconVal = tgt.iconPath || "";
+
+		// 1. 注册 ProgID: DitIDE.SourceFile
+		var ok, err = _regSetSz(base ++ "\DitIDE.SourceFile", "", "DIT 多语言脚本源码");
+		if(!ok) return false, err;
+		if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceFile\DefaultIcon", "", iconVal);
+		ok, err = _regSetSz(base ++ "\DitIDE.SourceFile\shell\open", "", "用 DitIDE 打开");
+		if(!ok) return false, err;
+		if(#iconVal > 0) _regSetSz(base ++ "\DitIDE.SourceFile\shell\open", "Icon", iconVal);
+		ok, err = _regSetSz(base ++ "\DitIDE.SourceFile\shell\open\command", "", cmd);
+		if(!ok) return false, err;
+
+		// 2. 为 7 大语言扩展名注册 SystemFileAssociations 右键菜单 + OpenWithProgids（以及默认双击打开）
+		var exts = opts.exts || _ALL_EXTS;
+		for(i = 1; #exts; 1) {
+			var ext = exts[i];
+			var sfaKey = base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE";
+			_regSetSz(sfaKey, "", "用 DitIDE 打开");
+			if(#iconVal > 0) _regSetSz(sfaKey, "Icon", iconVal);
+			_regSetSz(sfaKey ++ "\command", "", cmd);
+
+			// OpenWithProgids 允许在 Windows「打开方式」列表中直接显示 DitIDE
+			_regSetSz(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceFile", "");
+
+			var isPrimary = (ext == ".aardio" || ext == ".aproj");
+			if(isPrimary || opts.defaultAllExts) {
+				_clearLegacyExtOverrides(base, ext);
+				_regSetSz(base ++ "\" ++ ext, "", "DitIDE.SourceFile");
+			}
+		}
+		_registerAppEntry(base, cmd, iconVal, exts);
+
+		// 3. 注册文件夹右键菜单「用 DitIDE 打开项目目录」
+		if(opts.includeFolderMenu !== false) {
+			var dirCmd = _string.replace(cmd, '"%1"', '"%1"');
+			var bgCmd  = _string.replace(cmd, '"%1"', '"%V"');
+			_regSetSz(base ++ "\Directory\shell\DitIDE", "", "用 DitIDE 打开项目目录");
+			if(#iconVal > 0) _regSetSz(base ++ "\Directory\shell\DitIDE", "Icon", iconVal);
+			_regSetSz(base ++ "\Directory\shell\DitIDE\command", "", dirCmd);
+
+			_regSetSz(base ++ "\Directory\Background\shell\DitIDE", "", "用 DitIDE 打开项目目录");
+			if(#iconVal > 0) _regSetSz(base ++ "\Directory\Background\shell\DitIDE", "Icon", iconVal);
+			_regSetSz(base ++ "\Directory\Background\shell\DitIDE\command", "", bgCmd);
+		}
+
+		if(opts.notifyShell !== false) {
+			try { _apiSHChangeNotify(0x08000000/*SHCNE_ASSOCCHANGED*/, 0x1000/*SHCNF_FLUSH*/, null, null); } catch(e) {}
+		}
+		return true, cmd;
+	};
+
+	// 清理全部 DitIDE 文件关联与右键菜单注册表项
+	unregister = function(opts) {
+		opts = opts || {};
+		if(.._OS == "macos") {
+			var home = _string.getenv("HOME") || ".";
+			var appDir = opts.appBundleDir || _io.joinpath(home, "Applications/DitIDE.app");
+			try { var fp = _io.popen('rm -rf "' ++ appDir ++ '"', "r"); if(fp) fp.close(); } catch(e) {}
+			return true;
+		}
+		var base = opts.regBase || "Software\Classes";
+		_regDeleteTree(base ++ "\DitIDE.SourceFile");
+		_regDeleteTree(base ++ "\DitIDE.SourceEdit");
+		_regDeleteTree(base ++ "\DitIDE.SourceRun");
+		_regDeleteTree(base ++ "\DitIDE.ProjectFile");
+		_regDeleteTree(base ++ "\Applications\DitIDE.exe");
+		_regDeleteTree(base ++ "\Directory\shell\DitIDE");
+		_regDeleteTree(base ++ "\Directory\Background\shell\DitIDE");
+
+		var exts = opts.exts || _ALL_EXTS;
+		for(i = 1; #exts; 1) {
+			var ext = exts[i];
+			_regDeleteTree(base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE");
+			_regDeleteTree(base ++ "\SystemFileAssociations\" ++ ext ++ "\shell\DitIDE_Run");
+			_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceFile");
+			_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceEdit");
+			_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.SourceRun");
+			_regDeleteVal(base ++ "\" ++ ext ++ "\OpenWithProgids", "DitIDE.ProjectFile");
+			var curProg = _regGetSz(base ++ "\" ++ ext, "");
+			if(curProg == "DitIDE.SourceFile" || curProg == "DitIDE.SourceEdit" || curProg == "DitIDE.SourceRun" || curProg == "DitIDE.ProjectFile") {
+				_regDeleteVal(base ++ "\" ++ ext, "");
+			}
+		}
+
+		if(opts.notifyShell !== false) {
+			try { _apiSHChangeNotify(0x08000000/*SHCNE_ASSOCCHANGED*/, 0x1000/*SHCNF_FLUSH*/, null, null); } catch(e) {}
+		}
+		return true;
+	};
+}

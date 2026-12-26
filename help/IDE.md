@@ -4,7 +4,7 @@ DIT Studio（`ide/`）为完全独立源码，**不内嵌于 `dit` 内核**，�
 
 ## 三种启动方式
 
-1. **纯源码桌面启动（推荐）**：双击根目录 `launcher.exe`（或运行 `ide\start-studio.cmd`），直接通过 `bin\dit*.exe` 解析运行纯 aardio 源码 `ide\runtime\studio_host.aardio` 启动原生 WebView2 窗口（零 C IDE 桌面壳）。
+1. **纯源码桌面启动与免编译文件关联（推荐）**：双击根目录 `launcher.exe`（或运行 `ide\start-studio.cmd`），直接通过 `bin\dit*.exe` 解析运行纯 aardio 源码 `ide\runtime\studio_host.aardio` 启动原生 Direct2D/DirectWrite（macOS 为 CoreGraphics/CoreText）GPUI 窗口（零 WebView2、零 C IDE 桌面壳）；免编译文件关联自动写入 `launcher.exe --ide "%1"`（编辑）与 `launcher.exe "%1"`（直接运行），全程零黑窗。
 2. **纯 API 与独立前端分离模式**：
    - 运行 `ide\start-studio-api-only.cmd` 仅启动 `dit serve` 纯 API 引擎；
    - 用任意 HTTP 静态服务器托管 `ide\web\`，访问 `http://<host>/?api=ws://127.0.0.1:9123/ws&token=dit-dev` 即可对接。

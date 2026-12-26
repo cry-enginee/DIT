@@ -8,7 +8,7 @@
 distribuild/
 ├── launcher.exe # 零黑窗桌面启动入口（PE GUI 子系统：双击启动 DIT Studio，或静默运行 GUI 脚本；CLI 请统一使用 bin\dit.exe）
 ├── bin/         # DIT 核心引擎 (Windows x64/x86, Linux x64/ARM64, macOS x64/ARM64) 与独立打包宿主 runners/
-├── ide/         # 独立可运行的 DIT Studio 源码 (web/ + runtime/ + extensions/vscode/)
+├── ide/         # 纯 aardio GPUI 原生硬件加速 IDE 源码（零 WebView、免编译直跑：runtime/ + runtime/lib/ditide/ + assets/ + extensions/vscode/）
 ├── plugins/     # 动态多语言 Agent 插件包 (plugin.json + main.{lua,aardio} + SKILL.md，支持热重载)
 ├── lib/         # 按语言分目录的标准库 (lib/aardio/、lib/lua/、lib/php/ 等，各语言运行时自动去语言前缀映射)
 ├── example/     # 开箱即跑示例 (dit 多语言性能基准 / hpsocket / aardio / lua / php / polyglot / tests)

@@ -1,0 +1,666 @@
+// lib/ditide/workspace/ai_client.aardio
+// M6 升级：内置 6 大中美/本地模型预设 + 持久化配置 + 后台线程真 SSE 流式分片推送
+
+import JSON;
+import fsys;
+import inet.http;
+
+namespace ditide.workspace;
+
+var _string = ..string;
+var _io = ..io;
+var _json = ..JSON;
+var _thread = ..thread;
+var _raw = ..raw;
+
+// 内置主流 OpenAI 兼容模型预设（永不内置 Key）
+var _presets = {
+	{ id = "ollama";      group = "本地 / 自定义"; label = "Ollama（本地模型 · 免 Key）";     baseUrl = "http://127.0.0.1:11434/v1";                         model = "qwen2.5-coder:7b" };
+	{ id = "lmstudio";    group = "本地 / 自定义"; label = "LM Studio（本地服务 · 免 Key）";  baseUrl = "http://127.0.0.1:1234/v1";                          model = "local-model" };
+	{ id = "custom";      group = "本地 / 自定义"; label = "自定义 OpenAI 兼容接口";          baseUrl = "http://127.0.0.1:8000/v1";                          model = "custom-model" };
+	{ id = "deepseek";    group = "中国大陆模型";  label = "DeepSeek（深度求索）";            baseUrl = "https://api.deepseek.com/v1";                       model = "deepseek-chat" };
+	{ id = "qwen";        group = "中国大陆模型";  label = "通义千问 Qwen（阿里云百炼）";      baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1"; model = "qwen-plus" };
+	{ id = "zhipu";       group = "中国大陆模型";  label = "智谱清言 GLM（BigModel）";        baseUrl = "https://open.bigmodel.cn/api/paas/v4";              model = "glm-4-plus" };
+	{ id = "moonshot";    group = "中国大陆模型";  label = "Kimi（月之暗面 Moonshot）";       baseUrl = "https://api.moonshot.cn/v1";                        model = "moonshot-v1-8k" };
+	{ id = "doubao";      group = "中国大陆模型";  label = "豆包（火山方舟 Volcengine Ark）";  baseUrl = "https://ark.cn-beijing.volces.com/api/v3";          model = "doubao-pro-32k" };
+	{ id = "siliconflow"; group = "中国大陆模型";  label = "硅基流动 SiliconFlow";            baseUrl = "https://api.siliconflow.cn/v1";                     model = "Qwen/Qwen2.5-Coder-32B-Instruct" };
+	{ id = "minimax";     group = "中国大陆模型";  label = "MiniMax（海螺开放平台）";          baseUrl = "https://api.minimax.chat/v1";                       model = "abab6.5s-chat" };
+	{ id = "openai";      group = "海外国际模型";  label = "OpenAI（GPT / o4）";              baseUrl = "https://api.openai.com/v1";                         model = "gpt-4o-mini" };
+	{ id = "gemini";      group = "海外国际模型";  label = "Google Gemini（OpenAI 兼容）";    baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai"; model = "gemini-2.5-flash" };
+	{ id = "openrouter";  group = "海外国际模型";  label = "OpenRouter（Claude / GPT）";      baseUrl = "https://openrouter.ai/api/v1";                      model = "anthropic/claude-3.5-sonnet" };
+	{ id = "xai";         group = "海外国际模型";  label = "xAI Grok";                        baseUrl = "https://api.x.ai/v1";                               model = "grok-2-latest" };
+	{ id = "groq";        group = "海外国际模型";  label = "Groq（高速推理）";                baseUrl = "https://api.groq.com/openai/v1";                    model = "llama-3.3-70b-versatile" };
+};
+PROVIDER_PRESETS = _presets;
+
+var _isLocalEndpoint = function(url, providerId) {
+	if(providerId == "ollama" || providerId == "lmstudio") return true;
+	var low = _string.lower(url || "");
+	if(_string.indexOf(low, "127.0.0.1") != null
+		|| _string.indexOf(low, "localhost") != null
+		|| _string.indexOf(low, "0.0.0.0") != null
+		|| _string.indexOf(low, "://192.168.") != null
+		|| _string.indexOf(low, "://10.") != null
+		|| _string.find(low, "://172\.(1[6-9]|2[0-9]|3[0-1])\.") != null
+		|| _string.indexOf(low, ".local") != null) {
+		return true;
+	}
+	if(providerId == "custom" && _string.startWith(low, "http://")) return true;
+	return false;
+};
+
+var _defaultProviderFile = function() {
+	var localApp = (.._OS == "macos")
+		? _io.joinpath(_string.getenv("HOME") || ".", "Library/Application Support")
+		: (_string.getenv("LOCALAPPDATA") || _string.getenv("HOME") || ".");
+	var dir = _io.joinpath(localApp, "DitIDE");
+	try { ..fsys.createDir(dir); } catch(e) {}
+	return _io.joinpath(dir, "ai_providers.json");
+};
+
+var _loadConfig = function(rootDir, customCfgPath) {
+	var cfg = {
+		providerId = "deepseek";
+		baseUrl = _string.getenv("DIT_AI_BASE_URL") || _string.getenv("OPENAI_BASE_URL") || "https://api.deepseek.com/v1";
+		apiKey  = _string.getenv("DIT_AI_API_KEY") || _string.getenv("OPENAI_API_KEY") || "";
+		model   = _string.getenv("DIT_AI_MODEL") || "deepseek-chat";
+		contextLength  = 32768;
+		historyTurns   = 8;
+		temperature    = 0.2;
+		supportsVision = true;
+	};
+	var paths = { customCfgPath; _defaultProviderFile(); _io.joinpath(rootDir || ".", ".ditide_ai.json") };
+	for(i = 1; #paths; 1) {
+		var p = paths[i];
+		if(p && _io.exist(p)) {
+			var txt = _string.load(p);
+			if(txt && #txt > 0) {
+				try {
+					var parsed = _json.parse(txt);
+					if(parsed && ..type(parsed) == "table") {
+						for(k, v in parsed) if(v !== null) cfg[k] = v;
+					}
+				} catch(e) {}
+			}
+		}
+	}
+	if(!tonumber(cfg.contextLength)) cfg.contextLength = 32768;
+	if(cfg.historyTurns === null) cfg.historyTurns = 8;
+	if(cfg.temperature === null) cfg.temperature = 0.2;
+	if(cfg.supportsVision === null) cfg.supportsVision = true;
+	return cfg;
+};
+
+var _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var _encodeBase64 = function(data) {
+	if(!data || #data == 0) return "";
+	var out = {};
+	var n = #data;
+	var i = 1;
+	while(i <= n) {
+		var b1 = data[i];
+		var b2 = (i + 1 <= n) ? data[i + 1] : 0;
+		var b3 = (i + 2 <= n) ? data[i + 2] : 0;
+		var trip = (b1 << 16) | (b2 << 8) | b3;
+		var c1 = ((trip >> 18) & 63) + 1;
+		var c2 = ((trip >> 12) & 63) + 1;
+		var c3 = ((trip >> 6) & 63) + 1;
+		var c4 = (trip & 63) + 1;
+		..table.push(out, _string.slice(_B64, c1, c1));
+		..table.push(out, _string.slice(_B64, c2, c2));
+		..table.push(out, (i + 1 <= n) ? _string.slice(_B64, c3, c3) : "=");
+		..table.push(out, (i + 2 <= n) ? _string.slice(_B64, c4, c4) : "=");
+		i += 3;
+	}
+	return _string.join(out, "");
+};
+
+var _imageToDataUrl = function(imgPath) {
+	if(!imgPath || !_io.exist(imgPath)) return null;
+	var bin = _string.load(imgPath);
+	if(!bin || #bin == 0 || #bin > 8 * 1024 * 1024) return null;
+	var ext = _string.lower(_io.splitpath(imgPath).ext || ".png");
+	var mime = "image/png";
+	if(ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+	elseif(ext == ".webp") mime = "image/webp";
+	elseif(ext == ".gif") mime = "image/gif";
+	return "data:" ++ mime ++ ";base64," ++ _encodeBase64(bin);
+};
+
+var _validateBaseUrl = function(url) {
+	var u = _string.trim(tostring(url || ""));
+	if(#u == 0) return false, "接口地址 (Base URL) 为空，请在上方填写有效的 http:// 或 https:// 地址。";
+	var low = _string.lower(u);
+	if(!_string.startWith(low, "http://") && !_string.startWith(low, "https://")) {
+		var sepPos = _string.indexOf(u, "://");
+		var hint = sepPos ? ("http://" ++ _string.slice(u, sepPos + 3)) : ("http://" ++ u);
+		return false, _string.format("接口地址协议头无效 (`%s`)：必须以 `http://` 或 `https://` 开头（例如 `%s`）。", u, hint);
+	}
+	return true, _string.replace(u, "/+$", "");
+};
+
+var _formatLlmHttpError = function(reqUrl, statusCode, respBody, isLocal, modelName) {
+	var apiMsg = "";
+	if(respBody && #respBody > 0) {
+		try {
+			var obj = _json.parse(respBody);
+			if(obj && obj.error) {
+				if(..type(obj.error) == "table") apiMsg = tostring(obj.error.message || obj.error.type || obj.error.code || "");
+				else apiMsg = tostring(obj.error);
+			} elseif(obj && obj.message) {
+				apiMsg = tostring(obj.message);
+			}
+		} catch(e) {}
+		if(#apiMsg == 0) apiMsg = _string.slice(_string.trim(respBody), 1, 240);
+	}
+	var lowMsg = _string.lower(apiMsg);
+	var sc = tonumber(statusCode) || 0;
+	var title = "❌ 模型请求失败";
+	var advice = "请检查接口地址、模型名称与网络连通性，或点击模型配置里的「⚡ 测试」诊断。";
+	if(sc == 401 || sc == 403) {
+		title = "❌ 鉴权失败 (HTTP " ++ tostring(sc) ++ ")";
+		advice = "API Key 无效、已过期或无权访问该模型，请在模型配置中核对 Key。";
+	} elseif(sc == 404) {
+		title = "❌ 模型或接口路径不存在 (HTTP 404)";
+		advice = _string.format("请确认模型名 `%s` 是否正确（可点「🔍 探测模型」自动获取），或检查 Base URL 是否缺少 `/v1`。", tostring(modelName || ""));
+	} elseif(sc == 400) {
+		if(_string.indexOf(lowMsg, "context") != null || _string.indexOf(lowMsg, "token") != null || _string.indexOf(lowMsg, "length") != null) {
+			title = "❌ 上下文长度超出模型上限 (HTTP 400)";
+			advice = "请调小上方「上下文」窗口或「历史轮数」，或精简附带的代码上下文后重试。";
+		} elseif(_string.indexOf(lowMsg, "image") != null || _string.indexOf(lowMsg, "vision") != null || _string.indexOf(lowMsg, "multimodal") != null) {
+			title = "❌ 当前模型不支持图片输入 (HTTP 400)";
+			advice = "请关闭配置栏中的「🖼 图片」开关，或切换支持多模态的模型（如 Gemini Flash / Qwen-VL / GPT-4o）。";
+		} else {
+			title = "❌ 请求参数被服务端拒绝 (HTTP 400)";
+			advice = "请检查模型名、温度与上下文配置是否符合该接口规范。";
+		}
+	} elseif(sc == 429) {
+		title = "⚠ 请求频率或额度超限 (HTTP 429)";
+		advice = "触发限流或余额不足，请稍后重试或检查平台配额。";
+	} elseif(sc >= 500) {
+		title = "❌ 模型服务端内部错误 (HTTP " ++ tostring(sc) ++ ")";
+		advice = isLocal ? "本地推理服务 (Ollama / LM Studio / vLLM) 返回异常，请查看服务终端日志或检查显存是否不足。" : "远端模型服务暂时不可用，请稍后重试。";
+	} elseif(sc == 0) {
+		title = isLocal ? "❌ 无法连接本地/局域网模型服务" : "❌ 无法连接远端模型接口";
+		advice = isLocal
+			? "请确认目标主机的 Ollama / LM Studio / vLLM 已启动且监听 0.0.0.0，端口未被防火墙拦截；可点「⚡ 测试」验证。"
+			: "请检查网络连接、代理设置或接口地址拼写。";
+	}
+	var lines = {
+		"### " ++ title;
+		"- **请求地址**：`" ++ tostring(reqUrl || "") ++ "`";
+		"- **当前模型**：`" ++ tostring(modelName || "") ++ "`";
+	};
+	if(#apiMsg > 0) ..table.push(lines, "- **服务端返回**：" ++ apiMsg);
+	..table.push(lines, "- **处理建议**：" ++ advice);
+	return _string.join(lines, '\n');
+};
+
+class AiClient {
+	ctor(rootDir, bridge, customCfgPath) {
+		this.rootDir = rootDir || ".";
+		this.bridge = bridge;
+		this.cfgPath = customCfgPath || _defaultProviderFile();
+		this.config = _loadConfig(this.rootDir, customCfgPath);
+		this.probedModels = {};
+		this.streamSeq = 0;
+		this.activeStream = null;
+	};
+
+	getPresets = function() { return _presets; };
+
+	selectPreset = function(presetId) {
+		for(i = 1; #_presets; 1) {
+			var pr = _presets[i];
+			if(pr.id == presetId) {
+				this.config.providerId = pr.id;
+				this.config.baseUrl = pr.baseUrl;
+				this.config.model = pr.model;
+				this.saveConfig();
+				return pr;
+			}
+		}
+		return null;
+	};
+
+	cyclePreset = function() {
+		var cur = this.config.providerId || "deepseek";
+		for(i = 1; #_presets; 1) {
+			if(_presets[i].id == cur) {
+				var nxt = _presets[(i % #_presets) + 1];
+				return this.selectPreset(nxt.id);
+			}
+		}
+		return this.selectPreset(_presets[1].id);
+	};
+
+	saveConfig = function() {
+		try {
+			_string.save(this.cfgPath, _json.stringify(this.config, true));
+			return true;
+		} catch(e) { return false; }
+	};
+
+	hasRemoteKey = function() {
+		if(this.config && _isLocalEndpoint(this.config.baseUrl, this.config.providerId)) return true;
+		return this.config && this.config.apiKey && #this.config.apiKey > 8;
+	};
+
+	isLocalModel = function() {
+		return this.config && _isLocalEndpoint(this.config.baseUrl, this.config.providerId);
+	};
+
+	// 主动探测当前 LLM 服务端点全部可用模型（兼容 OpenAI /v1/models 与 Ollama 原生 /api/tags）
+	probeModels = function() {
+		var getMs = function() { return (..time && ..time.tick) ? ..time.tick() : 0; };
+		var t0 = getMs();
+		var okUrl, baseOrErr = _validateBaseUrl(this.config.baseUrl);
+		if(!okUrl) return { ok = false; latencyMs = 0; models = {}; endpoint = tostring(this.config.baseUrl || ""); message = "✕ " ++ baseOrErr };
+		var base = baseOrErr;
+
+		var key = this.config.apiKey || "";
+		var hdr = (#key > 0) ? ("Authorization: Bearer " ++ key) : null;
+
+		var parseModelsFromJson = function(rawJson) {
+			var list = {};
+			var seen = {};
+			if(!rawJson || #rawJson == 0) return list;
+			try {
+				var obj = _json.parse(rawJson);
+				var pushUnique = function(id) {
+					id = _string.trim(tostring(id || ""));
+					if(#id > 0 && !seen[id]) { seen[id] = true; ..table.push(list, id); }
+				};
+				if(obj && obj.data && ..type(obj.data) == "table") {
+					for(i = 1; ..math.min(80, #obj.data); 1) {
+						if(obj.data[i]) pushUnique(obj.data[i].id || obj.data[i].name);
+					}
+				} elseif(obj && obj.models && ..type(obj.models) == "table") {
+					for(i = 1; ..math.min(80, #obj.models); 1) {
+						if(obj.models[i]) pushUnique(obj.models[i].name || obj.models[i].model || obj.models[i].id);
+					}
+				}
+			} catch(e) {}
+			return list;
+		};
+
+		var fetchUrl = function(u) {
+			var body, errMsg, errCode, sc = null, "", 0, 0;
+			try {
+				var http = ..inet.http();
+				http.setTimeouts(2500, 3500, 6000);
+				body, errMsg, errCode = http.get(u, hdr);
+				sc = tonumber(http.statusCode) || 0;
+				http.close();
+			} catch(e) { body = null; errMsg = tostring(e); }
+			return body, sc, tostring(errMsg || ""), tonumber(errCode) || 0;
+		};
+
+		var modelsUrl = base ++ "/models";
+		var usedUrl = modelsUrl;
+		var resp, sc, errMsg, errCode = fetchUrl(modelsUrl);
+		var models = parseModelsFromJson(resp);
+
+		// 若 /v1/models 未返回模型且为本地或含 /v1，自动尝试 Ollama 原生 /api/tags
+		if(#models == 0 && (_string.endWith(_string.lower(base), "/v1") || this.config.providerId == "ollama")) {
+			var rootHost = _string.replace(base, "/[Vv]1$", "");
+			var tagsUrl = rootHost ++ "/api/tags";
+			var resp2, sc2, errMsg2, errCode2 = fetchUrl(tagsUrl);
+			var m2 = parseModelsFromJson(resp2);
+			if(#m2 > 0) {
+				models = m2;
+				resp = resp2;
+				sc = sc2;
+				errMsg = errMsg2;
+				errCode = errCode2;
+				usedUrl = tagsUrl;
+			}
+		}
+
+		var ms = getMs() - t0;
+		if(#models > 0) {
+			this.probedModels = models;
+			if(!this.config.model || #this.config.model == 0) {
+				this.config.model = models[1];
+			}
+			return {
+				ok = true;
+				latencyMs = ms;
+				models = models;
+				endpoint = usedUrl;
+				message = _string.format("✓ 探测到 %d 个模型 (%dms · %s)", #models, ms, models[1]);
+			};
+		}
+		if(sc >= 200 && sc < 300 && resp && #resp > 0) {
+			return {
+				ok = true;
+				latencyMs = ms;
+				models = {};
+				endpoint = usedUrl;
+				message = _string.format("✓ 端点已连通 (%dms)，但服务端未公开模型列表", ms);
+			};
+		}
+		var detail = "";
+		if(errCode == 12029) {
+			detail = "目标端口拒绝连接 (12029)：请确认服务已启动、端口正确（Ollama 需 OLLAMA_HOST=0.0.0.0:11434，LM Studio 默认 1234）";
+		} elseif(errCode == 12002) {
+			detail = "连接超时 (12002)：请检查目标主机网络与防火墙";
+		} elseif(sc == 401 || sc == 403) {
+			detail = _string.format("鉴权失败 (HTTP %d)：请核对 API Key", sc);
+		} elseif(sc == 404) {
+			detail = "接口路径不存在 (HTTP 404)：请检查 Base URL 是否缺少 /v1";
+		} elseif(sc >= 400) {
+			detail = _string.format("服务端返回 HTTP %d", sc);
+		} elseif(#errMsg > 0) {
+			detail = errMsg;
+		} else {
+			detail = "请检查地址/Key 或目标服务是否启动";
+		}
+		return {
+			ok = false;
+			latencyMs = ms;
+			models = {};
+			endpoint = usedUrl;
+			message = _string.format("✕ 探测失败 %s (%dms) — %s", usedUrl, ms, detail);
+		};
+	};
+
+	// 实测本地/云端模型端点连通性与模型发现（供 BYOK 抽屉 ⚡ 测试按钮与自动化校验使用）
+	testConnection = function() {
+		var r = this.probeModels();
+		if(r.ok) {
+			r.message = _string.format("✓ 连接成功 (%dms, 发现 %d 个模型%s)", r.latencyMs, #r.models, (#r.models > 0 ? (": " ++ r.models[1]) : ""));
+		}
+		return r;
+	};
+
+	isStreaming = function() {
+		return this.activeStream != null;
+	};
+
+	// 启动后台异步流式问答（支持本地/局域网无 Key、多轮上下文窗口、温度参数与多模态图片 Vision Base64）
+	askStreamAsync = function(prompt, codeContext, filePath, onChunk, onDone, extraOpts) {
+		prompt = _string.trim(prompt || "");
+		extraOpts = extraOpts || {};
+		var images = extraOpts.images || {};
+		if(#prompt == 0 && #images == 0) return false;
+		if(#prompt == 0) prompt = "请分析这张图片并给出代码或建议。";
+		this.streamSeq += 1;
+		var sid = this.streamSeq;
+		var qKey = "ditide_ai_chunks_" ++ tostring(sid);
+		var dKey = "ditide_ai_done_" ++ tostring(sid);
+		_thread.set(qKey, "");
+		_thread.set(dKey, false);
+
+		var isLocal = _isLocalEndpoint(this.config.baseUrl, this.config.providerId);
+		var useHttp = isLocal || (this.config.apiKey && #this.config.apiKey > 8);
+		var okUrl, baseOrErr = _validateBaseUrl(this.config.baseUrl);
+		if(useHttp && !okUrl) {
+			var errMd = '### ❌ 接口地址格式错误\n- **问题详情**：' ++ baseOrErr ++ '\n- **处理建议**：请点击下方「⚙ 打开模型配置」修正地址后点「保存配置」。';
+			if(onChunk) onChunk(errMd, errMd);
+			if(onDone) onDone(errMd);
+			return true;
+		}
+		var url = (okUrl ? baseOrErr : _string.replace(this.config.baseUrl || "", "/+$", "")) ++ "/chat/completions";
+		var apiKey = this.config.apiKey || "";
+		var model = this.config.model || "deepseek-chat";
+		var ditExe = this.bridge ? this.bridge.ditExe : "dit.exe";
+
+		var ctxLen = tonumber(this.config.contextLength);
+		if(ctxLen === null) ctxLen = 131072;
+		var histTurns = tonumber(this.config.historyTurns);
+		if(histTurns === null) histTurns = 8;
+		var temp = tonumber(this.config.temperature);
+		if(temp === null) temp = 0.2;
+		// 支持超大上下文窗口（最高 2M / 自动模式按 600K 字符上限透传，不人为卡死在 120K）
+		var maxCodeChars = (ctxLen <= 0)
+			? 600000
+			: ..math.min(600000, ..math.max(4000, ..math.floor(ctxLen * 1.6)));
+
+		var sysP = "You are DitIDE's built-in AI coding assistant for DIT (aardio/Lua/C/JS/PHP). Reply concisely in Chinese with Markdown.";
+		var reqMsgs = { { role = "system"; content = sysP } };
+		var hist = extraOpts.history;
+		if(hist && histTurns > 0 && #hist > 0) {
+			var maxItems = histTurns * 2;
+			var startH = ..math.max(1, #hist - maxItems + 1);
+			for(hi = startH; #hist; 1) {
+				var hm = hist[hi];
+				if(hm && hm.text && #hm.text > 0) {
+					var rRole = (hm.role == "user") ? "user" : "assistant";
+					..table.push(reqMsgs, { role = rRole; content = _string.slice(tostring(hm.text), 1, 6000) });
+				}
+			}
+		}
+
+		var userMsg = prompt;
+		if(codeContext && #codeContext > 0) {
+			userMsg = userMsg ++ '\n\nFile (' ++ tostring(filePath || "") ++ '):\n```\n' ++ _string.slice(codeContext, 1, maxCodeChars) ++ '\n```';
+		}
+
+		var userContent = userMsg;
+		if(this.config.supportsVision !== false && #images > 0) {
+			var parts = { { type = "text"; text = userMsg } };
+			for(ii = 1; ..math.min(4, #images); 1) {
+				var dUrl = _imageToDataUrl(images[ii]);
+				if(dUrl) ..table.push(parts, { type = "image_url"; image_url = { url = dUrl } });
+			}
+			if(#parts > 1) userContent = parts;
+		}
+		..table.push(reqMsgs, { role = "user"; content = userContent });
+		var reqBodyJson = _json.stringify({
+			model = model;
+			stream = true;
+			messages = reqMsgs;
+			temperature = temp;
+		});
+
+		var hThread = _thread.create(function(useRem, isLoc, reqUrl, key, modelName, bodyJson, exe, prm, chunkKey, doneKey) {
+			var pushChunk = function(delta) {
+				if(!delta || #delta == 0) return;
+				var prev = thread.get(chunkKey) || "";
+				thread.set(chunkKey, prev ++ delta);
+			};
+
+			var formatErr = function(sc, body) {
+				var apiMsg = "";
+				if(body && #body > 0) {
+					try {
+						import JSON;
+						var obj = JSON.parse(body);
+						if(obj && obj.error) {
+							apiMsg = (type(obj.error) == "table")
+								? tostring(obj.error.message || obj.error.type || obj.error.code || "")
+								: tostring(obj.error);
+						} elseif(obj && obj.message) {
+							apiMsg = tostring(obj.message);
+						}
+					} catch(e) {}
+					if(#apiMsg == 0) apiMsg = string.slice(string.trim(body), 1, 240);
+				}
+				var low = string.lower(apiMsg);
+				var title = "❌ 模型请求失败";
+				var advice = "请检查接口地址、模型名称与网络连通性，或点击「⚡ 测试」诊断。";
+				if(sc == 401 || sc == 403) {
+					title = "❌ 鉴权失败 (HTTP " ++ tostring(sc) ++ ")";
+					advice = "API Key 无效、已过期或无权访问该模型，请核对 Key。";
+				} elseif(sc == 404) {
+					title = "❌ 模型或接口路径不存在 (HTTP 404)";
+					advice = "请点「🔍 探测模型」选择有效模型名，或检查 Base URL 是否缺少 `/v1`。";
+				} elseif(sc == 400) {
+					if(string.indexOf(low, "context") != null || string.indexOf(low, "token") != null || string.indexOf(low, "length") != null) {
+						title = "❌ 上下文长度超出模型上限 (HTTP 400)";
+						advice = "请调小「上下文」窗口或「历史轮数」后重试。";
+					} elseif(string.indexOf(low, "image") != null || string.indexOf(low, "vision") != null) {
+						title = "❌ 当前模型不支持图片输入 (HTTP 400)";
+						advice = "请关闭「🖼 图片」开关，或切换多模态模型。";
+					} else {
+						title = "❌ 请求参数错误 (HTTP 400)";
+					}
+				} elseif(sc == 429) {
+					title = "⚠ 请求限流或额度不足 (HTTP 429)";
+					advice = "请稍后重试或检查账户配额。";
+				} elseif(sc >= 500) {
+					title = "❌ 模型服务端内部错误 (HTTP " ++ tostring(sc) ++ ")";
+					advice = isLoc ? "本地推理服务返回 5xx，请检查 Ollama / LM Studio 日志或显存占用。" : "远端服务暂时不可用，请稍后重试。";
+				} elseif(sc == 0) {
+					title = isLoc ? "❌ 无法连接本地/局域网模型服务" : "❌ 无法连接远端模型接口";
+					advice = isLoc
+						? "请确认目标机器服务已启动、端口正确且防火墙放行；可点「⚡ 测试」排查。"
+						: "请检查网络/代理与接口地址拼写。";
+				}
+				var out = "### " ++ title ++ '\n- **请求地址**：`' ++ tostring(reqUrl || "") ++ '`\n- **模型**：`' ++ tostring(modelName || "") ++ '`';
+				if(#apiMsg > 0) out = out ++ '\n- **服务端返回**：' ++ apiMsg;
+				out = out ++ '\n- **处理建议**：' ++ advice;
+				return out;
+			};
+
+			if(useRem) {
+				try {
+					import inet.http;
+					import JSON;
+					var http = inet.http();
+					http.setTimeouts(3000, 15000, 60000);
+					var hdr = (#key > 0)
+						? ('Content-Type: application/json\r\nAuthorization: Bearer ' ++ key)
+						: 'Content-Type: application/json';
+					var resp, netErr, netCode = http.post(reqUrl, bodyJson, hdr);
+					var sc = tonumber(http.statusCode) || 0;
+					http.close();
+					if(sc >= 400) {
+						pushChunk(formatErr(sc, resp || ""));
+					} elseif(resp && #resp > 0) {
+						if(string.indexOf(resp, "data:")) {
+							var norm = string.replace(resp, '\r\n', '\n');
+							var lines = string.split(norm, '\n');
+							var gotAny = false;
+							var inThink = false;
+							var hitErr = false;
+							for(i = 1; #lines; 1) {
+								if(hitErr) break;
+								var ln = string.trim(lines[i] || "");
+								if(string.startWith(ln, "data:")) {
+									var j = string.trim(string.slice(ln, 6));
+									if(j != "[DONE]" && string.startWith(j, "{")) {
+										try {
+											var obj = JSON.parse(j);
+											if(obj && obj.error) {
+												pushChunk(formatErr(sc > 0 ? sc : 400, j));
+												gotAny = true;
+												hitErr = true;
+											} else {
+												var delta = obj && obj.choices && obj.choices[1] && obj.choices[1].delta;
+												if(delta && delta.reasoning_content && #tostring(delta.reasoning_content) > 0) {
+													if(!inThink) { inThink = true; pushChunk("> *思考中...*\n\n"); }
+												}
+												if(delta && delta.content && #tostring(delta.content) > 0) {
+													pushChunk(tostring(delta.content));
+													gotAny = true;
+												}
+											}
+										} catch(e) {}
+									}
+								}
+							}
+							if(!gotAny) pushChunk(formatErr(sc, resp));
+						} else {
+							var obj = null;
+							try { obj = JSON.parse(resp); } catch(e) {}
+							if(obj && obj.error) {
+								pushChunk(formatErr(sc > 0 ? sc : 400, resp));
+							} else {
+								var content = obj && obj.choices && obj.choices[1] && obj.choices[1].message && obj.choices[1].message.content;
+								if(content) pushChunk(tostring(content));
+								else pushChunk(formatErr(sc, resp));
+							}
+						}
+					} else {
+						var netInfo = (tonumber(netCode) == 12029)
+							? "目标端口积极拒绝连接 (12029)：请确认服务正在监听该端口且允许局域网访问 (Ollama 需 OLLAMA_HOST=0.0.0.0:11434，LM Studio 默认 1234)"
+							: ((tonumber(netCode) == 12002) ? "网络请求超时 (12002)" : tostring(netErr || ""));
+						pushChunk(formatErr(sc, netInfo));
+					}
+				} catch(e) {
+					pushChunk('### ❌ 模型请求异常\n- **异常信息**：`' ++ tostring(e) ++ '`\n- **请求地址**：`' ++ tostring(reqUrl || "") ++ '`\n- **处理建议**：请检查接口地址格式与网络状态后重试。');
+				}
+			} else {
+				// 零 Key 本地 L1 文档流式检索
+				pushChunk("## 本地智能检索：" ++ prm ++ '\n\n');
+				pushChunk('> 当前未配置云端 Key（可点击右上角切换预设并在 `%LOCALAPPDATA%\\DitIDE\\ai_providers.json` 填入 `apiKey`）。\n\n');
+				try {
+					import JSON;
+					var cmd = '"' ++ exe ++ '" doc search "' ++ string.replace(prm, '"', '\\"') ++ '" 2>&1';
+					var fp = io.popen(cmd, "r");
+					var out = fp ? (fp.read("*a") || "") : "";
+					if(fp) try { fp.close(); } catch(e) {}
+					var js = string.indexOf(out, "{");
+					if(js) {
+						var parsed = JSON.parse(string.slice(out, js));
+						if(parsed && parsed.ok && parsed.matches && #parsed.matches > 0) {
+							var lim = math.min(5, #parsed.matches);
+							for(i = 1; lim; 1) {
+								var m = parsed.matches[i];
+								pushChunk("### " ++ tostring(i) ++ ". " ++ tostring(m.section || m.docId) ++ '\n');
+								pushChunk("> " ++ tostring(m.docId || "") ++ " : L" ++ tostring(m.line || 1) ++ '\n\n');
+								if(m.excerpt) pushChunk(tostring(m.excerpt) ++ '\n\n');
+							}
+						} else {
+							pushChunk('未命中 L1 文档条目，可尝试搜索 `raw`、`win.form`、`thread`、`string`。\n');
+						}
+					}
+				} catch(e) {
+					pushChunk("> 本地检索异常：" ++ tostring(e));
+				}
+			}
+			thread.set(doneKey, true);
+		}, useHttp, isLocal, url, apiKey, model, reqBodyJson, ditExe, prompt, qKey, dKey);
+
+		this.activeStream = {
+			handle = hThread;
+			chunkKey = qKey;
+			doneKey = dKey;
+			onChunk = onChunk;
+			onDone = onDone;
+			accum = "";
+		};
+		return true;
+	};
+
+	// 主线程 60ms 心跳拉取流式增量分片
+	pollStream = function() {
+		var st = this.activeStream;
+		if(!st) return false;
+		var changed = false;
+		var pending = _thread.get(st.chunkKey);
+		if(pending && #pending > 0) {
+			_thread.set(st.chunkKey, "");
+			st.accum = st.accum ++ pending;
+			if(st.onChunk) st.onChunk(pending, st.accum);
+			changed = true;
+		}
+		if(_thread.get(st.doneKey)) {
+			_thread.set(st.chunkKey, null);
+			_thread.set(st.doneKey, null);
+			if(st.handle) try { _raw.closehandle(st.handle); } catch(e) {}
+			var cb = st.onDone;
+			var full = st.accum;
+			this.activeStream = null;
+			if(cb) cb(full);
+			changed = true;
+		}
+		return changed;
+	};
+
+	// 保留同步接口用于单测与快捷查询
+	ask = function(prompt, codeContext, filePath) {
+		var res = this.bridge ? this.bridge.searchDocs(prompt) : null;
+		var out = { "## 本地智能检索：" ++ tostring(prompt || "") };
+		if(res && res.ok && #res.matches > 0) {
+			for(i = 1; ..math.min(4, #res.matches); 1) {
+				var m = res.matches[i];
+				..table.push(out, "### " ++ tostring(i) ++ ". " ++ tostring(m.section || m.docId));
+				if(m.excerpt) ..table.push(out, tostring(m.excerpt));
+			}
+		}
+		return true, _string.join(out, '\n\n');
+	};
+}

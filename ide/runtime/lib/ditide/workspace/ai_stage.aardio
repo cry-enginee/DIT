@@ -1,0 +1,768 @@
+// lib/ditide/workspace/ai_stage.aardio
+// UI-2 1:1 对齐 WebView #aiCol：
+// 1. 多项目胶囊栏 (proj-bar: 项目切换 / 属性 / 最近 / 打开目录 / +新项目 / BYOK设置)
+// 2. 可折叠 BYOK 14 厂商配置抽屉 (厂商切换 / BaseURL / API Key / Model / 测试 / 保存)
+// 3. AI 对话流 (空状态居中欢迎 + 4 张一键快捷卡片；对话态原生 DirectWrite Markdown 流式渲染)
+// 4. 旗舰级统一 Composer 卡片 (@file 胶囊 + @error/@form/@doc 芯片 + 输入框 + 模型胶囊 + Agent 4 预设 + 发送 ↑)
+
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.gpui.text_input;
+import ditide.gpui.i18n;
+import ditide.gpui.markdown_view;
+import ditide.buffer.text_buffer;
+import ditide.workspace.ai_client;
+import ditide.workspace.agent_loop;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _i18n = ..ditide.gpui.i18n;
+var _string = ..string;
+var _table = ..table;
+
+var _agentPresets = {
+	{ id = "standard";     label = "全能编程助手" };
+	{ id = "gui-designer"; label = "Win32 窗体专家" };
+	{ id = "jit-perf";     label = "JIT 与多语言性能" };
+	{ id = "minimal";      label = "极简对话模式" };
+};
+
+var _quickCards = {
+	{ icon = "🪟"; title = "Win32 登录窗体";    desc = "生成带控件事件与校验的原生窗体";   prompt = "帮我写一个带账号密码输入框和登录按钮的 Win32 aardio 窗体 @doc win.form" };
+	{ icon = "⚡"; title = "JIT 高性能热循环";  desc = "Tier B x64 原生类型特化加速实践";   prompt = "展示 DIT Tier B x64 JIT 热循环加速最佳实践 @doc jit" };
+	{ icon = "🌙"; title = "Lua + aardio 跨语言"; desc = "同 VM 零拷贝互调 shared 总线示范"; prompt = "示范 aardio 与 Lua 5.5 同 VM 零拷贝互调 shared 总线 @doc lua" };
+	{ icon = "🔧"; title = "自检与防幻觉修复";   desc = "结合编译器诊断自动定位并修复错误"; prompt = "检查 @file 中的 @error 并给出修复方案" };
+};
+
+var _backspaceUtf8 = function(str) {
+	if(!str || #str == 0) return "";
+	var b = ..ditide.buffer.TextBuffer(str);
+	return b.charSlice(str, 1, b.lineCharLen(1) - 1);
+};
+
+class AiStage {
+	ctor(rootDir, bridge, callbacks) {
+		callbacks = callbacks || {};
+		this.bridge = bridge;
+		this.ai = ..ditide.workspace.AiClient(rootDir, bridge);
+		this.agent = ..ditide.workspace.AgentLoop({
+			checkCurrent = callbacks.checkCurrent;
+			getLastRunError = callbacks.getLastRunError;
+			getLastRunOutput = callbacks.getLastRunOutput;
+			getDebugState = callbacks.getDebugState;
+			getActiveFile = callbacks.getActiveFileInfo;
+			searchDoc = function(q) { return bridge.searchDocs(q); };
+		});
+		this.cb = callbacks;
+		this.mdView = ..ditide.gpui.MarkdownView("");
+		this.messages = {}; // { { role="user"|"ai", text }, ... }
+		this.lastReply = "";
+
+		// BYOK 折叠设置抽屉状态（全部输入框走通用 TextInput，支持鼠标拖选/双击全选/Ctrl+A/覆盖模式）
+		this.cfgOpen = false;
+		this.cfgFocus = null; // "url" | "key" | "model"
+		this.cfgStatus = "预置主流中美与本地接口；Key 仅保存在本机。";
+		this.urlInput = ..ditide.gpui.TextInput(this.ai.config.baseUrl || "");
+		this.keyInput = ..ditide.gpui.TextInput(this.ai.config.apiKey || "");
+		this.mdlInput = ..ditide.gpui.TextInput(this.ai.config.model || "");
+
+		// Composer 状态（含多模态图片附件列表）
+		this.inputFocused = false;
+		this.query = "";
+		this.queryInput = ..ditide.gpui.TextInput("");
+		this.attachedImages = {};
+		this.presetIdx = 1;
+	};
+
+	_activeCfgInput = function() {
+		if(this.cfgFocus == "url") return this.urlInput, "baseUrl";
+		if(this.cfgFocus == "key") return this.keyInput, "apiKey";
+		if(this.cfgFocus == "model") return this.mdlInput, "model";
+		return null, null;
+	};
+
+	attachImageFile = function(path) {
+		if(!path || !..io.exist(path)) return false;
+		var full = ..io.fullpath(path);
+		for(i = 1; #this.attachedImages; 1) {
+			if(this.attachedImages[i] == full) return true;
+		}
+		if(#this.attachedImages >= 4) return false;
+		_table.push(this.attachedImages, full);
+		return true;
+	};
+
+	pickImageNative = function() {
+		var picked = null;
+		try {
+			import fsys.dlg;
+			picked = ..fsys.dlg.open("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.gif|所有文件 (*.*)|*.*||", "选择要发送给多模态模型的图片");
+		} catch(e) {}
+		if(picked && #picked > 0) return this.attachImageFile(picked);
+		return false;
+	};
+
+	hasFocus = function() {
+		return this.inputFocused || (this.cfgOpen && this.cfgFocus != null);
+	};
+
+	blur = function() {
+		this.inputFocused = false;
+		this.cfgFocus = null;
+	};
+
+	showMarkdown = function(md) {
+		this.lastReply = md || "";
+		if(#this.messages == 0) {
+			_table.push(this.messages, { role = "ai"; text = this.lastReply });
+		}
+		this.mdView.setMarkdown(this.lastReply);
+	};
+
+	_renderConversationMd = function(streamingTail) {
+		var parts = {};
+		for(i = 1; #this.messages; 1) {
+			var m = this.messages[i];
+			if(m.role == "user") {
+				_table.push(parts, "> **你：** " ++ m.text);
+			} else {
+				_table.push(parts, m.text);
+			}
+		}
+		if(streamingTail && #streamingTail > 0) _table.push(parts, streamingTail);
+		return _string.join(parts, '\n\n');
+	};
+
+	poll = function() {
+		return this.ai.pollStream();
+	};
+
+	runDocSearch = function(q) {
+		q = _string.trim(q || this.query || "");
+		var imgs = {};
+		for(i = 1; #this.attachedImages; 1) _table.push(imgs, this.attachedImages[i]);
+		if(#q == 0 && #imgs == 0) return;
+		if(#q == 0) q = "请分析附加图片";
+		var prevHistory = {};
+		for(i = 1; #this.messages; 1) _table.push(prevHistory, this.messages[i]);
+
+		this.query = "";
+		this.queryInput.syncFrom("");
+		this.attachedImages = {};
+		var imgTag = (#imgs > 0) ? (" [🖼 " ++ tostring(#imgs) ++ " 图]") : "";
+		this.lastUserPrompt = q;
+		_table.push(this.messages, { role = "user"; text = q ++ imgTag });
+
+		var agRes = this.agent.runPrompt(q);
+		var headerMd = (#agRes.toolSummaryMd > 0) ? (agRes.toolSummaryMd ++ '\n\n') : "";
+		this.mdView.setMarkdown(this._renderConversationMd(headerMd ++ "> ✦ 正在流式生成..."));
+
+		var ctxCode, ctxPath = null, null;
+		if(this.cb.getContext) ctxCode, ctxPath = this.cb.getContext();
+		var me = this;
+		this.ai.askStreamAsync(agRes.prompt, ctxCode, ctxPath,
+			function(delta, accum) {
+				me.mdView.setMarkdown(me._renderConversationMd(headerMd ++ accum));
+			},
+			function(full) {
+				me.lastReply = headerMd ++ (full || "");
+				_table.push(me.messages, { role = "ai"; text = me.lastReply });
+				me.mdView.setMarkdown(me._renderConversationMd(null));
+			},
+			{ history = prevHistory; images = imgs }
+		);
+	};
+
+	clearChat = function() {
+		this.messages = {};
+		this.lastReply = "";
+		this.mdView.setMarkdown("");
+	};
+
+	appendChip = function(chip) {
+		if(!_string.indexOf(this.query, chip)) {
+			this.query = (#this.query > 0 ? (this.query ++ " ") : "") ++ chip ++ " ";
+		}
+		this.inputFocused = true;
+	};
+
+	handleKeyDown = function(vk, mods) {
+		mods = mods || {};
+		// BYOK 设置抽屉输入框编辑（经通用 TextInput 支持 Ctrl+A/X/C/V/左右/Home/End/Delete/Insert覆盖）
+		if(this.cfgOpen && this.cfgFocus) {
+			var inp, cfgKey = this._activeCfgInput();
+			if(vk == 27/*ESC*/) { this.cfgFocus = null; return true; }
+			if(vk == 9/*TAB*/) {
+				if(this.cfgFocus == "url") this.cfgFocus = "key";
+				elseif(this.cfgFocus == "key") this.cfgFocus = "model";
+				else this.cfgFocus = "url";
+				var nextInp, nextKey = this._activeCfgInput();
+				if(nextInp) { nextInp.syncFrom(this.ai.config[nextKey] || ""); nextInp.selectAll(); }
+				return true;
+			}
+			if(vk == 13/*ENTER*/) {
+				this.ai.saveConfig();
+				this.cfgStatus = "✓ 已保存模型配置 (" ++ tostring(this.ai.config.model) ++ ")";
+				this.cfgFocus = null;
+				this.cfgOpen = false;
+				return true;
+			}
+			if(inp && cfgKey) {
+				inp.syncFrom(this.ai.config[cfgKey] || "");
+				var me = this;
+				if(inp.handleKeyDown(vk, mods, function(v) { me.ai.config[cfgKey] = v; })) return true;
+			}
+			return true;
+		}
+
+		if(!this.inputFocused) return false;
+		if(vk == 27/*ESC*/) { this.inputFocused = false; return true; }
+		if(vk == 13/*ENTER*/) {
+			this.runDocSearch(this.query);
+			return true;
+		}
+		this.queryInput.syncFrom(this.query || "");
+		var me = this;
+		if(this.queryInput.handleKeyDown(vk, mods, function(v) { me.query = v; })) return true;
+		return true;
+	};
+
+	handleChar = function(ch) {
+		if(this.cfgOpen && this.cfgFocus) {
+			var inp, cfgKey = this._activeCfgInput();
+			if(inp && cfgKey) {
+				inp.syncFrom(this.ai.config[cfgKey] || "");
+				var me = this;
+				inp.handleChar(ch, function(v) { me.ai.config[cfgKey] = v; });
+			}
+			return true;
+		}
+		if(!this.inputFocused) return false;
+		this.queryInput.syncFrom(this.query || "");
+		var me = this;
+		this.queryInput.handleChar(ch, function(v) { me.query = v; });
+		return true;
+	};
+
+	_buildProjectBar = function(wb) {
+		var me = this;
+		var t = _g.theme.current;
+		var bar = _g.hStack().h(34).px(8).gap(5).alignCenter()
+			.bg(t.bgPanel2).borderBottom(t.border);
+
+		var projs = wb.openProjects || {};
+		var tabsRow = _g.hStack().flex1().gap(5).alignCenter().clip();
+		for(i = 1; #projs; 1) {
+			var p = projs[i];
+			var isAct = (p.rootDir == wb.rootDir);
+			var pDir = p.rootDir;
+			tabsRow.child(
+				_g.hStack().setId("ptab-" ++ tostring(i)).h(24).px(8).gap(5).alignCenter()
+					.rounded(12).bg(isAct ? t.accentSoft : t.bgPanel)
+					.border(isAct ? t.accent : t.border, 1.0).hoverBg(t.bgHover).cursor("hand")
+					.onClick(function() { wb.switchProject(pDir); })
+					.child(_g.label("●", (p.mode == "isolated") ? t.purple : t.textAccent, 8.0, 700))
+					.child(_g.label(p.name || "Project", isAct ? t.textPrimary : t.textMuted, 11.5, isAct ? 600 : 400))
+			);
+		}
+		bar.child(tabsRow);
+
+		var mbtn = function(id, text, isAcc, onClick) {
+			return _g.div().setId(id).h(22).px(7).rounded(5)
+				.bg(t.bgPanel).hoverBg(t.bgHover)
+				.border(isAcc ? t.accent : t.border, 1.0).cursor("hand")
+				.setText(text, isAcc ? t.textAccent : t.textPrimary, 11.0, 500)
+				.onClick(onClick);
+		};
+
+		var recentBtn = mbtn("pb-recent", "🕘 " ++ _i18n.t("ai.recent") ++ " ▾", false, null);
+		recentBtn.onClick(function() {
+			if(!wb || !wb.contextMenu) { wb.sideDrawer.histTab = "projects"; wb.toggleDrawer("history"); return; }
+			var dirs = wb.settings ? (wb.settings.get("recentDirs", {}) || {}) : {};
+			var items = { { header = _i18n.t("ai.recentHdr") } };
+			if(#dirs == 0) {
+				_table.push(items, { label = _i18n.t("ai.noRecent"); disabled = true });
+			} else {
+				for(i = 1; ..math.min(12, #dirs); 1) {
+					var rd = tostring(dirs[i] || "");
+					if(#rd == 0) continue;
+					var capDir = rd;
+					var nm = ..io.splitpath(rd).file || rd;
+					_table.push(items, {
+						label = "📂 " ++ nm;
+						checked = (wb.rootDir && _string.lower(wb.rootDir) == _string.lower(rd));
+						action = function() { wb.openProjectDirectory(capDir, "shared", null); };
+					});
+				}
+			}
+			_table.push(items, { sep = true });
+			_table.push(items, { label = _i18n.t("ai.openOther"); action = function() { wb.modals.open("openProj"); }; });
+			var b = recentBtn.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = 240 });
+		});
+
+		bar.child(mbtn("pb-props",  _i18n.t("ai.props"),   false, function() { wb.modals.open("projProps"); }))
+			.child(recentBtn)
+			.child(mbtn("pb-open",  _i18n.t("ai.open"),    false, function() { wb.modals.open("openProj"); }))
+			.child(mbtn("pb-new",   _i18n.t("ai.newProj"), true,  function() { wb.modals.open("newProj"); }))
+			.child(mbtn("pb-cfg",   "⚙",                  this.cfgOpen, function() { me.cfgOpen = !me.cfgOpen; }));
+		return bar;
+	};
+
+	_buildByokDrawer = function(wb) {
+		var me = this;
+		var t = _g.theme.current;
+		var cfg = this.ai.config;
+		this.urlInput.syncFrom(cfg.baseUrl || "");
+		this.keyInput.syncFrom(cfg.apiKey || "");
+		this.mdlInput.syncFrom(cfg.model || "");
+
+		var makeInp = function(id, focusKey, inpObj, cfgField, placeholder, isMasked, isFlex1) {
+			return inpObj.renderElement({
+				id = id;
+				focused = (me.cfgFocus == focusKey);
+				placeholder = placeholder;
+				masked = isMasked;
+				flex1 = isFlex1;
+				height = 26;
+				fontSize = 11.5;
+				contextMenu = wb ? wb.contextMenu : null;
+				onToast = wb ? function(m, k) { wb.toast.show(m, k); } : null;
+				onFocus = function() { me.inputFocused = false; me.cfgFocus = focusKey; };
+				onChange = function(v) { me.ai.config[cfgField] = v; };
+			});
+		};
+
+		// 查当前厂商中文显示名
+		var presets = this.ai.getPresets();
+		var curProvLabel = tostring(cfg.providerId || "ollama");
+		for(i = 1; #presets; 1) {
+			if(presets[i].id == cfg.providerId) { curProvLabel = presets[i].label; break; }
+		}
+
+		var provEl = _g.hStack().setId("byok-prov").flex1().h(26).px(8).alignCenter().justifyBetween()
+			.rounded(5).bg(t.bgEditor).border(t.border, 1.0).hoverBg(t.bgHover).cursor("hand")
+			.child(_g.label(curProvLabel, t.textPrimary, 11.5, 500).flex1().clip())
+			.child(_g.label("▾", t.textMuted, 11.5, 600));
+		provEl.onClick(function(mx, my) {
+			if(!wb || !wb.contextMenu) { me.ai.cyclePreset(); return; }
+			var items = {};
+			var lastGroup = null;
+			for(i = 1; #presets; 1) {
+				var pr = presets[i];
+				if(pr.group && pr.group != lastGroup) {
+					if(lastGroup != null) _table.push(items, { sep = true });
+					_table.push(items, { header = pr.group });
+					lastGroup = pr.group;
+				}
+				var capId = pr.id;
+				var capLbl = pr.label;
+				_table.push(items, {
+					label = pr.label;
+					checked = (pr.id == cfg.providerId);
+					action = function() {
+						me.ai.selectPreset(capId);
+						me.urlInput.syncFrom(me.ai.config.baseUrl || "");
+						me.mdlInput.syncFrom(me.ai.config.model || "");
+						me.cfgStatus = "已选择厂商: " ++ capLbl;
+					};
+				});
+			}
+			var b = provEl.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = ..math.max(260, b.w) });
+		});
+
+		var openProbedMenu = function(anchorEl, models) {
+			if(!wb || !wb.contextMenu || !models || #models == 0) return;
+			var items = { { header = "探测到的可用模型 (" ++ tostring(#models) ++ ")" } };
+			for(mi = 1; #models; 1) {
+				var mId = models[mi];
+				var capM = mId;
+				_table.push(items, {
+					label = mId;
+					checked = (cfg.model == mId);
+					action = function() {
+						me.ai.config.model = capM;
+						me.mdlInput.syncFrom(capM);
+						me.ai.saveConfig();
+						me.cfgStatus = "✓ 已选择模型: " ++ capM;
+						if(wb && wb.toast) wb.toast.show("当前模型: " ++ capM, "ok");
+					};
+				});
+			}
+			var b = anchorEl.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = ..math.max(240, b.w) });
+		};
+
+		var probedList = this.ai.probedModels || {};
+		var probeBtn = _g.div().setId("byok-probe").h(26).px(8).rounded(5).bg(t.bgPanel).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+			.setText("🔍 探测模型", t.textAccent, 11.0, 600).textAlign(2, 2);
+		probeBtn.onClick(function() {
+			var res = me.ai.probeModels();
+			me.cfgStatus = res.message || "探测完成";
+			if(wb && wb.toast) wb.toast.show(me.cfgStatus, res.ok ? "ok" : "warn");
+			if(res.ok && res.models && #res.models > 0) {
+				openProbedMenu(probeBtn, res.models);
+			}
+		});
+
+		var mdlRow = _g.hStack().h(26).gap(6).alignCenter()
+			.child(makeInp("byok-mdl", "model", this.mdlInput, "model", "Model (双击全选 / Ctrl+A 覆盖)", false, true));
+		var mdlPickBtn = _g.div().setId("byok-mdl-pick").h(26).px(8).rounded(5).bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+			.setText(#probedList > 0 ? ("▾ (" ++ tostring(#probedList) ++ ")") : "▾", t.textSecondary, 11.0, 600).textAlign(2, 2);
+		mdlPickBtn.onClick(function() {
+			var list = me.ai.probedModels || {};
+			if(#list == 0) {
+				var res = me.ai.probeModels();
+				me.cfgStatus = res.message || "探测完成";
+				if(wb && wb.toast) wb.toast.show(me.cfgStatus, res.ok ? "ok" : "warn");
+				list = res.models || {};
+			}
+			if(#list > 0) openProbedMenu(mdlPickBtn, list);
+		});
+		mdlRow.child(mdlPickBtn);
+
+		// 上下文窗口 / 历史轮数 / 温度 / 图片多模态能力配置条（支持最高 2M 与自动模式，适配 Gemini Flash 1M / DeepSeek / Qwen3）
+		var ctxVal = tonumber(cfg.contextLength);
+		if(ctxVal === null) ctxVal = 131072;
+		var ctxLbl = (ctxVal <= 0) ? "自动"
+			: ((ctxVal >= 1048576) ? (tostring(..math.floor(ctxVal / 1048576 + 0.5)) ++ "M")
+			: ((ctxVal >= 1024) ? (tostring(..math.floor(ctxVal / 1024 + 0.5)) ++ "K") : tostring(ctxVal)));
+		var histVal = (cfg.historyTurns !== null) ? tonumber(cfg.historyTurns) : 8;
+		var tempVal = (cfg.temperature !== null) ? tonumber(cfg.temperature) : 0.2;
+		var visOn = (cfg.supportsVision !== false);
+
+		var capBtn = function(id, label, active, onClick) {
+			return _g.div().setId(id).h(22).px(7).rounded(4)
+				.bg(active ? t.accentSoft : t.bgPanel).hoverBg(t.bgHover)
+				.border(active ? t.accent : t.border, 1.0).cursor("hand")
+				.setText(label, active ? t.textAccent : t.textSecondary, 10.5, 500).textAlign(2, 2)
+				.onClick(onClick);
+		};
+
+		var ctxBtn = capBtn("byok-ctx", "上下文 " ++ ctxLbl ++ " ▾", false, null);
+		ctxBtn.onClick(function() {
+			if(!wb || !wb.contextMenu) return;
+			var opts = {
+				{ v = 0;       l = "自动 (按模型上限)" };
+				{ v = 8192;    l = "8K (轻量本地)" };
+				{ v = 32768;   l = "32K (标准)" };
+				{ v = 65536;   l = "64K (长代码)" };
+				{ v = 131072;  l = "128K (DeepSeek / GPT)" };
+				{ v = 262144;  l = "256K (大工程)" };
+				{ v = 524288;  l = "512K (超大工程)" };
+				{ v = 1048576; l = "1M (Gemini Flash / Qwen)" };
+				{ v = 2097152; l = "2M (极限长上下文)" };
+			};
+			var items = { { header = "最大上下文窗口" } };
+			for(ci = 1; #opts; 1) {
+				var o = opts[ci];
+				var cv = o.v;
+				_table.push(items, { label = o.l; checked = (ctxVal == cv); action = function() { me.ai.config.contextLength = cv; me.ai.saveConfig(); }; });
+			}
+			var b = ctxBtn.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = 216 });
+		});
+
+		var histBtn = capBtn("byok-hist", "历史 " ++ tostring(histVal) ++ "轮 ▾", false, null);
+		histBtn.onClick(function() {
+			if(!wb || !wb.contextMenu) return;
+			var opts = { { v = 0; l = "0 轮（单轮无历史）" }; { v = 6; l = "6 轮" }; { v = 12; l = "12 轮" }; { v = 20; l = "20 轮" } };
+			var items = { { header = "携带历史对话轮数" } };
+			for(hi = 1; #opts; 1) {
+				var o = opts[hi];
+				var hv = o.v;
+				_table.push(items, { label = o.l; checked = (histVal == hv); action = function() { me.ai.config.historyTurns = hv; me.ai.saveConfig(); }; });
+			}
+			var b = histBtn.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = 160 });
+		});
+
+		var tempBtn = capBtn("byok-temp", _string.format("温度 %.1f ▾", tempVal), false, null);
+		tempBtn.onClick(function() {
+			if(!wb || !wb.contextMenu) return;
+			var opts = { { v = 0.0; l = "0.0 (最严谨确定)" }; { v = 0.2; l = "0.2 (编程推荐)" }; { v = 0.7; l = "0.7 (创意发散)" } };
+			var items = { { header = "采样温度 (Temperature)" } };
+			for(ti = 1; #opts; 1) {
+				var o = opts[ti];
+				var tv = o.v;
+				_table.push(items, { label = o.l; checked = (..math.abs(tempVal - tv) < 0.05); action = function() { me.ai.config.temperature = tv; me.ai.saveConfig(); }; });
+			}
+			var b = tempBtn.bounds;
+			wb.contextMenu.show(b.x, b.y + b.h + 2, items, { width = 160 });
+		});
+
+		var visBtn = capBtn("byok-vis", visOn ? "🖼 图片:开" : "🖼 图片:关", visOn, function() {
+			me.ai.config.supportsVision = !visOn;
+			me.ai.saveConfig();
+		});
+
+		return _g.vStack().h(198).p(8).gap(6).bg(t.bgPanel2).borderBottom(t.border)
+			.child(
+				_g.hStack().h(26).gap(5).alignCenter()
+					.child(provEl)
+					.child(probeBtn)
+					.child(
+						_g.div().setId("byok-test").h(26).px(8).rounded(5).bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+							.setText(_i18n.t("ai.test"), t.warn, 11.0, 600).textAlign(2, 2)
+							.onClick(function() {
+								var res = me.ai.testConnection();
+								me.cfgStatus = res.message || "测试完成";
+								if(wb && wb.toast) wb.toast.show(me.cfgStatus, res.ok ? "ok" : "warn");
+							})
+					)
+					.child(
+						_g.div().setId("byok-save").h(26).px(9).rounded(5).bg(t.accent).hoverBg(t.accentHover).cursor("hand")
+							.setText(_i18n.t("ai.saveCfg"), 0xFFFFFFFF, 11.0, 600).textAlign(2, 2)
+							.onClick(function() {
+								me.ai.saveConfig();
+								me.cfgStatus = "✓ 配置已保存到本地 (" ++ tostring(me.ai.config.model) ++ ")";
+								me.cfgFocus = null;
+								me.cfgOpen = false;
+								if(wb && wb.toast) wb.toast.show("✓ 已保存模型配置: " ++ tostring(me.ai.config.model), "ok");
+							})
+					)
+			)
+			.child(makeInp("byok-url", "url", this.urlInput, "baseUrl", "Base URL (如 http://192.168.1.210:11434/v1 · 双击全选)", false, false))
+			.child(makeInp("byok-key", "key", this.keyInput, "apiKey", "API Key (本地/局域网模型可留空)", true, false))
+			.child(mdlRow)
+			.child(
+				_g.hStack().h(24).gap(5).alignCenter()
+					.child(ctxBtn).child(histBtn).child(tempBtn).child(visBtn)
+			)
+			.child(_g.label(this.cfgStatus, t.textMuted, 10.5, 400));
+	};
+
+	_buildEmptyWelcome = function(wb) {
+		var me = this;
+		var t = _g.theme.current;
+		var projName = (wb && wb.rootDir && wb.openProjects && wb.openProjects[1])
+			? ("📂 " ++ tostring(wb.openProjects[1].name))
+			: ("📂 " ++ _i18n.t("ai.noProject"));
+		var card = function(idx) {
+			var q = _quickCards[idx];
+			return _g.div().setId("ai-qcard-" ++ tostring(idx)).flex1().h(62)
+				.rounded(8).bg(t.bgPanel).hoverBg(t.bgPanel2).border(t.border, 1.0).cursor("hand")
+				.onClick(function() { me.runDocSearch(q.prompt); })
+				.onPaint(function(b, scene) {
+					scene.text(q.icon ++ "  " ++ q.title, b.x + 12, b.y + 10, b.w - 24, 20, t.textPrimary, t.fontUi, 12.0, 600, 0, 0, 2, true);
+					scene.text(q.desc || "", b.x + 12, b.y + 34, b.w - 24, 18, t.textMuted, t.fontUi, 10.5, 400, 0, 0, 2, true);
+				});
+		};
+
+		return _g.vStack().flex1().px(22).py(20).gap(10).alignCenter().justifyCenter().bg(t.bgBase)
+			.child(
+				_g.div().size(42, 42).rounded(12).bg(t.accent).shadow(true)
+					.setText("✦", 0xFFFFFFFF, 20.0, 700).textAlign(2, 2)
+			)
+			.child(_g.label(_i18n.t("ai.title"), t.textPrimary, 16.5, 700).h(24).textAlign(2, 2))
+			.child(_g.label(_i18n.t("ai.subtitle"), t.textMuted, 12.0, 400).h(20).textAlign(2, 2))
+			.child(
+				_g.div().h(22).px(12).rounded(11).bg(t.accentSoft).border(t.accent, 1.0)
+					.setText(tostring(projName), t.textAccent, 11.0, 500).textAlign(2, 2)
+			)
+			.child(
+				_g.vStack().w(440).gap(8).py(6)
+					.child(_g.hStack().gap(8).h(62).child(card(1)).child(card(2)))
+					.child(_g.hStack().gap(8).h(62).child(card(3)).child(card(4)))
+			);
+	};
+
+	_buildComposer = function(wb) {
+		var me = this;
+		var t = _g.theme.current;
+		var tab = wb.tabs[wb.activeTabIdx];
+		var fileBadge = tab ? ("📄 " ++ tab.title) : ("📄 " ++ _i18n.t("ai.noFile"));
+		var modelBadge = this.ai.isStreaming()
+			? "✦ 流式生成中..."
+			: (this.ai.hasRemoteKey() ? ("✦ " ++ tostring(this.ai.config.model || this.ai.config.providerId)) : "✦ 内置离线引擎");
+		var curPreset = _agentPresets[this.presetIdx] || _agentPresets[1];
+
+		var chip = function(id, text, onClick) {
+			return _g.div().setId(id).h(20).px(7).rounded(10)
+				.bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText(text, t.textSecondary, 10.5, 500).textAlign(2, 2)
+				.onClick(onClick);
+		};
+
+		var ic = function(id, glyph, col, onClick) {
+			return _g.div().setId(id).size(24, 24).rounded(5).hoverBg(t.bgHover).cursor("hand")
+				.setText(glyph, col || t.textSecondary, 12.5, 500).textAlign(2, 2)
+				.onClick(onClick);
+		};
+
+		var ctxLeft = _g.hStack().flex1().gap(5).alignCenter().clip()
+			.child(_g.label(fileBadge, t.textSecondary, 11.0, 500));
+		for(ii = 1; #this.attachedImages; 1) {
+			var imgP = this.attachedImages[ii];
+			var capIdx = ii;
+			var imgName = ..io.splitpath(imgP).file || "image";
+			ctxLeft.child(
+				_g.div().setId("ai-img-" ++ tostring(ii)).h(19).px(6).rounded(9)
+					.bg(t.accentSoft).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+					.setText("🖼 " ++ imgName ++ " ×", t.textAccent, 10.0, 500).textAlign(2, 2)
+					.onClick(function() { _table.remove(me.attachedImages, capIdx); })
+			);
+		}
+
+		var ctxStrip = _g.hStack().h(28).px(10).gap(6).alignCenter().justifyBetween()
+			.borderBottom(t.border)
+			.child(ctxLeft)
+			.child(
+				_g.hStack().h(20).gap(4).alignCenter()
+					.child(chip("ai-chip-img",  "🖼 图片", function() {
+						if(me.ai.config.supportsVision === false) {
+							if(wb && wb.toast) wb.toast.show("请先在模型设置中开启「🖼 图片:开」", "warn");
+							return;
+						}
+						me.pickImageNative();
+					}))
+					.child(chip("ai-chip-err",  "@error", function() { me.appendChip("@error"); }))
+					.child(chip("ai-chip-form", "@form",  function() { me.appendChip("@form"); }))
+					.child(chip("ai-chip-doc",  "@doc",   function() { me.appendChip("@doc"); }))
+			);
+
+		this.queryInput.syncFrom(this.query || "");
+		var inputBox = this.queryInput.renderElement({
+			id = "ai-composer-input";
+			focused = this.inputFocused;
+			placeholder = _i18n.t("ai.placeholder");
+			font = t.fontUi;
+			fontSize = 12.0;
+			height = 46;
+			bg = t.bgPanel;
+			flex1 = true;
+			contextMenu = wb ? wb.contextMenu : null;
+			onToast = wb ? function(m, k) { wb.toast.show(m, k); } : null;
+			onFocus = function() { me.cfgFocus = null; me.inputFocused = true; };
+			onChange = function(v) { me.query = v; };
+		});
+
+		var presetBtn = _g.div().setId("ai-preset-pill").h(22).px(8).rounded(5)
+			.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+			.setText(curPreset.label ++ " ▾", t.textSecondary, 10.5, 400).textAlign(2, 2);
+		presetBtn.onClick(function() {
+			if(!wb || !wb.contextMenu) { me.presetIdx = (me.presetIdx % #_agentPresets) + 1; return; }
+			var items = { { header = "Agent 预设模式" } };
+			for(i = 1; #_agentPresets; 1) {
+				var capIdx = i;
+				var ap = _agentPresets[i];
+				_table.push(items, {
+					label = ap.label;
+					checked = (i == me.presetIdx);
+					action = function() {
+						me.presetIdx = capIdx;
+						wb.toast.show("Agent 预设: " ++ ap.label, "info");
+					};
+				});
+			}
+			var b = presetBtn.bounds;
+			wb.contextMenu.show(b.x, b.y - 140, items, { width = 186 });
+		});
+
+		var footBar = _g.hStack().h(34).px(10).gap(6).alignCenter().justifyBetween()
+			.borderTop(t.borderSubtle)
+			.child(
+				_g.hStack().h(24).gap(5).alignCenter()
+					.child(
+						_g.div().setId("ai-model-pill").h(22).px(8).rounded(11)
+							.bg(t.accentSoft).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+							.setText(modelBadge, t.textAccent, 10.5, 600).textAlign(2, 2)
+							.onClick(function() { me.cfgOpen = !me.cfgOpen; })
+					)
+					.child(presetBtn)
+			)
+			.child(
+				_g.hStack().h(26).gap(4).alignCenter()
+					.child(ic("ai-act-fix",   "⚡", t.warn, function() { wb.analyzeCurrentFileToAssistant(); }))
+					.child(ic("ai-act-dsg",   "📷", t.info, function() { wb.openDsgDesigner(); }))
+					.child(ic("ai-act-clear", "🗑", t.textMuted, function() { me.clearChat(); }))
+					.child(
+						_g.div().setId("ai-btn-send").h(26).px(12).rounded(6)
+							.bg(t.accent).hoverBg(t.accentHover).cursor("hand")
+							.setText(_i18n.t("ai.send"), 0xFFFFFFFF, 11.5, 600).textAlign(2, 2)
+							.onClick(function() { me.runDocSearch(me.query); })
+					)
+			);
+
+		return _g.div().h(144).px(12).py(8).bg(t.bgBase).child(
+			_g.vStack().flex1().rounded(12).bg(t.bgPanel).clip()
+				.border(this.inputFocused ? t.borderFocused : t.border, 1.0)
+				.child(ctxStrip)
+				.child(inputBox)
+				.child(footBar)
+		);
+	};
+
+	renderElement = function(win, wb, width) {
+		var t = _g.theme.current;
+		var col = _g.vStack().bg(t.bgBase);
+		if(width !== null) col.w(width);
+		else col.flex1();
+
+		col.child(this._buildProjectBar(wb));
+		if(this.cfgOpen) col.child(this._buildByokDrawer(wb));
+
+		if(#this.messages == 0) {
+			col.child(this._buildEmptyWelcome(wb));
+		} else {
+			var mdEl = this.mdView.renderElement(win, "ai-msg-stream");
+			var me = this;
+			mdEl.onRightClick(function(mx, my) {
+				if(wb && wb.contextMenu) {
+					wb.contextMenu.show(mx, my, {
+						{ label = "📋 复制最新 AI 回复"; disabled = (#(me.lastReply || "") == 0); action = function() {
+							..win.clip.write(me.lastReply || "");
+							wb.toast.show("已复制 AI 回复到剪贴板", "ok");
+						}; };
+						{ label = "📋 复制全部对话"; action = function() {
+							..win.clip.write(me._renderConversationMd(null));
+							wb.toast.show("已复制全部 AI 对话", "ok");
+						}; };
+						{ sep = true };
+						{ label = "🗑 清空当前对话"; danger = true; action = function() { me.clearChat(); }; };
+					});
+				}
+			});
+			col.child(mdEl);
+			// 若最新 AI 回复为模型错误卡片，提供「⚙ 打开模型配置」与「↻ 重试上一条」一键快捷操作
+			var lr = tostring(this.lastReply || "");
+			if(!this.ai.isStreaming() && (_string.indexOf(lr, "### ❌") != null || _string.indexOf(lr, "### ⚠") != null)) {
+				col.child(
+					_g.hStack().h(30).px(12).gap(8).alignCenter().bg(t.bgBase)
+						.child(
+							_g.div().setId("ai-err-cfg").h(24).px(10).rounded(5)
+								.bg(t.bgPanel).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+								.setText("⚙ 打开模型配置", t.textAccent, 11.0, 600).textAlign(2, 2)
+								.onClick(function() {
+									me.cfgOpen = true;
+									me.cfgFocus = "url";
+									me.urlInput.syncFrom(me.ai.config.baseUrl || "");
+									me.urlInput.selectAll();
+								})
+						)
+						.child(
+							_g.div().setId("ai-err-retry").h(24).px(10).rounded(5)
+								.bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+								.setText("↻ 重试上一条", t.textPrimary, 11.0, 500).textAlign(2, 2)
+								.onClick(function() {
+									if(me.lastUserPrompt && #me.lastUserPrompt > 0) {
+										// 移除刚才失败的一对 user+error 消息后重新发送，避免刷屏
+										if(#me.messages >= 2 && me.messages[#me.messages].role == "ai") {
+											_table.remove(me.messages, #me.messages);
+											_table.remove(me.messages, #me.messages);
+										}
+										me.runDocSearch(me.lastUserPrompt);
+									}
+								})
+						)
+				);
+			}
+		}
+
+		col.child(this._buildComposer(wb));
+		return col;
+	};
+}

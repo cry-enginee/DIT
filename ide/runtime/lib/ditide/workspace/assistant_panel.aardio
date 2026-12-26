@@ -1,0 +1,166 @@
+// lib/ditide/workspace/assistant_panel.aardio
+// M6/M9 升级：原生 GPUI 流式 SSE AI 助手栏（模型预设切换 + AgentLoop @file/@error/@doc + 提案 Diff + Checkpoint 回滚）
+
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.gpui.markdown_view;
+import ditide.buffer.text_buffer;
+import ditide.workspace.ai_client;
+import ditide.workspace.agent_loop;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _string = ..string;
+
+var _defaultIntroMd = '# DitIDE 原生 AI 助手 (M6–M9)\n'
+	++ '> 零 WebView · 后台线程 SSE 流式输出 · 逐 Hunk Diff 审阅\n\n'
+	++ '## 支持能力\n'
+	++ '- **上下文指令**：提问时可附带 `@file`、`@error`、`@doc raw` 自动触发本地 Agent 工具链\n'
+	++ '- **模型预设**：点击顶栏模型标签切换 DeepSeek / Qwen / 智谱 / OpenAI / Ollama\n'
+	++ '- **安全回滚**：每次应用 Diff 自动压入 Checkpoint 栈，随时一键回滚\n';
+
+class AssistantPanel {
+	ctor(rootDir, bridge, callbacks) {
+		callbacks = callbacks || {};
+		this.bridge = bridge;
+		this.ai = ..ditide.workspace.AiClient(rootDir, bridge);
+		this.agent = ..ditide.workspace.AgentLoop({
+			checkCurrent = callbacks.checkCurrent;
+			getActiveFile = callbacks.getActiveFileInfo;
+			searchDoc = function(q) { return bridge.searchDocs(q); };
+		});
+		this.onAnalyzeCurrent = callbacks.onAnalyzeCurrent;
+		this.onOpenDiff = callbacks.onOpenDiff;
+		this.onProposeDiff = callbacks.onProposeDiff;
+		this.onRollbackCheckpoint = callbacks.onRollbackCheckpoint;
+		this.getContext = callbacks.getContext;
+		this.mdView = ..ditide.gpui.MarkdownView(_defaultIntroMd);
+		this.inputFocused = false;
+		this.query = "";
+		this.lastReply = "";
+	};
+
+	showMarkdown = function(md) {
+		this.lastReply = md || "";
+		this.mdView.setMarkdown(this.lastReply);
+	};
+
+	poll = function() {
+		return this.ai.pollStream();
+	};
+
+	runDocSearch = function(q) {
+		q = _string.trim(q || this.query || "");
+		if(#q == 0) return;
+
+		// 先走 AgentLoop 解析 @file / @error / @doc 工具链
+		var agRes = this.agent.runPrompt(q);
+		var headerMd = (#agRes.toolSummaryMd > 0) ? (agRes.toolSummaryMd ++ '\n\n') : "";
+		this.mdView.setMarkdown(headerMd ++ '> 正在后台流式生成...\n\n');
+
+		var ctxCode, ctxPath = null, null;
+		if(this.getContext) ctxCode, ctxPath = this.getContext();
+		var me = this;
+		var firstChunk = true;
+		this.ai.askStreamAsync(agRes.prompt, ctxCode, ctxPath,
+			function(delta, accum) {
+				if(firstChunk) {
+					firstChunk = false;
+					me.mdView.setMarkdown(headerMd ++ accum);
+				} else {
+					me.mdView.appendMarkdown(delta);
+				}
+			},
+			function(full) {
+				me.lastReply = headerMd ++ (full || "");
+				me.mdView.setMarkdown(me.lastReply);
+			}
+		);
+	};
+
+	applyCodeBlockAsDiff = function() {
+		var code = this.agent.extractProposedCode(this.lastReply);
+		if(code && this.onProposeDiff) {
+			this.onProposeDiff("AI 代码修改提案", code);
+			return true;
+		}
+		return false;
+	};
+
+	handleKeyDown = function(vk) {
+		if(!this.inputFocused) return false;
+		if(vk == 27/*ESC*/) { this.inputFocused = false; return true; }
+		if(vk == 8/*BS*/) {
+			if(#this.query > 0) {
+				var b = ..ditide.buffer.TextBuffer(this.query);
+				this.query = b.charSlice(this.query, 1, b.lineCharLen(1) - 1);
+			}
+			return true;
+		}
+		if(vk == 13/*ENTER*/) {
+			this.runDocSearch(this.query);
+			return true;
+		}
+		return true;
+	};
+
+	handleChar = function(ch) {
+		if(!this.inputFocused) return false;
+		this.query = this.query ++ ch;
+		return true;
+	};
+
+	renderElement = function(win, width) {
+		var me = this;
+		var t = _g.theme.current;
+		var pLabel = this.ai.isStreaming() ? "流式生成中..." : (this.ai.config.providerId || "deepseek");
+
+		var header = _g.hStack()
+			.h(30).px(8).gap(5).alignCenter()
+			.bg(t.bgSidebar).borderBottom(t.borderSubtle)
+			.child(
+				_g.div().setId("asst-provider").px(6).h(20).rounded(4).bg(t.bgBadge).hoverBg(t.bgSelected).cursor("hand")
+					.setText(pLabel, t.textAccent, 10.5, 700)
+					.onClick(function() { me.ai.cyclePreset(); })
+			)
+			.child(_g.spacer())
+			.child(
+				_g.div().setId("asst-analyze").px(6).h(20).rounded(4).bg(t.bgBadge).hoverBg(t.bgSelected).cursor("hand")
+					.setText("分析", t.success, 10.5, 500)
+					.onClick(function() { if(me.onAnalyzeCurrent) me.onAnalyzeCurrent(); })
+			)
+			.child(
+				_g.div().setId("asst-diff").px(6).h(20).rounded(4).bg(t.bgBadge).hoverBg(t.bgSelected).cursor("hand")
+					.setText("Diff", t.warn, 10.5, 500)
+					.onClick(function() { if(me.onOpenDiff) me.onOpenDiff(); })
+			)
+			.child(
+				_g.div().setId("asst-cp").px(6).h(20).rounded(4).bg(t.bgBadge).hoverBg(t.bgSelected).cursor("hand")
+					.setText("回滚", t.error, 10.5, 500)
+					.onClick(function() { if(me.onRollbackCheckpoint) me.onRollbackCheckpoint(); })
+			);
+
+		var inputBar = _g.div()
+			.setId("asst-input-box")
+			.h(40).p(6).bg(t.bgPanel).borderTop(t.border)
+			.cursor("ibeam")
+			.onClick(function() { me.inputFocused = true; })
+			.onPaint(function(b, scene) {
+				var bd = me.inputFocused ? t.borderFocused : t.border;
+				scene.quad(b.x + 6, b.y + 6, b.w - 12, b.h - 12, t.bgEditor, 5, bd, 1.0);
+				var disp = (#me.query > 0) ? me.query : "提问 AI (@file/@error/@doc) 按 Enter...";
+				var col = (#me.query > 0) ? t.textPrimary : t.textMuted;
+				scene.text(disp, b.x + 14, b.y + 6, b.w - 28, b.h - 12, col, t.fontUi, 12.0, 400, 0, 0, 2, true);
+			});
+
+		return _g.vStack()
+			.w(width || 330).bg(t.bgSidebar)
+			.onPaint(function(b, scene) {
+				scene.line(b.x + 0.5, b.y, b.x + 0.5, b.y + b.h, t.border, 1.0);
+			})
+			.child(header)
+			.child(this.mdView.renderElement(win, "asst-md-view"))
+			.child(inputBar);
+	};
+}

@@ -1,0 +1,512 @@
+// lib/ditide/d2d/d2d1.aardio
+// Direct2D (d2d1.dll) 纯 aardio GPU 硬件加速渲染后端
+// 预绑定所有热路径 COM vtable 槽位，内置 Brush 缓存池、Clip 栈与设备丢失重建
+
+import ditide.d2d.com_vtable;
+import ditide.d2d.dwrite;
+
+namespace ditide.d2d;
+
+var _cv = ..ditide.d2d.com_vtable;
+var _raw = ..raw;
+var _d2dDll = _raw.loadDll("d2d1.dll");
+var _apiD2D1CreateFactory = _d2dDll.api("D2D1CreateFactory", "int(INT factoryType, struct riid, pointer options, pointer& ppIFactory)");
+
+// IID_ID2D1Factory = {06152247-6f50-465a-9245-118bfd3b6007}
+var _IID_ID2D1Factory = {
+	INT Data1 = 0x06152247;
+	WORD Data2 = 0x6f50;
+	WORD Data3 = 0x465a;
+	BYTE Data4[8] = { 0x92; 0x45; 0x11; 0x8b; 0xfd; 0x3b; 0x60; 0x07 };
+};
+
+// D2DERR_RECREATE_TARGET = 0x8899000C (signed int32 = -2003238900)
+var _D2DERR_RECREATE_TARGET = -2003238900;
+
+var _hasColorEmoji = function(s) {
+	if(!s) return false;
+	for(i = 1; #s; 1) {
+		var b = s[i];
+		if(b >= 0xF0) return true;
+	}
+	return false;
+};
+
+var _releaseTargetOnly = function(me) {
+	if(me.colorTextCache) {
+		for(k, entry in me.colorTextCache) {
+			if(entry && entry.pBitmap) _cv.release(entry.pBitmap);
+		}
+		me.colorTextCache = {};
+		me.colorTextCount = 0;
+	}
+	if(me.brushes) {
+		for(k, pBr in me.brushes) {
+			_cv.release(pBr);
+		}
+		me.brushes = {};
+	}
+	if(me.pRT) {
+		_cv.release(me.pRT);
+		me.pRT = null;
+	}
+};
+
+var _createTarget = function(me, w, h) {
+	_releaseTargetOnly(me);
+	w = (w && w > 0) ? w : 1;
+	h = (h && h > 0) ? h : 1;
+	me.width = w;
+	me.height = h;
+
+	var rtProps = {
+		INT type = 0;
+		INT dxgiFormat = 0;
+		INT alphaMode = 0;
+		float dpiX = 96.0;
+		float dpiY = 96.0;
+		INT usage = 0;
+		INT minLevel = 0;
+	};
+	var hwndProps = {
+		addr hwnd = me.hwnd;
+		INT width = w;
+		INT height = h;
+		INT presentOptions = me.immediatePresent ? 2/*IMMEDIATELY*/ : 0/*NONE*/;
+	};
+
+	var hr, pRT = me._fnCreateHwndRT(rtProps, hwndProps, null);
+	if(hr != 0 || !pRT) {
+		return false, "CreateHwndRenderTarget failed: " ++ tostring(hr);
+	}
+	me.pRT = pRT;
+
+	me.fnCreateBrush     = _cv.bindSlot(pRT, 8,  "int(struct color, pointer props, pointer& outBrush)");
+	me.fnCreateCompatRT  = _cv.bindSlot(pRT, 12, "int(struct desiredSize, pointer desiredPx, pointer desiredFmt, INT opts, pointer& outBmpRT)");
+	me.fnDrawLine        = _cv.is64
+		? _cv.bindSlot(pRT, 15, "void(LONG64 p0, LONG64 p1, pointer brush, float sw, pointer style)")
+		: _cv.bindSlot(pRT, 15, "void(float x0, float y0, float x1, float y1, pointer brush, float sw, pointer style)");
+	me.fnDrawRect        = _cv.bindSlot(pRT, 16, "void(struct rect, pointer brush, float sw, pointer style)");
+	me.fnFillRect        = _cv.bindSlot(pRT, 17, "void(struct rect, pointer brush)");
+	me.fnDrawRoundRect   = _cv.bindSlot(pRT, 18, "void(struct rrect, pointer brush, float sw, pointer style)");
+	me.fnFillRoundRect   = _cv.bindSlot(pRT, 19, "void(struct rrect, pointer brush)");
+	me.fnDrawEllipse     = _cv.bindSlot(pRT, 20, "void(struct ell, pointer brush, float sw, pointer style)");
+	me.fnFillEllipse     = _cv.bindSlot(pRT, 21, "void(struct ell, pointer brush)");
+	me.fnDrawBitmap      = _cv.bindSlot(pRT, 26, "void(pointer bmp, struct dstRect, float opacity, INT interpMode, pointer srcRect)");
+	me.fnDrawText        = _cv.bindSlot(pRT, 27, "void(ustring str, INT len, pointer tf, struct rect, pointer brush, INT opts, INT measMode)");
+	me.fnDrawTextLayout  = _cv.is64
+		? _cv.bindSlot(pRT, 28, "void(LONG64 origin, pointer tl, pointer brush, INT opts)")
+		: _cv.bindSlot(pRT, 28, "void(float ox, float oy, pointer tl, pointer brush, INT opts)");
+	me.fnSetAntialias    = _cv.bindSlot(pRT, 32, "void(INT mode)");
+	me.fnSetTextAA       = _cv.bindSlot(pRT, 34, "void(INT mode)");
+	me.fnPushClip        = _cv.bindSlot(pRT, 45, "void(struct rect, INT aaMode)");
+	me.fnPopClip         = _cv.bindSlot(pRT, 46, "void()");
+	me.fnClear           = _cv.bindSlot(pRT, 47, "void(struct color)");
+	me.fnBeginDraw       = _cv.bindSlot(pRT, 48, "void()");
+	me.fnEndDraw         = _cv.bindSlot(pRT, 49, "int(pointer tag1, pointer tag2)");
+	me.fnSetDpi          = _cv.bindSlot(pRT, 51, "void(float dpiX, float dpiY)");
+	me.fnResize          = _cv.bindSlot(pRT, 58, "int(struct sizeU)");
+
+	if(me.fnSetAntialias) me.fnSetAntialias(0/*PER_PRIMITIVE*/);
+	if(me.fnSetTextAA) me.fnSetTextAA(1/*CLEARTYPE*/);
+	if(me.fnSetDpi && me.dpi && me.dpi > 0) me.fnSetDpi(me.dpi, me.dpi);
+
+	return true;
+};
+
+var _releaseAll = function(me) {
+	_releaseTargetOnly(me);
+	if(me.dwrite) {
+		me.dwrite.release();
+		me.dwrite = null;
+	}
+	if(me.pFactory) {
+		_cv.release(me.pFactory);
+		me.pFactory = null;
+	}
+};
+
+class D2DRenderer {
+	ctor(hwnd, width, height, immediatePresent) {
+		var hr, pFactory = _apiD2D1CreateFactory(0/*SINGLE_THREADED*/, _IID_ID2D1Factory, null, null);
+		if(hr != 0 || !pFactory) {
+			return null, "D2D1CreateFactory failed: " ++ tostring(hr);
+		}
+		var dw, dwErr = ..ditide.d2d.DWriteEngine();
+		if(!dw) {
+			_cv.release(pFactory);
+			return null, dwErr;
+		}
+
+		this.hwnd = hwnd;
+		this.width = (width && width > 0) ? width : 1280;
+		this.height = (height && height > 0) ? height : 800;
+		this.dpi = 96.0;
+		this.immediatePresent = (immediatePresent !== false); // 事件驱动按需重绘，低输入延迟
+		this.targetEpoch = 1;
+		this.pFactory = pFactory;
+		this.dwrite = dw;
+		this.pRT = null;
+		this.brushes = {};
+		this.colorTextCache = {};
+		this.colorTextCount = 0;
+		this.clipDepth = 0;
+
+		this._fnGetDesktopDpi = _cv.bindSlot(pFactory, 4, "void(float& dpiX, float& dpiY)");
+		this._fnCreateHwndRT = _cv.bindSlot(pFactory, 14, "int(struct rtProps, struct hwndProps, pointer& outRT)");
+
+		// 复用结构体，避免渲染循环热路径 GC 抖动
+		this._rect = { float l = 0; float t = 0; float r = 0; float b = 0 };
+		this._rrect = { float l = 0; float t = 0; float r = 0; float b = 0; float rx = 0; float ry = 0 };
+		this._ellipse = { float cx = 0; float cy = 0; float rx = 0; float ry = 0 };
+		this._sizeU = { INT w = 0; INT h = 0 };
+
+		var ok, err = _createTarget(this, this.width, this.height);
+		if(!ok) {
+			_releaseAll(this);
+			return null, err;
+		}
+	};
+
+	getDesktopDpi = function() {
+		if(!this._fnGetDesktopDpi) return 96.0, 96.0;
+		var dx, dy = this._fnGetDesktopDpi(96.0, 96.0);
+		return (dx && dx > 0) ? dx : 96.0, (dy && dy > 0) ? dy : 96.0;
+	};
+
+	createTarget = function(w, h) {
+		this.targetEpoch += 1;
+		return _createTarget(this, w, h);
+	};
+
+	// 创建硬件离屏 GPU 纹理图层（ID2D1BitmapRenderTarget），供静态/低频面板 1-DrawCall 缓存复用
+	createOffscreenLayer = function(w, h) {
+		if(!this.pRT || !this.fnCreateCompatRT) return null;
+		w = ..math.max(1, ..math.floor(w || 1));
+		h = ..math.max(1, ..math.floor(h || 1));
+		var hr, pBmpRT = this.fnCreateCompatRT({ float w = w; float h = h }, null, null, 0, null);
+		if(hr != 0 || !pBmpRT) return null;
+
+		var fnCreateBr = _cv.bindSlot(pBmpRT, 8,  "int(struct color, pointer props, pointer& outBrush)");
+		var fnFillR    = _cv.bindSlot(pBmpRT, 17, "void(struct rect, pointer brush)");
+		var fnFillRR   = _cv.bindSlot(pBmpRT, 19, "void(struct rrect, pointer brush)");
+		var fnDrawTxt  = _cv.bindSlot(pBmpRT, 27, "void(ustring str, INT len, pointer tf, struct rect, pointer brush, INT opts, INT measMode)");
+		var fnTextAA   = _cv.bindSlot(pBmpRT, 34, "void(INT mode)");
+		var fnClear    = _cv.bindSlot(pBmpRT, 47, "void(struct color)");
+		var fnBegin    = _cv.bindSlot(pBmpRT, 48, "void()");
+		var fnEnd      = _cv.bindSlot(pBmpRT, 49, "int(pointer t1, pointer t2)");
+		var fnGetBmp   = _cv.bindSlot(pBmpRT, 57, "int(pointer& outBmp)");
+		if(fnTextAA) fnTextAA(1/*CLEARTYPE*/);
+
+		var dwrite = this.dwrite;
+		var epoch = this.targetEpoch;
+		return {
+			pRT = pBmpRT;
+			pBitmap = null;
+			width = w;
+			height = h;
+			epoch = epoch;
+			brushes = {};
+			rect = { float l = 0; float t = 0; float r = 0; float b = 0 };
+			rrect = { float l = 0; float t = 0; float r = 0; float b = 0; float rx = 0; float ry = 0 };
+
+			getBrush = function(argb) {
+				var key = ..tonumber(argb) || 0xFFFFFFFF;
+				var br = owner.brushes[key];
+				if(br) return br;
+				var hrB, pBr = fnCreateBr(_cv.argbToColorF(key), null, null);
+				if(hrB != 0 || !pBr) return null;
+				owner.brushes[key] = pBr;
+				return pBr;
+			};
+			beginDraw = function(clearArgb) {
+				fnBegin();
+				if(clearArgb !== null) fnClear(_cv.argbToColorF(clearArgb));
+			};
+			fillRect = function(x, y, rw, rh, argb) {
+				var br = owner.getBrush(argb);
+				if(!br) return;
+				var rc = owner.rect;
+				rc.l = x; rc.t = y; rc.r = x + rw; rc.b = y + rh;
+				fnFillR(rc, br);
+			};
+			fillRoundedRect = function(x, y, rw, rh, r, argb) {
+				var br = owner.getBrush(argb);
+				if(!br) return;
+				var rr = owner.rrect;
+				rr.l = x; rr.t = y; rr.r = x + rw; rr.b = y + rh; rr.rx = r; rr.ry = r;
+				fnFillRR(rr, br);
+			};
+			drawText = function(text, x, y, rw, rh, argb, family, size, weight, align, valign) {
+				if(!text || #text == 0) return;
+				var br = owner.getBrush(argb);
+				if(!br) return;
+				var tf = dwrite.getTextFormat(family, size, weight, 0, 1, align || 0, valign || 2);
+				if(!tf) return;
+				var rc = owner.rect;
+				rc.l = x; rc.t = y; rc.r = x + rw; rc.b = y + rh;
+				fnDrawTxt(text, _cv.utf16Len(text), tf, rc, br, 2/*CLIP*/, 0);
+			};
+			endDraw = function() {
+				var hrE = fnEnd(null, null);
+				if(hrE != 0) return false;
+				if(!owner.pBitmap) {
+					var hrG, pB = fnGetBmp(null);
+					if(hrG == 0 && pB) owner.pBitmap = pB;
+				}
+				return owner.pBitmap != null;
+			};
+			release = function() {
+				if(owner.pBitmap) { _cv.release(owner.pBitmap); owner.pBitmap = null; }
+				if(owner.brushes) {
+					for(k, b in owner.brushes) _cv.release(b);
+					owner.brushes = {};
+				}
+				if(owner.pRT) { _cv.release(owner.pRT); owner.pRT = null; }
+			};
+		};
+	};
+
+	drawBitmap = function(pBitmap, x, y, w, h, opacity) {
+		if(!pBitmap || !this.fnDrawBitmap) return;
+		var rc = this._rect;
+		rc.l = x; rc.t = y; rc.r = x + w; rc.b = y + h;
+		this.fnDrawBitmap(pBitmap, rc, opacity !== null ? opacity : 1.0, 0/*NEAREST*/, null);
+	};
+
+	getBrush = function(argb) {
+		var key = ..tonumber(argb) || 0xFFFFFFFF;
+		var br = this.brushes[key];
+		if(br) return br;
+		if(!this.fnCreateBrush) return null;
+		var hr, pBr = this.fnCreateBrush(_cv.argbToColorF(key), null, null);
+		if(hr != 0 || !pBr) return null;
+		this.brushes[key] = pBr;
+		return pBr;
+	};
+
+	setDpi = function(dpi) {
+		this.dpi = (dpi && dpi >= 72.0) ? dpi : 96.0;
+		if(this.fnSetDpi) this.fnSetDpi(this.dpi, this.dpi);
+	};
+
+	resize = function(w, h) {
+		if(!w || w < 1) w = 1;
+		if(!h || h < 1) h = 1;
+		this.width = w;
+		this.height = h;
+		if(!this.pRT || !this.fnResize) return false;
+		this._sizeU.w = w;
+		this._sizeU.h = h;
+		var hr = this.fnResize(this._sizeU);
+		if(hr == _D2DERR_RECREATE_TARGET) {
+			return this.createTarget(w, h);
+		}
+		return (hr == 0);
+	};
+
+	beginDraw = function() {
+		if(!this.pRT) {
+			if(!this.createTarget(this.width, this.height)) return false;
+		}
+		this.clipDepth = 0;
+		this.fnBeginDraw();
+		return true;
+	};
+
+	endDraw = function() {
+		while(this.clipDepth > 0) {
+			this.fnPopClip();
+			this.clipDepth -= 1;
+		}
+		var hr = this.fnEndDraw(null, null);
+		if(hr == _D2DERR_RECREATE_TARGET) {
+			this.createTarget(this.width, this.height);
+			return false, hr;
+		}
+		return (hr == 0), hr;
+	};
+
+	clear = function(argb) {
+		this.fnClear(_cv.argbToColorF(argb));
+	};
+
+	fillRect = function(x, y, w, h, argb) {
+		if(w <= 0 || h <= 0) return;
+		var br = this.getBrush(argb);
+		if(!br) return;
+		var rc = this._rect;
+		rc.l = x; rc.t = y; rc.r = x + w; rc.b = y + h;
+		this.fnFillRect(rc, br);
+	};
+
+	drawRect = function(x, y, w, h, argb, sw) {
+		if(w <= 0 || h <= 0) return;
+		var br = this.getBrush(argb);
+		if(!br) return;
+		var half = (sw || 1.0) * 0.5;
+		var rc = this._rect;
+		rc.l = x + half; rc.t = y + half; rc.r = x + w - half; rc.b = y + h - half;
+		this.fnDrawRect(rc, br, sw || 1.0, null);
+	};
+
+	fillRoundedRect = function(x, y, w, h, r, argb) {
+		if(w <= 0 || h <= 0) return;
+		if(!r || r <= 0) return this.fillRect(x, y, w, h, argb);
+		var br = this.getBrush(argb);
+		if(!br) return;
+		var rr = this._rrect;
+		rr.l = x; rr.t = y; rr.r = x + w; rr.b = y + h; rr.rx = r; rr.ry = r;
+		this.fnFillRoundRect(rr, br);
+	};
+
+	drawRoundedRect = function(x, y, w, h, r, argb, sw) {
+		if(w <= 0 || h <= 0) return;
+		if(!r || r <= 0) return this.drawRect(x, y, w, h, argb, sw);
+		var br = this.getBrush(argb);
+		if(!br) return;
+		var half = (sw || 1.0) * 0.5;
+		var rr = this._rrect;
+		rr.l = x + half; rr.t = y + half; rr.r = x + w - half; rr.b = y + h - half;
+		rr.rx = r; rr.ry = r;
+		this.fnDrawRoundRect(rr, br, sw || 1.0, null);
+	};
+
+	drawLine = function(x0, y0, x1, y1, argb, sw) {
+		var br = this.getBrush(argb);
+		if(!br) return;
+		if(_cv.is64) {
+			this.fnDrawLine(_cv.packPoint2F(x0, y0), _cv.packPoint2F(x1, y1), br, sw || 1.0, null);
+		} else {
+			this.fnDrawLine(x0, y0, x1, y1, br, sw || 1.0, null);
+		}
+	};
+
+	fillCircle = function(cx, cy, r, argb) {
+		var br = this.getBrush(argb);
+		if(!br) return;
+		var el = this._ellipse;
+		el.cx = cx; el.cy = cy; el.rx = r; el.ry = r;
+		this.fnFillEllipse(el, br);
+	};
+
+	pushClip = function(x, y, w, h) {
+		var rc = this._rect;
+		rc.l = x; rc.t = y; rc.r = x + w; rc.b = y + h;
+		this.fnPushClip(rc, 1/*D2D1_ANTIALIAS_MODE_ALIASED*/);
+		this.clipDepth += 1;
+	};
+
+	popClip = function() {
+		if(this.clipDepth <= 0) return;
+		this.fnPopClip();
+		this.clipDepth -= 1;
+	};
+
+	// 将包含彩色 Emoji 的短文本预渲染到独立 GPU 纹理，后续每帧仅需 1 次 DrawBitmap 硬件贴图
+	_getOrBuildColorTextBitmap = function(text, iw, ih, argb, family, size, weight, style, align, valign) {
+		var key = tostring(argb) ++ "|" ++ (family || "Segoe UI") ++ "|" ++ tostring(size || 13.0)
+			++ "|" ++ tostring(weight || 400) ++ "|" ++ tostring(align || 0) ++ "|" ++ tostring(valign || 0)
+			++ "|" ++ tostring(iw) ++ "x" ++ tostring(ih) ++ "|" ++ text;
+		var cached = this.colorTextCache[key];
+		if(cached) return cached;
+
+		if(!this.pRT || !this.fnCreateCompatRT || iw < 1 || ih < 1 || iw > 600 || ih > 120) return null;
+		if(this.colorTextCount >= 160) {
+			for(k, entry in this.colorTextCache) {
+				if(entry && entry.pBitmap) _cv.release(entry.pBitmap);
+			}
+			this.colorTextCache = {};
+			this.colorTextCount = 0;
+		}
+
+		var pTL = this.dwrite.getCachedUiLayout(text, family, size, weight, style, align || 0, valign || 0, iw, ih);
+		if(!pTL) return null;
+
+		var hr, pBmpRT = this.fnCreateCompatRT({ float w = iw * 1.0; float h = ih * 1.0 }, null, null, 0, null);
+		if(hr != 0 || !pBmpRT) return null;
+
+		var fnCreateBr = _cv.bindSlot(pBmpRT, 8,  "int(struct color, pointer props, pointer& outBrush)");
+		var fnDrawTL   = _cv.is64
+			? _cv.bindSlot(pBmpRT, 28, "void(LONG64 origin, pointer tl, pointer brush, INT opts)")
+			: _cv.bindSlot(pBmpRT, 28, "void(float ox, float oy, pointer tl, pointer brush, INT opts)");
+		var fnClear    = _cv.bindSlot(pBmpRT, 47, "void(struct color)");
+		var fnBegin    = _cv.bindSlot(pBmpRT, 48, "void()");
+		var fnEnd      = _cv.bindSlot(pBmpRT, 49, "int(pointer t1, pointer t2)");
+		var fnGetBmp   = _cv.bindSlot(pBmpRT, 57, "int(pointer& outBmp)");
+
+		var hrBr, pBr = fnCreateBr(_cv.argbToColorF(argb), null, null);
+		var pBmp = null;
+		if(hrBr == 0 && pBr) {
+			fnBegin();
+			fnClear({ float r = 0; float g = 0; float b = 0; float a = 0 });
+			if(_cv.is64) fnDrawTL(_cv.packPoint2F(0, 0), pTL, pBr, 6/*CLIP | ENABLE_COLOR_FONT*/);
+			else fnDrawTL(0, 0, pTL, pBr, 6/*CLIP | ENABLE_COLOR_FONT*/);
+			var hrEnd = fnEnd(null, null);
+			if(hrEnd == 0) {
+				var hrG, outB = fnGetBmp(null);
+				if(hrG == 0 && outB) pBmp = outB;
+			}
+			_cv.release(pBr);
+		}
+		_cv.release(pBmpRT);
+		if(!pBmp) return null;
+
+		var entry = { pBitmap = pBmp; w = iw; h = ih };
+		this.colorTextCache[key] = entry;
+		this.colorTextCount += 1;
+		return entry;
+	};
+
+	drawText = function(text, x, y, w, h, argb, family, size, weight, style, align, valign, clip) {
+		if(!text || #text == 0) return;
+		var opts = (clip !== false) ? 2/*CLIP*/ : 0;
+		if(#text <= 160 && _hasColorEmoji(text)) {
+			var iw = ..math.max(1, ..math.floor((w || 200) + 0.5));
+			var ih = ..math.max(1, ..math.floor((h || 32) + 0.5));
+			var cEntry = this._getOrBuildColorTextBitmap(text, iw, ih, argb, family, size, weight, style, align || 0, valign || 0);
+			if(cEntry && cEntry.pBitmap) {
+				this.drawBitmap(cEntry.pBitmap, x, y, cEntry.w, cEntry.h, 1.0);
+				return;
+			}
+			opts = opts | 4/*ENABLE_COLOR_FONT*/;
+		}
+		var br = this.getBrush(argb);
+		if(!br) return;
+		if(#text <= 160) {
+			var pTL = this.dwrite.getCachedUiLayout(text, family, size, weight, style, align || 0, valign || 0, w, h);
+			if(pTL) {
+				if(_cv.is64) {
+					this.fnDrawTextLayout(_cv.packPoint2F(x, y), pTL, br, opts);
+				} else {
+					this.fnDrawTextLayout(x, y, pTL, br, opts);
+				}
+				return;
+			}
+		}
+		var tf = this.dwrite.getTextFormat(family, size, weight, style, 1/*NO_WRAP*/, align || 0, valign || 0);
+		if(!tf) return;
+		var rc = this._rect;
+		rc.l = x; rc.t = y; rc.r = x + (w || 4000); rc.b = y + (h || 100);
+		this.fnDrawText(text, _cv.utf16Len(text), tf, rc, br, opts, 0/*NATURAL*/);
+	};
+
+	drawTextLayout = function(x, y, layoutObj, argb) {
+		if(!layoutObj || !layoutObj.ptr) return;
+		var br = this.getBrush(argb);
+		if(!br) return;
+		if(_cv.is64) {
+			this.fnDrawTextLayout(_cv.packPoint2F(x, y), layoutObj.ptr, br, 2/*CLIP*/);
+		} else {
+			this.fnDrawTextLayout(x, y, layoutObj.ptr, br, 2/*CLIP*/);
+		}
+	};
+
+	_releaseTargetOnly = function() {
+		_releaseTargetOnly(this);
+	};
+
+	release = function() {
+		_releaseAll(this);
+	};
+}

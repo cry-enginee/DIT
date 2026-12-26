@@ -1,0 +1,425 @@
+// lib/ditide/gpui/text_input.aardio
+// 通用 GPUI 单行可编辑文本输入控件（彻底解决所有输入框选区、拖拽、双击全选、覆盖模式与剪贴板问题）
+// 特性：
+// - 单击精准定位光标 / 鼠标拖选任意子串 / 双击一键全选 / 右键编辑菜单
+// - Ctrl+A 全选、Ctrl+C 复制、Ctrl+X 剪切、Ctrl+V 替换粘贴、Ctrl+Backspace 清空
+// - Shift+方向键/Home/End 扩选、Left/Right/Home/End/Delete/Backspace
+// - Insert 键切换「覆盖模式 (Overwrite)」+ 选中文本后直接打字/粘贴覆盖
+// - 超长文本水平自动跟随滚动 (scrollX)
+
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.element;
+
+namespace ditide.gpui;
+
+var _string = ..string;
+var _table = ..table;
+var _math = ..math;
+var _max = _math.max;
+var _min = _math.min;
+var _floor = _math.floor;
+var _timeTick = (..time && ..time.tick) ? ..time.tick : null;
+
+var _nowMs = function() {
+	return _timeTick ? (_timeTick() * 1.0) : 0.0;
+};
+
+// 将 UTF-8 字符串按字符拆分为数组（1-based），保证中文/Emoji 与 ASCII 光标/选区 100% 精准
+var _splitChars = function(str) {
+	var chars = {};
+	if(!str || #str == 0) return chars;
+	var i = 1;
+	var n = #str;
+	while(i <= n) {
+		var b = str[i];
+		var step = 1;
+		if(b < 0x80) step = 1;
+		elseif(b < 0xE0) step = 2;
+		elseif(b < 0xF0) step = 3;
+		else step = 4;
+		var j = _min(n, i + step - 1);
+		_table.push(chars, _string.slice(str, i, j));
+		i = j + 1;
+	}
+	return chars;
+};
+
+var _joinRange = function(chars, a, b) {
+	if(!chars || a > b || b < 1 || a > #chars) return "";
+	a = _max(1, a);
+	b = _min(#chars, b);
+	var out = {};
+	for(i = a; b; 1) _table.push(out, chars[i]);
+	return _string.join(out, "");
+};
+
+class TextInput {
+	ctor(initialText) {
+		this.text = tostring(initialText || "");
+		this.caret = #_splitChars(this.text); // 0..charLen
+		this.selAnchor = null;                // null 表示无选区；否则选区在 [min(selAnchor, caret), max(selAnchor, caret)]
+		this.overwriteMode = false;           // Insert 键切换覆盖模式
+		this.scrollX = 0.0;
+		this.bounds = { x = 0; y = 0; w = 200; h = 26 };
+		this.lastClickMs = 0.0;
+		this.lastClickX = -999;
+		this.lastDwrite = null;
+		this.lastFont = null;
+		this.lastSize = 11.5;
+		this.padX = 8.0;
+	};
+
+	syncFrom = function(externalVal) {
+		var s = tostring(externalVal || "");
+		if(s != this.text) {
+			this.text = s;
+			var cl = #_splitChars(s);
+			this.caret = _min(cl, _max(0, this.caret));
+			if(this.selAnchor !== null) this.selAnchor = _min(cl, _max(0, this.selAnchor));
+		}
+	};
+
+	charLen = function() {
+		return #_splitChars(this.text);
+	};
+
+	hasSelection = function() {
+		return this.selAnchor !== null && this.selAnchor != this.caret;
+	};
+
+	getSelRange = function() {
+		if(!this.hasSelection()) return this.caret, this.caret;
+		return _min(this.selAnchor, this.caret), _max(this.selAnchor, this.caret);
+	};
+
+	clearSelection = function() {
+		this.selAnchor = null;
+	};
+
+	selectAll = function() {
+		var n = this.charLen();
+		this.selAnchor = 0;
+		this.caret = n;
+	};
+
+	getSelectedText = function() {
+		if(!this.hasSelection()) return "";
+		var chars = _splitChars(this.text);
+		var a, b = this.getSelRange();
+		return _joinRange(chars, a + 1, b);
+	};
+
+	deleteSelection = function() {
+		if(!this.hasSelection()) return false;
+		var chars = _splitChars(this.text);
+		var a, b = this.getSelRange();
+		var left = _joinRange(chars, 1, a);
+		var right = _joinRange(chars, b + 1, #chars);
+		this.text = left ++ right;
+		this.caret = a;
+		this.selAnchor = null;
+		return true;
+	};
+
+	insertText = function(ins, singleLine) {
+		ins = tostring(ins || "");
+		if(singleLine !== false) {
+			ins = _string.replace(_string.replace(ins, '\r\n', ' '), '\r', '');
+			ins = _string.replace(ins, '\n', ' ');
+		}
+		if(#ins == 0) return false;
+		var hadSel = this.deleteSelection();
+		var chars = _splitChars(this.text);
+		var insChars = _splitChars(ins);
+		var left = _joinRange(chars, 1, this.caret);
+		var rightStart = this.caret + 1;
+		// 覆盖模式下（未有选区时）直接覆盖光标右侧等量字符
+		if(!hadSel && this.overwriteMode && rightStart <= #chars) {
+			rightStart = _min(#chars + 1, rightStart + #insChars);
+		}
+		var right = _joinRange(chars, rightStart, #chars);
+		this.text = left ++ ins ++ right;
+		this.caret = this.caret + #insChars;
+		this.selAnchor = null;
+		return true;
+	};
+
+	_measurePrefix = function(chars, col, dwrite, font, size) {
+		if(col <= 0) return 0.0;
+		var sub = _joinRange(chars, 1, col);
+		if(dwrite && dwrite.measureText) {
+			var w = dwrite.measureText(sub, font, size, 400);
+			if(w && w >= 0) return w;
+		}
+		return col * (size * 0.58);
+	};
+
+	_pixelToCol = function(mx, dispText, dwrite, font, size) {
+		var chars = _splitChars(dispText);
+		var n = #chars;
+		if(n == 0) return 0;
+		var relX = (mx - this.bounds.x - this.padX) + this.scrollX;
+		if(relX <= 0) return 0;
+		var lo = 0;
+		var hi = n;
+		while(lo < hi) {
+			var mid = _floor((lo + hi + 1) * 0.5);
+			var pw = this._measurePrefix(chars, mid, dwrite, font, size);
+			if(pw <= relX) lo = mid;
+			else hi = mid - 1;
+		}
+		if(lo < n) {
+			var x0 = this._measurePrefix(chars, lo, dwrite, font, size);
+			var x1 = this._measurePrefix(chars, lo + 1, dwrite, font, size);
+			if((relX - x0) > (x1 - x0) * 0.5) lo += 1;
+		}
+		return lo;
+	};
+
+	_ensureCaretVisible = function(chars, dwrite, font, size) {
+		var viewW = _max(20.0, (this.bounds.w || 200) - this.padX * 2);
+		var cx = this._measurePrefix(chars, this.caret, dwrite, font, size);
+		if(cx - this.scrollX > viewW - 6) {
+			this.scrollX = cx - viewW + 12;
+		} elseif(cx - this.scrollX < 0) {
+			this.scrollX = _max(0, cx - 12);
+		}
+		var totalW = this._measurePrefix(chars, #chars, dwrite, font, size);
+		if(totalW <= viewW) this.scrollX = 0;
+	};
+
+	handleKeyDown = function(vk, mods, onChange) {
+		mods = mods || {};
+		var n = this.charLen();
+		this.caret = _min(n, _max(0, this.caret));
+
+		if(mods.ctrl && vk == 65/*A*/) {
+			this.selectAll();
+			return true;
+		}
+		if(mods.ctrl && vk == 67/*C*/) {
+			var txt = this.hasSelection() ? this.getSelectedText() : this.text;
+			if(#txt > 0) ..win.clip.write(txt);
+			return true;
+		}
+		if(mods.ctrl && vk == 88/*X*/) {
+			var txt = this.hasSelection() ? this.getSelectedText() : this.text;
+			if(#txt > 0) ..win.clip.write(txt);
+			if(this.hasSelection()) this.deleteSelection();
+			else { this.text = ""; this.caret = 0; this.selAnchor = null; }
+			if(onChange) onChange(this.text);
+			return true;
+		}
+		if(mods.ctrl && vk == 86/*V*/) {
+			var clip = ..win.clip.read();
+			if(clip && #clip > 0) {
+				this.insertText(_string.trim(clip), true);
+				if(onChange) onChange(this.text);
+			}
+			return true;
+		}
+		if(mods.ctrl && vk == 8/*BS*/) {
+			this.text = "";
+			this.caret = 0;
+			this.selAnchor = null;
+			if(onChange) onChange(this.text);
+			return true;
+		}
+		if(vk == 45/*INSERT*/) {
+			this.overwriteMode = !this.overwriteMode;
+			return true;
+		}
+		if(vk == 37/*LEFT*/) {
+			if(mods.shift) {
+				if(this.selAnchor === null) this.selAnchor = this.caret;
+				this.caret = _max(0, this.caret - 1);
+			} else {
+				if(this.hasSelection()) {
+					var a = this.getSelRange();
+					this.caret = a;
+					this.selAnchor = null;
+				} else {
+					this.caret = _max(0, this.caret - 1);
+				}
+			}
+			return true;
+		}
+		if(vk == 39/*RIGHT*/) {
+			if(mods.shift) {
+				if(this.selAnchor === null) this.selAnchor = this.caret;
+				this.caret = _min(n, this.caret + 1);
+			} else {
+				if(this.hasSelection()) {
+					var _, b = this.getSelRange();
+					this.caret = b;
+					this.selAnchor = null;
+				} else {
+					this.caret = _min(n, this.caret + 1);
+				}
+			}
+			return true;
+		}
+		if(vk == 36/*HOME*/) {
+			if(mods.shift) { if(this.selAnchor === null) this.selAnchor = this.caret; }
+			else this.selAnchor = null;
+			this.caret = 0;
+			return true;
+		}
+		if(vk == 35/*END*/) {
+			if(mods.shift) { if(this.selAnchor === null) this.selAnchor = this.caret; }
+			else this.selAnchor = null;
+			this.caret = n;
+			return true;
+		}
+		if(vk == 8/*BS*/) {
+			if(!this.deleteSelection() && this.caret > 0) {
+				var chars = _splitChars(this.text);
+				this.text = _joinRange(chars, 1, this.caret - 1) ++ _joinRange(chars, this.caret + 1, #chars);
+				this.caret -= 1;
+			}
+			if(onChange) onChange(this.text);
+			return true;
+		}
+		if(vk == 46/*DELETE*/) {
+			if(!this.deleteSelection() && this.caret < n) {
+				var chars = _splitChars(this.text);
+				this.text = _joinRange(chars, 1, this.caret) ++ _joinRange(chars, this.caret + 2, #chars);
+			}
+			if(onChange) onChange(this.text);
+			return true;
+		}
+		return false;
+	};
+
+	handleChar = function(ch, onChange) {
+		if(!ch || #ch == 0) return false;
+		this.insertText(ch, true);
+		if(onChange) onChange(this.text);
+		return true;
+	};
+
+	// 渲染为完整交互式 GPUI Element（支持点击定位、双击全选、拖选蓝底、光标闪烁、覆盖模式宽块光标、右键菜单）
+	renderElement = function(opts) {
+		opts = opts || {};
+		var me = this;
+		var t = ..ditide.gpui.theme.current;
+		var id = opts.id || "text-input";
+		var focused = opts.focused ? true : false;
+		var placeholder = opts.placeholder || "";
+		var font = opts.font || t.fontMono;
+		var size = opts.fontSize || 11.5;
+		var h = opts.height || 26;
+		var masked = opts.masked ? true : false;
+		var onFocus = opts.onFocus;
+		var onChange = opts.onChange;
+		var ctxMenu = opts.contextMenu;
+		var onToast = opts.onToast;
+
+		this.lastFont = font;
+		this.lastSize = size;
+
+		var getDisplayText = function() {
+			if(masked && !focused && #me.text > 0) {
+				var keep = _min(4, #me.text);
+				return _string.slice(me.text, 1, keep) ++ _string.repeat(_min(14, _max(4, #me.text - keep)), "*");
+			}
+			return me.text;
+		};
+
+		var el = ..ditide.gpui.div().setId(id).h(h).rounded(5).clip()
+			.bg(opts.bg || t.bgEditor)
+			.border(focused ? t.borderFocused : t.border, 1.0)
+			.cursor("ibeam");
+		if(opts.flex1) el.flex1();
+
+		el.onMouseDown(function(mx, my, mods) {
+			if(onFocus) onFocus();
+			var now = _nowMs();
+			var isDbl = (now - me.lastClickMs < 420 && _math.abs(mx - me.lastClickX) < 8);
+			me.lastClickMs = now;
+			me.lastClickX = mx;
+			if(isDbl) {
+				me.selectAll();
+				return;
+			}
+			var col = me._pixelToCol(mx, me.text, me.lastDwrite, font, size);
+			if(mods && mods.shift) {
+				if(me.selAnchor === null) me.selAnchor = me.caret;
+				me.caret = col;
+			} else {
+				me.caret = col;
+				me.selAnchor = col;
+			}
+		});
+
+		el.onMouseMove(function(mx, my, dragging) {
+			if(!dragging) return;
+			var col = me._pixelToCol(mx, me.text, me.lastDwrite, font, size);
+			if(me.selAnchor === null) me.selAnchor = me.caret;
+			me.caret = col;
+		});
+
+		if(ctxMenu) {
+			el.onRightClick(function(mx, my) {
+				if(onFocus) onFocus();
+				ctxMenu.show(mx, my, {
+					{ label = "✂ 剪切"; shortcut = "Ctrl+X"; disabled = (#me.text == 0); action = function() { me.handleKeyDown(88, { ctrl = true }, onChange); }; };
+					{ label = "📋 复制"; shortcut = "Ctrl+C"; disabled = (#me.text == 0); action = function() { me.handleKeyDown(67, { ctrl = true }, onChange); if(onToast) onToast("已复制", "ok"); }; };
+					{ label = "📥 粘贴覆盖"; shortcut = "Ctrl+V"; action = function() { me.handleKeyDown(86, { ctrl = true }, onChange); }; };
+					{ label = "全选"; shortcut = "Ctrl+A"; disabled = (#me.text == 0); action = function() { me.selectAll(); }; };
+					{ sep = true };
+					{ label = me.overwriteMode ? "✓ 覆盖模式 (Insert)" : "○ 覆盖模式 (Insert)"; action = function() { me.overwriteMode = !me.overwriteMode; }; };
+					{ label = "🗑 清空内容"; danger = true; disabled = (#me.text == 0); action = function() { me.handleKeyDown(8, { ctrl = true }, onChange); }; };
+				});
+			});
+		}
+
+		el.onPaint(function(b, scene, w) {
+			me.bounds = b;
+			var dw = w ? w.dwrite : null;
+			if(dw) me.lastDwrite = dw;
+			var disp = getDisplayText();
+			var chars = _splitChars(disp);
+			if(focused) me._ensureCaretVisible(chars, dw, font, size);
+
+			var tx = b.x + me.padX - me.scrollX;
+			var ty = b.y;
+			var th = b.h;
+
+			// 1. 选区蓝色高亮（支持点击拖选 / 双击全选 / Ctrl+A）
+			if(focused && me.hasSelection()) {
+				var a, cEnd = me.getSelRange();
+				var x0 = tx + me._measurePrefix(chars, a, dw, font, size);
+				var x1 = tx + me._measurePrefix(chars, cEnd, dw, font, size);
+				var sx0 = _max(b.x + 2, x0);
+				var sx1 = _min(b.x + b.w - 2, x1);
+				if(sx1 > sx0) {
+					scene.quad(sx0, b.y + 3, sx1 - sx0, b.h - 6, t.bgSelection, 2, null, 0);
+				}
+			}
+
+			// 2. 文本或占位符
+			if(#disp > 0) {
+				var totalW = me._measurePrefix(chars, #chars, dw, font, size);
+				scene.text(disp, tx, ty, _max(b.w, totalW + 16), th, t.textPrimary, font, size, 400, 0, 0, 2, false);
+			} else {
+				scene.text(placeholder, b.x + me.padX, ty, b.w - me.padX * 2, th, t.textMuted, t.fontUi, size, 400, 0, 0, 2, true);
+			}
+
+			// 3. 闪烁光标（插入模式 1.5px 竖线；覆盖模式 7px 半透明宽块光标）
+			if(focused && (!w || w.caretVisible)) {
+				var cx = tx + me._measurePrefix(chars, me.caret, dw, font, size);
+				if(cx >= b.x + 2 && cx <= b.x + b.w - 2) {
+					if(me.overwriteMode) {
+						scene.quad(cx, b.y + 4, 7.0, b.h - 8, 0x9960A5FA, 1, t.textAccent, 1.0);
+					} else {
+						scene.quad(cx, b.y + 4, 1.5, b.h - 8, t.textAccent, 0, null, 0);
+					}
+				}
+			}
+		});
+
+		return el;
+	};
+}

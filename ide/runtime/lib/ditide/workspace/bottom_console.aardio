@@ -1,0 +1,592 @@
+// lib/ditide/workspace/bottom_console.aardio
+// UI-3 1:1 对齐 WebView #bottomPane + 鼠标拖选任意文本直接复制 / Ctrl+C / Ctrl+A / 右键上下文菜单
+// [输出] | [问题 (N)] | [调试 / REPL] | [终端] | [LSP / RPC] + [JIT 剖析]
+
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.gpui.text_input;
+import ditide.gpui.i18n;
+import ditide.buffer.text_buffer;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _i18n = ..ditide.gpui.i18n;
+var _string = ..string;
+var _table = ..table;
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+
+var _replLangs = { "aardio"; "lua"; "lua54"; "teal"; "starlark"; "js"; "php" };
+
+// 估算字符列偏移对应的视觉等宽列数（CJK 宽字符=2, ASCII=1）
+var _visualColOf = function(line, charCol) {
+	if(!line || charCol <= 0) return 0;
+	var col = 0;
+	var chars = 0;
+	var i = 1;
+	var n = #line;
+	while(i <= n && chars < charCol) {
+		var b = line[i];
+		if(b < 0x80) { col += 1; i += 1; }
+		elseif(b < 0xE0) { col += 1; i += 2; }
+		elseif(b < 0xF0) { col += 2; i += 3; }
+		else { col += 2; i += 4; }
+		chars += 1;
+	}
+	return col;
+};
+
+var _pixelXToCharCol = function(line, px, charW) {
+	if(!line || #line == 0 || px <= 0) return 0;
+	var targetCols = px / _max(4.0, charW || 7.2);
+	var col = 0;
+	var chars = 0;
+	var i = 1;
+	var n = #line;
+	while(i <= n) {
+		var b = line[i];
+		var w = (b >= 0xE0) ? 2 : 1;
+		if(col + w * 0.5 >= targetCols) break;
+		col += w;
+		chars += 1;
+		if(b < 0x80) i += 1;
+		elseif(b < 0xE0) i += 2;
+		elseif(b < 0xF0) i += 3;
+		else i += 4;
+	}
+	return chars;
+};
+
+class BottomConsole {
+	ctor(wb) {
+		this.wb = wb;
+		this.replLangIdx = 1;
+		this.replInput = "";
+		this.replFocused = false;
+		this.outputFocused = false;
+		this.selectedLineIdx = 0;
+		this.selAnchorLine = 0;
+		this.selAnchorCol = 0;
+		this.selFocusLine = 0;
+		this.selFocusCol = 0;
+		this.monoCharW = 7.2;
+		this.visibleStartIdx = 1;
+		this.replLogs = { "DIT 多语言交互 REPL 就绪（输入代码按 Enter 求值，点击左侧语言标签切换语言）" };
+		this.rpcLogs = { "[LSP/RPC] DIT Native Direct2D Bridge Ready (0.0ms Local Direct)" };
+		this.termShell = "cmd"; // "cmd" | "powershell"
+		this.contentBounds = { x = 0; y = 0; w = 800; h = 140 };
+	};
+
+	hasFocus = function() {
+		return this.replFocused || this.outputFocused
+			|| (this.wb.panelTab == "terminal" && this.wb.terminal.inputFocused);
+	};
+
+	blur = function() {
+		this.replFocused = false;
+		this.outputFocused = false;
+		if(this.wb.terminal) this.wb.terminal.inputFocused = false;
+	};
+
+	clearSelection = function() {
+		this.selAnchorLine = 0;
+		this.selAnchorCol = 0;
+		this.selFocusLine = 0;
+		this.selFocusCol = 0;
+	};
+
+	hasDragSelection = function() {
+		return this.selAnchorLine > 0 && this.selFocusLine > 0
+			&& (this.selAnchorLine != this.selFocusLine || this.selAnchorCol != this.selFocusCol);
+	};
+
+	getOrderedSelection = function() {
+		if(!this.hasDragSelection()) return null;
+		if(this.selAnchorLine < this.selFocusLine || (this.selAnchorLine == this.selFocusLine && this.selAnchorCol <= this.selFocusCol)) {
+			return this.selAnchorLine, this.selAnchorCol, this.selFocusLine, this.selFocusCol;
+		}
+		return this.selFocusLine, this.selFocusCol, this.selAnchorLine, this.selAnchorCol;
+	};
+
+	_getActiveLines = function() {
+		var wb = this.wb;
+		var pt = wb.panelTab || "output";
+		if(pt == "repl") return this.replLogs;
+		if(pt == "terminal") return (wb.terminal && wb.terminal.lines) ? wb.terminal.lines : {};
+		if(pt == "telemetry") return this.rpcLogs;
+		if(pt == "notices") {
+			var hist = (wb.toast && wb.toast.history) ? wb.toast.history : {};
+			var out = {};
+			for(i = 1; #hist; 1) _table.push(out, hist[i].formatted || tostring(hist[i].message || ""));
+			return out;
+		}
+		if(pt == "problems") {
+			var ed = wb.getActiveEditor();
+			var probs = (ed && ed.diagnostics) ? ed.diagnostics : {};
+			var out = {};
+			for(i = 1; #probs; 1) {
+				var d = probs[i];
+				_table.push(out, _string.format("● L%d:%d  %s", tonumber(d.line) || 0, tonumber(d.col) || 0, tostring(d.message || "")));
+			}
+			return out;
+		}
+		return wb.panelLogs || {};
+	};
+
+	getSelectedText = function() {
+		var lines = this._getActiveLines();
+		var r1, c1, r2, c2 = this.getOrderedSelection();
+		if(r1 === null) return "";
+		var tmp = ..ditide.buffer.TextBuffer("");
+		if(r1 == r2) {
+			var ln = tostring(lines[r1] || "");
+			return tmp.charSlice(ln, c1 + 1, c2);
+		}
+		var parts = {};
+		for(r = r1; r2; 1) {
+			var ln = tostring(lines[r] || "");
+			var len = tmp.lineCharLen(1);
+			if(r == r1) _table.push(parts, tmp.charSlice(ln, c1 + 1, #ln));
+			elseif(r == r2) _table.push(parts, tmp.charSlice(ln, 1, c2));
+			else _table.push(parts, ln);
+		}
+		return _string.join(parts, '\r\n');
+	};
+
+	selectAllLines = function() {
+		var lines = this._getActiveLines();
+		if(!lines || #lines == 0) return;
+		this.selAnchorLine = 1;
+		this.selAnchorCol = 0;
+		this.selFocusLine = #lines;
+		this.selFocusCol = ..ditide.buffer.TextBuffer(tostring(lines[#lines] || "")).lineCharLen(1);
+		this.selectedLineIdx = #lines;
+		this.outputFocused = true;
+	};
+
+	copySelectedOrAll = function(forceAll) {
+		var lines = this._getActiveLines();
+		if(!lines || #lines == 0) {
+			if(this.wb.toast) this.wb.toast.show("当前控制台暂无可复制内容", "warn");
+			return "";
+		}
+		if(!forceAll && this.hasDragSelection()) {
+			var selTxt = this.getSelectedText();
+			if(#selTxt > 0) {
+				..win.clip.write(selTxt);
+				if(this.wb.toast) this.wb.toast.show("已复制选中文本 (" ++ tostring(#selTxt) ++ " 字节)", "ok");
+				return selTxt;
+			}
+		}
+		if(!forceAll && this.selectedLineIdx >= 1 && this.selectedLineIdx <= #lines) {
+			var text = tostring(lines[this.selectedLineIdx] || "");
+			..win.clip.write(text);
+			if(this.wb.toast) this.wb.toast.show("已复制当前行到剪贴板", "ok");
+			return text;
+		}
+		var allText = _string.join(lines, '\r\n');
+		..win.clip.write(allText);
+		if(this.wb.toast) this.wb.toast.show("已复制全部 " ++ tostring(#lines) ++ " 行输出到剪贴板", "ok");
+		return allText;
+	};
+
+	evalRepl = function(code) {
+		code = _string.trim(code || this.replInput || "");
+		if(#code == 0) return;
+		this.replInput = "";
+		var lang = _replLangs[this.replLangIdx] || "aardio";
+		_table.push(this.replLogs, "[" ++ lang ++ "] > " ++ code);
+		var safe = _string.replace(code, '"', '\\"');
+		var ok, out = this.wb.bridge._exec('eval --lang ' ++ lang ++ ' "' ++ safe ++ '"');
+		var lines = _string.split(_string.replace(out || "(ok)", '\r\n', '\n'), '\n');
+		for(i = 1; #lines; 1) {
+			if(#lines[i] > 0) _table.push(this.replLogs, "  " ++ lines[i]);
+		}
+		while(#this.replLogs > 160) _table.remove(this.replLogs, 1);
+	};
+
+	handleKeyDown = function(vk, mods) {
+		if(mods && mods.ctrl && vk == 67/*C*/) {
+			this.copySelectedOrAll(false);
+			return true;
+		}
+		if(mods && mods.ctrl && vk == 65/*A*/ && this.outputFocused) {
+			this.selectAllLines();
+			return true;
+		}
+		if(this.wb.panelTab == "terminal" && this.wb.terminal.inputFocused) {
+			return this.wb.terminal.handleKeyDown(vk);
+		}
+		if(this.wb.panelTab == "repl" && this.replFocused) {
+			if(vk == 27/*ESC*/) { this.replFocused = false; return true; }
+			if(vk == 13/*ENTER*/) {
+				this.evalRepl(this.replInput);
+				if(this.replInp) this.replInp.syncFrom("");
+				return true;
+			}
+			if(!this.replInp) this.replInp = ..ditide.gpui.TextInput(this.replInput || "");
+			this.replInp.syncFrom(this.replInput || "");
+			var me = this;
+			this.replInp.handleKeyDown(vk, mods, function(v) { me.replInput = v; });
+			return true;
+		}
+		if(this.outputFocused && vk == 27/*ESC*/) {
+			this.outputFocused = false;
+			this.selectedLineIdx = 0;
+			this.clearSelection();
+			return true;
+		}
+		return false;
+	};
+
+	handleChar = function(ch) {
+		if(this.wb.panelTab == "terminal" && this.wb.terminal.inputFocused) {
+			return this.wb.terminal.handleChar(ch);
+		}
+		if(this.wb.panelTab == "repl" && this.replFocused) {
+			if(!this.replInp) this.replInp = ..ditide.gpui.TextInput(this.replInput || "");
+			this.replInp.syncFrom(this.replInput || "");
+			var me = this;
+			this.replInp.handleChar(ch, function(v) { me.replInput = v; });
+			return true;
+		}
+		return false;
+	};
+
+	renderElement = function(win) {
+		var me = this;
+		var wb = this.wb;
+		var t = _g.theme.current;
+		var pt = wb.panelTab || "output";
+		var ed = wb.getActiveEditor();
+		var probs = (ed && ed.diagnostics) ? ed.diagnostics : {};
+
+		if(win && win.dwrite) {
+			var cw = win.dwrite.measureMonoCell(t.fontMono, 12.0);
+			if(cw && cw > 3) this.monoCharW = cw;
+		}
+
+		var ptab = function(id, label, key) {
+			var act = (pt == key);
+			return _g.div().setId(id).px(9).h(26)
+				.bg(act ? t.bgEditor : null).hoverBg(t.bgHover).cursor("hand")
+				.setText(label, act ? t.textPrimary : t.textMuted, 11.5, act ? 600 : 400)
+				.onPaint(function(b, scene) {
+					if(act) scene.quad(b.x, b.y + b.h - 2, b.w, 2.0, t.accent, 0, null, 0);
+				})
+				.onClick(function() {
+					wb.panelTab = key;
+					me.selectedLineIdx = 0;
+					me.clearSelection();
+					me.replFocused = (key == "repl");
+					me.outputFocused = (key == "output" || key == "telemetry" || key == "problems" || key == "notices");
+					wb.terminal.inputFocused = (key == "terminal");
+				});
+		};
+
+		var noticeCnt = (wb.toast && wb.toast.history) ? #wb.toast.history : 0;
+		var tabBar = _g.hStack().h(26).px(6).gap(2).alignCenter()
+			.bg(t.bgPanel2).borderBottom(t.border)
+			.child(ptab("bt-out",     _i18n.t("bc.output"), "output"))
+			.child(ptab("bt-prob",    _i18n.t("bc.problems") ++ " (" ++ tostring(#probs) ++ ")", "problems"))
+			.child(ptab("bt-notices", _i18n.t("bc.notices") ++ " (" ++ tostring(noticeCnt) ++ ")", "notices"))
+			.child(ptab("bt-repl",    _i18n.t("bc.repl"), "repl"))
+			.child(ptab("bt-term",    _i18n.t("bc.terminal"), "terminal"))
+			.child(ptab("bt-rpc",     _i18n.t("bc.rpc"), "telemetry"))
+			.child(ptab("bt-prof",    _i18n.t("bc.profile"), "profile"))
+			.child(_g.spacer())
+			.child(
+				_g.div().setId("bt-copy").px(7).h(19).rounded(3).hoverBg(t.bgHover).cursor("hand")
+					.setText(_i18n.t("bc.copy"), t.textSecondary, 11.0, 400)
+					.onClick(function() { me.copySelectedOrAll(!me.hasDragSelection()); })
+			)
+			.child(
+				_g.div().setId("bt-clear").px(6).h(19).rounded(3).hoverBg(t.bgHover).cursor("hand")
+					.setText(_i18n.t("bc.clear"), t.textMuted, 11.0, 400)
+					.onClick(function() {
+						me.selectedLineIdx = 0;
+						me.clearSelection();
+						if(pt == "output") wb.panelLogs = {};
+						elseif(pt == "notices" && wb.toast) wb.toast.clearHistory();
+						elseif(pt == "repl") me.replLogs = {};
+						elseif(pt == "terminal") wb.terminal.clear();
+					})
+			)
+			.child(
+				_g.div().setId("bt-toggle").px(6).h(19).rounded(3).hoverBg(t.bgHover).cursor("hand")
+					.setText("▾", t.textMuted, 12.0, 600)
+					.onClick(function() { wb.panelOpen = false; })
+			);
+
+		var hitLineCol = function(mx, my) {
+			var b = me.contentBounds;
+			var lh = (pt == "problems") ? 22 : 19;
+			var baseIdx = (pt == "output" || pt == "repl") ? me.visibleStartIdx : 1;
+			var relRow = _floor((my - (b.y + 4)) / lh);
+			var lines = me._getActiveLines();
+			if(!lines || #lines == 0) return 0, 0;
+			var lineIdx = _max(1, _min(#lines, baseIdx + relRow));
+			var colIdx = _pixelXToCharCol(tostring(lines[lineIdx] || ""), mx - (b.x + 10), me.monoCharW);
+			return lineIdx, colIdx;
+		};
+
+		var content = _g.div().setId("bottom-content").flex1().bg(t.bgEditor).clip().cursor("ibeam")
+			.onMouseDown(function(mx, my) {
+				var b = me.contentBounds;
+				if(pt == "problems") {
+					var idx = _floor((my - (b.y + 4)) / 22) + 1;
+					me.selectedLineIdx = idx;
+					me.outputFocused = true;
+					var d = probs[idx];
+					if(d && ed) {
+						ed.caretRow = _max(1, _min(tonumber(d.line) || 1, ed.buffer.lineCount()));
+						ed.caretCol = _max(0, (tonumber(d.col) || 1) - 1);
+						ed.ensureCaretVisible();
+					}
+					return;
+				}
+				if(pt == "repl") {
+					var iy = b.y + b.h - 28;
+					if(my >= iy && mx >= b.x + 8 && mx <= b.x + 74) {
+						if(wb.contextMenu) {
+							var items = { { header = "REPL 求值语言" } };
+							for(i = 1; #_replLangs; 1) {
+								var capIdx = i;
+								_table.push(items, {
+									label = _replLangs[i];
+									checked = (i == me.replLangIdx);
+									action = function() { me.replLangIdx = capIdx; };
+								});
+							}
+							wb.contextMenu.show(b.x + 8, iy - 205, items, { width = 140 });
+						} else {
+							me.replLangIdx = (me.replLangIdx % #_replLangs) + 1;
+						}
+						return;
+					}
+					if(my >= iy) {
+						me.replFocused = true;
+						me.outputFocused = false;
+						wb.aiStage.blur();
+						return;
+					}
+				}
+				if(pt == "terminal") {
+					wb.terminal.inputFocused = true;
+					wb.aiStage.blur();
+				}
+				var li, ci = hitLineCol(mx, my);
+				if(li > 0) {
+					me.selectedLineIdx = li;
+					me.selAnchorLine = li;
+					me.selAnchorCol = ci;
+					me.selFocusLine = li;
+					me.selFocusCol = ci;
+					me.outputFocused = true;
+					wb.aiStage.blur();
+					wb.editor.focused = false;
+					wb.editorRight.focused = false;
+					// 问题面板点击任意诊断项，或在输出面板点击崩溃位置/Traceback 行时一键跳转定位（支持跨文件自动打开）
+					if(pt == "problems" && probs[li]) {
+						var d = probs[li];
+						if(wb.jumpToFileLine) wb.jumpToFileLine(d.file, d.line);
+					} elseif(pt == "output") {
+						var lnTxt = tostring((wb.panelLogs && wb.panelLogs[li]) || "");
+						var f1, l1 = _string.match(lnTxt, "崩溃位置:\s*(.+?)\s*:\s*第\s*(\d+)\s*行");
+						var f2, l2 = (!f1) ? _string.match(lnTxt, 'File "([^"]+)", line (%d+)') : null;
+						if(f1 && l1 && wb.jumpToFileLine) {
+							wb.jumpToFileLine(_string.trim(f1), tonumber(l1));
+						} elseif(f2 && l2 && wb.jumpToFileLine) {
+							wb.jumpToFileLine(_string.trim(f2), tonumber(l2));
+						}
+					}
+				}
+			})
+			.onMouseMove(function(mx, my, dragging) {
+				if(!dragging || me.selAnchorLine <= 0) return;
+				var li, ci = hitLineCol(mx, my);
+				if(li > 0) {
+					me.selFocusLine = li;
+					me.selFocusCol = ci;
+					me.selectedLineIdx = li;
+				}
+			})
+			.onRightClick(function(mx, my) {
+				var lines = me._getActiveLines();
+				if(!me.hasDragSelection()) {
+					var li = hitLineCol(mx, my);
+					if(li >= 1 && li <= #lines) me.selectedLineIdx = li;
+				}
+				var hasDrag = me.hasDragSelection();
+				var selText = hasDrag ? me.getSelectedText()
+					: ((me.selectedLineIdx >= 1 && me.selectedLineIdx <= #lines) ? tostring(lines[me.selectedLineIdx] || "") : "");
+				if(wb.contextMenu) {
+					wb.contextMenu.show(mx, my, {
+						{ label = hasDrag ? "📋 复制选中文本" : "📋 复制当前行"; shortcut = "Ctrl+C"; disabled = (#selText == 0); action = function() { me.copySelectedOrAll(false); }; };
+						{ label = "📋 复制全部内容"; disabled = (#lines == 0); action = function() { me.copySelectedOrAll(true); }; };
+						{ label = "全选输出"; shortcut = "Ctrl+A"; disabled = (#lines == 0); action = function() { me.selectAllLines(); }; };
+						{ sep = true };
+						{ label = "✦ 发送选中内容到 AI 分析"; disabled = (#selText == 0); action = function() {
+							if(wb.viewMode == "code") wb.setViewMode("split");
+							wb.aiStage.runDocSearch('请帮我分析这条输出/日志：\n' ++ selText);
+						}; };
+						{ label = "🗑 清空当前面板"; danger = true; action = function() {
+							me.selectedLineIdx = 0;
+							me.clearSelection();
+							if(pt == "output") wb.panelLogs = {};
+							elseif(pt == "repl") me.replLogs = {};
+							elseif(pt == "terminal") wb.terminal.clear();
+						}; };
+					});
+				}
+			})
+			.onPaint(function(b, scene) {
+				me.contentBounds = b;
+				var lh = 19;
+
+				var paintSelectionOnRow = function(rowIdx, lineStr, y, rowH) {
+					var r1, c1, r2, c2 = me.getOrderedSelection();
+					if(r1 !== null && rowIdx >= r1 && rowIdx <= r2) {
+						var totalChars = ..ditide.buffer.TextBuffer(lineStr).lineCharLen(1);
+						var sc = (rowIdx == r1) ? c1 : 0;
+						var ec = (rowIdx == r2) ? c2 : totalChars;
+						var x0 = b.x + 10 + _visualColOf(lineStr, sc) * me.monoCharW;
+						var x1 = b.x + 10 + _visualColOf(lineStr, ec) * me.monoCharW;
+						if(rowIdx < r2) x1 = _max(x1 + me.monoCharW, b.x + 16);
+						if(x1 > x0) scene.quad(x0, y, x1 - x0, rowH, t.bgSelection, 2, null, 0);
+					} elseif(me.selectedLineIdx == rowIdx) {
+						scene.quad(b.x + 4, y, b.w - 8, rowH, 0x223B82F6, 3, null, 0);
+					}
+				};
+
+				if(pt == "terminal") {
+					wb.terminal.paint(b, scene);
+					return;
+				}
+
+				if(pt == "problems") {
+					if(#probs == 0) {
+						scene.text("✓ 当前文件无编译错误与警告 (按 F7 执行实时诊断)", b.x + 12, b.y + 10, b.w - 24, 22, t.success, t.fontUi, 12.0, 400, 0, 0, 2, true);
+						return;
+					}
+					var y = b.y + 4;
+					for(i = 1; _min(10, #probs); 1) {
+						var d = probs[i];
+						var col = (d.severity == "warning") ? t.warn : t.error;
+						var fTag = (d.file && #d.file > 0) ? ((..io.splitpath(d.file).file || d.file) ++ ":") : "";
+						var lineStr = _string.format("● %sL%d:%d  %s", fTag, tonumber(d.line) || 0, tonumber(d.col) || 0, tostring(d.message || ""));
+						paintSelectionOnRow(i, lineStr, y, 22);
+						scene.text(lineStr, b.x + 10, y, b.w - 20, 22, col, t.fontMono, 12.0, 400, 0, 0, 2, true);
+						y += 22;
+					}
+					return;
+				}
+
+				if(pt == "repl") {
+					var inH = 26;
+					var viewH = _max(20, b.h - inH - 6);
+					var maxRows = _floor(viewH / lh);
+					var total = #me.replLogs;
+					var startIdx = _max(1, total - maxRows + 1);
+					me.visibleStartIdx = startIdx;
+					var y = b.y + 4;
+					for(i = startIdx; total; 1) {
+						paintSelectionOnRow(i, me.replLogs[i], y, lh);
+						scene.text(me.replLogs[i], b.x + 10, y, b.w - 20, lh, t.textSecondary, t.fontMono, 12.0, 400, 0, 0, 2, true);
+						y += lh;
+					}
+					var iy = b.y + b.h - inH - 2;
+					var lang = _replLangs[me.replLangIdx] || "aardio";
+					scene.quad(b.x + 8, iy, 66, inH, t.bgPanel2, 4, t.border, 1.0);
+					scene.text(lang ++ " ▾", b.x + 8, iy, 66, inH, t.textAccent, t.fontMono, 11.0, 600, 0, 2, 2, true);
+					scene.quad(b.x + 80, iy, b.w - 88, inH, t.bgBase, 4, me.replFocused ? t.borderFocused : t.border, 1.0);
+					var disp = (#me.replInput > 0) ? me.replInput : "输入表达式按 Enter 在当前语言中求值...";
+					scene.text(disp, b.x + 88, iy, b.w - 104, inH, (#me.replInput > 0) ? t.textPrimary : t.textMuted, t.fontMono, 12.0, 400, 0, 0, 2, true);
+					return;
+				}
+
+				if(pt == "profile") {
+					var bars = wb.projectMgr.profileBars || {};
+					if(#bars == 0) {
+						scene.text("暂无 JIT 剖析数据（点击顶栏 🔥 剖析当前脚本）", b.x + 12, b.y + 10, b.w - 24, 24, t.textMuted, t.fontUi, 12.0, 400, 0, 0, 2, true);
+						return;
+					}
+					var y = b.y + 8;
+					for(i = 1; _min(7, #bars); 1) {
+						var it = bars[i];
+						var bw = _max(12, (b.w - 280) * (it.pct || 0.1));
+						scene.text(it.label, b.x + 12, y, 240, 18, t.textSecondary, t.fontMono, 11.0, 400, 0, 0, 2, true);
+						scene.quad(b.x + 260, y + 3, bw, 12, t.accent, 3, null, 0);
+						y += 20;
+					}
+					return;
+				}
+
+				if(pt == "telemetry") {
+					var stat = win
+						? _string.format("[D2D1+DW] frame=%.2fms (layout=%.2fms paint=%.2fms flush=%.2fms) prims=%d retainedHits=%d",
+							win.lastFrameMs || 0, win.lastLayoutMs || 0, win.lastPaintMs || 0, win.lastFlushMs || 0, win.lastPrimCount || 0, win.retainedLayoutHits || 0)
+						: "[D2D1+DW] ready";
+					scene.text(stat, b.x + 10, b.y + 6, b.w - 20, lh, t.info, t.fontMono, 12.0, 500, 0, 0, 2, true);
+					var y = b.y + 28;
+					for(i = 1; _min(8, #me.rpcLogs); 1) {
+						paintSelectionOnRow(i, me.rpcLogs[i], y, lh);
+						scene.text(me.rpcLogs[i], b.x + 10, y, b.w - 20, lh, t.textSecondary, t.fontMono, 11.5, 400, 0, 0, 2, true);
+						y += lh;
+					}
+					return;
+				}
+
+				if(pt == "notices") {
+					var hist = (wb.toast && wb.toast.history) ? wb.toast.history : {};
+					if(#hist == 0) {
+						scene.text("暂无提示消息记录（保存、文件关联、模型测试、窗体退出等所有界面提示都会持久记录于此）", b.x + 12, b.y + 10, b.w - 24, 22, t.textMuted, t.fontUi, 12.0, 400, 0, 0, 2, true);
+						return;
+					}
+					var maxRows = _floor(b.h / lh);
+					var total = #hist;
+					var startIdx = _max(1, total - maxRows + 1);
+					me.visibleStartIdx = startIdx;
+					var y = b.y + 4;
+					for(i = startIdx; total; 1) {
+						var it = hist[i];
+						var line = it.formatted || tostring(it.message || "");
+						paintSelectionOnRow(i, line, y, lh);
+						var col = t.info;
+						if(it.kind == "error") col = t.error;
+						elseif(it.kind == "warn") col = t.warn;
+						elseif(it.kind == "ok") col = t.success;
+						scene.text(line, b.x + 10, y, b.w - 20, lh, col, t.fontMono, 12.0, 400, 0, 0, 2, true);
+						y += lh;
+					}
+					return;
+				}
+
+				// 默认：输出日志（支持鼠标拖选字符/多行 + Ctrl+C 直接复制 + Ctrl+A + 右键菜单）
+				var maxRows = _floor(b.h / lh);
+				var total = #wb.panelLogs;
+				var startIdx = _max(1, total - maxRows + 1);
+				me.visibleStartIdx = startIdx;
+				var y = b.y + 4;
+				for(i = startIdx; total; 1) {
+					var line = wb.panelLogs[i];
+					paintSelectionOnRow(i, line, y, lh);
+					var col = t.textSecondary;
+					var isNonZeroExit = (_string.find(line, "exit=[1-9%-]") != null) || (_string.indexOf(line, "exit=0x") != null);
+					if(_string.indexOf(_string.lower(line), "error") || _string.indexOf(line, "✗") || _string.indexOf(line, "异常退出") || _string.indexOf(line, "[CRASH DEBUG INFO]") != null || isNonZeroExit) col = t.error;
+					elseif(_string.indexOf(line, "[DAP]") || _string.indexOf(line, "  • 常见原因:")) col = t.warn;
+					elseif(_string.indexOf(line, "✓") || _string.indexOf(line, "■ 运行结束") || _string.indexOf(line, "■ 已退出")) col = t.success;
+					elseif(_string.indexOf(line, "[DitIDE]") || _string.indexOf(line, "[dit check]") || _string.indexOf(line, "▶") || _string.indexOf(line, "■ 已手动停止") || _string.indexOf(line, "  • 快捷修复:")) col = t.info;
+					scene.text(line, b.x + 10, y, b.w - 20, lh, col, t.fontMono, 12.0, 400, 0, 0, 2, true);
+					y += lh;
+				}
+			});
+
+		return _g.vStack().h(wb.panelHeight).bg(t.bgPanel)
+			.child(tabBar)
+			.child(content);
+	};
+}

@@ -1,0 +1,105 @@
+// lib/ditide/workspace/async_worker.aardio
+// 基于 DIT 原生 thread.create + thread.set/get 的零阻塞后台任务调度器
+// 让 dit check / dit run / dit doc / 远程 AI HTTP 在独立 OS 线程执行，主 GPUI 线程保持 0 阻塞
+
+namespace ditide.workspace;
+
+var _table = ..table;
+var _thread = ..thread;
+var _raw = ..raw;
+
+class AsyncWorker {
+	ctor() {
+		this.nextId = 1;
+		this.jobs = {};
+	};
+
+	// 在后台线程执行命令行进程并捕获输出与真实退出码
+	runCommand = function(cmdLine, onDone) {
+		var id = this.nextId;
+		this.nextId += 1;
+		var doneKey = "ditide_job_done_" ++ tostring(id);
+		var outKey  = "ditide_job_out_" ++ tostring(id);
+		var codeKey = "ditide_job_code_" ++ tostring(id);
+		_thread.set(doneKey, false);
+		_thread.set(outKey, "");
+		_thread.set(codeKey, 0);
+
+		var isPosix = (.._OS == "macos" || .._OS == "linux");
+		var hThread = _thread.create(function(cmd, dKey, oKey, cKey, posixMode) {
+			var out = "";
+			var exitCode = 0;
+			try {
+				var wrapped;
+				if(posixMode) {
+					wrapped = '(' ++ tostring(cmd || "") ++ ') ; printf "\n__DIT_EXIT__=%d\n" $?';
+				} else {
+					wrapped = 'cmd /d /v:on /c "(' ++ tostring(cmd || "") ++ ') & echo __DIT_EXIT__=!ERRORLEVEL!"';
+				}
+				var fp = io.popen(wrapped, "r");
+				if(fp) {
+					out = fp.read("*a") || "";
+					try { fp.close(); } catch(e) {}
+				}
+				var norm = string.replace(out, '\r\n', '\n');
+				var codeStr = string.match(norm, "__DIT_EXIT__=(-?\d+)\s*$");
+				if(codeStr) {
+					exitCode = tonumber(codeStr) || 0;
+					var cutPos = string.lastIndexOf(norm, "__DIT_EXIT__=");
+					if(cutPos) {
+						norm = string.slice(norm, 1, cutPos - 1);
+						if(string.endWith(norm, '\n')) norm = string.slice(norm, 1, #norm - 1);
+					}
+					out = norm;
+				}
+			} catch(e) {
+				out = "Worker error: " ++ tostring(e);
+				exitCode = -1;
+			}
+			thread.set(oKey, out);
+			thread.set(cKey, exitCode);
+			thread.set(dKey, true);
+		}, cmdLine, doneKey, outKey, codeKey, isPosix);
+
+		_table.push(this.jobs, {
+			id = id;
+			handle = hThread;
+			doneKey = doneKey;
+			outKey = outKey;
+			codeKey = codeKey;
+			onDone = onDone;
+		});
+		return id;
+	};
+
+	// 主线程 60ms 心跳轮询：收割已完成后台任务，返回是否有任务完成（触发 UI 刷新）
+	poll = function() {
+		if(#this.jobs == 0) return false;
+		var anyDone = false;
+		var i = 1;
+		while(i <= #this.jobs) {
+			var job = this.jobs[i];
+			if(_thread.get(job.doneKey)) {
+				var out = _thread.get(job.outKey) || "";
+				var exitCode = _thread.get(job.codeKey);
+				if(exitCode === null) exitCode = 0;
+				_thread.set(job.doneKey, null);
+				_thread.set(job.outKey, null);
+				_thread.set(job.codeKey, null);
+				if(job.handle) {
+					try { _raw.closehandle(job.handle); } catch(e) {}
+				}
+				_table.remove(this.jobs, i);
+				if(job.onDone) job.onDone(out, exitCode);
+				anyDone = true;
+			} else {
+				i += 1;
+			}
+		}
+		return anyDone;
+	};
+
+	pendingCount = function() {
+		return #this.jobs;
+	};
+}

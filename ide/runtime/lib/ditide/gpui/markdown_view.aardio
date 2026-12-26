@@ -1,0 +1,259 @@
+// lib/ditide/gpui/markdown_view.aardio
+// 零 WebView 原生 GPUI Markdown 渲染组件（DirectWrite 自动换行测高 + 语法高亮代码块卡片）
+
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.d2d.com_vtable;
+import ditide.buffer.lexer;
+
+namespace ditide.gpui;
+
+var _string = ..string;
+var _table = ..table;
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+var _cv = ..ditide.d2d.com_vtable;
+var _lexer = ..ditide.buffer.lexer;
+
+// 将 Markdown 原文解析为轻量区块流
+var _parseBlocks = function(md) {
+	var blocks = {};
+	if(!md || #md == 0) return blocks;
+	var text = _string.replace(_string.replace(md, '\r\n', '\n'), '\r', '\n');
+	var lines = _string.split(text, '\n');
+	var i = 1;
+	var n = #lines;
+
+	while(i <= n) {
+		var line = lines[i] || "";
+		var trimmed = _string.trim(line);
+
+		if(#trimmed == 0) {
+			i += 1;
+			continue;
+		}
+
+		// 围栏代码块 ```lang
+		if(_string.startWith(trimmed, "```")) {
+			var lang = _string.trim(_string.slice(trimmed, 4));
+			if(#lang == 0) lang = "aardio";
+			var codeLines = {};
+			i += 1;
+			while(i <= n && !_string.startWith(_string.trim(lines[i] || ""), "```")) {
+				_table.push(codeLines, lines[i] || "");
+				i += 1;
+			}
+			if(i <= n) i += 1;
+			_table.push(blocks, { kind = "code"; lang = lang; lines = codeLines });
+			continue;
+		}
+
+		// 标题 # / ## / ###
+		if(_string.startWith(trimmed, "### ")) {
+			_table.push(blocks, { kind = "h3"; text = _string.slice(trimmed, 5) });
+			i += 1; continue;
+		}
+		if(_string.startWith(trimmed, "## ")) {
+			_table.push(blocks, { kind = "h2"; text = _string.slice(trimmed, 4) });
+			i += 1; continue;
+		}
+		if(_string.startWith(trimmed, "# ")) {
+			_table.push(blocks, { kind = "h1"; text = _string.slice(trimmed, 3) });
+			i += 1; continue;
+		}
+
+		// 引用块 >
+		if(_string.startWith(trimmed, "> ")) {
+			_table.push(blocks, { kind = "quote"; text = _string.slice(trimmed, 3) });
+			i += 1; continue;
+		}
+
+		// 列表项 - / *
+		if(_string.startWith(trimmed, "- ") || _string.startWith(trimmed, "* ")) {
+			_table.push(blocks, { kind = "bullet"; text = "•  " ++ _string.slice(trimmed, 3) });
+			i += 1; continue;
+		}
+
+		// 普通段落（合并相邻非空普通行）
+		var para = { trimmed };
+		i += 1;
+		while(i <= n) {
+			var nxt = _string.trim(lines[i] || "");
+			if(#nxt == 0 || _string.startWith(nxt, "#") || _string.startWith(nxt, "```")
+				|| _string.startWith(nxt, "> ") || _string.startWith(nxt, "- ") || _string.startWith(nxt, "* ")) {
+				break;
+			}
+			_table.push(para, nxt);
+			i += 1;
+		}
+		_table.push(blocks, { kind = "p"; text = _string.join(para, " ") });
+	}
+
+	return blocks;
+};
+
+class MarkdownView {
+	ctor(initialMd) {
+		this.source = "";
+		this.blocks = {};
+		this.scrollY = 0;
+		this.contentH = 0;
+		this.bounds = { x = 0; y = 0; w = 320; h = 500 };
+		this.cacheWidth = -1;
+		this.cacheVersion = 0;
+		this.version = 1;
+		this.layoutItems = {};
+		if(initialMd) {
+			this.source = initialMd;
+			this.blocks = _parseBlocks(initialMd);
+		}
+	};
+
+	clearCache = function() {
+		if(this.layoutItems) {
+			for(i = 1; #this.layoutItems; 1) {
+				var it = this.layoutItems[i];
+				if(it.tl) it.tl.release();
+				if(it.codeLayouts) {
+					for(j = 1; #it.codeLayouts; 1) {
+						if(it.codeLayouts[j]) it.codeLayouts[j].release();
+					}
+				}
+			}
+		}
+		this.layoutItems = {};
+	};
+
+	setMarkdown = function(md) {
+		this.source = md || "";
+		this.blocks = _parseBlocks(this.source);
+		this.version += 1;
+		this.scrollY = 0;
+	};
+
+	appendMarkdown = function(chunk) {
+		this.source = this.source ++ (chunk || "");
+		this.blocks = _parseBlocks(this.source);
+		this.version += 1;
+	};
+
+	_rebuildLayouts = function(width, renderer) {
+		this.clearCache();
+		this.cacheWidth = width;
+		this.cacheVersion = this.version;
+		if(!renderer || !renderer.dwrite) return;
+
+		var dw = renderer.dwrite;
+		var t = ..ditide.gpui.theme.current;
+		var innerW = _max(80, width - 24);
+		var y = 10;
+
+		for(i = 1; #this.blocks; 1) {
+			var blk = this.blocks[i];
+			if(blk.kind == "code") {
+				var lineH = 18.0;
+				var codeLayouts = {};
+				var tfCode = dw.getTextFormat(t.fontMono, 12.0, 400, 0, 1/*NO_WRAP*/, 0, 2);
+				for(li = 1; #blk.lines; 1) {
+					var ln = blk.lines[li];
+					var tl = null;
+					if(tfCode && #ln > 0) {
+						tl = dw.createLayout(ln, tfCode, 4000, lineH);
+						if(tl) {
+							var toks = _lexer.tokenizeLine(ln, blk.lang, t);
+							var u16Pos = 0;
+							for(ti = 1; #toks; 1) {
+								var tok = toks[ti];
+								var segLen = _cv.utf16Len(tok.text);
+								if(segLen > 0 && tok.color != t.synPlain) {
+									var br = renderer.getBrush(tok.color);
+									if(br) tl.setDrawingEffect(br, u16Pos, segLen);
+								}
+								u16Pos += segLen;
+							}
+						}
+					}
+					codeLayouts[li] = tl;
+				}
+				var boxH = 26 + _max(1, #blk.lines) * lineH + 10;
+				_table.push(this.layoutItems, {
+					kind = "code"; lang = blk.lang; y = y; h = boxH;
+					lineH = lineH; codeLayouts = codeLayouts;
+				});
+				y += boxH + 10;
+			} else {
+				var fSize = 12.5;
+				var fWeight = 400;
+				var color = t.textPrimary;
+				var padLeft = 0;
+				if(blk.kind == "h1") { fSize = 16.0; fWeight = 700; color = t.textAccent; }
+				elseif(blk.kind == "h2") { fSize = 14.0; fWeight = 600; color = t.textPrimary; }
+				elseif(blk.kind == "h3") { fSize = 13.0; fWeight = 600; color = t.info; }
+				elseif(blk.kind == "quote") { fSize = 12.0; color = t.textSecondary; padLeft = 10; }
+				elseif(blk.kind == "bullet") { fSize = 12.5; color = t.textPrimary; padLeft = 6; }
+
+				var tf = dw.getTextFormat(t.fontUi, fSize, fWeight, 0, 0/*WRAP*/, 0, 0);
+				var tl = tf ? dw.createLayout(blk.text, tf, _max(60, innerW - padLeft), 10000.0) : null;
+				var m = tl ? tl.getMetrics() : null;
+				var h = m ? _floor(m.height + 2.0) : 20;
+				_table.push(this.layoutItems, {
+					kind = blk.kind; y = y; h = h; padLeft = padLeft; color = color; tl = tl;
+				});
+				y += h + ((blk.kind == "h1" || blk.kind == "h2") ? 10 : 7);
+			}
+		}
+		this.contentH = y + 12;
+	};
+
+	renderElement = function(win, id) {
+		var me = this;
+		var t = ..ditide.gpui.theme.current;
+		return ..ditide.gpui.div()
+			.setId(id || "markdown-view")
+			.flex1().bg(t.bgSidebar).clip()
+			.onWheel(function(delta) {
+				var step = (delta > 0 ? -1 : 1) * 36;
+				var maxSc = _max(0, me.contentH - me.bounds.h);
+				me.scrollY = _max(0, _min(maxSc, me.scrollY + step));
+			})
+			.onPaint(function(b, scene, w) {
+				me.bounds = b;
+				var renderer = w ? w.renderer : null;
+				if(me.cacheVersion != me.version || ..math.abs(me.cacheWidth - b.w) > 4) {
+					me._rebuildLayouts(b.w, renderer);
+				}
+				var maxSc = _max(0, me.contentH - b.h);
+				if(me.scrollY > maxSc) me.scrollY = maxSc;
+
+				for(i = 1; #me.layoutItems; 1) {
+					var it = me.layoutItems[i];
+					var dy = b.y + it.y - me.scrollY;
+					if(dy + it.h < b.y || dy > b.y + b.h) continue;
+
+					if(it.kind == "code") {
+						var cx = b.x + 12;
+						var cw = _max(60, b.w - 24);
+						scene.quad(cx, dy, cw, it.h, t.bgEditor, 6, t.border, 1.0);
+						scene.quad(cx, dy, cw, 22, t.bgTitleBar, 6, null, 0);
+						scene.text(_string.upper(it.lang || "CODE"), cx + 10, dy, 120, 22, t.textMuted, t.fontMono, 10.5, 600, 0, 0, 2, true);
+						scene.pushClip(cx + 8, dy + 24, cw - 16, it.h - 28);
+						for(li = 1; #it.codeLayouts; 1) {
+							var cl = it.codeLayouts[li];
+							if(cl) {
+								scene.textLayout(cx + 10, dy + 25 + (li - 1) * it.lineH, cl, t.synPlain);
+							}
+						}
+						scene.popClip();
+					} else {
+						if(it.kind == "quote") {
+							scene.quad(b.x + 12, dy + 1, 3, it.h - 2, t.accent, 1, null, 0);
+						}
+						if(it.tl) {
+							scene.textLayout(b.x + 12 + (it.padLeft || 0), dy, it.tl, it.color);
+						}
+					}
+				}
+			});
+	};
+}

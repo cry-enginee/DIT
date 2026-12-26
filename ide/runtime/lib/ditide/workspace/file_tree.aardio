@@ -1,0 +1,356 @@
+// lib/ditide/workspace/file_tree.aardio
+// 1:1 对齐 WebView #drawer-explorer：
+// - 顶部工具条：项目根目录名 + [⚙ 属性] [+📄 新建文件] [+📁 新建文件夹] [↗ 资源管理器] [↻ 刷新]
+// - GPU 离屏位图缓存虚拟文件树 + 左键展开/打开 + 右键完整上下文菜单
+
+import fsys;
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.gpui.i18n;
+
+namespace ditide.workspace;
+
+var _i18n = ..ditide.gpui.i18n;
+
+var _table = ..table;
+var _string = ..string;
+var _io = ..io;
+var _fsys = ..fsys;
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+
+var _raw = ..raw;
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _s32 = _isWin ? _raw.loadDll("shell32.dll") : null;
+var _apiShellExecW = _s32 ? _s32.api("ShellExecuteW", "addr(addr hwnd, ustring op, ustring file, ustring params, ustring dir, int showCmd)") : null;
+
+var _revealInExplorer = function(targetPath, isFile) {
+	if(!targetPath) return;
+	if(.._OS == "macos") {
+		var cmd = isFile ? ('open -R "' ++ targetPath ++ '" &') : ('open "' ++ targetPath ++ '" &');
+		try { var fp = _io.popen(cmd, "r"); if(fp) fp.close(); } catch(e) {}
+		return;
+	}
+	if(!_apiShellExecW) return;
+	if(isFile) {
+		_apiShellExecW(0, "open", "explorer.exe", '/select,"' ++ targetPath ++ '"', null, 1);
+	} else {
+		_apiShellExecW(0, "open", "explorer.exe", '"' ++ targetPath ++ '"', null, 1);
+	}
+};
+
+var _ignoreNames = {
+	[".git"] = true; ["node_modules"] = true; ["runtime"] = true;
+	["dist"] = true; ["__pycache__"] = true; [".vs"] = true;
+};
+
+var _fileBadgeColor = function(name, t) {
+	var low = _string.lower(name || "");
+	if(_string.endWith(low, ".aardio")) return t.textAccent;
+	if(_string.endWith(low, ".lua") || _string.endWith(low, ".tl")) return t.purple;
+	if(_string.endWith(low, ".json") || _string.endWith(low, ".toml") || _string.endWith(low, ".aproj")) return t.warn;
+	if(_string.endWith(low, ".md")) return t.success;
+	if(_string.endWith(low, ".js") || _string.endWith(low, ".php") || _string.endWith(low, ".star")) return t.info;
+	return t.textMuted;
+};
+
+var _scanDirFn;
+_scanDirFn = function(me, dir, depth, addToVisible) {
+	var dirs = {};
+	var files = {};
+	_fsys.enum(dir, "*.*", function(dname, fname, fullpath) {
+		var name = fname || dname;
+		if(!name || _ignoreNames[name]) return;
+		if(fname) {
+			_table.push(files, { name = fname; path = fullpath; isDir = false });
+		} elseif(dname) {
+			_table.push(dirs, { name = dname; path = fullpath; isDir = true });
+		}
+	}, false);
+
+	_table.sort(dirs, function(b) { return _string.lower(owner.name) < _string.lower(b.name); });
+	_table.sort(files, function(b) { return _string.lower(owner.name) < _string.lower(b.name); });
+
+	for(i = 1; #dirs; 1) {
+		var d = dirs[i];
+		var isExp = me.expanded[d.path] ? true : false;
+		if(addToVisible) {
+			_table.push(me.flatItems, {
+				name = d.name; path = d.path; isDir = true; depth = depth; expanded = isExp;
+			});
+		}
+		if(depth < 4) {
+			_scanDirFn(me, d.path, depth + 1, addToVisible && isExp);
+		}
+	}
+
+	for(i = 1; #files; 1) {
+		var f = files[i];
+		var rel = f.path;
+		if(_string.startWith(rel, me.rootDir, true)) {
+			rel = _string.slice(rel, #me.rootDir + 2);
+		}
+		_table.push(me.allFiles, { name = f.name; rel = rel; path = f.path });
+		if(addToVisible) {
+			_table.push(me.flatItems, {
+				name = f.name; path = f.path; isDir = false; depth = depth;
+			});
+		}
+	}
+};
+
+var _refreshFn = function(me) {
+	me.flatItems = {};
+	me.allFiles = {};
+	if(!me.rootDir || !_io.exist(me.rootDir)) return;
+	_scanDirFn(me, me.rootDir, 0, true);
+};
+
+class FileTree {
+	ctor(rootDir, onOpenFile, actions) {
+		this.rootDir = (rootDir && #rootDir > 0) ? rootDir : null;
+		this.onOpenFile = onOpenFile;
+		this.actions = actions || {};
+		this.expanded = this.rootDir ? { [this.rootDir] = true } : {};
+		this.flatItems = {};
+		this.allFiles = {};
+		this.selectedPath = null;
+		this.scrollY = 0;
+		this.rowH = 24;
+		this.bounds = { x = 0; y = 0; w = 260; h = 600 };
+		this.layerVersion = 1;
+		this.cachedLayer = null;
+		this.cachedVer = -1;
+		this.bitmapBlits = 0;
+		this.bitmapRebuilds = 0;
+		_refreshFn(this);
+	};
+
+	invalidateLayer = function() {
+		this.layerVersion += 1;
+	};
+
+	releaseLayer = function() {
+		if(this.cachedLayer) {
+			this.cachedLayer.release();
+			this.cachedLayer = null;
+		}
+		this.cachedVer = -1;
+	};
+
+	setRoot = function(dir) {
+		this.rootDir = (dir && #dir > 0) ? dir : null;
+		this.expanded = this.rootDir ? { [this.rootDir] = true } : {};
+		this.scrollY = 0;
+		_refreshFn(this);
+		this.layerVersion += 1;
+	};
+
+	refresh = function() {
+		_refreshFn(this);
+		this.layerVersion += 1;
+	};
+
+	revealRoot = function() {
+		_revealInExplorer(this.rootDir, false);
+	};
+
+	createFolderIn = function(parentDir) {
+		var base = parentDir || this.rootDir;
+		for(n = 1; 99; 1) {
+			var nm = (n == 1) ? "new_folder" : ("new_folder_" ++ tostring(n));
+			var full = _io.joinpath(base, nm);
+			if(!_io.exist(full)) {
+				_fsys.createDir(full);
+				this.expanded[base] = true;
+				this.refresh();
+				return full;
+			}
+		}
+		return null;
+	};
+
+	toggleOrOpen = function(item) {
+		if(!item) return;
+		this.selectedPath = item.path;
+		this.layerVersion += 1;
+		if(item.isDir) {
+			this.expanded[item.path] = !this.expanded[item.path];
+			_refreshFn(this);
+		} else {
+			if(this.onOpenFile) this.onOpenFile(item.path);
+		}
+	};
+
+	renderElement = function(win, width) {
+		var me = this;
+		var g = ..ditide.gpui;
+		var t = g.theme.current;
+		var rootName = this.rootDir ? (_io.splitpath(this.rootDir).file || this.rootDir) : _i18n.t("ft.noProject");
+
+		var tbtn = function(id, text, onClick) {
+			return g.div().setId(id).h(20).px(4).rounded(4)
+				.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText(text, t.textSecondary, 10.5, 500).textAlign(2, 2)
+				.onClick(onClick);
+		};
+
+		// 对齐 WebView #drawer-explorer .subbar：项目名(裁切防重叠) + ⚙ +📄 +📁 ↗ ↻
+		var header = g.hStack()
+			.h(30).px(8).gap(4).alignCenter().justifyBetween().clip()
+			.bg(t.bgSidebar).borderBottom(t.borderSubtle)
+			.child(g.label(rootName, t.textMuted, 11.0, 600).flex1().clip())
+			.child(
+				g.hStack().h(20).gap(2).alignCenter()
+					.child(tbtn("ft-props",   "⚙",  function() { if(me.actions.onProjProps) me.actions.onProjProps(); }))
+					.child(tbtn("ft-newfile", "+📄", function() { if(me.actions.onNewFile) me.actions.onNewFile(me.rootDir); }))
+					.child(tbtn("ft-newdir",  "+📁", function() {
+						var d = me.createFolderIn(me.rootDir);
+						if(d && me.actions.onToast) me.actions.onToast("已新建文件夹: " ++ _io.splitpath(d).file, "ok");
+					}))
+					.child(tbtn("ft-reveal",  "↗",  function() { me.revealRoot(); }))
+					.child(tbtn("ft-refresh", "↻",  function() { me.refresh(); if(me.actions.onToast) me.actions.onToast("文件树已刷新", "info"); }))
+			);
+
+		var listArea = g.div()
+			.setId("file-tree-list")
+			.flex1().bg(t.bgSidebar).clip().cursor("hand")
+			.onClick(function(mx, my) {
+				var relY = my - me.bounds.y + me.scrollY;
+				var idx = _floor(relY / me.rowH) + 1;
+				if(idx >= 1 && idx <= #me.flatItems) {
+					me.toggleOrOpen(me.flatItems[idx]);
+				}
+			})
+			.onRightClick(function(mx, my) {
+				var relY = my - me.bounds.y + me.scrollY;
+				var idx = _floor(relY / me.rowH) + 1;
+				var item = (idx >= 1 && idx <= #me.flatItems) ? me.flatItems[idx] : null;
+				if(item) {
+					me.selectedPath = item.path;
+					me.layerVersion += 1;
+				}
+				if(!me.actions.onContextMenu) return;
+				var targetDir = item ? (item.isDir ? item.path : _io.splitpath(item.path).dir) : me.rootDir;
+				var menuItems = {};
+				if(item && !item.isDir) {
+					_table.push(menuItems, { label = "📄 打开文件"; action = function() { me.toggleOrOpen(item); }; });
+				}
+				_table.push(menuItems, { label = "+📄 在此目录新建文件"; action = function() { if(me.actions.onNewFile) me.actions.onNewFile(targetDir); }; });
+				_table.push(menuItems, { label = "+📁 在此目录新建文件夹"; action = function() {
+					var d = me.createFolderIn(targetDir);
+					if(d && me.actions.onToast) me.actions.onToast("已新建文件夹: " ++ _io.splitpath(d).file, "ok");
+				}; });
+				_table.push(menuItems, { sep = true });
+				if(item) {
+					_table.push(menuItems, { label = "📋 复制完整路径"; action = function() {
+						..win.clip.write(item.path);
+						if(me.actions.onToast) me.actions.onToast("已复制路径: " ++ item.name, "ok");
+					}; });
+					_table.push(menuItems, { label = "↗ 在资源管理器中显示"; action = function() { _revealInExplorer(item.path, !item.isDir); }; });
+				} else {
+					_table.push(menuItems, { label = "↗ 在资源管理器中打开根目录"; action = function() { me.revealRoot(); }; });
+				}
+				_table.push(menuItems, { label = "↻ 刷新文件树"; action = function() { me.refresh(); }; });
+				if(item && !item.isDir) {
+					_table.push(menuItems, { sep = true });
+					_table.push(menuItems, { label = "🗑 删除文件"; danger = true; action = function() {
+						try { _io.remove(item.path); } catch(e) {}
+						me.refresh();
+						if(me.actions.onToast) me.actions.onToast("已删除文件: " ++ item.name, "warn");
+					}; });
+				}
+				me.actions.onContextMenu(mx, my, menuItems);
+			})
+			.onWheel(function(delta) {
+				var step = (delta > 0 ? -1 : 1) * me.rowH * 2;
+				var maxSc = _max(0, #me.flatItems * me.rowH - me.bounds.h + 24);
+				var nextSc = _max(0, _min(maxSc, me.scrollY + step));
+				if(nextSc != me.scrollY) {
+					me.scrollY = nextSc;
+					me.layerVersion += 1;
+				}
+			})
+			.onPaint(function(b, scene, w) {
+				me.bounds = b;
+				if(!me.rootDir) {
+					scene.text(_i18n.t("ft.emptyHint1"), b.x + 14, b.y + 18, b.w - 28, 22, t.textSecondary, t.fontUi, 12.0, 600, 0, 0, 2, true);
+					scene.text(_i18n.t("ft.emptyHint2"), b.x + 14, b.y + 42, b.w - 28, 36, t.textMuted, t.fontUi, 11.0, 400, 0, 0, 0, true);
+					return;
+				}
+				var renderer = w ? w.renderer : null;
+				var bw = _floor(b.w);
+				var bh = _floor(b.h);
+				if(renderer && bw > 4 && bh > 4) {
+					var needRebuild = (!me.cachedLayer)
+						|| (me.cachedLayer.width != bw)
+						|| (me.cachedLayer.height != bh)
+						|| (me.cachedLayer.epoch != renderer.targetEpoch)
+						|| (me.cachedVer != me.layerVersion);
+
+					if(needRebuild) {
+						if(!me.cachedLayer || me.cachedLayer.width != bw || me.cachedLayer.height != bh || me.cachedLayer.epoch != renderer.targetEpoch) {
+							me.releaseLayer();
+							me.cachedLayer = renderer.createOffscreenLayer(bw, bh);
+						}
+						if(me.cachedLayer) {
+							var ly = me.cachedLayer;
+							ly.beginDraw(t.bgSidebar);
+							var total = #me.flatItems;
+							var first = _max(1, _floor(me.scrollY / me.rowH) + 1);
+							var count = _floor(bh / me.rowH) + 2;
+							var last = _min(total, first + count);
+							for(i = first; last; 1) {
+								var it = me.flatItems[i];
+								var y = (i - 1) * me.rowH - me.scrollY;
+								var isSel = (me.selectedPath == it.path);
+								if(isSel) {
+									ly.fillRoundedRect(4, y + 1, bw - 8, me.rowH - 2, 4, t.bgSelected);
+								}
+								var indent = 10 + it.depth * 14;
+								var prefix = it.isDir ? (it.expanded ? "▾ " : "▸ ") : "• ";
+								var iconCol = it.isDir ? t.warn : _fileBadgeColor(it.name, t);
+								var txtCol = isSel ? t.textPrimary : (it.isDir ? t.textPrimary : t.textSecondary);
+								ly.drawText(prefix, indent, y, 16, me.rowH, iconCol, t.fontUi, 11.5, 700, 0, 2);
+								ly.drawText(it.name, indent + 15, y, bw - indent - 22, me.rowH, txtCol, t.fontUi, 12.0, it.isDir ? 500 : 400, 0, 2);
+							}
+							if(ly.endDraw()) {
+								me.cachedVer = me.layerVersion;
+								me.bitmapRebuilds += 1;
+							}
+						}
+					}
+
+					if(me.cachedLayer && me.cachedLayer.pBitmap) {
+						scene.bitmap(b.x, b.y, bw, bh, me.cachedLayer.pBitmap, 1.0);
+						me.bitmapBlits += 1;
+						return;
+					}
+				}
+
+				var total = #me.flatItems;
+				var first = _max(1, _floor(me.scrollY / me.rowH) + 1);
+				var count = _floor(b.h / me.rowH) + 2;
+				var last = _min(total, first + count);
+				for(i = first; last; 1) {
+					var it = me.flatItems[i];
+					var y = b.y + (i - 1) * me.rowH - me.scrollY;
+					var isSel = (me.selectedPath == it.path);
+					if(isSel) scene.quad(b.x + 4, y + 1, b.w - 8, me.rowH - 2, t.bgSelected, 4, null, 0);
+					var indent = 10 + it.depth * 14;
+					var prefix = it.isDir ? (it.expanded ? "▾ " : "▸ ") : "• ";
+					var iconCol = it.isDir ? t.warn : _fileBadgeColor(it.name, t);
+					var txtCol = isSel ? t.textPrimary : (it.isDir ? t.textPrimary : t.textSecondary);
+					scene.text(prefix, b.x + indent, y, 16, me.rowH, iconCol, t.fontUi, 11.5, 700, 0, 0, 2, true);
+					scene.text(it.name, b.x + indent + 15, y, b.w - indent - 22, me.rowH, txtCol, t.fontUi, 12.0, it.isDir ? 500 : 400, 0, 0, 2, true);
+				}
+			});
+
+		return g.vStack()
+			.w(width || 260).bg(t.bgSidebar)
+			.child(header)
+			.child(listArea);
+	};
+}

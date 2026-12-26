@@ -1,0 +1,334 @@
+// lib/ditide/gpui/diff_view.aardio
+// M6 升级：原生 GPUI 逐 Hunk 勾选双栏 Diff 审阅视图 + Checkpoint 版本回滚栈
+
+import ditide.gpui.theme;
+import ditide.gpui.element;
+
+namespace ditide.gpui;
+
+var _string = ..string;
+var _table = ..table;
+var _max = ..math.max;
+var _min = ..math.min;
+var _floor = ..math.floor;
+
+var _splitLines = function(s) {
+	if(!s || #s == 0) return {};
+	s = _string.replace(_string.replace(s, '\r\n', '\n'), '\r', '\n');
+	return _string.split(s, '\n');
+};
+
+// 计算左右并排行级 Diff 列表：{ { kind="eq"|"del"|"add"|"chg", lNum, lText, rNum, rText, hunkId }, ... }
+computeSideBySideDiff = function(oldText, newText) {
+	var a = _splitLines(oldText);
+	var b = _splitLines(newText);
+	var m = #a;
+	var n = #b;
+	var rows = {};
+	var added = 0;
+	var removed = 0;
+
+	if(m * n > 160000) {
+		var mx = _max(m, n);
+		for(i = 1; mx; 1) {
+			var la = a[i];
+			var lb = b[i];
+			if(la == lb) {
+				_table.push(rows, { kind = "eq"; lNum = i; lText = la || ""; rNum = i; rText = lb || "" });
+			} else {
+				if(la !== null) removed += 1;
+				if(lb !== null) added += 1;
+				_table.push(rows, { kind = "chg"; lNum = la !== null ? i : null; lText = la || ""; rNum = lb !== null ? i : null; rText = lb || "" });
+			}
+		}
+		return rows, added, removed;
+	}
+
+	var dp = {};
+	for(i = 0; m; 1) {
+		dp[i] = {};
+		for(j = 0; n; 1) dp[i][j] = 0;
+	}
+	for(i = m - 1; 0; -1) {
+		for(j = n - 1; 0; -1) {
+			if(a[i + 1] == b[j + 1]) dp[i][j] = dp[i + 1][j + 1] + 1;
+			else dp[i][j] = _max(dp[i + 1][j], dp[i][j + 1]);
+		}
+	}
+
+	var i = 0;
+	var j = 0;
+	while(i < m || j < n) {
+		if(i < m && j < n && a[i + 1] == b[j + 1]) {
+			_table.push(rows, { kind = "eq"; lNum = i + 1; lText = a[i + 1]; rNum = j + 1; rText = b[j + 1] });
+			i += 1; j += 1;
+		} elseif(j < n && (i == m || dp[i][j + 1] >= dp[i + 1][j])) {
+			_table.push(rows, { kind = "add"; lNum = null; lText = ""; rNum = j + 1; rText = b[j + 1] });
+			added += 1;
+			j += 1;
+		} else {
+			_table.push(rows, { kind = "del"; lNum = i + 1; lText = a[i + 1]; rNum = null; rText = "" });
+			removed += 1;
+			i += 1;
+		}
+	}
+	return rows, added, removed;
+};
+
+// 将连续变更行归并为可独立勾选的 Hunk 列表
+buildDiffHunks = function(rows) {
+	var hunks = {};
+	var cur = null;
+	for(i = 1; #rows; 1) {
+		var r = rows[i];
+		if(r.kind != "eq") {
+			if(!cur) {
+				cur = { id = #hunks + 1; startRow = i; endRow = i; accepted = true; added = 0; removed = 0 };
+				_table.push(hunks, cur);
+			} else {
+				cur.endRow = i;
+			}
+			r.hunkId = cur.id;
+			if(r.kind == "add") cur.added += 1;
+			elseif(r.kind == "del") cur.removed += 1;
+			else { cur.added += 1; cur.removed += 1; }
+		} else {
+			cur = null;
+		}
+	}
+	return hunks;
+};
+
+// 按各 Hunk 的 accepted 勾选状态合成最终文本
+buildMergedText = function(rows, hunks) {
+	var hunkMap = {};
+	for(i = 1; #hunks; 1) hunkMap[hunks[i].id] = hunks[i];
+	var out = {};
+	for(i = 1; #rows; 1) {
+		var r = rows[i];
+		if(r.kind == "eq") {
+			_table.push(out, r.rText);
+		} else {
+			var hk = r.hunkId ? hunkMap[r.hunkId] : null;
+			var acc = (!hk || hk.accepted);
+			if(acc) {
+				if(r.kind == "add" || r.kind == "chg") {
+					if(r.rNum !== null) _table.push(out, r.rText);
+				}
+			} else {
+				if(r.kind == "del" || r.kind == "chg") {
+					if(r.lNum !== null) _table.push(out, r.lText);
+				}
+			}
+		}
+	}
+	return _string.join(out, '\r\n');
+};
+
+// Checkpoint 快照回滚栈
+class CheckpointManager {
+	ctor(maxItems) {
+		this.items = {};
+		this.nextId = 1;
+		this.maxItems = maxItems || 30;
+	};
+
+	push = function(label, filePath, oldText) {
+		var cp = {
+			id = this.nextId;
+			label = label || "Checkpoint";
+			path = filePath || "";
+			text = oldText || "";
+			timestamp = tostring(..time());
+		};
+		this.nextId += 1;
+		_table.push(this.items, cp);
+		if(#this.items > this.maxItems) _table.remove(this.items, 1);
+		return cp;
+	};
+
+	latest = function() {
+		if(#this.items == 0) return null;
+		return this.items[#this.items];
+	};
+
+	pop = function() {
+		if(#this.items == 0) return null;
+		return _table.pop(this.items);
+	};
+
+	count = function() {
+		return #this.items;
+	};
+}
+
+class DiffView {
+	ctor() {
+		this.open = false;
+		this.title = "Diff Review";
+		this.oldText = "";
+		this.newText = "";
+		this.rows = {};
+		this.hunks = {};
+		this.displayRows = {}; // 插入 hunk 头部控制行后的渲染序列
+		this.added = 0;
+		this.removed = 0;
+		this.scrollY = 0;
+		this.rowH = 22;
+		this.onApply = null;
+	};
+
+	_rebuildDisplayRows = function() {
+		this.displayRows = {};
+		var seenHunk = {};
+		var hunkMap = {};
+		for(i = 1; #this.hunks; 1) hunkMap[this.hunks[i].id] = this.hunks[i];
+		for(i = 1; #this.rows; 1) {
+			var r = this.rows[i];
+			if(r.hunkId && !seenHunk[r.hunkId]) {
+				seenHunk[r.hunkId] = true;
+				_table.push(this.displayRows, { isHunkHeader = true; hunk = hunkMap[r.hunkId] });
+			}
+			_table.push(this.displayRows, { isHunkHeader = false; row = r; hunk = r.hunkId ? hunkMap[r.hunkId] : null });
+		}
+	};
+
+	show = function(title, oldText, newText, onApply) {
+		this.open = true;
+		this.title = title || "Diff Review";
+		this.oldText = oldText || "";
+		this.newText = newText || "";
+		this.rows, this.added, this.removed = ..ditide.gpui.computeSideBySideDiff(this.oldText, this.newText);
+		this.hunks = ..ditide.gpui.buildDiffHunks(this.rows);
+		this._rebuildDisplayRows();
+		this.scrollY = 0;
+		this.onApply = onApply;
+	};
+
+	toggleHunk = function(hunkId) {
+		for(i = 1; #this.hunks; 1) {
+			if(this.hunks[i].id == hunkId) {
+				this.hunks[i].accepted = !this.hunks[i].accepted;
+				return this.hunks[i].accepted;
+			}
+		}
+		return false;
+	};
+
+	getMergedResult = function() {
+		return ..ditide.gpui.buildMergedText(this.rows, this.hunks);
+	};
+
+	hide = function() {
+		this.open = false;
+		this.onApply = null;
+	};
+
+	renderOverlay = function(win) {
+		if(!this.open) return null;
+		var me = this;
+		var t = ..ditide.gpui.theme.current;
+		var pad = 38;
+		var bw = _max(540, win.width - pad * 2);
+		var bh = _max(320, win.height - pad * 2);
+		var bx = _floor((win.width - bw) * 0.5);
+		var by = _floor((win.height - bh) * 0.5);
+		var bodyY = by + 40;
+		var bodyH = bh - 46;
+
+		return ..ditide.gpui.div()
+			.setId("diff-overlay")
+			.bg(t.bgOverlay)
+			.onWheel(function(delta) {
+				var step = (delta > 0 ? -1 : 1) * me.rowH * 3;
+				var maxSc = _max(0, #me.displayRows * me.rowH - bodyH + 24);
+				me.scrollY = _max(0, _min(maxSc, me.scrollY + step));
+			})
+			.onClick(function(mx, my) {
+				var closeX = bx + bw - 68;
+				var applyX = bx + bw - 178;
+				if(my >= by + 6 && my <= by + 32) {
+					if(mx >= closeX && mx <= closeX + 56) { me.hide(); return; }
+					if(me.onApply && mx >= applyX && mx <= applyX + 102) {
+						var fn = me.onApply;
+						var merged = me.getMergedResult();
+						me.hide();
+						fn(merged);
+						return;
+					}
+				}
+				// 点击 Hunk 控制行切换接受/拒绝
+				if(mx >= bx && mx <= bx + bw && my >= bodyY && my <= bodyY + bodyH) {
+					var idx = _floor((my - bodyY + me.scrollY) / me.rowH) + 1;
+					var d = me.displayRows[idx];
+					if(d && d.isHunkHeader && d.hunk) {
+						me.toggleHunk(d.hunk.id);
+					}
+					return;
+				}
+				if(mx < bx || mx > bx + bw || my < by || my > by + bh) me.hide();
+			})
+			.onPaint(function(b, scene) {
+				scene.shadow(bx, by, bw, bh, 8);
+				scene.quad(bx, by, bw, bh, t.bgEditor, 8, t.borderFocused, 1.0);
+				scene.quad(bx, by, bw, 38, t.bgTitleBar, 8, null, 0);
+				scene.line(bx, by + 38.5, bx + bw, by + 38.5, t.border, 1.0);
+
+				var accCount = 0;
+				for(i = 1; #me.hunks; 1) if(me.hunks[i].accepted) accCount += 1;
+				var hdr = _string.format("%s   (+%d / -%d · Hunks %d/%d)", me.title, me.added, me.removed, accCount, #me.hunks);
+				scene.text(hdr, bx + 14, by + 4, bw - 220, 30, t.textPrimary, t.fontUi, 12.5, 600, 0, 0, 2, true);
+
+				if(me.onApply) {
+					var applyX = bx + bw - 178;
+					scene.quad(applyX, by + 7, 102, 24, 0x3398C379, 4, t.success, 1.0);
+					scene.text("应用已选 Hunk", applyX, by + 7, 102, 24, t.success, t.fontUi, 11.5, 600, 0, 2, 2, true);
+				}
+				var closeX = bx + bw - 68;
+				scene.quad(closeX, by + 7, 56, 24, t.bgBadge, 4, t.border, 1.0);
+				scene.text("关闭", closeX, by + 7, 56, 24, t.textSecondary, t.fontUi, 11.5, 500, 0, 2, 2, true);
+
+				var halfW = _floor(bw * 0.5);
+				var midX = bx + halfW;
+				scene.line(midX, bodyY, midX, by + bh - 4, t.border, 1.0);
+
+				scene.pushClip(bx + 2, bodyY, bw - 4, bodyH);
+				var first = _max(1, _floor(me.scrollY / me.rowH) + 1);
+				var last = _min(#me.displayRows, first + _floor(bodyH / me.rowH) + 2);
+				for(i = first; last; 1) {
+					var d = me.displayRows[i];
+					var y = bodyY + (i - 1) * me.rowH - me.scrollY;
+					if(d.isHunkHeader) {
+						var hk = d.hunk;
+						scene.quad(bx + 2, y, bw - 4, me.rowH, t.bgElevated, 0, null, 0);
+						var tag = hk.accepted ? "[✓ 接受]" : "[✕ 拒绝]";
+						var col = hk.accepted ? t.success : t.error;
+						var label = _string.format("Hunk #%d (+%d / -%d)   %s  (点击切换)", hk.id, hk.added, hk.removed, tag);
+						scene.text(label, bx + 12, y, bw - 24, me.rowH, col, t.fontUi, 11.5, 600, 0, 0, 2, true);
+						continue;
+					}
+					var row = d.row;
+					var muted = (d.hunk && !d.hunk.accepted);
+					if(row.kind == "del" || row.kind == "chg") {
+						scene.quad(bx + 2, y, halfW - 3, me.rowH, muted ? 0x14E06C75 : 0x2EE06C75, 0, null, 0);
+					}
+					if(row.kind == "add" || row.kind == "chg") {
+						scene.quad(midX + 1, y, bw - halfW - 3, me.rowH, muted ? 0x1498C379 : 0x2E98C379, 0, null, 0);
+					}
+					if(row.lNum !== null) {
+						scene.text(tostring(row.lNum), bx + 6, y, 36, me.rowH, t.textMuted, t.fontMono, 11.5, 400, 0, 1, 2, true);
+						var lPre = (row.kind == "del" || row.kind == "chg") ? "- " : "  ";
+						var lCol = muted ? t.textMuted : ((row.kind == "del" || row.kind == "chg") ? t.error : t.textSecondary);
+						scene.text(lPre ++ row.lText, bx + 48, y, halfW - 54, me.rowH, lCol, t.fontMono, 12.0, 400, 0, 0, 2, true);
+					}
+					if(row.rNum !== null) {
+						scene.text(tostring(row.rNum), midX + 6, y, 36, me.rowH, t.textMuted, t.fontMono, 11.5, 400, 0, 1, 2, true);
+						var rPre = (row.kind == "add" || row.kind == "chg") ? "+ " : "  ";
+						var rCol = muted ? t.textMuted : ((row.kind == "add" || row.kind == "chg") ? t.success : t.textPrimary);
+						scene.text(rPre ++ row.rText, midX + 48, y, bw - halfW - 54, me.rowH, rCol, t.fontMono, 12.0, 400, 0, 0, 2, true);
+					}
+				}
+				scene.popClip();
+			});
+	};
+}
