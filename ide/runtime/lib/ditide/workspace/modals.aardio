@@ -179,6 +179,9 @@ class Modals {
 		this.bdOutPath = _io.joinpath(wb.rootDir || ".", "dist\\app.exe");
 		this.bdIcon = ""; // 默认继承项目 dit.toml icon，打包时可自由覆盖或无项目直接指定
 		this.bdStandaloneIcon = "";
+		this.bdRunning = false;
+		this.bdStartTick = 0;
+		this.bdAnimTicks = 0;
 		this.bdOutput = "就绪：点击「📦 一键打包」执行 dit build，或点击「🔍 校验 EXE」执行 --inspect。";
 
 		// 4. projProps 状态
@@ -525,7 +528,12 @@ class Modals {
 	};
 
 	runBuildNow = function() {
+		if(this.bdRunning) {
+			if(this.wb && this.wb.toast) this.wb.toast.show("正在后台打包中，请稍候...", "info");
+			return false;
+		}
 		var wb = this.wb;
+		var me = this;
 		var tab = wb.tabs[wb.activeTabIdx];
 		var entryPath = null;
 		if(tab && tab.buffer) {
@@ -538,7 +546,7 @@ class Modals {
 			this.bdOutput = "✕ 找不到入口脚本: " ++ tostring(entryPath);
 			return false;
 		}
-		var target = _buildTargets[this.bdTargetIdx] || "win-x64-jit";
+		var target = _buildTargets[this.bdTargetIdx] || "auto";
 		var subsys = _subsystems[this.bdSubsysIdx] || "auto";
 		var outExe = _string.trim(this.bdOutPath || "");
 		if(#outExe == 0) outExe = _io.joinpath(wb.rootDir || ".", "dist\\app.exe");
@@ -553,6 +561,59 @@ class Modals {
 			return false;
 		}
 		try { _fsys.createDir(_io.splitpath(outExe).dir); } catch(e) {}
+
+		var outFile = _io.splitpath(outExe).file || outExe;
+		var iconTag = (#iconPath > 0) ? (", icon=" ++ (_io.splitpath(iconPath).file || iconPath)) : "";
+		var modeLabel = (this.bdPackMode == "multi") ? "多文件目录" : "单文件 (DITPK01)";
+		var fmtLabel = (this.bdFormat == "source") ? "源码" : "字节码";
+
+		// 优先使用独立后台线程执行 dit build，主界面零卡顿并实时刷新耗时进度
+		if(wb.worker && wb.bridge && wb.bridge.ditExe) {
+			var qArg = function(s) { return '"' ++ _string.replace(tostring(s || ""), '"', '\\"') ++ '"'; };
+			var args = 'build ' ++ qArg(entryPath) ++ ' --target ' ++ target ++ ' --out ' ++ qArg(outExe);
+			if(this.bdPackMode == "multi") args = args ++ " --mode multi";
+			if(this.bdFormat == "source") args = args ++ " --format source";
+			if(subsys == "gui") args = args ++ " --gui";
+			elseif(subsys == "console") args = args ++ " --console";
+			if(#iconPath > 0) args = args ++ ' --icon ' ++ qArg(iconPath);
+			var cmd = qArg(wb.bridge.ditExe) ++ " " ++ args ++ " 2>&1";
+
+			this.bdRunning = true;
+			this.bdStartTick = (..time && ..time.tick) ? ..time.tick() : 0;
+			this.bdAnimTicks = 0;
+			this.bdOutput = _string.format(
+				'目标平台: %s · 形态: %s · 载荷: %s\n入口脚本: %s\n输出文件: %s\n正在打包并写入独立可执行文件，界面可正常操作...',
+				target, modeLabel, fmtLabel, entryPath, outExe
+			);
+			wb.statusMessage = "⏳ 正在打包 " ++ outFile ++ " (" ++ target ++ ") ...";
+			wb.log("[dit build] ▶ 开始后台打包 " ++ outExe ++ " (target=" ++ target ++ iconTag ++ ")");
+			wb.toast.show("正在后台打包: " ++ outFile ++ " ...", "info");
+
+			wb.worker.runCommand(cmd, function(out, exitCode) {
+				me.bdRunning = false;
+				var dtMs = ((..time && ..time.tick) ? (..time.tick() - me.bdStartTick) : 0);
+				if(dtMs < 0) dtMs = 0;
+				var dtSec = dtMs / 1000.0;
+				var ec = tonumber(exitCode);
+				if(ec === null) ec = 0;
+				var outStr = tostring(out || "");
+				var ok = (ec == 0) && (_io.exist(outExe) || _string.indexOf(outStr, "BUILD_OK") != null || _string.indexOf(outStr, '"ok":true') != null);
+				if(ok) {
+					me.bdOutput = _string.format('✓ 打包成功（用时 %.1fs）：%s\n', dtSec, outExe) ++ outStr;
+					wb.statusMessage = _string.format("✓ 打包完成: %s (%.1fs)", outFile, dtSec);
+					wb.log(_string.format("[dit build] ✓ 打包成功: %s (target=%s%s, %.1fs)", outExe, target, iconTag, dtSec));
+					wb.toast.show(_string.format("打包成功: %s (%.1fs)", outFile, dtSec), "ok");
+				} else {
+					me.bdOutput = _string.format('✕ 打包失败（exit=%d，用时 %.1fs）：\n', ec, dtSec) ++ outStr;
+					wb.statusMessage = "✕ 打包失败: " ++ outFile;
+					wb.log(_string.format("[dit build] ✕ 打包失败: %s (exit=%d, %.1fs)", outExe, ec, dtSec));
+					wb.toast.show("打包失败，请查看打包日志", "error");
+				}
+			});
+			return true;
+		}
+
+		// 回退同步打包（仅在无后台 worker 环境下）
 		var ok, out = wb.projectMgr.buildStandalone(entryPath, outExe, target, {
 			mode = this.bdPackMode;
 			format = this.bdFormat;
@@ -561,7 +622,7 @@ class Modals {
 		});
 		this.bdOutput = (ok ? '✓ 打包完成：\n' : '⚠ 打包返回异常：\n') ++ tostring(out || "");
 		wb.log("[dit build] " ++ outExe ++ (#iconPath > 0 ? (" (icon=" ++ _io.splitpath(iconPath).file ++ ")") : ""));
-		wb.toast.show(ok ? ("打包成功: " ++ _io.splitpath(outExe).file) : "打包失败，请检查输出", ok ? "ok" : "error");
+		wb.toast.show(ok ? ("打包成功: " ++ outFile) : "打包失败，请检查输出", ok ? "ok" : "error");
 		return ok;
 	};
 
@@ -1006,9 +1067,17 @@ class Modals {
 					)
 				)
 				.child(
-					_g.div().setId("m-bd-log").flex1().p(8).rounded(6).bg(t.bgEditor).border(t.border, 1.0).clip()
+					_g.div().setId("m-bd-log").flex1().p(8).rounded(6).bg(t.bgEditor).border(this.bdRunning ? t.accent : t.border, 1.0).clip()
 						.onPaint(function(b, scene) {
-							scene.text(me.bdOutput || "", b.x + 8, b.y + 6, b.w - 16, b.h - 12, t.textSecondary, t.fontMono, 11.0, 400, 0, 0, 0, true);
+							var disp = me.bdOutput || "";
+							if(me.bdRunning) {
+								var elapsed = ((..time && ..time.tick) ? (..time.tick() - me.bdStartTick) : 0) / 1000.0;
+								if(elapsed < 0) elapsed = 0;
+								var spin = { "◐"; "◓"; "◑"; "◒" };
+								var sp = spin[(me.bdAnimTicks % 4) + 1];
+								disp = _string.format("%s 正在后台打包中... 已用时 %.1fs\n", sp, elapsed) ++ disp;
+							}
+							scene.text(disp, b.x + 8, b.y + 6, b.w - 16, b.h - 12, me.bdRunning ? t.textAccent : t.textSecondary, t.fontMono, 11.0, 400, 0, 0, 0, true);
 						})
 				);
 		} elseif(this.active == "projProps") {
@@ -1375,16 +1444,19 @@ class Modals {
 					})
 			);
 		} elseif(this.active != "shortcuts") {
-			var okTxt = (this.active == "newProj") ? _i18n.t("m.createOpen")
+			var isBuilding = (this.active == "build" && this.bdRunning);
+			var okTxt = isBuilding ? "⏳ 打包中..."
+				: ((this.active == "newProj") ? _i18n.t("m.createOpen")
 				: ((this.active == "openProj") ? _i18n.t("m.openProject")
 				: ((this.active == "build") ? _i18n.t("m.buildNow")
 				: ((this.active == "fileAssoc") ? _i18n.t("m.regAssoc")
 				: ((this.active == "settings") ? _i18n.t("m.saveClose")
-				: ((this.active == "projProps") ? _i18n.t("m.saveToml") : _i18n.t("m.createFile"))))));
+				: ((this.active == "projProps") ? _i18n.t("m.saveToml") : _i18n.t("m.createFile")))))));
 			foot.child(
 				_g.div().setId("m-btn-ok").h(28).px(16).rounded(5)
-					.bg(t.accent).hoverBg(t.accentHover).cursor("hand")
-					.setText(okTxt, 0xFFFFFFFF, 12.0, 600).textAlign(2, 2)
+					.bg(isBuilding ? t.bgPanel2 : t.accent).hoverBg(isBuilding ? t.bgPanel2 : t.accentHover)
+					.border(isBuilding ? t.accent : null, isBuilding ? 1.0 : 0).cursor(isBuilding ? "arrow" : "hand")
+					.setText(okTxt, isBuilding ? t.textAccent : 0xFFFFFFFF, 12.0, 600).textAlign(2, 2)
 					.onClick(function() { me.submitCurrent(); })
 			);
 		}
