@@ -8,6 +8,57 @@ namespace ditide.workspace;
 var _string = ..string;
 var _io = ..io;
 var _json = ..JSON;
+var _table = ..table;
+var _raw = ..raw;
+var _isWin = (.._OS != "macos" && .._OS != "linux");
+var _k32 = _isWin ? _raw.loadDll("kernel32.dll") : null;
+var _apiCreatePipe    = _k32 ? _k32.api("CreatePipe", "bool(addr& hR, addr& hW, pointer sa, INT sz)") : null;
+var _apiSetHandleInfo = _k32 ? _k32.api("SetHandleInformation", "bool(addr h, INT mask, INT flags)") : null;
+var _apiCreateProcW   = _k32 ? _k32.api("CreateProcessW", "bool(ustring app, pointer cmd, pointer pa, pointer ta, bool inh, INT flags, pointer env, pointer cwd, pointer si, struct& pi)") : null;
+var _apiReadFile      = _k32 ? _k32.api("ReadFile", "bool(addr h, pointer buf, INT n, INT& got, pointer ov)") : null;
+var _apiWaitSingle    = _k32 ? _k32.api("WaitForSingleObject", "INT(addr h, INT ms)") : null;
+var _apiCloseHandle   = _k32 ? _k32.api("CloseHandle", "bool(addr h)") : null;
+
+var _bufPutU32 = function(buf, off1, v) {
+	buf[off1]     = v & 0xFF;
+	buf[off1 + 1] = (v >> 8) & 0xFF;
+	buf[off1 + 2] = (v >> 16) & 0xFF;
+	buf[off1 + 3] = (v >> 24) & 0xFF;
+};
+
+var _bufPutPtr = function(buf, off1, v) {
+	v = tonumber(v) || 0;
+	var n = _raw.sizeof("pointer");
+	for(i = 0; n - 1; 1) {
+		buf[off1 + i] = ..math.floor(v / (256 ** i)) & 0xFF;
+	}
+};
+
+var _quoteWinArg = function(s) {
+	var str = tostring(s || "");
+	var out = { '"' };
+	var bs = 0;
+	for(i = 1; #str; 1) {
+		var ch = _string.slice(str, i, i);
+		if(ch == '\x5C') {
+			bs += 1;
+		} elseif(ch == '"') {
+			if(bs > 0) _table.push(out, _string.repeat(bs * 2, '\x5C'));
+			_table.push(out, '\\"');
+			bs = 0;
+		} else {
+			if(bs > 0) { _table.push(out, _string.repeat(bs, '\x5C')); bs = 0; }
+			_table.push(out, ch);
+		}
+	}
+	if(bs > 0) _table.push(out, _string.repeat(bs * 2, '\x5C'));
+	_table.push(out, '"');
+	return _string.join(out, "");
+};
+
+var _quotePosixArg = function(s) {
+	return "'" ++ _string.replace(tostring(s || ""), "'", "'\\''") ++ "'";
+};
 
 var _isDitCliExe = function(p) {
 	if(!p || #p == 0 || !_io.exist(p)) return false;
@@ -64,12 +115,69 @@ var _findDitExe = function() {
 };
 
 var _quote = function(s) {
-	return '"' ++ _string.replace(tostring(s || ""), '"', '\\"') ++ '"';
+	var clean = _string.replace(_string.replace(tostring(s || ""), '\r', ""), '\n', "");
+	if(!_isWin) return _quotePosixArg(clean);
+	return _quoteWinArg(clean);
 };
 
 class DitBridge {
 	ctor() {
 		this.ditExe = _findDitExe();
+	};
+
+	// 无 shell 直调子进程（Windows 走 CreateProcessW 绕过 cmd.exe，POSIX 走单引号转义），彻底免疫命令注入
+	_execArgs = function(argsVec) {
+		if(!argsVec || #argsVec == 0) return false, "empty args";
+		if(_isWin && _apiCreateProcW && _apiCreatePipe && _io.exist(this.ditExe)) {
+			var parts = { _quoteWinArg(this.ditExe) };
+			for(i = 1; #argsVec; 1) _table.push(parts, _quoteWinArg(argsVec[i]));
+			var cmdLine = _string.join(parts, " ");
+
+			var is64 = (_raw.sizeof("pointer") == 8);
+			var sa = _raw.buffer(is64 ? 24 : 12);
+			_bufPutU32(sa, 1, #sa);
+			_bufPutU32(sa, is64 ? 17 : 9, 1);
+
+			var okP, hR, hW = _apiCreatePipe(0, 0, sa, 0);
+			if(okP && hR && hW) {
+				_apiSetHandleInfo(hR, 1, 0);
+				var siSz = is64 ? 104 : 68;
+				var si = _raw.buffer(siSz);
+				_bufPutU32(si, 1, siSz);
+				_bufPutU32(si, is64 ? 61 : 45, 0x00000100/*STARTF_USESTDHANDLES*/);
+				_bufPutPtr(si, is64 ? 89 : 61, hW);
+				_bufPutPtr(si, is64 ? 97 : 65, hW);
+
+				var u16 = _string.toUtf16(cmdLine);
+				var cmdBuf = _raw.buffer(#u16 + 4, u16);
+				var pi = { addr hProcess = 0; addr hThread = 0; INT dwProcessId = 0; INT dwThreadId = 0 };
+				var okC, outPi = _apiCreateProcW(this.ditExe, cmdBuf, null, null, true, 0x08000000/*CREATE_NO_WINDOW*/, null, null, si, pi);
+				_apiCloseHandle(hW);
+				if(okC && outPi && outPi.hProcess) {
+					if(outPi.hThread) _apiCloseHandle(outPi.hThread);
+					var chunks = {};
+					var rbuf = _raw.buffer(8192);
+					while(true) {
+						var okR, nr = _apiReadFile(hR, rbuf, 8192, 0, null);
+						if(!okR || !nr || nr <= 0) break;
+						_table.push(chunks, _raw.tostring(rbuf, 1, nr));
+					}
+					_apiWaitSingle(outPi.hProcess, 10000);
+					_apiCloseHandle(outPi.hProcess);
+					_apiCloseHandle(hR);
+					return true, _string.join(chunks, "");
+				}
+				_apiCloseHandle(hR);
+			}
+		}
+		var qParts = { _quote(this.ditExe) };
+		for(i = 1; #argsVec; 1) _table.push(qParts, _quote(argsVec[i]));
+		var cmd = _string.join(qParts, " ") ++ " 2>&1";
+		var fp = _io.popen(cmd, "r");
+		if(!fp) return false, "Failed to spawn: " ++ cmd;
+		var out = fp.read("*a") || "";
+		try { fp.close(); } catch(e) {}
+		return true, out;
 	};
 
 	_exec = function(argsStr) {
@@ -81,12 +189,16 @@ class DitBridge {
 		return true, out;
 	};
 
+	evalCode = function(lang, code) {
+		return this._execArgs({ "eval"; "--lang"; tostring(lang || "aardio"); tostring(code || "") });
+	};
+
 	// 运行真实 DIT 编译器诊断并返回结构化 JSON（diagnostics + symbols）
 	checkFileJson = function(filePath) {
 		if(!filePath || !_io.exist(filePath)) {
 			return { ok = false; diagnostics = {}; symbols = {}; raw = "文件尚未保存或不存在" };
 		}
-		var ok, out = this._exec("check --json " ++ _quote(filePath));
+		var ok, out = this._execArgs({ "check"; "--json"; filePath });
 		if(!ok) return { ok = false; diagnostics = {}; symbols = {}; raw = out };
 
 		var parsed = null;
@@ -114,7 +226,7 @@ class DitBridge {
 	// 查询 DIT L1 权威文档索引（dit doc search）
 	searchDocs = function(query) {
 		if(!query || #query == 0) return { ok = false; matches = {} };
-		var ok, out = this._exec("doc search " ++ _quote(query));
+		var ok, out = this._execArgs({ "doc"; "search"; tostring(query) });
 		if(!ok) return { ok = false; matches = {}; raw = out };
 		var parsed = null;
 		var jStart = _string.indexOf(out, "{");
@@ -133,6 +245,6 @@ class DitBridge {
 	// 直接执行当前脚本并返回输出
 	runFile = function(filePath) {
 		if(!filePath || !_io.exist(filePath)) return false, "文件尚未保存或不存在";
-		return this._exec("run " ++ _quote(filePath));
+		return this._execArgs({ "run"; filePath });
 	};
 }
