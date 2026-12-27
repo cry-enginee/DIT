@@ -1,6 +1,8 @@
 // DIT 标准库 [第 2 阶段目标：系统、文件、网络与图形层]：hpsocket.httpServer（零 DLL / HTTP/1.1 + RFC 6455 WebSocket）
 
 import hpsocket.tcpServer;
+import wsock.tcp.httpRange;
+import web.server.etag;
 
 namespace hpsocket;
 
@@ -22,6 +24,7 @@ var hpStatusText = {
     [200] = "OK";
     [201] = "Created";
     [204] = "No Content";
+    [206] = "Partial Content";
     [301] = "Moved Permanently";
     [302] = "Found";
     [304] = "Not Modified";
@@ -30,21 +33,97 @@ var hpStatusText = {
     [403] = "Forbidden";
     [404] = "Not Found";
     [405] = "Method Not Allowed";
+    [413] = "Payload Too Large";
+    [416] = "Range Not Satisfiable";
     [500] = "Internal Server Error";
 };
 
 var _mimeByExt = {
-    [".html"] = "text/html; charset=utf-8";
-    [".htm"]  = "text/html; charset=utf-8";
-    [".js"]   = "application/javascript; charset=utf-8";
-    [".css"]  = "text/css; charset=utf-8";
-    [".json"] = "application/json; charset=utf-8";
-    [".txt"]  = "text/plain; charset=utf-8";
-    [".svg"]  = "image/svg+xml";
-    [".png"]  = "image/png";
-    [".jpg"]  = "image/jpeg";
-    [".gif"]  = "image/gif";
-    [".ico"]  = "image/x-icon";
+    // Web & Fonts
+    [".html"]  = "text/html; charset=utf-8";
+    [".htm"]   = "text/html; charset=utf-8";
+    [".js"]    = "application/javascript; charset=utf-8";
+    [".mjs"]   = "application/javascript; charset=utf-8";
+    [".css"]   = "text/css; charset=utf-8";
+    [".json"]  = "application/json; charset=utf-8";
+    [".xml"]   = "application/xml; charset=utf-8";
+    [".txt"]   = "text/plain; charset=utf-8";
+    [".wasm"]  = "application/wasm";
+    [".woff"]  = "font/woff";
+    [".woff2"] = "font/woff2";
+    [".ttf"]   = "font/ttf";
+    // Images
+    [".svg"]   = "image/svg+xml";
+    [".png"]   = "image/png";
+    [".jpg"]   = "image/jpeg";
+    [".jpeg"]  = "image/jpeg";
+    [".webp"]  = "image/webp";
+    [".gif"]   = "image/gif";
+    [".ico"]   = "image/x-icon";
+    // Video & Streaming
+    [".mp4"]   = "video/mp4";
+    [".m4v"]   = "video/x-m4v";
+    [".mkv"]   = "video/x-matroska";
+    [".webm"]  = "video/webm";
+    [".mov"]   = "video/quicktime";
+    [".avi"]   = "video/x-msvideo";
+    [".ts"]    = "video/mp2t";
+    [".m2ts"]  = "video/mp2t";
+    [".m3u8"]  = "application/vnd.apple.mpegurl";
+    [".mpd"]   = "application/dash+xml";
+    // Audio
+    [".mp3"]   = "audio/mpeg";
+    [".flac"]  = "audio/flac";
+    [".aac"]   = "audio/aac";
+    [".m4a"]   = "audio/mp4";
+    [".ogg"]   = "audio/ogg";
+    [".opus"]  = "audio/opus";
+    [".wav"]   = "audio/wav";
+    // Subtitles
+    [".srt"]   = "application/x-subrip; charset=utf-8";
+    [".vtt"]   = "text/vtt; charset=utf-8";
+    [".ass"]   = "text/plain; charset=utf-8";
+    [".ssa"]   = "text/plain; charset=utf-8";
+};
+
+var _getMimeByPath = function(filepath) {
+    if(!filepath) return "application/octet-stream";
+    var dot = ..string.lastIndexOf(filepath, ".");
+    if(!dot) return "application/octet-stream";
+    var ext = _lower(_slice(filepath, dot));
+    return _mimeByExt[ext] : "application/octet-stream";
+};
+
+var _fsysFileCls = null;
+var _fsysFileChecked = false;
+var _getFsysFile = function() {
+    if(_fsysFileChecked) return _fsysFileCls;
+    _fsysFileChecked = true;
+    if(::Kernel32 !== null) {
+        import fsys.file;
+        _fsysFileCls = ..fsys.file;
+    }
+    return _fsysFileCls;
+};
+
+var _computeEtag = function(fullPath, lastModTime, totalSize) {
+    if(..web && ..web.server && ..web.server.etag && ..web.server.etag.compute) {
+        return ..web.server.etag.compute(fullPath, lastModTime, totalSize);
+    }
+    var modStr = (lastModTime !== null) ? ..tostring(lastModTime) : "";
+    var rawKey = ..tostring(fullPath : "") ++ modStr ++ "-" ++ ..string.format("%.0f", totalSize : 0);
+    if(..crypto && ..crypto.md5) {
+        return '"' ++ ..string.hex(..crypto.md5(rawKey), "") ++ '"';
+    }
+    return '"' ++ ..string.hex(_sha1Raw(rawKey), "") ++ '"';
+};
+
+var _hasHeaderCi = function(hdrs, targetLower) {
+    if(_type(hdrs) != "table") return false;
+    for(k, v in hdrs) {
+        if(v !== null && _lower(..tostring(k)) == targetLower) return true;
+    }
+    return false;
 };
 
 // 纯 aardio 无依赖 SHA-1（用于 RFC 6455 WebSocket 握手 Sec-WebSocket-Accept）
@@ -183,6 +262,7 @@ class httpServer {
         this = ..hpsocket.tcpServer(opt);
         this.maxHeaderBytes = (opt && opt.maxHeaderBytes) ? opt.maxHeaderBytes : 65536;
         this.maxBodyBytes = (opt && opt.maxBodyBytes) ? opt.maxBodyBytes : (4 * 1024 * 1024);
+        this.streamChunkSize = (opt && opt.streamChunkSize) ? opt.streamChunkSize : (256 * 1024);
 
         // HTTP/WebSocket 事件回调
         this.onRequest = null;          // function(srv, connId, req)
@@ -294,21 +374,289 @@ class httpServer {
         }, statusCode : 200);
     };
 
-    sendLocalFile = function(connId, filepath, headers, statusCode, desc) {
-        var data = _aio.readFile(filepath);
-        if(data === null) {
-            return this.sendResponse(connId, "Not Found", null, 404, "Not Found");
-        }
+    sendStreamHead = function(connId, headers, contentLength, statusCode, desc) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var code = statusCode : 200;
+        var reason = desc : (hpStatusText[code] : "OK");
+        var ka = (e.httpReq && e.httpReq.keepAlive) ? true : false;
+        var cl = (contentLength !== null) ? contentLength : 0;
         var hdrs = {};
         if(_type(headers) == "table") {
-            for(k, v in headers) hdrs[k] = v;
+            for(k, v in headers) {
+                if(v !== null) hdrs[k] = v;
+            }
         }
-        if(!hdrs["Content-Type"] && !hdrs["content-type"]) {
-            var dot = ..string.lastIndexOf(filepath, ".");
-            var ext = dot ? _lower(_slice(filepath, dot)) : "";
-            hdrs["Content-Type"] = _mimeByExt[ext] : "application/octet-stream";
+        if(!_hasHeaderCi(hdrs, "content-type")) {
+            hdrs["Content-Type"] = "application/octet-stream";
         }
-        return this.sendResponse(connId, data, hdrs, statusCode : 200, desc);
+        var hdrStr;
+        if(_buildRespHead) {
+            hdrStr = _buildRespHead(code, reason, hdrs, cl, ka);
+        } else {
+            var hasCL = _hasHeaderCi(hdrs, "content-length");
+            var hasTE = _hasHeaderCi(hdrs, "transfer-encoding");
+            var hasConn = _hasHeaderCi(hdrs, "connection");
+            var lines = { "HTTP/1.1 " ++ ..tostring(code) ++ " " ++ reason };
+            for(k, v in hdrs) {
+                _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+            }
+            if(!hasCL && !hasTE && cl >= 0) {
+                _push(lines, "Content-Length: " ++ ..string.format("%.0f", cl));
+            }
+            if(!hasConn) _push(lines, ka ? "Connection: keep-alive" : "Connection: close");
+            _push(lines, "");
+            _push(lines, "");
+            hdrStr = _join(lines, '\r\n');
+        }
+        var sent = e.conn.send(hdrStr);
+        if(sent === null || sent < 0) return false;
+        e.responded = true;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    sendStreamChunk = function(connId, data) {
+        if(data === null || #data == 0) return true;
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var sent = e.conn.send(data);
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    beginChunked = function(connId, headers, statusCode, desc) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var code = statusCode : 200;
+        var reason = desc : (hpStatusText[code] : "OK");
+        var ka = (e.httpReq && e.httpReq.keepAlive) ? true : false;
+        var hdrs = {};
+        if(_type(headers) == "table") {
+            for(k, v in headers) {
+                if(v !== null && _lower(..tostring(k)) != "content-length") {
+                    hdrs[k] = v;
+                }
+            }
+        }
+        hdrs["Transfer-Encoding"] = "chunked";
+        if(!_hasHeaderCi(hdrs, "content-type")) {
+            hdrs["Content-Type"] = "application/octet-stream";
+        }
+        var hdrStr;
+        if(_buildRespHead) {
+            hdrStr = _buildRespHead(code, reason, hdrs, -1, ka);
+        } else {
+            var hasConn = _hasHeaderCi(hdrs, "connection");
+            var lines = { "HTTP/1.1 " ++ ..tostring(code) ++ " " ++ reason };
+            for(k, v in hdrs) {
+                _push(lines, ..tostring(k) ++ ": " ++ ..tostring(v));
+            }
+            if(!hasConn) _push(lines, ka ? "Connection: keep-alive" : "Connection: close");
+            _push(lines, "");
+            _push(lines, "");
+            hdrStr = _join(lines, '\r\n');
+        }
+        var sent = e.conn.send(hdrStr);
+        if(sent === null || sent < 0) return false;
+        e.responded = true;
+        e.isChunked = true;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    sendChunkedData = function(connId, data) {
+        if(data === null || #data == 0) return true;
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var hexLen = ..string.format("%x", #data);
+        var sent = e.conn.send(hexLen ++ '\r\n', data, '\r\n');
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    endChunked = function(connId) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var sent = e.conn.send('0\r\n\r\n');
+        e.isChunked = false;
+        if(sent === null || sent < 0) return false;
+        if(this.markSilence) e.activeMs = _hp.nowMs();
+        return true;
+    };
+
+    sendFileStream = function(connId, filepath, extraHeaders, options) {
+        var e = this.hpConns[connId];
+        if(!e || e.closed || !e.conn) return false;
+        var req = e.httpReq;
+        var method = req ? req.method : "GET";
+        var forceStatus = (options && options.statusCode) ? options.statusCode : null;
+        var forceDesc = (options && options.desc) ? options.desc : null;
+
+        if(!forceStatus && method != "GET" && method != "HEAD") {
+            return this.sendResponse(connId, "Method Not Allowed", { Allow = "GET, HEAD" }, 405, "Method Not Allowed");
+        }
+
+        if(!filepath || !..io.isFile(filepath)) {
+            return this.sendResponse(connId, "Not Found", null, 404, "Not Found");
+        }
+
+        var fullPath = ..io.fullpath(filepath) : filepath;
+        var fsysFileCls = _getFsysFile();
+        var file = null;
+        var totalSize = 0;
+        var lastModTime = null;
+
+        if(fsysFileCls) {
+            var openErr;
+            file, openErr = fsysFileCls(fullPath, "rb");
+            if(!file) {
+                return this.sendResponse(connId, openErr : "Forbidden", null, 403, "Forbidden");
+            }
+            totalSize = file.size() : 0;
+            var ft = file.getTime();
+            lastModTime = ft ? ft.write : null;
+        } else {
+            var fp = ..io.open(fullPath, "rb");
+            if(!fp) {
+                return this.sendResponse(connId, "Forbidden", null, 403, "Forbidden");
+            }
+            totalSize = fp.seek("end") : 0;
+            fp.close();
+        }
+
+        var etag = _computeEtag(fullPath, lastModTime, totalSize);
+        var lastModStr = (lastModTime !== null && ..time && ..time.gmt) ? ..tostring(..time.gmt(lastModTime)) : null;
+
+        var hdrs = {};
+        if(_type(extraHeaders) == "table") {
+            for(k, v in extraHeaders) {
+                if(v !== null) hdrs[k] = v;
+            }
+        }
+        if(!_hasHeaderCi(hdrs, "content-type")) {
+            hdrs["Content-Type"] = _getMimeByPath(fullPath);
+        }
+        hdrs["Accept-Ranges"] = "bytes";
+        hdrs["ETag"] = etag;
+        if(lastModStr) hdrs["Last-Modified"] = lastModStr;
+
+        if(!forceStatus && req && req.headers) {
+            var inm = req.headers["if-none-match"];
+            if(inm && (inm == etag || inm == "*")) {
+                if(file) file.close();
+                return this.sendStreamHead(connId, hdrs, 0, 304, "Not Modified");
+            }
+        }
+
+        var rangeHeader = (!forceStatus && method == "GET" && req && req.headers) ? req.headers["range"] : null;
+        var ifRange = (req && req.headers) ? req.headers["if-range"] : null;
+        if(rangeHeader && ifRange) {
+            if(ifRange != etag && (!lastModStr || ifRange != lastModStr)) {
+                rangeHeader = null;
+            }
+        }
+
+        var range;
+        if(rangeHeader && #rangeHeader > 0) {
+            var r = ..wsock.tcp.httpRange.parse(rangeHeader, totalSize);
+            if(!r || r.status == 416) {
+                if(file) file.close();
+                hdrs["Content-Range"] = ..string.format("bytes */%.0f", totalSize);
+                return this.sendStreamHead(connId, hdrs, 0, 416, "Range Not Satisfiable");
+            }
+            range = r;
+        } else {
+            range = {
+                status = forceStatus : 200;
+                start = 0;
+                ["end"] = (totalSize > 0) ? (totalSize - 1) : -1;
+                length = totalSize;
+            };
+        }
+
+        var statusCode = range.status;
+        if(statusCode == 206) {
+            hdrs["Content-Range"] = range.contentRange;
+        }
+
+        if(!this.sendStreamHead(connId, hdrs, range.length, statusCode, forceDesc)) {
+            if(file) file.close();
+            return false;
+        }
+
+        if(method == "HEAD" || range.length <= 0) {
+            if(file) file.close();
+            return true;
+        }
+
+        var chunkSize = (options && options.chunkSize) ? options.chunkSize : this.streamChunkSize;
+        if(chunkSize < 4096) chunkSize = 4096;
+        if(chunkSize > 4 * 1024 * 1024) chunkSize = 4 * 1024 * 1024;
+
+        var remaining = range.length;
+        var ok = true;
+        if(file) {
+            if(range.start > 0) {
+                file.seek("set", range.start);
+            }
+            var buf = ..raw.buffer(chunkSize);
+            while(remaining > 0) {
+                if(e.closed || this.hpState != _hp.SS_STARTED) {
+                    ok = false;
+                    break;
+                }
+                var toRead = (remaining < chunkSize) ? remaining : chunkSize;
+                var got = file.readBuffer(buf, toRead);
+                if(!got || got <= 0) {
+                    ok = false;
+                    break;
+                }
+                var sentOk = (got == chunkSize)
+                    ? this.sendStreamChunk(connId, buf)
+                    : this.sendStreamChunk(connId, ..raw.tostring(buf, 1, got));
+                if(!sentOk) {
+                    ok = false;
+                    break;
+                }
+                remaining -= got;
+            }
+            file.close();
+        } else {
+            var curOff = range.start;
+            while(remaining > 0) {
+                if(e.closed || this.hpState != _hp.SS_STARTED) {
+                    ok = false;
+                    break;
+                }
+                var toRead = (remaining < chunkSize) ? remaining : chunkSize;
+                var data = (_aio && _aio.readFileRange)
+                    ? _aio.readFileRange(fullPath, curOff, toRead)
+                    : null;
+                if(!data || #data == 0) {
+                    ok = false;
+                    break;
+                }
+                if(!this.sendStreamChunk(connId, data)) {
+                    ok = false;
+                    break;
+                }
+                curOff += #data;
+                remaining -= #data;
+            }
+        }
+
+        if(!ok) {
+            return _hp.HR_ERROR;
+        }
+        return true;
+    };
+
+    sendLocalFile = function(connId, filepath, headers, statusCode, desc) {
+        var opts = (statusCode && statusCode != 200) ? { statusCode = statusCode; desc = desc } : null;
+        return this.sendFileStream(connId, filepath, headers, opts);
     };
 
     sendWsSwitchingProtocols = function(connId, extraHeaders, protocol) {
