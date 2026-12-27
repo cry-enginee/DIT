@@ -2,55 +2,244 @@
 
 if(.._OS != "windows") {
     var __processTable__ = ..process;
-    var shQuote = function(s) {
-        s = tostring(s || "");
-        return "'" ++ ..string.replace(s, "'", "'\\''") ++ "'";
+    var _posix = ..posix;
+
+    var normalizeArgv = function(args) {
+        var out = {};
+        if(type(args) == "table") {
+            for(i = 1; #args; 1) {
+                if(args[i] !== null) ..table.push(out, tostring(args[i]));
+            }
+            return out;
+        }
+        if(type(args) == "string" && #args > 0) {
+            // Simple whitespace/quote tokenizer for callers passing a single string
+            var cur = "";
+            var inQ = null;
+            var i = 1;
+            var n = #args;
+            while(i <= n) {
+                var c = ..string.slice(args, i, i);
+                if(inQ) {
+                    if(c == inQ) { inQ = null; }
+                    elseif(c == '\\' && inQ == '"' && i < n) {
+                        i++;
+                        cur = cur ++ ..string.slice(args, i, i);
+                    } else {
+                        cur = cur ++ c;
+                    }
+                } else {
+                    if(c == '"' || c == "'") {
+                        inQ = c;
+                    } elseif(c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                        if(#cur > 0) { ..table.push(out, cur); cur = ""; }
+                    } else {
+                        cur = cur ++ c;
+                    }
+                }
+                i++;
+            }
+            if(#cur > 0) ..table.push(out, cur);
+        }
+        return out;
     };
+
+    var yieldBrief = function(ms) {
+        if(..aio && ..aio.sleep) {
+            var ok = pcall(..aio.sleep, ms);
+            if(ok) return;
+        }
+        ..sleep(ms);
+    };
+
     class process {
         ctor(exe, args, opts) {
             this.exe = tostring(exe || "");
             this.args = args;
             this.id = 0;
+            this.pgid = 0;
+            this.handle = null;
+            this.$exited = false;
+            this.$exitCode = null;
+            if(!_posix || !_posix.spawn) return null, "posix.spawn unavailable";
+
+            if(type(exe) == "number") {
+                this.id = exe;
+                this.pgid = exe;
+                this.handle = exe;
+                return;
+            }
+            if(#this.exe == 0) return null, "empty executable path";
+
+            var argv = normalizeArgv(args);
+            var sopts = {};
+            if(type(opts) == "table") {
+                if(opts.workDir) sopts.workDir = tostring(opts.workDir);
+                if(opts.environment) sopts.env = opts.environment;
+                elseif(opts.env) sopts.env = opts.env;
+                if(opts.newProcessGroup !== null) sopts.newProcessGroup = !!opts.newProcessGroup;
+                if(opts.killWithParent !== null) sopts.killWithParent = !!opts.killWithParent;
+            }
+            var info, errMsg, errNo = _posix.spawn(this.exe, argv, sopts);
+            if(!info) return null, errMsg || "spawn failed", errNo;
+            this.id = info.pid;
+            this.pgid = info.pgid || info.pid;
+            this.handle = info.pid;
+            ..table.gc(this, "close");
+        };
+        stillActive = function() {
+            if(this.$exited || !this.id || this.id <= 0) return false;
+            var r, code = _posix.waitpid(this.id, true);
+            if(r == 0) return true;
+            if(r > 0) {
+                this.$exited = true;
+                this.$exitCode = code;
+                return false;
+            }
+            // Fallback for non-child pid opened by numeric pid
+            var alive = _posix.kill(this.id, 0);
+            if(!alive) this.$exited = true;
+            return !!alive;
+        };
+        getExitCode = function() {
+            this.stillActive();
+            return this.$exitCode, !this.$exited;
+        };
+        waitOne = function(timeoutMs) {
+            if(this.$exited) return true, this.$exitCode : 0;
+            if(!this.id || this.id <= 0) return true, 0;
+            var startTick = ..time.tick();
+            var limit = (type(timeoutMs) == "number" && timeoutMs >= 0) ? timeoutMs : null;
+            while(true) {
+                var r, code = _posix.waitpid(this.id, true);
+                if(r > 0) {
+                    this.$exited = true;
+                    this.$exitCode = code;
+                    return true, code;
+                }
+                if(r < 0) {
+                    this.$exited = true;
+                    return true, this.$exitCode : 0;
+                }
+                if(limit !== null && (..time.tick() - startTick) >= limit) {
+                    return false;
+                }
+                yieldBrief(10);
+            }
+        };
+        wait = function(timeoutMs) {
+            return this.waitOne(timeoutMs);
+        };
+        terminate = function(exitCode) {
+            if(!this.id || this.id <= 0) return true;
+            if(!this.$exited) {
+                _posix.kill(this.id, 9/*SIGKILL*/);
+                var r, code = _posix.waitpid(this.id, false);
+                this.$exited = true;
+                this.$exitCode = (r > 0) ? code : (exitCode !== null ? exitCode : 137);
+            }
+            return true;
+        };
+        free = function() {
+            if(this.id && this.id > 0 && !this.$exited) {
+                var r, code = _posix.waitpid(this.id, true);
+                if(r > 0) {
+                    this.$exited = true;
+                    this.$exitCode = code;
+                }
+            }
             this.handle = null;
         };
-        wait = function() { return true, 0; };
-        waitOne = function() { return true, 0; };
-        terminate = function() { return true; };
-        free = function() {};
-        close = function() {};
+        close = function() {
+            this.free();
+        };
     }
     if(__processTable__) ..table.mix(process, __processTable__);
     namespace process {
         openUrl = function(url) {
-            if(!url) return false;
-            var cmd = (.._OS == "macos") ? ("open " ++ shQuote(url) ++ " >/dev/null 2>&1 &") : ("xdg-open " ++ shQuote(url) ++ " >/dev/null 2>&1 &");
-            var f = ..io.popen(cmd, "r");
-            if(f) f.close();
-            return true;
+            if(!url || !_posix || !_posix.spawn) return false;
+            var exe = (.._OS == "macos") ? "open" : "xdg-open";
+            var info = _posix.spawn(exe, { tostring(url) }, { newProcessGroup = true });
+            return info != null;
         };
-        execute = function(file, params) {
-            if(!file) return false;
-            var cmd = (.._OS == "macos") ? ("open " ++ shQuote(file)) : shQuote(file);
-            if(params && #tostring(params) > 0) cmd = cmd ++ " " ++ tostring(params);
-            var f = ..io.popen(cmd ++ " >/dev/null 2>&1 &", "r");
-            if(f) f.close();
-            return true;
+        execute = function(file, params, operation, showCmd, workDir) {
+            if(!file || !_posix || !_posix.spawn) return false;
+            var exe = tostring(file);
+            var argv = normalizeArgv(params);
+            if(.._OS == "macos" && !..string.startsWith(exe, "/")) {
+                var full = _posix.which ? _posix.which(exe) : null;
+                if(!full) {
+                    ..table.insert(argv, exe, 1);
+                    exe = "open";
+                }
+            }
+            var info = _posix.spawn(exe, argv, { workDir = workDir; newProcessGroup = true });
+            return info != null;
         };
         explore = function(path) {
             return openUrl(path || ".");
         };
         exploreSelect = function(path) {
-            if(!path) return false;
-            var cmd = (.._OS == "macos") ? ("open -R " ++ shQuote(path) ++ " >/dev/null 2>&1 &") : ("xdg-open " ++ shQuote(path) ++ " >/dev/null 2>&1 &");
-            var f = ..io.popen(cmd, "r");
-            if(f) f.close();
-            return true;
+            if(!path || !_posix || !_posix.spawn) return false;
+            if(.._OS == "macos") {
+                return _posix.spawn("open", { "-R"; tostring(path) }, { newProcessGroup = true }) != null;
+            }
+            return _posix.spawn("xdg-open", { tostring(path) }, { newProcessGroup = true }) != null;
         };
-        getId = function() { return 0; };
-        each = function() { return function() { return null; }; };
-        find = function() { return null; };
-        kill = function() { return false; };
-        is = function() { return false; };
+        getId = function() { return (_posix && _posix.getpid) ? _posix.getpid() : 0; };
+        _yieldBrief = yieldBrief;
+        each = function(pattern) {
+            var entries = {};
+            if(..io.isDir("/proc") && ..io.list) {
+                var list = ..io.list("/proc", "*");
+                if(list) {
+                    for(i = 1; #list; 1) {
+                        var name = list[i];
+                        var pid = tonumber(name);
+                        if(pid && pid > 0 && tostring(pid) == name) {
+                            var comm = ..string.trim(..string.load("/proc/" ++ name ++ "/comm") || "");
+                            if(#comm > 0 && (!pattern || ..string.find(comm, pattern))) {
+                                ..table.push(entries, { th32ProcessID = pid; szExeFile = comm });
+                            }
+                        }
+                    }
+                }
+            }
+            var idx = 0;
+            return function() {
+                idx++;
+                return entries[idx];
+            };
+        };
+        find = function(exeName) {
+            if(!exeName) return null;
+            var low = ..string.lower(tostring(exeName));
+            for entry in each() {
+                if(..string.lower(entry.szExeFile) == low) {
+                    return ..process(entry.th32ProcessID);
+                }
+            }
+            return null;
+        };
+        kill = function(pidOrName) {
+            if(type(pidOrName) == "number" && _posix && _posix.kill) {
+                return !!_posix.kill(pidOrName, 9/*SIGKILL*/);
+            }
+            if(type(pidOrName) == "string") {
+                var killed = false;
+                var low = ..string.lower(pidOrName);
+                for entry in each() {
+                    if(..string.lower(entry.szExeFile) == low && _posix && _posix.kill) {
+                        if(_posix.kill(entry.th32ProcessID, 9/*SIGKILL*/)) killed = true;
+                    }
+                }
+                return killed;
+            }
+            return false;
+        };
+        is = function(exeName) {
+            return find(exeName) != null;
+        };
     }
     return;
 }

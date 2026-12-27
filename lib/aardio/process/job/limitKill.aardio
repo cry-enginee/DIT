@@ -6,6 +6,220 @@ if(type(process) != "class") {
 
 namespace process.job;
 
+if(.._OS != "windows") {
+    var _posix = ..posix;
+    var yieldBrief = ..process._yieldBrief || ..sleep;
+
+    var killGroupAndReap = function(pid, pgid, graceMs) {
+        if(!pid || pid <= 0 || !_posix) return true;
+        var r = _posix.waitpid(pid, true);
+        if(r > 0) return true;
+        var target = (pgid && pgid > 0) ? (-pgid) : pid;
+        _posix.kill(target, 15/*SIGTERM*/);
+        if(pgid && pgid > 0 && pgid != pid) _posix.kill(pid, 15/*SIGTERM*/);
+
+        var startTick = ..time.tick();
+        var waitLim = graceMs !== null ? graceMs : 200;
+        while((..time.tick() - startTick) < waitLim) {
+            r = _posix.waitpid(pid, true);
+            if(r > 0 || r < 0) return true;
+            yieldBrief(10);
+        }
+
+        _posix.kill(target, 9/*SIGKILL*/);
+        if(pgid && pgid > 0 && pgid != pid) _posix.kill(pid, 9/*SIGKILL*/);
+        _posix.waitpid(pid, false);
+        return true;
+    };
+
+    var posixJobProcess = class {
+        ctor(exe, args, opts) {
+            if(!_posix || !_posix.spawn) return null, "posix.spawn unavailable";
+            if(type(exe) != "string" || #exe == 0) return null, "需要非空程序路径", 22;
+            var argv = {};
+            if(type(args) == "table") {
+                for(i = 1; #args; 1) {
+                    if(args[i] !== null) ..table.push(argv, tostring(args[i]));
+                }
+            } elseif(args !== null) {
+                ..table.push(argv, tostring(args));
+            }
+            var sopts = {
+                newProcessGroup = true;
+                killWithParent = true;
+            };
+            if(type(opts) == "table") {
+                if(opts.workDir) sopts.workDir = tostring(opts.workDir);
+                if(opts.environment) sopts.env = opts.environment;
+                elseif(opts.env) sopts.env = opts.env;
+            }
+            var info, errMsg, errNo = _posix.spawn(exe, argv, sopts);
+            if(!info) return null, errMsg || "spawn failed", errNo;
+            this.pid = info.pid;
+            this.id = info.pid;
+            this.pgid = info.pgid || info.pid;
+            this.handle = info.pid;
+            this.$exited = false;
+            this.$exitCode = null;
+            this.$closed = false;
+            ..table.gc(this, "close");
+        };
+        stillActive = function() {
+            if(this.$exited || !this.pid || this.pid <= 0) return false;
+            var r, code = _posix.waitpid(this.pid, true);
+            if(r == 0) return true;
+            if(r > 0) {
+                this.$exited = true;
+                this.$exitCode = code;
+                return false;
+            }
+            this.$exited = true;
+            return false;
+        };
+        waitOne = function(timeoutMs) {
+            if(this.$exited) return true, this.$exitCode : 0;
+            if(!this.pid || this.pid <= 0) return true, 0;
+            var startTick = ..time.tick();
+            var limit = (type(timeoutMs) == "number" && timeoutMs >= 0) ? timeoutMs : null;
+            while(true) {
+                var r, code = _posix.waitpid(this.pid, true);
+                if(r > 0) {
+                    this.$exited = true;
+                    this.$exitCode = code;
+                    return true, code;
+                }
+                if(r < 0) {
+                    this.$exited = true;
+                    return true, this.$exitCode : 0;
+                }
+                if(limit !== null && (..time.tick() - startTick) >= limit) return false;
+                yieldBrief(10);
+            }
+        };
+        wait = function(timeoutMs) { return this.waitOne(timeoutMs); };
+        terminate = function(exitCode) {
+            if(!this.$exited && this.pid && this.pid > 0) {
+                killGroupAndReap(this.pid, this.pgid, 0);
+                this.$exited = true;
+                this.$exitCode = exitCode !== null ? exitCode : 137;
+            }
+            return true;
+        };
+        close = function() {
+            if(this.$closed) return true;
+            this.$closed = true;
+            if(!this.$exited && this.pid && this.pid > 0) {
+                killGroupAndReap(this.pid, this.pgid, 200);
+                this.$exited = true;
+            }
+            this.handle = null;
+            return true;
+        };
+        dispose = function(timeoutMs, exitCode) {
+            return this.close();
+        };
+    };
+
+    var posixJobPool;
+    posixJobPool = class {
+        ctor() {
+            this.$members = {};
+            this.$closed = false;
+            this.handle = true;
+            ..table.gc(this, "close");
+        };
+        assignProcess = function(p) {
+            if(this.$closed) return null, "Job 已关闭", 6;
+            var pid = 0;
+            var pgid = 0;
+            if(type(p) == "number") {
+                pid = p; pgid = p;
+            } elseif(type(p) == "table") {
+                pid = p.pid || p.id || (p.process ? (p.process.pid || p.process.id) : 0) || 0;
+                pgid = p.pgid || (p.process ? p.process.pgid : 0) || pid;
+            }
+            if(!pid || pid <= 0) return null, "无效的进程标识", 22;
+            ..table.push(this.$members, { pid = pid; pgid = pgid });
+            return true;
+        };
+        isIn = function(p) {
+            var pid = (type(p) == "number") ? p : (type(p) == "table" ? (p.pid || p.id || 0) : 0);
+            for(i = 1; #this.$members; 1) {
+                if(this.$members[i].pid == pid) return true;
+            }
+            return false;
+        };
+        list = function() {
+            var pids = {};
+            for(i = 1; #this.$members; 1) {
+                var m = this.$members[i];
+                if(_posix && _posix.kill(m.pid, 0)) ..table.push(pids, m.pid);
+            }
+            return pids;
+        };
+        stats = function() {
+            var active = #this.list();
+            var total = #this.$members;
+            return { total = total; active = active; terminated = total - active };
+        };
+        start = function(exe, args, opts) {
+            if(this.$closed) return null, "Job 已关闭", 6;
+            var proc, err, code = posixJobProcess(exe, args, opts);
+            if(!proc) return null, err, code;
+            this.assignProcess(proc);
+            return proc;
+        };
+        popen = function(exe, args, opts) {
+            if(this.$closed) return null, "Job 已关闭", 6;
+            import process.popen;
+            var info = ..table.assign({}, opts);
+            info.newProcessGroup = true;
+            info.killWithParent = true;
+            var p, err, code = ..process.popen(exe, args, info);
+            if(!p) return null, err, code;
+            this.assignProcess(p);
+            return p;
+        };
+        terminate = function(exitCode = 1) {
+            for(i = 1; #this.$members; 1) {
+                var m = this.$members[i];
+                killGroupAndReap(m.pid, m.pgid, 200);
+            }
+            return true;
+        };
+        wait = function(timeout = 2000) {
+            var startTick = ..time.tick();
+            while(true) {
+                if(#this.list() == 0) return true;
+                if((..time.tick() - startTick) >= timeout) return null, "等待 Job 成员归零超时", 110;
+                yieldBrief(20);
+            }
+        };
+        close = function() {
+            if(this.$closed) return true;
+            this.$closed = true;
+            this.terminate();
+            this.$members = {};
+            this.handle = null;
+            return true;
+        };
+        dispose = function(timeout = 2000, exitCode = 1) {
+            return this.close();
+        };
+        @{
+            _call = function(arg1, arg2, arg3) {
+                if(type(arg1) == "string") {
+                    return posixJobProcess(arg1, arg2, arg3);
+                }
+                return posixJobPool();
+            };
+        };
+    };
+
+    limitKill = posixJobPool();
+    return;
+}
+
 var apiGetLastError = ::Kernel32.api("GetLastError", "INT()");
 var apiOpenProcess = ::Kernel32.api("OpenProcess", "pointer(INT access, bool inherit, INT pid)");
 var apiCloseHandle = ::Kernel32.api("CloseHandle", "bool(pointer h)");

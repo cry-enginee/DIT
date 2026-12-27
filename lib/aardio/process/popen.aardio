@@ -5,80 +5,377 @@ import process;
 namespace process;
 
 if(.._OS != "windows") {
-    var shQuote = function(s) {
-        s = tostring(s || "");
-        return "'" ++ ..string.replace(s, "'", "'\\''") ++ "'";
+    var _posix = ..posix;
+    var yieldBrief = ..process._yieldBrief || ..sleep;
+
+    var buildArgvAndOpts = function(cmdArgs, startInfo, extraList) {
+        var argv = {};
+        var opts = {};
+        if(type(cmdArgs) == "table") {
+            for(i = 1; #cmdArgs; 1) {
+                if(cmdArgs[i] !== null) ..table.push(argv, tostring(cmdArgs[i]));
+            }
+            if(type(startInfo) == "table") opts = startInfo;
+        } elseif(cmdArgs !== null) {
+            ..table.push(argv, tostring(cmdArgs));
+            if(type(startInfo) == "table") {
+                opts = startInfo;
+            } elseif(startInfo !== null) {
+                ..table.push(argv, tostring(startInfo));
+                for(i = 1; #extraList; 1) {
+                    if(extraList[i] !== null) ..table.push(argv, tostring(extraList[i]));
+                }
+            }
+        } elseif(type(startInfo) == "table") {
+            opts = startInfo;
+        }
+        return argv, opts;
     };
+
     class popen {
         ctor(exefile, cmdArgs, startInfo, ...) {
-            var cmd = tostring(exefile || "");
-            var argsList = {};
-            if(type(cmdArgs) == "table") {
-                for(i = 1; #cmdArgs; 1) ..table.push(argsList, tostring(cmdArgs[i]));
-            } elseif(cmdArgs !== null) {
-                ..table.push(argsList, tostring(cmdArgs));
-            }
-            if(startInfo !== null && type(startInfo) != "table") {
-                ..table.push(argsList, tostring(startInfo));
-                var more = { ... };
-                for(i = 1; #more; 1) ..table.push(argsList, tostring(more[i]));
-            }
-            if(#argsList > 0) {
-                cmd = cmd ++ " " ++ ..string.join(argsList, " ");
-            }
+            if(!_posix || !_posix.spawn) return null, "posix.spawn unavailable";
+            var exe = tostring(exefile || "");
+            if(#exe == 0) return null, "empty executable path";
+
+            var argv, opts = buildArgvAndOpts(cmdArgs, startInfo, { ... });
+            var sopts = {
+                pipeStdout = true;
+                pipeStderr = !opts.mergeStderr;
+                mergeStderr = !!opts.mergeStderr;
+                pipeStdin = true;
+                newProcessGroup = (opts.newProcessGroup !== null) ? !!opts.newProcessGroup : true;
+                killWithParent = !!opts.killWithParent;
+            };
+            if(opts.workDir) sopts.workDir = tostring(opts.workDir);
+            if(opts.environment) sopts.env = opts.environment;
+            elseif(opts.env) sopts.env = opts.env;
+
+            var info, errMsg, errNo = _posix.spawn(exe, argv, sopts);
+            if(!info) return null, errMsg || "popen spawn failed", errNo;
+
             this.codepage = 65001;
-            this.$pipe = ..io.popen(cmd, "r");
-            if(!this.$pipe) return null, "popen failed";
-            this.process = { handle = this.$pipe; wait = function() { return true, 0; }; waitOne = function() { return true, 0; }; };
+            this.pid = info.pid;
+            this.pgid = info.pgid || info.pid;
+            this.stdoutFd = info.stdoutFd;
+            this.stderrFd = info.stderrFd;
+            this.stdinFd = info.stdinFd;
+            this.$outBuf = "";
+            this.$errBuf = "";
+            this.$outEof = (this.stdoutFd === null);
+            this.$errEof = (this.stderrFd === null);
+            this.$exited = false;
+            this.$exitCode = null;
+            this.$closed = false;
+
+            var selfObj = this;
+            this.process = {
+                id = this.pid;
+                pgid = this.pgid;
+                handle = this.pid;
+                stillActive = function() { return selfObj.stillActive(); };
+                waitOne = function(ms) { return selfObj.waitOne(ms); };
+                wait = function(ms) { return selfObj.waitOne(ms); };
+                terminate = function(code) { return selfObj.terminate(code); };
+                free = function() { selfObj.close(); };
+                close = function() { selfObj.close(); };
+            };
             ..table.gc(this, "close");
         };
-        read = function(n) {
-            if(!this.$pipe) return null;
-            return this.$pipe.read(n !== null ? n : -1);
+
+        readFdStep = function(isErr, maxBytes) {
+            var fd = isErr ? this.stderrFd : this.stdoutFd;
+            if(fd === null || (isErr ? this.$errEof : this.$outEof)) return null, false;
+            var chunk, again = _posix.fdRead(fd, maxBytes : 65536);
+            if(chunk === null) {
+                if(isErr) this.$errEof = true; else this.$outEof = true;
+                return null, false;
+            }
+            if(again) return "", true;
+            return chunk, false;
         };
-        readAll = function() { return this.read(-1); };
+
+        stillActive = function() {
+            if(this.$exited || !this.pid || this.pid <= 0) return false;
+            var r, code = _posix.waitpid(this.pid, true);
+            if(r == 0) return true;
+            if(r > 0) {
+                this.$exited = true;
+                this.$exitCode = code;
+                return false;
+            }
+            this.$exited = true;
+            return false;
+        };
+
+        peek = function(timeoutMs) {
+            if(#this.$outBuf > 0) return #this.$outBuf;
+            if(this.stdoutFd === null || this.$outEof) return 0;
+            var r = _posix.fdPollReadable(this.stdoutFd, timeoutMs : 0);
+            if(r > 0) {
+                var chunk, again = _posix.fdRead(this.stdoutFd, 65536);
+                if(chunk === null) {
+                    this.$outEof = true;
+                    return 0;
+                }
+                if(!again && #chunk > 0) {
+                    this.$outBuf = this.$outBuf ++ chunk;
+                    return #this.$outBuf;
+                }
+            }
+            return 0;
+        };
+
+        peekErr = function(timeoutMs) {
+            if(#this.$errBuf > 0) return #this.$errBuf;
+            if(this.stderrFd === null || this.$errEof) return 0;
+            var r = _posix.fdPollReadable(this.stderrFd, timeoutMs : 0);
+            if(r > 0) {
+                var chunk, again = _posix.fdRead(this.stderrFd, 65536);
+                if(chunk === null) {
+                    this.$errEof = true;
+                    return 0;
+                }
+                if(!again && #chunk > 0) {
+                    this.$errBuf = this.$errBuf ++ chunk;
+                    return #this.$errBuf;
+                }
+            }
+            return 0;
+        };
+
+        read = function(n) {
+            if(n === null || n == "%s") {
+                // Read one line (stripping trailing \r\n)
+                while(true) {
+                    var nl = ..string.indexOf(this.$outBuf, '\n');
+                    if(nl) {
+                        var line = ..string.slice(this.$outBuf, 1, nl - 1);
+                        this.$outBuf = ..string.slice(this.$outBuf, nl + 1);
+                        if(#line > 0 && line[#line] == 0x0D) line = ..string.slice(line, 1, #line - 1);
+                        return line;
+                    }
+                    if(this.$outEof || this.stdoutFd === null) {
+                        if(#this.$outBuf > 0) {
+                            var rem = this.$outBuf;
+                            this.$outBuf = "";
+                            return rem;
+                        }
+                        return null;
+                    }
+                    var chunk, again = this.readFdStep(false, 65536);
+                    if(chunk && #chunk > 0) {
+                        this.$outBuf = this.$outBuf ++ chunk;
+                    } elseif(again) {
+                        _posix.fdPollReadable(this.stdoutFd, 25);
+                    }
+                }
+            }
+            if(type(n) == "number" && n < 0) {
+                // Read all remaining stdout until EOF
+                var parts = {};
+                if(#this.$outBuf > 0) {
+                    ..table.push(parts, this.$outBuf);
+                    this.$outBuf = "";
+                }
+                while(!this.$outEof && this.stdoutFd !== null) {
+                    var chunk, again = this.readFdStep(false, 65536);
+                    if(chunk && #chunk > 0) {
+                        ..table.push(parts, chunk);
+                    } elseif(again) {
+                        _posix.fdPollReadable(this.stdoutFd, 25);
+                    }
+                }
+                return #parts > 0 ? ..string.join(parts, "") : "";
+            }
+            if(type(n) == "number" && n > 0) {
+                while(#this.$outBuf < n && !this.$outEof && this.stdoutFd !== null) {
+                    var chunk, again = this.readFdStep(false, n - #this.$outBuf);
+                    if(chunk && #chunk > 0) {
+                        this.$outBuf = this.$outBuf ++ chunk;
+                    } elseif(again) {
+                        _posix.fdPollReadable(this.stdoutFd, 25);
+                    }
+                }
+                if(#this.$outBuf == 0) return null;
+                if(#this.$outBuf <= n) {
+                    var res = this.$outBuf;
+                    this.$outBuf = "";
+                    return res;
+                }
+                var res = ..string.slice(this.$outBuf, 1, n);
+                this.$outBuf = ..string.slice(this.$outBuf, n + 1);
+                return res;
+            }
+            return "";
+        };
+
+        readAll = function() {
+            var out = this.read(-1);
+            var err = this.readErr(-1);
+            this.waitOne();
+            return out, err, this.$exitCode : 0;
+        };
+
         readUtf8 = function(n) { return this.read(n); };
-        readErr = function() { return null; };
-        write = function() { return false; };
-        writeClose = function() {};
-        printf = function() { return false; };
-        peek = function() { return this.read(-1); };
-        peekErr = function() { return null; };
+
+        readErr = function(n) {
+            if(this.stderrFd === null && #this.$errBuf == 0) return "";
+            if(n === null || n < 0) {
+                var parts = {};
+                if(#this.$errBuf > 0) {
+                    ..table.push(parts, this.$errBuf);
+                    this.$errBuf = "";
+                }
+                while(!this.$errEof && this.stderrFd !== null) {
+                    var chunk, again = this.readFdStep(true, 65536);
+                    if(chunk && #chunk > 0) {
+                        ..table.push(parts, chunk);
+                    } elseif(again) {
+                        _posix.fdPollReadable(this.stderrFd, 25);
+                    }
+                }
+                return #parts > 0 ? ..string.join(parts, "") : "";
+            }
+            while(#this.$errBuf < n && !this.$errEof && this.stderrFd !== null) {
+                var chunk, again = this.readFdStep(true, n - #this.$errBuf);
+                if(chunk && #chunk > 0) {
+                    this.$errBuf = this.$errBuf ++ chunk;
+                } elseif(again) {
+                    _posix.fdPollReadable(this.stderrFd, 25);
+                }
+            }
+            if(#this.$errBuf == 0) return null;
+            if(#this.$errBuf <= n) {
+                var res = this.$errBuf;
+                this.$errBuf = "";
+                return res;
+            }
+            var res = ..string.slice(this.$errBuf, 1, n);
+            this.$errBuf = ..string.slice(this.$errBuf, n + 1);
+            return res;
+        };
+
+        write = function(...) {
+            if(this.stdinFd === null) return false;
+            var args = { ... };
+            for(i = 1; #args; 1) {
+                var s = tostring(args[i] || "");
+                if(#s > 0) {
+                    var wr = _posix.fdWrite(this.stdinFd, s);
+                    if(wr === null) return false;
+                }
+            }
+            return true;
+        };
+
+        writeClose = function(...) {
+            if(... !== null) this.write(...);
+            if(this.stdinFd !== null) {
+                _posix.fdClose(this.stdinFd);
+                this.stdinFd = null;
+            }
+        };
+
+        printf = function(fmt, ...) {
+            return this.write(..string.format(fmt, ...));
+        };
+
         peekTo = function(tag) {
-            var s = this.readAll();
+            var s = this.read(-1);
             return s;
         };
+
         expect = function(pat) {
-            var all = this.readAll() || "";
+            var all = this.read(-1) || "";
             if(pat) return ..string.match(all, pat);
             return all;
         };
+
         lines = function(pattern) {
-            var p = this.$pipe;
-            if(!p) return function() { return null; };
+            var me = this;
             return function() {
-                while(var l = p.read()) {
-                    l = ..string.trimRight(l);
+                while(true) {
+                    var l = me.read();
+                    if(l === null) return null;
                     if(!pattern) return l;
                     if(..string.find(l, pattern)) return ..string.match(l, pattern);
                 }
             };
         };
-        wait = function() { this.close(); return 0; };
-        waitOne = function() { return true, 0; };
-        close = function() {
-            if(this.$pipe) {
-                this.$pipe.close();
-                this.$pipe = null;
-                this.process = null;
+
+        waitOne = function(timeoutMs) {
+            if(this.$exited) return true, this.$exitCode : 0;
+            if(!this.pid || this.pid <= 0) return true, 0;
+            var startTick = ..time.tick();
+            var limit = (type(timeoutMs) == "number" && timeoutMs >= 0) ? timeoutMs : null;
+            while(true) {
+                var r, code = _posix.waitpid(this.pid, true);
+                if(r > 0) {
+                    this.$exited = true;
+                    this.$exitCode = code;
+                    return true, code;
+                }
+                if(r < 0) {
+                    this.$exited = true;
+                    return true, this.$exitCode : 0;
+                }
+                if(limit !== null && (..time.tick() - startTick) >= limit) {
+                    return false;
+                }
+                yieldBrief(10);
             }
         };
+
+        wait = function(timeoutMs) {
+            var ok, code = this.waitOne(timeoutMs);
+            return ok ? (code : 0) : null;
+        };
+
+        terminate = function(exitCode) {
+            if(!this.pid || this.pid <= 0) return true;
+            if(!this.$exited) {
+                if(this.pgid && this.pgid > 0) _posix.kill(-this.pgid, 9/*SIGKILL*/);
+                _posix.kill(this.pid, 9/*SIGKILL*/);
+                var r, code = _posix.waitpid(this.pid, false);
+                this.$exited = true;
+                this.$exitCode = (r > 0) ? code : (exitCode !== null ? exitCode : 137);
+            }
+            return true;
+        };
+
+        close = function() {
+            if(this.$closed) return true;
+            this.$closed = true;
+            if(this.stdinFd !== null)  { _posix.fdClose(this.stdinFd);  this.stdinFd = null; }
+            if(this.stdoutFd !== null) { _posix.fdClose(this.stdoutFd); this.stdoutFd = null; }
+            if(this.stderrFd !== null) { _posix.fdClose(this.stderrFd); this.stderrFd = null; }
+            if(this.pid && this.pid > 0 && !this.$exited) {
+                var r, code = _posix.waitpid(this.pid, true);
+                if(r > 0) {
+                    this.$exited = true;
+                    this.$exitCode = code;
+                } elseif(r == 0) {
+                    // Wait briefly for graceful EOF exit, then reap synchronously if exited
+                    var ok = this.waitOne(100);
+                    if(!ok) {
+                        // Still running after caller closed pipes: force terminate to prevent zombie/leak
+                        this.terminate();
+                    }
+                } else {
+                    this.$exited = true;
+                }
+            }
+            this.process = null;
+            return true;
+        };
     }
+
     namespace popen {
         cmd = function(cmdline, ...) {
             cmdline = ..string.trim(tostring(cmdline || ""));
             cmdline = ..string.replace(cmdline, "[\r\n]+", "; ");
-            return ..process.popen("/bin/sh -c " ++ shQuote(cmdline));
+            return ..process.popen("/bin/sh", { "-c"; cmdline });
         };
         shell = cmd;
     }

@@ -11,6 +11,84 @@ if(.._OS != "windows") {
     class BitmapData {
         int width; int height; int stride; int pixelFormat; pointer scan0; ADDR reserved;
     }
+
+    var u16be = function(s, i) { return (s[i] << 8) | s[i + 1]; };
+    var u16le = function(s, i) { return s[i] | (s[i + 1] << 8); };
+    var u32be = function(s, i) { return ((s[i] * 16777216) + (s[i + 1] * 65536) + (s[i + 2] * 256) + s[i + 3]); };
+    var u32le = function(s, i) { return (s[i] + (s[i + 1] * 256) + (s[i + 2] * 65536) + (s[i + 3] * 16777216)); };
+
+    // Native binary header parser (PNG / JPEG / WebP / GIF / BMP) — zero external tools
+    var parseImageHeader = function(data) {
+        if(!data || #data < 10) return null;
+        var n = #data;
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if(n >= 24 && data[1] == 0x89 && data[2] == 0x50 && data[3] == 0x4E && data[4] == 0x47 &&
+           data[5] == 0x0D && data[6] == 0x0A && data[7] == 0x1A && data[8] == 0x0A) {
+            return u32be(data, 17), u32be(data, 21), "png";
+        }
+        // GIF87a / GIF89a
+        if(n >= 10 && data[1] == 0x47 && data[2] == 0x49 && data[3] == 0x46 && data[4] == 0x38) {
+            return u16le(data, 7), u16le(data, 9), "gif";
+        }
+        // BMP: BM
+        if(n >= 26 && data[1] == 0x42 && data[2] == 0x4D) {
+            var w = u32le(data, 19);
+            var h = u32le(data, 23);
+            if(h >= 0x80000000) h = 0x100000000 - h;
+            if(w > 0 && h > 0) return w, h, "bmp";
+        }
+        // WebP: RIFF....WEBP
+        if(n >= 30 && data[1] == 0x52 && data[2] == 0x49 && data[3] == 0x46 && data[4] == 0x46 &&
+           data[9] == 0x57 && data[10] == 0x45 && data[11] == 0x42 && data[12] == 0x50) {
+            var tag = ..string.slice(data, 13, 16);
+            if(tag == "VP8 " && n >= 30) {
+                return (u16le(data, 27) & 0x3FFF), (u16le(data, 29) & 0x3FFF), "webp";
+            } elseif(tag == "VP8L" && n >= 25) {
+                var bits = u32le(data, 22);
+                return (bits & 0x3FFF) + 1, ((bits >>> 14) & 0x3FFF) + 1, "webp";
+            } elseif(tag == "VP8X" && n >= 30) {
+                var w = 1 + data[25] + (data[26] * 256) + (data[27] * 65536);
+                var h = 1 + data[28] + (data[29] * 256) + (data[30] * 65536);
+                return w, h, "webp";
+            }
+        }
+        // JPEG: FF D8
+        if(n >= 4 && data[1] == 0xFF && data[2] == 0xD8) {
+            var pos = 3;
+            while(pos + 3 <= n) {
+                while(pos <= n && data[pos] == 0xFF) pos++;
+                if(pos > n) break;
+                var marker = data[pos];
+                pos++;
+                if(marker == 0xD9 || marker == 0xDA) break; // EOI / SOS
+                if(marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+                if(pos + 1 > n) break;
+                var segLen = u16be(data, pos);
+                if(segLen < 2 || pos + segLen - 1 > n) break;
+                // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+                if((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) ||
+                   (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+                    if(pos + 6 <= n) {
+                        var h = u16be(data, pos + 3);
+                        var w = u16be(data, pos + 5);
+                        if(w > 0 && h > 0) return w, h, "jpg";
+                    }
+                    break;
+                }
+                pos += segLen;
+            }
+        }
+        return null;
+    };
+
+    var readFileHead = function(fp) {
+        var f = ..io.open(fp, "rb");
+        if(!f) return null;
+        var head = f.read(65536);
+        f.close();
+        return head;
+    };
+
     var resolveBitmapPath = function(p) {
         var fp = ..io.exist(p);
         if(fp) return fp;
@@ -23,44 +101,82 @@ if(.._OS != "windows") {
         }
         return null;
     };
+
     class bitmap {
         ctor(arg, h) {
-            this.width = 64;
-            this.height = 64;
+            this.width = 0;
+            this.height = 0;
             this.pBitmap = null;
             this.pImage = null;
             this.path = null;
+            this.$bytes = null;
+            this.$format = null;
+            this.$crop = null;
+            this.$targetW = null;
+            this.$targetH = null;
             var t = ..type(arg);
             if(t == "number") {
                 this.width = arg > 0 ? arg : 64;
                 this.height = (..type(h) == "number" && h > 0) ? h : this.width;
                 this.pBitmap = true;
             } elseif(t == "buffer" && #arg > 0) {
+                var raw = ..raw.tostring(arg, 1, #arg);
+                this.$bytes = raw;
                 if(_gfx && _gfx.loadImageBytes) {
-                    this.pBitmap = _gfx.loadImageBytes(tostring(arg));
+                    this.pBitmap = _gfx.loadImageBytes(raw);
+                } else {
+                    var iw, ih, fmt = parseImageHeader(raw);
+                    if(iw && ih) {
+                        this.width = iw;
+                        this.height = ih;
+                        this.$format = fmt;
+                        this.pBitmap = true;
+                    }
                 }
                 this.pImage = this.pBitmap;
             } elseif(t == "string" && #arg > 0) {
                 if((..string.startsWith(arg, "http://") || ..string.startsWith(arg, "https://")) && ..inet && ..inet.http) {
                     var data = ..inet.http.get(arg);
                     if(data && #data > 0) {
+                        this.$bytes = data;
                         if(_gfx && _gfx.loadImageBytes) {
                             this.pBitmap = _gfx.loadImageBytes(data);
-                        }
-                        if(!this.pBitmap) {
-                            var tmp = "/tmp/dit_bmp_" ++ tostring(..time.tick()) ++ "_" ++ tostring(..math.random(1000, 9999)) ++ ".img";
-                            ..string.save(tmp, data);
-                            this.path = tmp;
-                            if(_gfx && _gfx.loadImage) this.pBitmap = _gfx.loadImage(tmp);
+                        } else {
+                            var iw, ih, fmt = parseImageHeader(data);
+                            if(iw && ih) {
+                                this.width = iw; this.height = ih; this.$format = fmt; this.pBitmap = true;
+                            }
                         }
                     }
                 } else {
                     var fp = (#arg < 0x410) ? resolveBitmapPath(arg) : null;
-                    if(fp && _gfx && _gfx.loadImage) {
+                    if(fp) {
                         this.path = fp;
-                        this.pBitmap = _gfx.loadImage(fp);
-                    } elseif(#arg > 16 && _gfx && _gfx.loadImageBytes) {
-                        this.pBitmap = _gfx.loadImageBytes(arg);
+                        if(_gfx && _gfx.loadImage) {
+                            this.pBitmap = _gfx.loadImage(fp);
+                        } else {
+                            var head = readFileHead(fp);
+                            var iw, ih, fmt = parseImageHeader(head);
+                            if(iw && ih) {
+                                this.width = iw;
+                                this.height = ih;
+                                this.$format = fmt;
+                                this.pBitmap = true;
+                            }
+                        }
+                    } elseif(#arg > 16) {
+                        this.$bytes = arg;
+                        if(_gfx && _gfx.loadImageBytes) {
+                            this.pBitmap = _gfx.loadImageBytes(arg);
+                        } else {
+                            var iw, ih, fmt = parseImageHeader(arg);
+                            if(iw && ih) {
+                                this.width = iw;
+                                this.height = ih;
+                                this.$format = fmt;
+                                this.pBitmap = true;
+                            }
+                        }
                     }
                 }
                 this.pImage = this.pBitmap;
@@ -86,29 +202,139 @@ if(.._OS != "windows") {
             }
             var c = ..gdip.bitmap(cx || this.width, cy || this.height);
             c.path = this.path;
+            c.$bytes = this.$bytes;
+            c.$format = this.$format;
             c.pBitmap = this.pBitmap;
             c.pImage = this.pImage;
+            if(x !== null && y !== null && cx !== null && cy !== null) {
+                c.$crop = { x = ..math.floor(x); y = ..math.floor(y); w = ..math.floor(cx); h = ..math.floor(cy) };
+            }
+            return c;
+        };
+        resize = function(w, h) {
+            if(!this.isValid()) return null;
+            var tw = tonumber(w) : 0;
+            var th = tonumber(h) : 0;
+            if(tw <= 0 && th <= 0) return this.clone();
+            if(tw <= 0 && this.height > 0) tw = ..math.max(1, ..math.floor(this.width * th / this.height + 0.5));
+            if(th <= 0 && this.width > 0)  th = ..math.max(1, ..math.floor(this.height * tw / this.width + 0.5));
+            var c = this.clone();
+            c.width = tw;
+            c.height = th;
+            c.$targetW = tw;
+            c.$targetH = th;
             return c;
         };
         copy = function() { return this.clone(); };
         getGraphics = function() {
             return ..gdip.graphics(this);
         };
-        getPixel = function() { return 0; };
-        setPixel = function() { return true; };
+        getPixel = function(x, y) {
+            return null, "getPixel requires native GDI+/CoreGraphics backend";
+        };
+        setPixel = function(x, y, color) {
+            return false, "setPixel requires native GDI+/CoreGraphics backend";
+        };
         getResolution = function() { return 96, 96; };
         getFrameCount = function() { return 1; };
         getFrameDelays = function() { return { 100 }; };
-        selectActiveFrame = function() { return true; };
-        createAnimation = function() { return null; };
-        save = function() { return true; };
-        saveToBuffer = function() { return ..raw.buffer(0); };
+        selectActiveFrame = function(idx) { return (idx === null || idx == 0); };
+        createAnimation = function(ctrl, cb) {
+            return null, "createAnimation requires native GDI+ backend";
+        };
+        save = function(outPath, quality) {
+            if(!this.isValid() || !outPath || #tostring(outPath) == 0) return false, "invalid bitmap or output path";
+            var dst = ..io.fullpath(tostring(outPath));
+            var ext = ..string.lower(..io.splitpath(dst).ext || "");
+            var normExt = (ext == ".jpeg") ? ".jpg" : ext;
+            var srcFmt = this.$format ? ("." ++ this.$format) : "";
+            var needsTransform = (this.$crop != null) || (this.$targetW != null) || (this.$targetH != null) || (normExt != "" && srcFmt != "" && normExt != srcFmt);
+
+            if(!needsTransform) {
+                var raw = this.$bytes || (this.path ? ..string.load(this.path) : null);
+                if(raw && #raw > 0) {
+                    return !!..string.save(dst, raw);
+                }
+            }
+
+            var ffmpeg = (..posix && ..posix.which) ? ..posix.which("ffmpeg") : null;
+            if(!ffmpeg) {
+                return false, "ffmpeg not found in PATH for POSIX image transform/encode";
+            }
+
+            var srcPath = this.path;
+            var tmpIn = null;
+            if(!srcPath && this.$bytes) {
+                tmpIn = ..io.tmpname("dit_img_in", srcFmt != "" ? srcFmt : ".img");
+                if(!..string.save(tmpIn, this.$bytes)) return false, "failed to stage input image";
+                srcPath = tmpIn;
+            }
+            if(!srcPath) return false, "bitmap has no backing image source";
+
+            var vf = {};
+            if(this.$crop) {
+                ..table.push(vf, ..string.format("crop=%d:%d:%d:%d", this.$crop.w, this.$crop.h, this.$crop.x, this.$crop.y));
+            }
+            if(this.$targetW && this.$targetH) {
+                ..table.push(vf, ..string.format("scale=%d:%d:flags=lanczos", this.$targetW, this.$targetH));
+            }
+
+            var argv = { "-y"; "-v"; "error"; "-i"; srcPath };
+            if(#vf > 0) {
+                ..table.push(argv, "-vf");
+                ..table.push(argv, ..string.join(vf, ","));
+            }
+            var q = tonumber(quality);
+            if(q !== null) {
+                if(q < 1) q = 1;
+                if(q > 100) q = 100;
+                if(normExt == ".jpg") {
+                    var qv = ..math.max(2, ..math.min(31, ..math.floor(31 - (q * 29 / 100) + 0.5)));
+                    ..table.push(argv, "-q:v");
+                    ..table.push(argv, tostring(qv));
+                } elseif(normExt == ".webp") {
+                    ..table.push(argv, "-quality");
+                    ..table.push(argv, tostring(q));
+                }
+            }
+            ..table.push(argv, "-frames:v");
+            ..table.push(argv, "1");
+            ..table.push(argv, dst);
+
+            import process.popen;
+            var prcs, perr = ..process.popen(ffmpeg, argv);
+            if(!prcs) {
+                if(tmpIn) ..io.remove(tmpIn);
+                return false, perr || "failed to spawn ffmpeg";
+            }
+            var _, errOut, exitCode = prcs.readAll();
+            prcs.close();
+            if(tmpIn) ..io.remove(tmpIn);
+            if(exitCode != 0 || !..io.exist(dst)) {
+                return false, (errOut && #errOut > 0) ? ..string.trim(errOut) : ("ffmpeg exited with code " ++ tostring(exitCode));
+            }
+            return true;
+        };
+        saveToBuffer = function(ext, quality) {
+            var suffix = ext ? tostring(ext) : ".png";
+            if(#suffix > 0 && suffix[1] != '.'#) suffix = "." ++ suffix;
+            var tmpOut = ..io.tmpname("dit_img_out", suffix);
+            var ok, err = this.save(tmpOut, quality);
+            if(!ok) {
+                ..io.remove(tmpOut);
+                return null, err;
+            }
+            var buf = ..string.loadBuffer(tmpOut);
+            ..io.remove(tmpOut);
+            return buf;
+        };
         dispose = function() {
             if(this.pBitmap && ..type(this.pBitmap) == "number" && _gfx && _gfx.disposeImage) {
                 _gfx.disposeImage(this.pBitmap);
             }
             this.pBitmap = null;
             this.pImage = null;
+            this.$bytes = null;
         };
         delete = function() { this.dispose(); };
     }
