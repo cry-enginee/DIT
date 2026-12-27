@@ -4,6 +4,7 @@
 
 import fsys;
 import JSON;
+import win.clip;
 import ditide.gpui.theme;
 import ditide.gpui.element;
 import ditide.gpui.text_input;
@@ -99,6 +100,7 @@ class SideDrawer {
 		this.debugWatchBox = null;
 		this.debugEditBox = null;
 		this.editVarName = null;
+		this.editVarRef = null;
 		this.editVarVal = "";
 		this.editVarInp = null;
 		this.listBounds = { x = 0; y = 0; w = 260; h = 500 };
@@ -115,6 +117,7 @@ class SideDrawer {
 		this.docInputFocused = false;
 		this.watchInputFocused = false;
 		this.editVarName = null;
+		this.editVarRef = null;
 		if(this.wb.projectSearch) this.wb.projectSearch.inputFocused = false;
 	};
 
@@ -183,16 +186,18 @@ class SideDrawer {
 			return this.wb.projectSearch.handleKeyDown(vk, mods);
 		}
 		if(key == "debug" && this.editVarName) {
-			if(vk == 27) { this.editVarName = null; return true; }
+			if(vk == 27) { this.editVarName = null; this.editVarRef = null; return true; }
 			if(vk == 13) {
 				var vn = this.editVarName;
+				var vref = this.editVarRef;
 				var nv = _string.trim(this.editVarVal || "");
 				this.editVarName = null;
+				this.editVarRef = null;
 				if(#nv > 0) {
 					var wb = this.wb;
 					wb.dap.setVariable(vn, nv, function(ok, msg) {
 						if(wb.toast) wb.toast.show(ok ? ("已修改 " ++ vn ++ " = " ++ tostring(msg)) : ("修改失败: " ++ tostring(msg)), ok ? "ok" : "error");
-					});
+					}, vref);
 				}
 				return true;
 			}
@@ -311,6 +316,47 @@ class SideDrawer {
 				.child(sbtn("dd-out",  "⬆ 步出", t.info,    function() { me.editVarName = null; dap.stepOut(); }));
 		}
 
+		var _joinPath = function(parentPath, keyName) {
+			if(!parentPath || #parentPath == 0) return tostring(keyName || "");
+			var kn = tostring(keyName || "");
+			if(_string.startWith(kn, "[")) return parentPath ++ kn;
+			if(_string.match(kn, "^[A-Za-z_][A-Za-z0-9_]*$")) return parentPath ++ "." ++ kn;
+			return parentPath ++ '["' ++ _string.replace(kn, '"', '\\"') ++ '"]';
+		};
+
+		var _copyVarFull = function(r, withKey) {
+			var label = tostring(r.exprPath || r.name || "");
+			var doCopy = function(valStr) {
+				var payload = withKey ? (label ++ " = " ++ valStr) : valStr;
+				try { ..win.clip.write(payload); } catch(e) {}
+				if(wb.toast) wb.toast.show(_string.format("已复制 %s (%d 字符)", label, #payload), "ok");
+			};
+			if(dap.running && dap.paused && ((r.varRef && r.varRef >= 10000) || r.type == "string")) {
+				dap.evaluateFull(r.varRef, r.exprPath || r.name, function(ok, fullVal) {
+					doCopy(ok ? tostring(fullVal || "") : tostring(r.value || ""));
+				});
+			} else {
+				doCopy(tostring(r.value || ""));
+			}
+		};
+
+		var _showVarInOutput = function(r) {
+			var label = tostring(r.exprPath || r.name || "");
+			var doLog = function(valStr) {
+				wb.panelOpen = true;
+				wb.panelTab = "output";
+				wb.log("[DAP 完整值] " ++ label ++ ' =\n' ++ tostring(valStr || ""));
+				if(wb.toast) wb.toast.show("已将 " ++ label ++ " 完整内容输出到底部面板", "info");
+			};
+			if(dap.running && dap.paused && ((r.varRef && r.varRef >= 10000) || r.type == "string")) {
+				dap.evaluateFull(r.varRef, r.exprPath || r.name, function(ok, fullVal) {
+					doLog(ok ? tostring(fullVal || "") : tostring(r.value || ""));
+				});
+			} else {
+				doLog(tostring(r.value || ""));
+			}
+		};
+
 		var body = _g.div().setId("dd-body").flex1().clip()
 			.onWheel(function(delta) {
 				me.debugScrollY = _max(0, me.debugScrollY + (delta > 0 ? -36 : 36));
@@ -320,6 +366,7 @@ class SideDrawer {
 				if(wbBox && my >= wbBox.y0 && my <= wbBox.y1 && mx >= wbBox.x0 && mx <= wbBox.x1) {
 					me.watchInputFocused = true;
 					me.editVarName = null;
+					me.editVarRef = null;
 					wb.aiStage.blur();
 					return;
 				}
@@ -336,19 +383,32 @@ class SideDrawer {
 					if(my >= r.y0 && my <= r.y1) {
 						if(r.kind == "frame") {
 							me.editVarName = null;
+							me.editVarRef = null;
 							dap.selectFrame(r.frameId);
 							return;
-						} elseif(r.kind == "local") {
-							if(dap.running && dap.paused) {
+						} elseif(r.kind == "local" || r.kind == "watch") {
+							if(r.delX && mx >= r.delX) {
+								if(r.kind == "watch" && r.idx) dap.removeWatch(r.idx);
+								return;
+							}
+							if(r.copyX && mx >= r.copyX && (!r.delX || mx < r.delX)) {
+								_copyVarFull(r, false);
+								return;
+							}
+							// table 变量：点击整行展开/折叠子字段（不再错误进入单行编辑）
+							if(r.varRef && r.varRef > 0) {
+								me.editVarName = null;
+								me.editVarRef = null;
+								dap.toggleExpand(r.varRef);
+								return;
+							}
+							// 基础类型变量（局部变量或已展开的 table 子字段）：点击行内编辑
+							if(r.editable && dap.running && dap.paused) {
 								me.editVarName = r.name;
+								me.editVarRef = r.parentRef;
 								me.editVarVal = tostring(r.value || "");
 								if(me.editVarInp) me.editVarInp.syncFrom(me.editVarVal);
 								wb.aiStage.blur();
-							}
-							return;
-						} elseif(r.kind == "watch") {
-							if(r.delX && mx >= r.delX) {
-								dap.removeWatch(r.idx);
 							}
 							return;
 						} elseif(r.kind == "bp") {
@@ -363,6 +423,50 @@ class SideDrawer {
 					}
 				}
 				me.editVarName = null;
+				me.editVarRef = null;
+			})
+			.onRightClick(function(mx, my) {
+				if(!wb || !wb.contextMenu) return;
+				var rows = me.debugHitRows || {};
+				for(i = 1; #rows; 1) {
+					var r = rows[i];
+					if(my >= r.y0 && my <= r.y1 && (r.kind == "local" || r.kind == "watch")) {
+						var capR = r;
+						var items = {
+							{ header = tostring(capR.exprPath || capR.name || "变量") };
+							{ label = "📋 复制完整值 (不截断)"; action = function() { _copyVarFull(capR, false); }; };
+							{ label = "📋 复制 键 = 完整值"; action = function() { _copyVarFull(capR, true); }; };
+							{ label = "📋 复制变量路径"; action = function() {
+								var p = tostring(capR.exprPath || capR.name || "");
+								try { ..win.clip.write(p); } catch(e) {}
+								if(wb.toast) wb.toast.show("已复制路径: " ++ p, "ok");
+							}; };
+							{ label = "🔍 在底部输出查看完整内容"; action = function() { _showVarInOutput(capR); }; };
+						};
+						if(capR.varRef && capR.varRef > 0) {
+							var isExp = dap.expandedRefs[capR.varRef] ? true : false;
+							_table.push(items, { sep = true });
+							_table.push(items, { label = isExp ? "📂 折叠子字段" : "📂 展开全部子字段"; action = function() { dap.toggleExpand(capR.varRef); }; });
+						}
+						if(capR.kind == "local") {
+							_table.push(items, { sep = true });
+							_table.push(items, { label = "👁 添加到监视表达式"; action = function() { dap.addWatch(capR.exprPath || capR.name); }; });
+							if(capR.editable && !(capR.varRef && capR.varRef > 0) && dap.running && dap.paused) {
+								_table.push(items, { label = "✏️ 修改变量值"; action = function() {
+									me.editVarName = capR.name;
+									me.editVarRef = capR.parentRef;
+									me.editVarVal = tostring(capR.value || "");
+									if(me.editVarInp) me.editVarInp.syncFrom(me.editVarVal);
+								}; });
+							}
+						} elseif(capR.kind == "watch" && capR.idx) {
+							_table.push(items, { sep = true });
+							_table.push(items, { label = "🗑 移除此监视"; danger = true; action = function() { dap.removeWatch(capR.idx); }; });
+						}
+						wb.contextMenu.show(mx, my, items, { width = 224 });
+						return;
+					}
+				}
 			})
 			.onPaint(function(b, scene) {
 				me.listBounds = b;
@@ -373,6 +477,83 @@ class SideDrawer {
 				var y = b.y + 8 - me.debugScrollY;
 				var rowH = 20;
 				var inView = function(cy, h) { return (cy + h >= b.y) && (cy <= b.y + b.h); };
+
+				// 递归绘制变量/table子字段树（支持无限层 table 展开 + 一键复制 + 右键菜单）
+				var paintVarList;
+				paintVarList = function(list, parentRef, parentPath, depth, kindTag) {
+					if(!list || depth > 6) return;
+					for(vi = 1; #list; 1) {
+						var v = list[vi];
+						var vname = tostring(v.name || v.expr || "");
+						var vval  = tostring(v.value || "");
+						var vtype = tostring(v.type || "");
+						var vref  = tonumber(v.variablesReference) || 0;
+						var exprPath = (kindTag == "watch" && depth == 0) ? vname : _joinPath(parentPath, vname);
+						var isEditing = (kindTag == "local" && me.editVarName && me.editVarName == vname && me.editVarRef == parentRef);
+						var indent = depth * 14;
+						var isTopWatch = (kindTag == "watch" && depth == 0);
+
+						if(isEditing) {
+							if(inView(y, 24)) {
+								scene.quad(b.x + 8 + indent, y, b.w - 16 - indent, 24, t.bgEditor, 4, t.borderFocused, 1.0);
+								scene.text(vname ++ " = " ++ tostring(me.editVarVal || "") ++ "▏", b.x + 12 + indent, y, b.w - 24 - indent, 24, t.textPrimary, t.fontMono, 11.0, 500, 0, 0, 2, true);
+								me.debugEditBox = { x0 = b.x + 8 + indent; x1 = b.x + b.w - 8; y0 = y; y1 = y + 24 };
+							}
+							y += 26;
+						} else {
+							if(inView(y, rowH)) {
+								var xStart = b.x + 10 + indent;
+								var chev = "";
+								if(vref > 0) chev = dap.expandedRefs[vref] ? "▾ " : "▸ ";
+								elseif(depth > 0) chev = "· ";
+								var delX = isTopWatch ? (b.x + b.w - 24) : null;
+								var copyX = isTopWatch ? (b.x + b.w - 44) : (b.x + b.w - 26);
+								var textRight = copyX - 4;
+								var col = (kindTag == "watch" && depth == 0)
+									? (v.ok ? t.success : t.error)
+									: ((vref > 0) ? t.textPrimary : t.textSecondary);
+								var dispTxt = chev ++ vname ++ " = " ++ vval;
+								scene.text(dispTxt, xStart, y, _max(24, textRight - xStart), rowH, col, t.fontMono, 11.0, (vref > 0) ? 500 : 400, 0, 0, 2, true);
+								scene.text("📋", copyX, y, 18, rowH, t.textMuted, t.fontUi, 10.0, 400, 0, 2, 2, true);
+								if(delX) {
+									scene.text("✕", delX, y, 16, rowH, t.textMuted, t.fontUi, 10.0, 500, 0, 2, 2, true);
+								}
+								_table.push(me.debugHitRows, {
+									kind = kindTag;
+									idx = isTopWatch ? vi : null;
+									name = vname;
+									value = vval;
+									type = vtype;
+									varRef = vref;
+									parentRef = parentRef;
+									exprPath = exprPath;
+									editable = (kindTag == "local");
+									copyX = copyX;
+									delX = delX;
+									y0 = y;
+									y1 = y + rowH;
+								});
+							}
+							y += rowH;
+							if(vref > 0 && dap.expandedRefs[vref]) {
+								var kids = dap.childrenByRef[vref];
+								if(!kids) {
+									if(inView(y, rowH)) {
+										scene.text("  加载子字段中...", b.x + 14 + indent + 12, y, b.w - 30 - indent, rowH, t.textMuted, t.fontUi, 10.0, 400, 0, 0, 2, true);
+									}
+									y += rowH;
+								} elseif(#kids == 0) {
+									if(inView(y, rowH)) {
+										scene.text("  (空表)", b.x + 14 + indent + 12, y, b.w - 30 - indent, rowH, t.textMuted, t.fontUi, 10.0, 400, 0, 0, 2, true);
+									}
+									y += rowH;
+								} else {
+									paintVarList(kids, vref, exprPath, depth + 1, "local");
+								}
+							}
+						}
+					}
+				};
 
 				// 1. 调用栈 (可点击切换栈帧)
 				if(inView(y, 18)) {
@@ -402,9 +583,9 @@ class SideDrawer {
 				}
 
 				y += 8;
-				// 2. 局部变量 (可点击行内修改值)
+				// 2. 局部变量 (表可展开查看全部字段，右侧 📋 一键复制完整值，右键更多操作)
 				if(inView(y, 18)) {
-					var locHint = (#dap.variables > 0 && dap.paused) ? " · 点击可改值" : "";
+					var locHint = (#dap.variables > 0 && dap.paused) ? " · 点表展开 / 📋复制 / 右键" : "";
 					scene.text("局部变量 (" ++ tostring(#dap.variables) ++ ")" ++ locHint, b.x + 10, y, b.w - 20, 18, t.info, t.fontUi, 11.0, 600, 0, 0, 2, true);
 				}
 				y += 20;
@@ -415,33 +596,11 @@ class SideDrawer {
 					}
 					y += 20;
 				} else {
-					for(i = 1; #dap.variables; 1) {
-						var v = dap.variables[i];
-						var isEditing = (me.editVarName && me.editVarName == v.name);
-						if(isEditing) {
-							if(inView(y, 24)) {
-								scene.quad(b.x + 8, y, b.w - 16, 24, t.bgEditor, 4, t.borderFocused, 1.0);
-								scene.text(tostring(v.name) ++ " = " ++ tostring(me.editVarVal || "") ++ "▏", b.x + 12, y, b.w - 24, 24, t.textPrimary, t.fontMono, 11.0, 500, 0, 0, 2, true);
-								me.debugEditBox = { x0 = b.x + 8; x1 = b.x + b.w - 8; y0 = y; y1 = y + 24 };
-							}
-							y += 26;
-						} else {
-							if(inView(y, rowH)) {
-								var vtxt = tostring(v.name) ++ " = " ++ tostring(v.value);
-								var hasType = (v.type && #tostring(v.type) > 0);
-								scene.text(vtxt, b.x + 12, y, hasType ? (b.w - 72) : (b.w - 20), rowH, t.textSecondary, t.fontMono, 11.0, 400, 0, 0, 2, true);
-								if(hasType) {
-									scene.text(tostring(v.type), b.x + b.w - 58, y, 48, rowH, t.textMuted, t.fontMono, 9.5, 400, 0, 1, 2, true);
-								}
-								_table.push(me.debugHitRows, { kind = "local"; name = tostring(v.name); value = tostring(v.value || ""); y0 = y; y1 = y + rowH });
-							}
-							y += rowH;
-						}
-					}
+					paintVarList(dap.variables, dap.activeVarRef || 1000, "", 0, "local");
 				}
 
 				y += 8;
-				// 3. 监视表达式 (支持局部变量 / 全局变量 / t.k / a+b 等表达式求值)
+				// 3. 监视表达式 (支持局部变量 / 全局变量 / t.k / a+b，表同样可展开与一键复制)
 				if(inView(y, 18)) {
 					scene.text("监视表达式 (" ++ tostring(#dap.watches) ++ ")", b.x + 10, y, b.w - 20, 18, t.success, t.fontUi, 11.0, 600, 0, 0, 2, true);
 				}
@@ -453,14 +612,8 @@ class SideDrawer {
 					me.debugWatchBox = { x0 = b.x + 8; x1 = b.x + b.w - 8; y0 = y; y1 = y + 24 };
 				}
 				y += 28;
-				for(i = 1; #dap.watches; 1) {
-					var w = dap.watches[i];
-					if(inView(y, rowH)) {
-						scene.text(tostring(w.expr) ++ " = " ++ tostring(w.value), b.x + 12, y, b.w - 36, rowH, w.ok ? t.success : t.error, t.fontMono, 11.0, 400, 0, 0, 2, true);
-						scene.text("✕", b.x + b.w - 24, y, 16, rowH, t.textMuted, t.fontUi, 10.0, 500, 0, 2, 2, true);
-						_table.push(me.debugHitRows, { kind = "watch"; idx = i; delX = b.x + b.w - 26; y0 = y; y1 = y + rowH });
-					}
-					y += rowH;
+				if(#dap.watches > 0) {
+					paintVarList(dap.watches, 0, "", 0, "watch");
 				}
 
 				y += 8;

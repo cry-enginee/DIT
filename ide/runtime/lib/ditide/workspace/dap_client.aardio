@@ -61,7 +61,9 @@ class DapClient {
 		this.pendingReqs = {};
 		this.frames = {};
 		this.variables = {};
-		this.watches = {}; // { { expr, value, ok }, ... }
+		this.watches = {}; // { { expr, value, ok, variablesReference }, ... }
+		this.expandedRefs = {}; // { [varRef] = true }
+		this.childrenByRef = {}; // { [varRef] = { { name, value, type, variablesReference }, ... } }
 		this.pausedLine = null;
 		this.pausedFile = null;
 		this.pausedReason = null;
@@ -182,11 +184,17 @@ class DapClient {
 		});
 	};
 
+	_clearVarTree = function() {
+		this.expandedRefs = {};
+		this.childrenByRef = {};
+	};
+
 	continueRun = function() {
 		if(!this.running) return;
 		this.paused = false;
 		this.pausedLine = null;
 		this.pausedReason = null;
+		this._clearVarTree();
 		this.sendRequest("continue", { threadId = 1 });
 	};
 
@@ -194,6 +202,7 @@ class DapClient {
 		if(!this.running) return;
 		this.paused = false;
 		this.pausedReason = null;
+		this._clearVarTree();
 		this.sendRequest("next", { threadId = 1 });
 	};
 
@@ -201,6 +210,7 @@ class DapClient {
 		if(!this.running) return;
 		this.paused = false;
 		this.pausedReason = null;
+		this._clearVarTree();
 		this.sendRequest("stepIn", { threadId = 1 });
 	};
 
@@ -208,7 +218,26 @@ class DapClient {
 		if(!this.running) return;
 		this.paused = false;
 		this.pausedReason = null;
+		this._clearVarTree();
 		this.sendRequest("stepOut", { threadId = 1 });
+	};
+
+	// 展开/折叠 table 子字段（递归支持多层嵌套 table）
+	toggleExpand = function(varRef, onDone) {
+		var ref = tonumber(varRef) || 0;
+		if(!this.running || !this.paused || ref <= 0) return;
+		if(this.expandedRefs[ref]) {
+			this.expandedRefs[ref] = null;
+			if(onDone) onDone(false, null);
+			return;
+		}
+		this.expandedRefs[ref] = true;
+		var me = this;
+		this.sendRequest("variables", { variablesReference = ref }, function(vResp) {
+			var kids = (vResp && vResp.body && vResp.body.variables) ? vResp.body.variables : {};
+			me.childrenByRef[ref] = kids;
+			if(onDone) onDone(true, kids);
+		});
 	};
 
 	// 切换调用栈帧并刷新该帧的局部变量与监视表达式
@@ -216,6 +245,7 @@ class DapClient {
 		if(!this.running || !this.paused) return;
 		var me = this;
 		this.activeFrameId = frameId || 0;
+		this._clearVarTree();
 		for(i = 1; #(this.frames || {}); 1) {
 			var f = this.frames[i];
 			if(f && (f.id || 0) == this.activeFrameId) {
@@ -240,34 +270,42 @@ class DapClient {
 		this.refreshWatches();
 	};
 
-	// 表达式求值 (Watch / Hover Evaluate)
-	evaluate = function(expr, frameId, onResult) {
+	// 表达式求值 (Watch / Hover / Clipboard 完整无截断格式化)
+	evaluate = function(expr, frameId, onResult, context) {
 		if(!this.running || !this.paused || !expr || #expr == 0) {
-			if(onResult) onResult(false, "未处于调试暂停状态");
+			if(onResult) onResult(false, "未处于调试暂停状态", 0);
 			return;
 		}
 		this.sendRequest("evaluate", {
 			expression = expr;
 			frameId = (frameId !== null) ? frameId : this.activeFrameId;
-			context = "watch";
+			context = context || "watch";
 		}, function(resp) {
 			if(resp && resp.success && resp.body) {
-				if(onResult) onResult(true, tostring(resp.body.result || ""));
+				if(onResult) onResult(true, tostring(resp.body.result || ""), tonumber(resp.body.variablesReference) || 0);
 			} else {
-				if(onResult) onResult(false, tostring((resp && resp.message) || "求值失败"));
+				if(onResult) onResult(false, tostring((resp && resp.message) || "求值失败"), 0);
 			}
 		});
+	};
+
+	// 获取完整无截断值（供复制 table / 长字符串或在底部面板完整查看）
+	evaluateFull = function(varRef, expr, onResult) {
+		var ref = tonumber(varRef) || 0;
+		var targetExpr = (ref >= 10000) ? ("__varref__:" ++ tostring(ref)) : tostring(expr || "");
+		this.evaluate(targetExpr, this.activeFrameId, onResult, "clipboard");
 	};
 
 	addWatch = function(expr) {
 		expr = _string.trim(expr || "");
 		if(#expr == 0) return;
-		var entry = { expr = expr; value = "..."; ok = true };
+		var entry = { expr = expr; value = "..."; ok = true; variablesReference = 0 };
 		_table.push(this.watches, entry);
 		if(this.running && this.paused) {
-			this.evaluate(expr, this.activeFrameId, function(ok, val) {
+			this.evaluate(expr, this.activeFrameId, function(ok, val, vref) {
 				entry.ok = ok;
 				entry.value = val;
+				entry.variablesReference = vref || 0;
 			});
 		}
 	};
@@ -281,31 +319,49 @@ class DapClient {
 		if(!this.running || !this.paused) return;
 		for(i = 1; #this.watches; 1) {
 			var entry = this.watches[i];
-			this.evaluate(entry.expr, this.activeFrameId, function(ok, val) {
+			this.evaluate(entry.expr, this.activeFrameId, function(ok, val, vref) {
 				entry.ok = ok;
 				entry.value = val;
+				entry.variablesReference = vref || 0;
 			});
 		}
 	};
 
-	// 在线修改局部变量值 (setVariable)
-	setVariable = function(varName, newValue, onDone) {
+	// 在线修改局部变量或已展开 table 字段的值 (setVariable)
+	setVariable = function(varName, newValue, onDone, varRefOverride) {
 		if(!this.running || !this.paused || !varName) {
 			if(onDone) onDone(false, "未处于调试暂停状态");
 			return;
 		}
 		var me = this;
+		var targetRef = (varRefOverride && tonumber(varRefOverride) > 0) ? tonumber(varRefOverride) : (this.activeVarRef || 1000);
 		this.sendRequest("setVariable", {
-			variablesReference = this.activeVarRef || 1000;
+			variablesReference = targetRef;
 			name = varName;
 			value = tostring(newValue);
 		}, function(resp) {
 			var ok = (resp && resp.success) ? true : false;
 			var val = (ok && resp.body) ? tostring(resp.body.value || newValue) : tostring((resp && resp.message) || "修改失败");
+			var newRef = (ok && resp.body) ? (tonumber(resp.body.variablesReference) || 0) : 0;
 			if(ok) {
-				// 同步更新本地缓存与 Watch
-				for(i = 1; #me.variables; 1) {
-					if(me.variables[i].name == varName) me.variables[i].value = val;
+				if(targetRef == (me.activeVarRef || 1000)) {
+					for(i = 1; #me.variables; 1) {
+						if(me.variables[i].name == varName) {
+							me.variables[i].value = val;
+							me.variables[i].variablesReference = newRef;
+						}
+					}
+				} elseif(me.childrenByRef[targetRef]) {
+					var kids = me.childrenByRef[targetRef];
+					for(i = 1; #kids; 1) {
+						if(kids[i].name == varName) {
+							kids[i].value = val;
+							kids[i].variablesReference = newRef;
+						}
+					}
+					me.sendRequest("variables", { variablesReference = me.activeVarRef || 1000 }, function(vResp) {
+						if(vResp && vResp.body && vResp.body.variables) me.variables = vResp.body.variables;
+					});
 				}
 				me.refreshWatches();
 			}
@@ -411,6 +467,7 @@ class DapClient {
 		this.pausedReason = null;
 		this.frames = {};
 		this.variables = {};
+		this._clearVarTree();
 		if(this.hInWrite) { _apiCloseHandle(this.hInWrite); this.hInWrite = 0; }
 		if(this.hOutRead) { _apiCloseHandle(this.hOutRead); this.hOutRead = 0; }
 		if(this.hProc) {
