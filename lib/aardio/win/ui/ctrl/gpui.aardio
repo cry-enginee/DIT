@@ -1,0 +1,932 @@
+// DIT 标准库：win.ui.ctrl.gpui（跨平台 GPUI / Direct2D 子控件，像标准 win.ui.ctrl 一样通过 winform.add 调用）
+// - Windows: 独立子窗口 HWND + Direct2D + DirectWrite 硬件加速
+// - macOS:   Windowless 托管 + CoreGraphics + CoreText 后端
+// - Headless / 不支持平台: 安全导入，实例化时返回 E_UNSUPPORTED_PLATFORM
+
+import win.gpui;
+
+namespace win.ui.ctrl;
+
+var _type = ..type;
+var _math = ..math;
+var _table = ..table;
+
+var _isWin = (.._OS == "windows" || ::User32) ? true : false;
+var _isMac = (!_isWin && .._OS == "macos" && ..macos && ..macos.available && ..macos.available()) ? true : false;
+
+var _toArgb = function(c) {
+	if(c === null) return null;
+	if(c & 0xFF000000) return c >>> 0;
+	return (((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) | 0xFF000000) >>> 0;
+};
+
+var _renderCtrlFrame = function(me, nowMs) {
+	var t0 = nowMs ? nowMs() : 0.0;
+	var th = ..win.gpui.theme.current;
+	var clearCol = me.clearColor !== null ? me.clearColor : th.bgEditor;
+	me.scene.reset(clearCol);
+
+	var root = me.cachedRoot;
+	var ov = me.cachedOverlay;
+	var tLayoutStart = nowMs ? nowMs() : 0.0;
+	var tPaintStart = tLayoutStart;
+
+	if(me.layoutDirty || !root) {
+		me.hitboxes.reset();
+		if(me.onBuildView) {
+			try { root = me.onBuildView(me); } catch(e) { me._reportCallbackError("onBuildView", e); root = null; }
+		}
+		me.cachedRoot = root;
+		tLayoutStart = nowMs ? nowMs() : 0.0;
+		if(root) {
+			..win.gpui.layout.compute(root, 0, 0, me.width, me.height, me.dwrite);
+			root.prepaint(me.hitboxes);
+		}
+		if(me.onBuildOverlay) {
+			try { ov = me.onBuildOverlay(me); } catch(e) { me._reportCallbackError("onBuildOverlay", e); ov = null; }
+		} else {
+			ov = null;
+		}
+		me.cachedOverlay = ov;
+		if(ov) {
+			me.hitboxes.beginOverlay();
+			..win.gpui.layout.compute(ov, 0, 0, me.width, me.height, me.dwrite);
+			ov.prepaint(me.hitboxes);
+			me.hitboxes.endOverlay();
+		}
+		tPaintStart = nowMs ? nowMs() : 0.0;
+		me.layoutDirty = false;
+	} else {
+		me.retainedLayoutHits += 1;
+	}
+
+	if(root) root.paint(me.scene, me);
+	if(ov) {
+		me.scene.beginOverlay();
+		ov.paint(me.scene, me);
+		me.scene.endOverlay();
+	}
+	if(me.onPaintTop || (me.hoveredId && !me.mouseDown && me.onGetTooltip)) {
+		me.scene.beginOverlay();
+		if(me.onPaintTop) {
+			try { me.onPaintTop(me.scene, me); } catch(e) { me._reportCallbackError("onPaintTop", e); }
+		}
+		me._paintFloatingTooltip(me.scene, th);
+		me.scene.endOverlay();
+	}
+
+	var tFlushStart = nowMs ? nowMs() : 0.0;
+	me.scene.flush(me.renderer);
+	var tEnd = nowMs ? nowMs() : 0.0;
+
+	me.frameCount += 1;
+	me.lastLayoutMs = tPaintStart - tLayoutStart;
+	me.lastPaintMs = tFlushStart - tPaintStart;
+	me.lastFlushMs = tEnd - tFlushStart;
+	me.lastFrameMs = tEnd - t0;
+	me.lastPrimCount = me.scene.primCount;
+	me.fps = (me.lastFrameMs > 0.1) ? _math.min(240, _math.floor(1000.0 / me.lastFrameMs)) : 240;
+	me.dirty = false;
+
+	if(!me.inOnFrame && me.onFrame) {
+		me.inOnFrame = true;
+		try { me.onFrame(me); } catch(e) { me._reportCallbackError("onFrame", e); }
+		me.inOnFrame = false;
+	}
+};
+
+var _paintTooltip = function(me, scene, th) {
+	if(!me.hoveredId || me.mouseDown || !me.onGetTooltip) return;
+	var tip = null;
+	try { tip = me.onGetTooltip(me.hoveredId); } catch(e) { me._reportCallbackError("onGetTooltip", e); }
+	if(!tip || #tip == 0) return;
+	var mw = #tip * 7.2;
+	if(me.dwrite && me.dwrite.measureText) {
+		try {
+			var twM = me.dwrite.measureText(tip, th.fontUi, 11.5, 500);
+			if(twM && twM > 0) mw = twM;
+		} catch(e) {} // dit-audit: allow(R5) 文本测量失败时沿用字符宽度估算值
+	}
+	var tw = _math.min(380, _math.max(56, _math.floor(mw + 0.99) + 18));
+	var thBox = 25;
+	var hb = me.hoveredBounds;
+	var tx = hb ? (hb.x + (hb.w - tw) * 0.5) : (me.mouseX + 12);
+	var ty = hb ? (hb.y + hb.h + 6) : (me.mouseY + 18);
+	if(ty + thBox > me.height - 6) {
+		ty = hb ? (hb.y - thBox - 6) : (me.mouseY - thBox - 10);
+	}
+	tx = _math.floor(_math.max(6, _math.min(me.width - tw - 6, tx)));
+	ty = _math.floor(_math.max(6, _math.min(me.height - thBox - 6, ty)));
+	scene.shadow(tx, ty, tw, thBox, 5);
+	scene.quad(tx, ty, tw, thBox, th.bgElevated, 5, th.borderFocused, 1.0);
+	scene.text(tip, tx + 9, ty, tw - 18, thBox, th.textPrimary, th.fontUi, 11.5, 500, 0, 2, 2, true);
+};
+
+if(_isWin) {
+	import win;
+	import gdi;
+	import win.ui;
+	import win.ui.ctrl.metaProperty;
+
+	var _raw = ..raw;
+	var _u32 = ::User32;
+	var _k32 = ::Kernel32;
+	var _imm = null;
+	try { _imm = _raw.loadDll("imm32.dll"); } catch(e) {} // dit-audit: allow(R5) 可选 IME DLL 探测；缺失时 syncImePosition 自动跳过
+
+	var _apiBeginPaint       = _u32.api("BeginPaint", "addr(addr hwnd, pointer ps)");
+	var _apiEndPaint         = _u32.api("EndPaint", "bool(addr hwnd, pointer ps)");
+	var _apiInvalidateRect   = _u32.api("InvalidateRect", "bool(addr hwnd, pointer rc, bool erase)");
+	var _apiGetClientRect    = _u32.api("GetClientRect", "bool(addr hwnd, struct& rc)");
+	var _apiGetKeyState      = _u32.api("GetKeyState", "word(int vk)");
+	var _apiLoadCursorW      = _u32.api("LoadCursorW", "addr(addr hInst, addr id)");
+	var _apiSetCursor        = _u32.api("SetCursor", "addr(addr hCur)");
+	var _apiSetTimer         = _u32.api("SetTimer", "ADDR(addr hwnd, ADDR id, INT ms, pointer fn)");
+	var _apiKillTimer        = _u32.api("KillTimer", "bool(addr hwnd, ADDR id)");
+	var _apiSetCapture       = _u32.api("SetCapture", "addr(addr hwnd)");
+	var _apiReleaseCapture   = _u32.api("ReleaseCapture", "bool()");
+	var _apiScreenToClient   = _u32.api("ScreenToClient", "bool(addr hwnd, struct& pt)");
+	var _apiTrackMouseEvent  = _u32.api("TrackMouseEvent", "bool(struct& lpEventTrack)");
+	var _apiRedrawWindowNull = _u32.api("RedrawWindow", "bool(addr hwnd, pointer lprcUpdate, ptr hrgnUpdate, INT flags)");
+	var _apiGetDpiForWindow  = null;
+	try { _apiGetDpiForWindow = _u32.api("GetDpiForWindow", "INT(addr hwnd)"); } catch(e) {} // dit-audit: allow(R5) Win10+ DPI API 探测
+
+	var _apiQpc = _k32.api("QueryPerformanceCounter", "bool(LONG64& v)");
+	var _apiQpf = _k32.api("QueryPerformanceFrequency", "bool(LONG64& v)");
+	var _, _qpfVal = _apiQpf(0);
+	var _qpf = (_qpfVal && _qpfVal > 0) ? _qpfVal : 10000000;
+	var _nowMs = function() {
+		var _, c = _apiQpc(0);
+		return (c / _qpf) * 1000.0;
+	};
+
+	var _apiImmGetContext    = _imm ? _imm.api("ImmGetContext", "addr(addr hwnd)") : null;
+	var _apiImmSetCompWindow = _imm ? _imm.api("ImmSetCompositionWindow", "bool(addr himc, struct cf)") : null;
+	var _apiImmReleaseCtx    = _imm ? _imm.api("ImmReleaseContext", "bool(addr hwnd, addr himc)") : null;
+
+	var _signedLo16 = function(v) {
+		var x = v & 0xFFFF;
+		if(x >= 0x8000) x -= 0x10000;
+		return x;
+	};
+
+	var _signedHi16 = function(v) {
+		var x = (v >> 16) & 0xFFFF;
+		if(x >= 0x8000) x -= 0x10000;
+		return x;
+	};
+
+	var _cursors = {
+		arrow  = _apiLoadCursorW(0, 32512/*IDC_ARROW*/);
+		ibeam  = _apiLoadCursorW(0, 32513/*IDC_IBEAM*/);
+		hand   = _apiLoadCursorW(0, 32649/*IDC_HAND*/);
+		sizewe = _apiLoadCursorW(0, 32644/*IDC_SIZEWE*/);
+		sizens = _apiLoadCursorW(0, 32645/*IDC_SIZENS*/);
+	};
+
+	var gpuiClassName = ..win.registerClassEx("AAGpuiCanvas", {
+		style = 0x400B/*_CS_GLOBALCLASS | _CS_DBLCLKS | _CS_HREDRAW | _CS_VREDRAW*/;
+	}, "static");
+
+	class gpui {
+		ctor(parent, tParam) {
+			this.cls = "gpui";
+			if(tParam) {
+				tParam.cls = gpuiClassName;
+				tParam.style = (tParam.style : 0) & (~0x800000/*_WS_BORDER*/);
+				tParam.exstyle = tParam.exstyle : 0;
+				if(tParam.notify === null) tParam.notify = true;
+				this.notify = tParam.notify;
+				this.focusOnClick = (tParam.focusOnClick !== false);
+				this.immediatePresent = (tParam.immediatePresent !== false);
+				this.caretEnabled = tParam.caretEnabled ? true : false;
+				this.tickInterval = tParam.tickInterval || 60;
+				this.clearColor = (tParam.bgcolor !== null) ? _toArgb(tParam.bgcolor) : null;
+				tParam.bgcolor = null;
+			} else {
+				this.notify = true;
+				this.focusOnClick = true;
+				this.immediatePresent = true;
+				this.caretEnabled = false;
+				this.tickInterval = 60;
+				this.clearColor = null;
+			}
+
+			this.theme = ..win.gpui.theme;
+			this.scene = ..win.gpui.Scene();
+			this.hitboxes = ..win.gpui.HitboxTree();
+			this._paintStruct = _raw.buffer(72);
+
+			this.width = 1;
+			this.height = 1;
+			this.dpi = 96.0;
+			this.dpiScale = 1.0;
+			this.hoveredId = null;
+			this.hoveredBounds = null;
+			this.mouseX = 0;
+			this.mouseY = 0;
+			this.cursorKind = "arrow";
+			this.mouseDown = false;
+			this.activeDragHandler = null;
+			this.imeX = 0;
+			this.imeY = 0;
+			this.caretVisible = true;
+			this.focused = false;
+			this.dirty = true;
+			this.layoutDirty = true;
+			this.cachedRoot = null;
+			this.cachedOverlay = null;
+			this.retainedLayoutHits = 0;
+			this.lastCallbackError = null;
+			this.inOnFrame = false;
+			this.caretTimerOn = false;
+			this.tickTimerOn = false;
+
+			this.frameCount = 0;
+			this.lastFrameMs = 0.0;
+			this.lastLayoutMs = 0.0;
+			this.lastPaintMs = 0.0;
+			this.lastFlushMs = 0.0;
+			this.lastPrimCount = 0;
+			this.fps = 60;
+		};
+
+		_reportCallbackError = function(source, err) {
+			var msg = tostring(err || "unknown error");
+			this.lastCallbackError = "[" ++ tostring(source) ++ "] " ++ msg;
+			if(this.onError) {
+				try { this.onError(source, msg); } catch(e2) {} // dit-audit: allow(R5) 防止错误回调自身抛错导致递归
+			}
+			this.requestFrame();
+		};
+
+		_codepointToUtf8 = function(cp) {
+			if(cp < 0x80) return ..string.pack(cp);
+			if(cp < 0x800) {
+				return ..string.pack(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+			}
+			return ..string.pack(
+				0xE0 | (cp >> 12),
+				0x80 | ((cp >> 6) & 0x3F),
+				0x80 | (cp & 0x3F)
+			);
+		};
+
+		_paintFloatingTooltip = function(scene, th) {
+			_paintTooltip(this, scene, th);
+		};
+
+		getModifiers = function() {
+			return {
+				ctrl  = (_apiGetKeyState(0x11/*VK_CONTROL*/) & 0x8000) != 0;
+				shift = (_apiGetKeyState(0x10/*VK_SHIFT*/) & 0x8000) != 0;
+				alt   = (_apiGetKeyState(0x12/*VK_MENU*/) & 0x8000) != 0;
+			};
+		};
+
+		setImePosition = function(x, y) {
+			this.imeX = _math.floor(x || 0);
+			this.imeY = _math.floor(y || 0);
+		};
+
+		syncImePosition = function() {
+			if(!this.hwnd || !_apiImmGetContext || !_apiImmSetCompWindow || !_apiImmReleaseCtx) return;
+			var himc = _apiImmGetContext(this.hwnd);
+			if(!himc) return;
+			var cf = {
+				INT dwStyle = 0x0002/*CFS_POINT*/;
+				int ptX = this.imeX;
+				int ptY = this.imeY;
+				int rcL = 0; int rcT = 0; int rcR = 0; int rcB = 0;
+			};
+			_apiImmSetCompWindow(himc, cf);
+			_apiImmReleaseCtx(this.hwnd, himc);
+		};
+
+		startCaretTimer = function(ms) {
+			if(!this.hwnd || this._closed) return;
+			this.caretEnabled = true;
+			if(this.caretTimerOn) _apiKillTimer(this.hwnd, 1);
+			_apiSetTimer(this.hwnd, 1, ms || 530, null);
+			this.caretTimerOn = true;
+		};
+
+		startTickTimer = function(ms) {
+			if(!this.hwnd || this._closed) return;
+			this.tickInterval = ms || this.tickInterval || 60;
+			if(this.tickTimerOn) _apiKillTimer(this.hwnd, 2);
+			_apiSetTimer(this.hwnd, 2, this.tickInterval, null);
+			this.tickTimerOn = true;
+		};
+
+		stopTimers = function() {
+			if(!this.hwnd) return;
+			if(this.caretTimerOn) { _apiKillTimer(this.hwnd, 1); this.caretTimerOn = false; }
+			if(this.tickTimerOn) { _apiKillTimer(this.hwnd, 2); this.tickTimerOn = false; }
+		};
+
+		requestFrame = function() {
+			if(this._closed || !this.hwnd) return;
+			this.layoutDirty = true;
+			this.dirty = true;
+			_apiInvalidateRect(this.hwnd, null, false);
+		};
+
+		requestRepaint = function() {
+			if(this._closed || !this.hwnd) return;
+			this.dirty = true;
+			_apiInvalidateRect(this.hwnd, null, false);
+		};
+
+		redraw = function() {
+			if(this._closed || !this.hwnd) return;
+			this.layoutDirty = true;
+			this.dirty = true;
+			_apiRedrawWindowNull(this.hwnd, null, null, 0x105/*_RDW_INVALIDATE | _RDW_UPDATENOW*/);
+		};
+
+		renderFrame = function() {
+			if(this._closed || !this.renderer) return;
+			_renderCtrlFrame(this, _nowMs);
+		};
+
+		setFont = function(f) {
+			if(_type(f) == "table" && f.name) {
+				this.fontName = f.name;
+			}
+			return true;
+		};
+
+		_syncDpiAndSize = function(physW, physH) {
+			var winDpi = 96.0;
+			if(_apiGetDpiForWindow && this.hwnd) {
+				var d = _apiGetDpiForWindow(this.hwnd);
+				if(d && d >= 72) winDpi = d * 1.0;
+			} else {
+				var sx = ..gdi.getDpiScale(null, this.hwnd);
+				if(sx && sx > 0) winDpi = sx * 96.0;
+			}
+			this.dpi = winDpi;
+			this.dpiScale = winDpi / 96.0;
+			this.width = _math.max(1, _math.floor(physW / this.dpiScale));
+			this.height = _math.max(1, _math.floor(physH / this.dpiScale));
+			if(this.renderer) {
+				this.renderer.setDpi(this.dpi);
+				this.renderer.resize(physW, physH);
+			}
+		};
+
+		_afterDpiChanged = function(scaleX, scaleY) {
+			if(this._closed || !this.hwnd) return;
+			var okRc, rc = _apiGetClientRect(this.hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+			var pw = (okRc && rc.r > 0) ? rc.r : 1;
+			var ph = (okRc && rc.b > 0) ? rc.b : 1;
+			this._syncDpiAndSize(pw, ph);
+			this.requestFrame();
+		};
+
+		onCreated = function() {
+			var selfCtrl = this;
+			var okRc, rc = _apiGetClientRect(this.hwnd, { int l = 0; int t = 0; int r = 100; int b = 100 });
+			var physW = (okRc && rc.r > 0) ? rc.r : 1;
+			var physH = (okRc && rc.b > 0) ? rc.b : 1;
+
+			var renderer, err = ..win.gpui.createRenderer(this.hwnd, physW, physH, this.immediatePresent);
+			if(!renderer) {
+				error("win.ui.ctrl.gpui 初始化渲染器失败: " ++ tostring(err), 2);
+			}
+			this.renderer = renderer;
+			this.dwrite = renderer.dwrite;
+			this._syncDpiAndSize(physW, physH);
+
+			var trackingLeave = false;
+			this.wndproc = {
+				[0x0014/*WM_ERASEBKGND*/] = function() {
+					return 1;
+				};
+				[0x000F/*WM_PAINT*/] = function(hwnd) {
+					_apiBeginPaint(hwnd, selfCtrl._paintStruct);
+					selfCtrl.renderFrame();
+					_apiEndPaint(hwnd, selfCtrl._paintStruct);
+					return 0;
+				};
+				[0x0005/*WM_SIZE*/] = function(hwnd, msg, wParam, lParam) {
+					var nw = lParam & 0xFFFF;
+					var nh = (lParam >> 16) & 0xFFFF;
+					if(nw > 0 && nh > 0) {
+						selfCtrl.width = _math.max(1, _math.floor(nw / selfCtrl.dpiScale));
+						selfCtrl.height = _math.max(1, _math.floor(nh / selfCtrl.dpiScale));
+						if(selfCtrl.renderer) selfCtrl.renderer.resize(nw, nh);
+						selfCtrl.requestFrame();
+					}
+					return 0;
+				};
+				[0x02E0/*WM_DPICHANGED*/] = function(hwnd, msg, wParam, lParam) {
+					var okR, rNow = _apiGetClientRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+					if(okR && rNow.r > 0 && rNow.b > 0) {
+						selfCtrl._syncDpiAndSize(rNow.r, rNow.b);
+						selfCtrl.requestFrame();
+					}
+					return 0;
+				};
+				[0x0084/*WM_NCHITTEST*/] = function() {
+					return selfCtrl.notify ? 1/*_HTCLIENT*/ : -1/*_HTTRANSPARENT*/;
+				};
+				[0x0087/*WM_GETDLGCODE*/] = function() {
+					if(selfCtrl.dlgCode !== null) return selfCtrl.dlgCode;
+					return 0x85/*_DLGC_WANTARROWS | _DLGC_WANTALLKEYS | _DLGC_WANTCHARS*/;
+				};
+				[0x0020/*WM_SETCURSOR*/] = function(hwnd, msg, wParam, lParam) {
+					if((lParam & 0xFFFF) == 1/*HTCLIENT*/) {
+						var hCur = _cursors[selfCtrl.cursorKind] || _cursors.arrow;
+						if(hCur) {
+							_apiSetCursor(hCur);
+							return 1;
+						}
+					}
+				};
+				[0x0200/*WM_MOUSEMOVE*/] = function(hwnd, msg, wParam, lParam) {
+					if(!trackingLeave) {
+						trackingLeave = true;
+						_apiTrackMouseEvent({
+							INT cbSize = ..raw.sizeof({ INT a = 0; INT b = 0; addr c = 0; INT d = 0 });
+							INT dwFlags = 2/*_TME_LEAVE*/;
+							addr hwndTrack = hwnd;
+							INT dwHoverTime = 0;
+						});
+					}
+					var mx = _signedLo16(lParam) / selfCtrl.dpiScale;
+					var my = _signedHi16(lParam) / selfCtrl.dpiScale;
+					selfCtrl.mouseX = mx;
+					selfCtrl.mouseY = my;
+					if(selfCtrl.mouseDown && selfCtrl.activeDragHandler) {
+						try { selfCtrl.activeDragHandler(mx, my, true); } catch(e) { selfCtrl._reportCallbackError("onMouseMove", e); }
+						selfCtrl.requestFrame();
+						return 0;
+					}
+					var interceptRepaint = false;
+					if(selfCtrl.onInterceptHover) {
+						var hChg, fCur, fId, fBounds = false, null, null, null;
+						try { hChg, fCur, fId, fBounds = selfCtrl.onInterceptHover(mx, my, selfCtrl); } catch(e) { selfCtrl._reportCallbackError("onInterceptHover", e); }
+						if(fCur) {
+							selfCtrl.cursorKind = fCur;
+							var prevId = selfCtrl.hoveredId;
+							selfCtrl.hoveredId = fId;
+							selfCtrl.hoveredBounds = fBounds;
+							if(hChg || prevId != fId) selfCtrl.requestRepaint();
+							return 0;
+						}
+						if(hChg) interceptRepaint = true;
+					}
+					var box = selfCtrl.hitboxes.hitTest(mx, my, null);
+					var newHover = box ? box.id : null;
+					selfCtrl.cursorKind = (box && box.cursor) ? box.cursor : "arrow";
+					selfCtrl.hoveredBounds = box ? { x = box.x; y = box.y; w = box.w; h = box.h } : null;
+					var movedRepaint = false;
+					if(box && box.handlers && box.handlers.onMouseMove) {
+						try { movedRepaint = box.handlers.onMouseMove(mx, my, false) ? true : false; } catch(e) { selfCtrl._reportCallbackError("onMouseMove", e); }
+					}
+					if(newHover != selfCtrl.hoveredId) {
+						selfCtrl.hoveredId = newHover;
+						selfCtrl.requestFrame();
+					} elseif(interceptRepaint || movedRepaint) {
+						selfCtrl.requestRepaint();
+					}
+					return 0;
+				};
+				[0x02A3/*WM_MOUSELEAVE*/] = function() {
+					trackingLeave = false;
+					selfCtrl.cursorKind = "arrow";
+					selfCtrl.hoveredBounds = null;
+					if(selfCtrl.hoveredId !== null) {
+						selfCtrl.hoveredId = null;
+						selfCtrl.requestFrame();
+					}
+					return 0;
+				};
+				[0x0201/*WM_LBUTTONDOWN*/] = function(hwnd, msg, wParam, lParam) {
+					var mx = _signedLo16(lParam) / selfCtrl.dpiScale;
+					var my = _signedHi16(lParam) / selfCtrl.dpiScale;
+					selfCtrl.mouseX = mx;
+					selfCtrl.mouseY = my;
+					if(selfCtrl.focusOnClick) ..win.setFocus(hwnd);
+					if(selfCtrl.onInterceptClick) {
+						var consumed = false;
+						try { consumed = selfCtrl.onInterceptClick(mx, my, selfCtrl); } catch(e) { selfCtrl._reportCallbackError("onInterceptClick", e); }
+						if(consumed) {
+							selfCtrl.requestFrame();
+							return 0;
+						}
+					}
+					selfCtrl.mouseDown = true;
+					selfCtrl.caretVisible = true;
+					_apiSetCapture(hwnd);
+					var boxDown = selfCtrl.hitboxes.hitTest(mx, my, "onMouseDown");
+					if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
+						try { boxDown.handlers.onMouseDown(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onMouseDown", e); }
+						if(boxDown.handlers.onMouseMove) {
+							selfCtrl.activeDragHandler = boxDown.handlers.onMouseMove;
+						}
+						selfCtrl.requestFrame();
+						return 0;
+					}
+					var boxClick = selfCtrl.hitboxes.hitTest(mx, my, "onClick");
+					if(boxClick && boxClick.handlers && boxClick.handlers.onClick) {
+						try { boxClick.handlers.onClick(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onClick", e); }
+						selfCtrl.requestFrame();
+						return 0;
+					}
+					if(_type(selfCtrl.onMouseDown) == "function") {
+						try { selfCtrl.onMouseDown(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onMouseDown", e); }
+					}
+					return 0;
+				};
+				[0x0202/*WM_LBUTTONUP*/] = function(hwnd, msg, wParam, lParam) {
+					selfCtrl.mouseDown = false;
+					selfCtrl.activeDragHandler = null;
+					_apiReleaseCapture();
+					if(_type(selfCtrl.onMouseUp) == "function") {
+						var mx = _signedLo16(lParam) / selfCtrl.dpiScale;
+						var my = _signedHi16(lParam) / selfCtrl.dpiScale;
+						try { selfCtrl.onMouseUp(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onMouseUp", e); }
+					}
+					return 0;
+				};
+				[0x0203/*WM_LBUTTONDBLCLK*/] = function(hwnd, msg, wParam, lParam) {
+					if(_type(selfCtrl.onDoubleClick) == "function") {
+						var mx = _signedLo16(lParam) / selfCtrl.dpiScale;
+						var my = _signedHi16(lParam) / selfCtrl.dpiScale;
+						try { selfCtrl.onDoubleClick(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onDoubleClick", e); }
+						selfCtrl.requestFrame();
+					}
+					return 0;
+				};
+				[0x0205/*WM_RBUTTONUP*/] = function(hwnd, msg, wParam, lParam) {
+					var mx = _signedLo16(lParam) / selfCtrl.dpiScale;
+					var my = _signedHi16(lParam) / selfCtrl.dpiScale;
+					var boxR = selfCtrl.hitboxes.hitTest(mx, my, "onRightClick");
+					if(boxR && boxR.handlers && boxR.handlers.onRightClick) {
+						try { boxR.handlers.onRightClick(mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onRightClick", e); }
+						selfCtrl.requestFrame();
+					}
+					return 0;
+				};
+				[0x020A/*WM_MOUSEWHEEL*/] = function(hwnd, msg, wParam, lParam) {
+					var delta = _signedHi16(wParam);
+					var sx = _signedLo16(lParam);
+					var sy = _signedHi16(lParam);
+					var pt = { int x = sx; int y = sy };
+					var okPt, cpt = _apiScreenToClient(hwnd, pt);
+					var mx = okPt ? (cpt.x / selfCtrl.dpiScale) : (selfCtrl.width * 0.5);
+					var my = okPt ? (cpt.y / selfCtrl.dpiScale) : (selfCtrl.height * 0.5);
+					var box = selfCtrl.hitboxes.hitTest(mx, my, "onWheel");
+					if(box && box.handlers && box.handlers.onWheel) {
+						try { box.handlers.onWheel(delta, mx, my, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onWheel", e); }
+						selfCtrl.requestRepaint();
+					}
+					return 0;
+				};
+				[0x0100/*WM_KEYDOWN*/] = function(hwnd, msg, wParam) {
+					selfCtrl.caretVisible = true;
+					if(selfCtrl.onKeyDown) {
+						var handled = false;
+						try { handled = selfCtrl.onKeyDown(wParam & 0xFFFF, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onKeyDown", e); }
+						if(handled) {
+							selfCtrl.requestFrame();
+							return 0;
+						}
+					}
+				};
+				[0x0102/*WM_CHAR*/] = function(hwnd, msg, wParam) {
+					var code = wParam & 0xFFFF;
+					if(code >= 32 && selfCtrl.onChar) {
+						selfCtrl.caretVisible = true;
+						var ch = selfCtrl._codepointToUtf8(code);
+						var handledC = false;
+						if(ch) {
+							try { handledC = selfCtrl.onChar(ch, selfCtrl.getModifiers()); } catch(e) { selfCtrl._reportCallbackError("onChar", e); }
+						}
+						if(handledC) {
+							selfCtrl.requestFrame();
+							return 0;
+						}
+					}
+				};
+				[0x010D/*WM_IME_STARTCOMPOSITION*/] = function() {
+					selfCtrl.syncImePosition();
+				};
+				[0x0007/*WM_SETFOCUS*/] = function(hwnd, msg, wParam) {
+					selfCtrl.focused = true;
+					selfCtrl.caretVisible = true;
+					if(_type(selfCtrl.onFocusGot) == "function") {
+						try { selfCtrl.onFocusGot(wParam); } catch(e) { selfCtrl._reportCallbackError("onFocusGot", e); }
+					}
+					selfCtrl.requestRepaint();
+				};
+				[0x0008/*WM_KILLFOCUS*/] = function(hwnd, msg, wParam) {
+					selfCtrl.focused = false;
+					if(_type(selfCtrl.onFocusLost) == "function") {
+						try { selfCtrl.onFocusLost(wParam); } catch(e) { selfCtrl._reportCallbackError("onFocusLost", e); }
+					}
+					selfCtrl.requestRepaint();
+				};
+				[0x0113/*WM_TIMER*/] = function(hwnd, msg, wParam) {
+					if(wParam == 1) {
+						selfCtrl.caretVisible = !selfCtrl.caretVisible;
+						selfCtrl.requestRepaint();
+						return 0;
+					}
+					if(wParam == 2 && selfCtrl.onTick) {
+						var tickChanged = false;
+						try { tickChanged = selfCtrl.onTick(selfCtrl); } catch(e) { selfCtrl._reportCallbackError("onTick", e); }
+						if(tickChanged) selfCtrl.requestFrame();
+						return 0;
+					}
+				};
+			};
+
+			if(this.caretEnabled || this.onChar) this.startCaretTimer(530);
+			if(this.onTick) this.startTickTimer(this.tickInterval);
+			this.requestFrame();
+		};
+
+		_onDestroy = function() {
+			this.stopTimers();
+			this.cachedRoot = null;
+			this.cachedOverlay = null;
+			if(this.renderer) {
+				this.renderer.release();
+				this.renderer = null;
+			}
+			this.dwrite = null;
+		};
+
+		@_metaProperty;
+	}
+
+	namespace gpui {
+		self.__className = gpuiClassName;
+
+		_metaProperty = ..win.ui.ctrl.metaProperty({
+			bgcolor = {
+				_get = function() {
+					var c = owner.clearColor;
+					if(c !== null) return ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+					return null;
+				};
+				_set = function(v) {
+					owner.clearColor = _toArgb(v);
+					owner.requestFrame();
+				};
+			};
+			onBuildView = {
+				_get = function() { return owner[["(onBuildView)"]]; };
+				_set = function(v) {
+					owner[["(onBuildView)"]] = v;
+					if(!owner.initializing) owner.requestFrame();
+				};
+			};
+			onBuildOverlay = {
+				_get = function() { return owner[["(onBuildOverlay)"]]; };
+				_set = function(v) {
+					owner[["(onBuildOverlay)"]] = v;
+					if(!owner.initializing) owner.requestFrame();
+				};
+			};
+			onTick = {
+				_get = function() { return owner[["(onTick)"]]; };
+				_set = function(v) {
+					owner[["(onTick)"]] = v;
+					if(v && !owner.initializing && owner.hwnd) owner.startTickTimer(owner.tickInterval);
+				};
+			};
+		});
+	}
+} elseif(_isMac) {
+	import win.ui.plus;
+
+	var _timeTick = (..time && ..time.tick) ? ..time.tick : null;
+	var _nowMs = function() { return _timeTick ? (_timeTick() * 1.0) : 0.0; };
+
+	class gpui {
+		ctor(parent, tParam) {
+			tParam = tParam || {};
+			this.cls = "gpui";
+			this.windowless = true;
+			this.parent = parent;
+			this._parentForm = parent;
+			this.id = tParam.id || 0;
+			this.notify = (tParam.notify !== false);
+
+			var l = tParam.left || 0;
+			var t = tParam.top || 0;
+			var w = (tParam.right !== null) ? (tParam.right - l) : (tParam.width || 200);
+			var h = (tParam.bottom !== null) ? (tParam.bottom - t) : (tParam.height || 150);
+			if(w < 1) w = 1;
+			if(h < 1) h = 1;
+
+			var renderer, err = ..win.gpui.createRenderer(parent ? parent.hwnd : null, w, h);
+			if(!renderer) error("win.ui.ctrl.gpui 初始化 macOS 渲染器失败: " ++ tostring(err), 2);
+			this.renderer = renderer;
+			this.dwrite = renderer.dwrite;
+			this.theme = ..win.gpui.theme;
+			this.scene = ..win.gpui.Scene();
+			this.hitboxes = ..win.gpui.HitboxTree();
+
+			this.left = l; this.top = t; this.width = w; this.height = h;
+			this["(left)"] = l; this["(top)"] = t; this["(right)"] = l + w; this["(bottom)"] = t + h;
+			this["(visible)"] = !(tParam.hide || tParam.hidden) && (tParam.visible !== false);
+			this["(hide)"] = !this["(visible)"];
+			this["(disabled)"] = tParam.disabled ? true : false;
+			this.dpi = 96.0;
+			this.dpiScale = 1.0;
+			this.clearColor = (tParam.bgcolor !== null) ? _toArgb(tParam.bgcolor) : null;
+			this.hoveredId = null;
+			this.hoveredBounds = null;
+			this.mouseX = 0;
+			this.mouseY = 0;
+			this.cursorKind = "arrow";
+			this.mouseDown = false;
+			this.activeDragHandler = null;
+			this.caretVisible = true;
+			this.focused = false;
+			this.dirty = true;
+			this.layoutDirty = true;
+			this.cachedRoot = null;
+			this.cachedOverlay = null;
+			this.retainedLayoutHits = 0;
+			this.lastCallbackError = null;
+			this.inOnFrame = false;
+
+			this.onBuildView = tParam.onBuildView;
+			this.onBuildOverlay = tParam.onBuildOverlay;
+			this.onInterceptClick = tParam.onInterceptClick;
+			this.onInterceptHover = tParam.onInterceptHover;
+			this.onPaintTop = tParam.onPaintTop;
+			this.onGetTooltip = tParam.onGetTooltip;
+			this.onKeyDown = tParam.onKeyDown;
+			this.onChar = tParam.onChar;
+			this.onError = tParam.onError;
+			this.onFrame = tParam.onFrame;
+			this.onTick = tParam.onTick;
+
+			this.frameCount = 0;
+			this.lastFrameMs = 0.0;
+			this.lastLayoutMs = 0.0;
+			this.lastPaintMs = 0.0;
+			this.lastFlushMs = 0.0;
+			this.lastPrimCount = 0;
+			this.fps = 60;
+
+			this._host = ..win.ui.plus.attachHost(parent);
+			var me = this;
+
+			this.onDrawBackground = function(gfx, rc) {
+				var rx = rc.left : 0;
+				var ry = rc.top : 0;
+				var rw = _math.max(1, (rc.right : 0) - rx);
+				var rh = _math.max(1, (rc.bottom : 0) - ry);
+				me.width = rw;
+				me.height = rh;
+				me.renderer.setViewport(rx, ry, rw, rh);
+				_renderCtrlFrame(me, _nowMs);
+				return true;
+			};
+
+			this.onMouseMove = function(lx, ly) {
+				me.mouseX = lx;
+				me.mouseY = ly;
+				if(me.mouseDown && me.activeDragHandler) {
+					try { me.activeDragHandler(lx, ly, true); } catch(e) { me._reportCallbackError("onMouseMove", e); }
+					me.requestFrame();
+					return;
+				}
+				var box = me.hitboxes.hitTest(lx, ly, null);
+				var newHover = box ? box.id : null;
+				me.cursorKind = (box && box.cursor) ? box.cursor : "arrow";
+				me.hoveredBounds = box ? { x = box.x; y = box.y; w = box.w; h = box.h } : null;
+				if(newHover != me.hoveredId) {
+					me.hoveredId = newHover;
+					me.requestFrame();
+				}
+			};
+
+			this.onMouseLeave = function() {
+				me.hoveredBounds = null;
+				if(me.hoveredId !== null) {
+					me.hoveredId = null;
+					me.requestFrame();
+				}
+			};
+
+			this.onMouseDown = function(lx, ly, button) {
+				me.mouseX = lx;
+				me.mouseY = ly;
+				if(button == 2) {
+					var boxR = me.hitboxes.hitTest(lx, ly, "onRightClick");
+					if(boxR && boxR.handlers && boxR.handlers.onRightClick) {
+						try { boxR.handlers.onRightClick(lx, ly, me.getModifiers()); } catch(e) { me._reportCallbackError("onRightClick", e); }
+						me.requestFrame();
+					}
+					return;
+				}
+				me.mouseDown = true;
+				var boxDown = me.hitboxes.hitTest(lx, ly, "onMouseDown");
+				if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
+					try { boxDown.handlers.onMouseDown(lx, ly, me.getModifiers()); } catch(e) { me._reportCallbackError("onMouseDown", e); }
+					if(boxDown.handlers.onMouseMove) me.activeDragHandler = boxDown.handlers.onMouseMove;
+					me.requestFrame();
+					return;
+				}
+				var boxClick = me.hitboxes.hitTest(lx, ly, "onClick");
+				if(boxClick && boxClick.handlers && boxClick.handlers.onClick) {
+					try { boxClick.handlers.onClick(lx, ly, me.getModifiers()); } catch(e) { me._reportCallbackError("onClick", e); }
+					me.requestFrame();
+				}
+			};
+
+			this.onMouseUp = function() {
+				me.mouseDown = false;
+				me.activeDragHandler = null;
+			};
+
+			this.onMouseWheel = function(x, y, delta) {
+				var box = me.hitboxes.hitTest(me.mouseX, me.mouseY, "onWheel");
+				if(box && box.handlers && box.handlers.onWheel) {
+					try { box.handlers.onWheel(delta, me.mouseX, me.mouseY, me.getModifiers()); } catch(e) { me._reportCallbackError("onWheel", e); }
+					me.requestRepaint();
+				}
+			};
+
+			_table.push(this._host.controls, this);
+			if(tParam.id) this._host.controlsByName[tostring(tParam.id)] = this;
+		};
+
+		_reportCallbackError = function(source, err) {
+			var msg = tostring(err || "unknown error");
+			this.lastCallbackError = "[" ++ tostring(source) ++ "] " ++ msg;
+			if(this.onError) {
+				try { this.onError(source, msg); } catch(e2) {} // dit-audit: allow(R5) 防止错误回调自身抛错导致递归
+			}
+			this.requestFrame();
+		};
+
+		_paintFloatingTooltip = function(scene, th) {
+			_paintTooltip(this, scene, th);
+		};
+
+		getModifiers = function() {
+			return { ctrl = false; shift = false; alt = false };
+		};
+
+		setPos = function(x, y, w, h) {
+			if(x !== null) { this.left = x; this["(left)"] = x; }
+			if(y !== null) { this.top = y; this["(top)"] = y; }
+			if(w !== null) { this.width = _math.max(1, w); this["(right)"] = (this.left || 0) + this.width; }
+			if(h !== null) { this.height = _math.max(1, h); this["(bottom)"] = (this.top || 0) + this.height; }
+			if(this.renderer) this.renderer.resize(this.width, this.height);
+			this.requestFrame();
+		};
+
+		requestFrame = function() {
+			this.layoutDirty = true;
+			this.dirty = true;
+			if(this._host) this._host.invalidate(this);
+		};
+
+		requestRepaint = function() {
+			this.dirty = true;
+			if(this._host) this._host.invalidate(this);
+		};
+
+		redraw = function() {
+			this.requestFrame();
+		};
+
+		close = function() {
+			this[["_closed"]] = true;
+			this.closed = true;
+			if(this._host && this._host.controls) {
+				_table.removeByValue(this._host.controls, this);
+			}
+			if(this.renderer) {
+				this.renderer.release();
+				this.renderer = null;
+			}
+		};
+	}
+
+	namespace gpui {
+		available = true;
+	}
+} else {
+	class gpui {
+		ctor() {
+			error("E_UNSUPPORTED_PLATFORM: win.ui.ctrl.gpui requires Windows Direct2D or macOS CoreGraphics backend", 2);
+		};
+	}
+
+	namespace gpui {
+		available = false;
+	}
+}
