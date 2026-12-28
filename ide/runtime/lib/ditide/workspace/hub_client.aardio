@@ -6,7 +6,8 @@
 // - 安全防线：
 //   * 路径白名单 (launcher.exe / bin / ide / lib / help / plugins / example)，禁止 .. / 绝对路径
 //   * 逐文件哈希强校验 (Mirror SHA-256 / GitHub Git-Blob SHA-1)，失败原子中止不破坏现有文件
-//   * 覆盖前自动备份到 .update_backup/；锁定二进制写入 .update_staging/ + 重启自删除替换脚本
+//   * 覆盖前自动备份到 backup/{version}/；开发环境源码（含 src/、AGENTS.md、tools/build.py 等）强拦截禁止自动覆盖
+//   * 锁定二进制写入 .update_staging/ + 重启自删除替换脚本（同步备份旧二进制至 backup/{version}/）
 //   * 提交前自动脱敏 token / PAT / API Key / password
 //   * 线程工作函数严格零 upvalue 捕获，规避跨线程闭包限制
 
@@ -199,6 +200,49 @@ parseErrorText = function(rawText, fallbackFile, fallbackLang, sourceHint) {
 		lang = langTag;
 		traceback = clean;
 	};
+};
+
+// 检测目标目录是否为 DIT 源码开发环境（防止自动更新覆盖开发者源码仓库）
+var _isDevRepoDir = function(dir) {
+	if(!dir || #dir == 0) return false, "";
+	var full = _io.fullpath(dir);
+	if(_io.exist(_io.joinpath(full, "src\core")) || _io.exist(_io.joinpath(full, "src\vm"))) {
+		return true, "检测到源码目录 src/";
+	}
+	if(_io.exist(_io.joinpath(full, "AGENTS.md"))) {
+		return true, "检测到开发总规则 AGENTS.md";
+	}
+	if(_io.exist(_io.joinpath(full, "tools\build.py")) && _io.exist(_io.joinpath(full, "studio\runtime"))) {
+		return true, "检测到构建脚本 tools/build.py 与 studio/runtime";
+	}
+	if(_io.exist(_io.joinpath(full, ".git")) && (_io.exist(_io.joinpath(full, "src")) || _io.exist(_io.joinpath(full, "studio")))) {
+		return true, "检测到 DIT Git 源码仓库";
+	}
+	// 若目录本身位于 <devRepo>\studio\runtime 或 <devRepo>\runtime\build 下，向上检查 2 层
+	var low = _string.lower(_string.replace(full, "/", "\"));
+	if(_string.endWith(low, "\studio\runtime") || _string.endWith(low, "\studio") || _string.endWith(low, "\runtime\build")) {
+		var p1 = _string.trimright(_io.splitpath(full).dir || "", "\/");
+		var p2 = #p1 > 0 ? _string.trimright(_io.splitpath(p1).dir || "", "\/") : "";
+		if(#p1 > 0 && (_io.exist(_io.joinpath(p1, "AGENTS.md")) || _io.exist(_io.joinpath(p1, "src\core")))) {
+			return true, "运行目录位于源码仓子目录";
+		}
+		if(#p2 > 0 && (_io.exist(_io.joinpath(p2, "AGENTS.md")) || _io.exist(_io.joinpath(p2, "src\core")))) {
+			return true, "运行目录位于源码仓子目录";
+		}
+	}
+	return false, "";
+};
+isDevRepoDir = _isDevRepoDir;
+
+// 读取本地已安装版本号/提交短哈希（供 backup/{version}/ 命名）
+var _readLocalVersionTag = function(installRoot) {
+	var vf = _io.joinpath(installRoot || ".", ".dit_version");
+	if(_io.exist(vf)) {
+		var raw = _string.trim(tostring(_string.load(vf) || ""));
+		raw = _string.replace(raw, "[^A-Za-z0-9._\-]", "");
+		if(#raw > 0) return _string.slice(raw, 1, 40);
+	}
+	return null;
 };
 
 // 检测 DIT 发行根目录（用于确定本地热更新写入位置）
@@ -466,6 +510,29 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 		return;
 	}
 
+	// 纵深防御：后台线程再次拦截源码开发环境，绝不允许覆盖开发源码！
+	var checkDevRoot = function(dir) {
+		if(!dir || #dir == 0) return false, "";
+		var full = ..io.fullpath(dir);
+		if(..io.exist(..io.joinpath(full, "src\core")) || ..io.exist(..io.joinpath(full, "src\vm"))) return true, "检测到源码目录 src/";
+		if(..io.exist(..io.joinpath(full, "AGENTS.md"))) return true, "检测到开发总规则 AGENTS.md";
+		if(..io.exist(..io.joinpath(full, "tools\build.py")) && ..io.exist(..io.joinpath(full, "studio\runtime"))) return true, "检测到源码仓构建脚本";
+		if(..io.exist(..io.joinpath(full, ".git")) && (..io.exist(..io.joinpath(full, "src")) || ..io.exist(..io.joinpath(full, "studio")))) return true, "检测到 DIT Git 源码仓库";
+		var low = ..string.lower(..string.replace(full, "/", "\"));
+		if(..string.endWith(low, "\studio\runtime") || ..string.endWith(low, "\studio") || ..string.endWith(low, "\runtime\build")) {
+			var p1 = ..string.trimright(..io.splitpath(full).dir || "", "\/");
+			var p2 = #p1 > 0 ? ..string.trimright(..io.splitpath(p1).dir || "", "\/") : "";
+			if(#p1 > 0 && (..io.exist(..io.joinpath(p1, "AGENTS.md")) || ..io.exist(..io.joinpath(p1, "src\core")))) return true, "运行目录位于源码仓子目录";
+			if(#p2 > 0 && (..io.exist(..io.joinpath(p2, "AGENTS.md")) || ..io.exist(..io.joinpath(p2, "src\core")))) return true, "运行目录位于源码仓子目录";
+		}
+		return false, "";
+	};
+	var isDev, devWhy = checkDevRoot(installRoot);
+	if(isDev) {
+		_finish({ ok = false; blockedByDevEnv = true; error = "开发环境保护：已禁止自动覆盖更新（" ++ tostring(devWhy) ++ "，请使用 Git 管理源码）" });
+		return;
+	}
+
 	var sha256Hex = function(data) {
 		return ..string.lower(..string.hex(..crypto.sha256(tostring(data || ""))));
 	};
@@ -514,7 +581,31 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 		return;
 	}
 
-	var backupDir = ..io.joinpath(installRoot, ".update_backup");
+	// 计算本次覆盖前的备份版本目录：backup/{version}/（若同名已存在则追加序号避免覆盖历史备份）
+	var verTag = "";
+	var verFile = ..io.joinpath(installRoot, ".dit_version");
+	if(..io.exist(verFile)) {
+		verTag = ..string.trim(tostring(..string.load(verFile) || ""));
+		verTag = ..string.replace(verTag, "[^A-Za-z0-9._\-]", "");
+		if(#verTag > 40) verTag = ..string.slice(verTag, 1, 40);
+	}
+	if(#verTag == 0) {
+		var tsTag = "";
+		try {
+			var tm = ..time();
+			if(tm && tm.format) tsTag = tm.format("%Y%m%d-%H%M%S");
+		} catch(e) {}
+		if(#tsTag == 0) tsTag = tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		verTag = "pre-" ++ tsTag;
+	}
+	var backupBase = ..io.joinpath(installRoot, "backup");
+	var backupDir = ..io.joinpath(backupBase, verTag);
+	var bakSeq = 2;
+	while(..io.exist(backupDir) && bakSeq < 100) {
+		backupDir = ..io.joinpath(backupBase, verTag ++ "_" ++ tostring(bakSeq));
+		bakSeq += 1;
+	}
+	var backupRelName = "backup/" ++ (..io.splitpath(backupDir).file || verTag);
 	var stageDir = ..io.joinpath(installRoot, ".update_staging");
 	var tmpDir = ..io.joinpath(installRoot, ".update_tmp");
 	..fsys.createDir(tmpDir);
@@ -564,8 +655,9 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	}
 	http.close();
 
-	// 第 2 阶段：全部哈希通过后再原子应用（脚本类热覆盖 + 备份，二进制类暂存等待重启替换）
+	// 第 2 阶段：全部哈希通过后再原子应用（脚本类覆盖前备份至 backup/{version}/，二进制类暂存等待重启备份并替换）
 	var appliedScripts = 0;
+	var backedUpCount = 0;
 	var stagedBins = 0;
 	for(i = 1; #verified; 1) {
 		var v = verified[i];
@@ -582,7 +674,10 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 				var dstBak = ..io.joinpath(backupDir, winRel);
 				..fsys.createDir(..io.splitpath(dstBak).dir);
 				var oldData = ..string.load(dstLive);
-				if(oldData !== null) ..string.save(dstBak, oldData);
+				if(oldData !== null) {
+					..string.save(dstBak, oldData);
+					backedUpCount += 1;
+				}
 			}
 			..fsys.createDir(..io.splitpath(dstLive).dir);
 			..string.save(dstLive, bytes);
@@ -590,6 +685,12 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 		}
 	}
 	try { ..fsys.delete(tmpDir); } catch(e) {}
+
+	// 写入新版本标记，供下次升级时作为 backup/{version}/ 命名依据
+	var newVer = ..string.replace(tostring(plan.remoteShort || ""), "[^A-Za-z0-9._\-]", "");
+	if(#newVer > 0 && stagedBins == 0) {
+		try { ..string.save(verFile, newVer); } catch(e) {}
+	}
 
 	var swapScript = "";
 	if(stagedBins > 0) {
@@ -599,23 +700,30 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 		var cmdBody = '@echo off\r\n'
 			++ 'chcp 65001 >nul\r\n'
 			++ 'timeout /t 2 /nobreak >nul\r\n'
+			++ 'if exist "' ++ installRoot ++ '\\bin" (mkdir "' ++ backupDir ++ '\\bin" >nul 2>&1 & xcopy /E /Y /I "' ++ installRoot ++ '\\bin\\*" "' ++ backupDir ++ '\\bin\\" >nul 2>&1)\r\n'
+			++ 'if exist "' ++ installRoot ++ '\\launcher.exe" (mkdir "' ++ backupDir ++ '" >nul 2>&1 & copy /Y "' ++ installRoot ++ '\\launcher.exe" "' ++ backupDir ++ '\\launcher.exe" >nul 2>&1)\r\n'
 			++ 'xcopy /E /Y /I "' ++ stageDir ++ '\\bin\\*" "' ++ installRoot ++ '\\bin\\" >nul 2>&1\r\n'
 			++ 'if exist "' ++ stageDir ++ '\\launcher.exe" copy /Y "' ++ stageDir ++ '\\launcher.exe" "' ++ installRoot ++ '\\launcher.exe" >nul 2>&1\r\n'
+			++ (#newVer > 0 ? ('echo ' ++ newVer ++ '>"' ++ verFile ++ '"\r\n') : '')
 			++ (#relaunch > 0 ? (relaunch ++ '\r\n') : '')
 			++ 'rd /s /q "' ++ stageDir ++ '" >nul 2>&1\r\n';
 		..string.save(swapScript, cmdBody);
 	}
 
+	var bakNote = (backedUpCount > 0 || stagedBins > 0) ? ("，旧版已备份至 " ++ backupRelName) : "";
 	_finish({
 		ok = true;
 		appliedScripts = appliedScripts;
+		backedUpCount = backedUpCount;
+		backupDir = backupDir;
+		backupRelName = backupRelName;
 		stagedBins = stagedBins;
 		needsRestart = (stagedBins > 0);
 		swapScript = swapScript;
 		remoteShort = plan.remoteShort || "";
 		message = (stagedBins > 0)
-			? ..string.format("已热更 %d 个脚本文件，%d 个引擎文件已就绪，请点击重启完成升级", appliedScripts, stagedBins)
-			: ..string.format("✓ 已完成热更新（%d 个纯源码/库文件已生效）", appliedScripts);
+			? ..string.format("已热更 %d 个脚本，%d 个引擎文件待重启升级%s", appliedScripts, stagedBins, bakNote)
+			: ..string.format("✓ 已完成热更新（%d 个文件已生效%s）", appliedScripts, bakNote);
 	});
 };
 
@@ -697,6 +805,30 @@ class HubClient {
 		if(overrideRoot && #overrideRoot > 0) return _io.fullpath(overrideRoot);
 		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
 		return _detectInstallRoot(exe);
+	};
+
+	isDevEnvironment = function(overrideRoot) {
+		var root = this.getInstallRoot(overrideRoot);
+		var isDev, why = _isDevRepoDir(root);
+		if(isDev) return true, why;
+		// 未传显式目标目录时，同步检查 IDE 自身脚本目录与运行引擎是否位于源码仓内
+		if(!overrideRoot || #overrideRoot == 0) {
+			if(.._STUDIO_ROOT && #.._STUDIO_ROOT > 0) {
+				var d2, w2 = _isDevRepoDir(.._STUDIO_ROOT);
+				if(d2) return true, w2;
+			}
+			var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
+			if(#exe > 0) {
+				var exeDir = _string.trimright(_io.splitpath(_io.fullpath(exe)).dir || "", "\/");
+				var d3, w3 = _isDevRepoDir(exeDir);
+				if(d3) return true, w3;
+			}
+		}
+		return false, "";
+	};
+
+	getLocalVersion = function(overrideRoot) {
+		return _readLocalVersionTag(this.getInstallRoot(overrideRoot)) || "";
 	};
 
 	// ===== 1. 账号自助注册 / 登录（普通用户强制 role="user"，零提权面） =====
@@ -869,6 +1001,12 @@ class HubClient {
 
 	applyUpdateAsync = function(plan, onDone, targetRootOverride) {
 		if(this.updating) return false;
+		var isDev, devWhy = this.isDevEnvironment(targetRootOverride);
+		if(isDev) {
+			var msg = "开发环境保护：已禁止覆盖更新源码仓库（" ++ tostring(devWhy) ++ "）";
+			if(onDone) onDone({ ok = false; blockedByDevEnv = true; error = msg });
+			return false;
+		}
 		var usePlan = plan || this.lastPlan;
 		if(!usePlan || !usePlan.ok) {
 			if(onDone) onDone({ ok = false; error = "请先检查更新" });
@@ -888,6 +1026,10 @@ class HubClient {
 	};
 
 	applyUpdateSync = function(plan, targetRootOverride) {
+		var isDev, devWhy = this.isDevEnvironment(targetRootOverride);
+		if(isDev) {
+			return { ok = false; blockedByDevEnv = true; error = "开发环境保护：已禁止覆盖更新源码仓库（" ++ tostring(devWhy) ++ "）" };
+		}
 		var usePlan = plan || this.lastPlan;
 		if(!usePlan || !usePlan.ok) return { ok = false; error = "无效的更新计划" };
 		var jid = "updsync_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
