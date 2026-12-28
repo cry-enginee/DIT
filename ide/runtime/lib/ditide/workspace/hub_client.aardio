@@ -1,0 +1,954 @@
+// lib/ditide/workspace/hub_client.aardio
+// DIT Studio 纯源码双渠道更新客户端 + 报错自动收集与 Bug 上报客户端
+// - 双更新源（零登录即可自动检查与更新）：
+//   1. mirror: 官方镜像中转机 (默认 http://192.168.1.17:8780，可随时切换为公网 HTTPS)
+//   2. github: GitHub 官方发行仓 (https://github.com/cry-enginee/DIT main)
+// - 安全防线：
+//   * 路径白名单 (launcher.exe / bin / ide / lib / help / plugins / example)，禁止 .. / 绝对路径
+//   * 逐文件哈希强校验 (Mirror SHA-256 / GitHub Git-Blob SHA-1)，失败原子中止不破坏现有文件
+//   * 覆盖前自动备份到 .update_backup/；锁定二进制写入 .update_staging/ + 重启自删除替换脚本
+//   * 提交前自动脱敏 token / PAT / API Key / password
+//   * 线程工作函数严格零 upvalue 捕获，规避跨线程闭包限制
+
+import inet.http;
+import inet.url;
+import JSON;
+import fsys;
+import process;
+
+namespace ditide.workspace;
+
+var _string = ..string;
+var _table = ..table;
+var _io = ..io;
+var _fsys = ..fsys;
+var _json = ..JSON;
+var _crypto = ..crypto;
+var _floor = ..math.floor;
+var _min = ..math.min;
+var _max = ..math.max;
+
+var _defaultHubUrl = "http://192.168.1.17:8780";
+var _defaultGhRepo = "cry-enginee/DIT";
+var _defaultGhBranch = "main";
+DEFAULT_HUB_URL = _defaultHubUrl;
+DEFAULT_GITHUB_REPO = _defaultGhRepo;
+DEFAULT_GITHUB_BRANCH = _defaultGhBranch;
+
+var _sha256Hex = function(data) {
+	if(data === null) return "";
+	return _string.lower(_string.hex(_crypto.sha256(tostring(data))));
+};
+
+var _gitBlobSha1Hex = function(data) {
+	if(data === null) return "";
+	var s = tostring(data);
+	return _string.lower(_string.hex(_crypto.sha1("blob " ++ tostring(#s) ++ '\0' ++ s)));
+};
+
+var _isSafeRelPath = function(p) {
+	if(..type(p) != "string") return false;
+	if(#p == 0 || #p > 240) return false;
+	if(_string.indexOf(p, '\0') != null) return false;
+	if(_string.indexOf(p, '\\') != null) return false;
+	if(_string.indexOf(p, ':') != null) return false;
+	if(_string.startWith(p, "/") || _string.endWith(p, "/")) return false;
+	if(p == ".." || _string.startWith(p, "../") || _string.endWith(p, "/..") || _string.indexOf(p, "/../") != null) return false;
+	if(p == "." || _string.startWith(p, "./") || _string.indexOf(p, "/./") != null) return false;
+	if(p == "launcher.exe") return true;
+	var allowed = { "bin/"; "ide/"; "lib/"; "help/"; "plugins/"; "example/" };
+	for(i = 1; #allowed; 1) {
+		if(_string.startWith(p, allowed[i])) return true;
+	}
+	return false;
+};
+
+var _isBinaryPath = function(p) {
+	return (p == "launcher.exe") || _string.startWith(p, "bin/");
+};
+
+var _urlEncodeComponent = function(s) {
+	var raw = tostring(s || "");
+	var out = {};
+	for(i = 1; #raw; 1) {
+		var b = raw[i];
+		if((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+			|| b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E) {
+			_table.push(out, _string.pack(b));
+		} else {
+			_table.push(out, _string.format("%%%02X", b));
+		}
+	}
+	return _string.join(out, "");
+};
+
+var _urlEncodePath = function(relPath) {
+	var parts = _string.split(tostring(relPath || ""), "/");
+	for(i = 1; #parts; 1) parts[i] = _urlEncodeComponent(parts[i]);
+	return _string.join(parts, "/");
+};
+
+var _relToLocalPath = function(rootDir, relPath) {
+	var winRel = _string.replace(relPath, "/", '\\');
+	return _io.joinpath(rootDir, winRel);
+};
+
+// 敏感凭据自动脱敏（提交 Bug 报告或日志前必经此函数）
+var _redactSecrets = function(text) {
+	if(!text || #text == 0) return "";
+	var s = tostring(text);
+	s = _string.replace(s, "ghp_[A-Za-z0-9_]+", "[REDACTED_GH_PAT]");
+	s = _string.replace(s, "github_pat_[A-Za-z0-9_]+", "[REDACTED_GH_PAT]");
+	s = _string.replace(s, "sk\-[A-Za-z0-9_\-]+", "[REDACTED_API_KEY]");
+	s = _string.replace(s, "dit_[A-Za-z]+_[A-Za-z0-9_\-]+", "[REDACTED_DIT_TOKEN]");
+	s = _string.replace(s, "Bearer\s+[A-Za-z0-9_\-\.]+", "Bearer [REDACTED]");
+	s = _string.replace(s, "([Pp]assword\s*[\=\:]\s*)[^\s&,;\}]+", "\1[REDACTED]");
+	s = _string.replace(s, "([Aa]pi_?[Kk]ey\s*[\=\:]\s*)[^\s&,;\}]+", "\1[REDACTED]");
+	s = _string.replace(s, "([Tt]oken\s*[\=\:]\s*)[^\s&,;\}]+", "\1[REDACTED]");
+	return s;
+};
+redactSecrets = _redactSecrets;
+
+// 智能解析 DIT 解析器/运行时/编译器/崩溃报错文本（兼容 GUI 弹窗、CLI Traceback、dit check 与 dit-crash-v1）
+parseErrorText = function(rawText, fallbackFile, fallbackLang, sourceHint) {
+	var clean = _redactSecrets(_string.trim(tostring(rawText || "")));
+	var norm = _string.replace(_string.replace(clean, '\r\n', '\n'), '\r', '\n');
+	var lines = _string.split(norm, '\n');
+
+	var isCrash = (_string.indexOf(norm, "dit-crash-v1") != null)
+		|| (_string.indexOf(norm, "[CRASH DEBUG INFO]") != null)
+		|| (_string.find(norm, "0xC000[0-9A-Fa-f]+") != null);
+	var isCheck = (sourceHint == "check") || (_string.indexOf(norm, "[编译错误]") != null)
+		|| (_string.indexOf(norm, "E_SYNTAX") != null)
+		|| (_string.find(norm, "syntax\s+error") != null);
+
+	// 1. 提取最核心的错误摘要行（E_ARG / E_TYPE / E_SYNTAX / E_* / 崩溃摘要）
+	var errCodeLine = "";
+	var badArgDetail = "";
+	for(i = 1; #lines; 1) {
+		var ln = _string.trim(lines[i] || "");
+		if(#ln == 0) continue;
+		if(_string.find(ln, "^E_[A-Z_]+\s*\:")) {
+			errCodeLine = ln;
+		} elseif(#errCodeLine > 0 && (_string.startWith(ln, "{Expected}:") || _string.startWith(ln, "{Got}:") || _string.startWith(ln, "{Bad argument}:"))) {
+			badArgDetail = (#badArgDetail > 0) ? (badArgDetail ++ " " ++ ln) : ln;
+		} elseif(#errCodeLine == 0 && (_string.indexOf(ln, "[CRASH DEBUG INFO]") != null || _string.indexOf(ln, "dit run:") != null || _string.find(ln, "^L\d+\:\s+"))) {
+			errCodeLine = ln;
+		}
+	}
+	if(#errCodeLine > 0 && #badArgDetail > 0) {
+		errCodeLine = errCodeLine ++ " (" ++ badArgDetail ++ ")";
+	}
+	if(#errCodeLine == 0) {
+		for(i = #lines; 1; -1) {
+			var ln = _string.trim(lines[i] || "");
+			if(#ln > 0 && !_string.startWith(ln, "Traceback")) { errCodeLine = ln; break; }
+		}
+	}
+
+	// 2. 提取最相关的用户脚本路径与行号（优先跳过标准库 lib\aardio\ 帧，若全是库帧则取最后帧）
+	var userFile = "";
+	var userLine = 0;
+	var lastFile = "";
+	var lastLine = 0;
+	for(i = 1; #lines; 1) {
+		var ln = lines[i] || "";
+		var f, l = _string.match(ln, "File\s+""([^""]+)"",\s+line\s+(\d+)");
+		if(!f) f, l = _string.match(ln, "崩溃位置\:\s*(.+?)\s*\:\s*第\s*(\d+)\s*行");
+		if(f) {
+			lastFile = _string.trim(f);
+			lastLine = tonumber(l) || 0;
+			var low = _string.lower(_string.replace(lastFile, "/", "\"));
+			if(_string.indexOf(low, "\lib\aardio\") == null && _string.indexOf(low, "\lib\lua\") == null) {
+				userFile = lastFile;
+				userLine = lastLine;
+			}
+		}
+	}
+	var bestPath = (#userFile > 0) ? userFile : ((#lastFile > 0) ? lastFile : tostring(fallbackFile || ""));
+	var bestLine = (#userFile > 0) ? userLine : lastLine;
+	var baseName = (#bestPath > 0) ? (_io.splitpath(bestPath).file || bestPath) : "";
+
+	var category = "runtime";
+	if(isCrash) category = "crash";
+	elseif(isCheck) category = "parser";
+	elseif(sourceHint == "ide") category = "ide";
+	elseif(_string.find(norm, "E_[A-Z_]+") != null || _string.indexOf(norm, "Traceback") != null) category = "parser";
+
+	var langTag = tostring(fallbackLang || "aardio");
+	var title = errCodeLine;
+	if(#title > 86) title = _string.slice(title, 1, 86) ++ "...";
+	if(#title == 0) title = "脚本运行报错";
+	if(#baseName > 0) {
+		var loc = (bestLine > 0) ? (baseName ++ ":" ++ tostring(bestLine)) : baseName;
+		if(_string.indexOf(title, baseName) == null) {
+			title = "[" ++ langTag ++ "] " ++ title ++ " @ " ++ loc;
+		}
+	} else {
+		title = "[" ++ langTag ++ "] " ++ title;
+	}
+	if(#title > 130) title = _string.slice(title, 1, 130);
+
+	return {
+		title = title;
+		category = category;
+		severity = isCrash ? "high" : "normal";
+		filePath = bestPath;
+		fileName = baseName;
+		line = bestLine;
+		lang = langTag;
+		traceback = clean;
+	};
+};
+
+// 检测 DIT 发行根目录（用于确定本地热更新写入位置）
+var _detectInstallRoot = function(ditExe) {
+	if(ditExe && #ditExe > 0) {
+		var sp = _io.splitpath(_io.fullpath(ditExe));
+		var binDir = _string.trimright(tostring(sp.dir || ""), '\\/');
+		var binName = _string.lower(_io.splitpath(binDir).file || "");
+		if(binName == "bin") {
+			var parent = _string.trimright(_io.splitpath(binDir).dir || "", '\\/');
+			if(#parent > 0 && (_io.exist(_io.joinpath(parent, "lib")) || _io.exist(_io.joinpath(parent, "ide")))) {
+				return parent;
+			}
+		}
+	}
+	if(.._STUDIO_ROOT && #.._STUDIO_ROOT > 0) {
+		var r1 = _string.trimright(_io.fullpath(.._STUDIO_ROOT), '\\/');
+		var n1 = _string.lower(_io.splitpath(r1).file || "");
+		if(n1 == "ide") {
+			var p1 = _string.trimright(_io.splitpath(r1).dir || "", '\\/');
+			if(#p1 > 0 && _io.exist(_io.joinpath(p1, "lib"))) return p1;
+		}
+	}
+	return _io.fullpath(".");
+};
+detectInstallRoot = _detectInstallRoot;
+
+// 同步 HTTP 请求辅助（返回 ok, statusCode, bodyStr, errMsg）
+var _httpReq = function(method, url, bodyData, headers, timeoutMs) {
+	var http = null;
+	try {
+		http = ..inet.http("DIT-Studio/2.1");
+		var tmo = tonumber(timeoutMs) || 12000;
+		http.setTimeouts(tmo, tmo, _max(tmo, 20000));
+		var res, errBody, status = http.request(url, bodyData, headers, null, null, method || "GET");
+		var sc = tonumber(http.statusCode) || tonumber(status) || 0;
+		http.close();
+		if(res === false) {
+			return false, sc, tostring(errBody || ""), "HTTP " ++ tostring(sc);
+		}
+		if(res === null) {
+			return false, sc, "", tostring(errBody || "网络连接失败");
+		}
+		return true, (sc > 0 ? sc : 200), tostring(res), null;
+	} catch(e) {
+		if(http) try { http.close(); } catch(e2) {}
+		return false, 0, "", tostring(e);
+	}
+};
+
+var _httpJson = function(method, url, payloadTbl, headers, timeoutMs) {
+	var hdrs = {};
+	if(..type(headers) == "table") {
+		for(k, v in headers) hdrs[k] = v;
+	}
+	hdrs["Accept"] = "application/json";
+	var bodyStr = null;
+	if(payloadTbl !== null) {
+		hdrs["Content-Type"] = "application/json";
+		bodyStr = _json.stringify(payloadTbl);
+	}
+	var ok, code, raw, err = _httpReq(method, url, bodyStr, hdrs, timeoutMs);
+	var parsed = null;
+	if(raw && #raw > 0) {
+		try { parsed = _json.parse(raw); } catch(e) {}
+	}
+	if(!ok) {
+		var msg = (parsed && parsed.error) ? tostring(parsed.error) : (err || ("HTTP " ++ tostring(code)));
+		return false, code, parsed, msg;
+	}
+	if(!parsed || ..type(parsed) != "table") {
+		return false, code, null, "服务器返回了无效 JSON";
+	}
+	return true, code, parsed, null;
+};
+
+// 客户端工作量证明求解器（12-bit SHA-256 约 5~15ms，防公网自动化垃圾注册）
+var _solvePow = function(nonce, difficulty) {
+	var diff = tonumber(difficulty) || 12;
+	var prefixHexZeros = _floor(diff / 4);
+	var remBits = diff % 4;
+	var maxNibble = (remBits == 0) ? 15 : (_floor(16 / (2 ** remBits)) - 1);
+	var zPrefix = _string.repeat(prefixHexZeros, "0");
+	var prefix = tostring(nonce || "") ++ ":";
+	for(ans = 0; 2000000; 1) {
+		var h = _sha256Hex(prefix ++ tostring(ans));
+		if(prefixHexZeros == 0 || _string.startWith(h, zPrefix)) {
+			if(remBits == 0) return tostring(ans);
+			var ch = _string.slice(h, prefixHexZeros + 1, prefixHexZeros + 1);
+			var v = tonumber("0x" ++ ch) || 15;
+			if(v <= maxNibble) return tostring(ans);
+		}
+	}
+	return "0";
+};
+solvePow = _solvePow;
+
+// ===== 后台 OS 线程零 upvalue 工作函数：检查更新 =====
+var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, ghRepo, ghBranch) {
+	import inet.http;
+	import JSON;
+
+	var _okResult = function(tbl) {
+		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(tbl));
+	};
+
+	var sha256Hex = function(data) {
+		return ..string.lower(..string.hex(..crypto.sha256(tostring(data || ""))));
+	};
+	var gitSha1Hex = function(data) {
+		var s = tostring(data || "");
+		return ..string.lower(..string.hex(..crypto.sha1("blob " ++ tostring(#s) ++ '\0' ++ s)));
+	};
+	var isSafeRel = function(p) {
+		if(..type(p) != "string" || #p == 0 || #p > 240) return false;
+		if(..string.indexOf(p, '\0') != null || ..string.indexOf(p, '\\') != null || ..string.indexOf(p, ':') != null) return false;
+		if(..string.startWith(p, "/") || ..string.endWith(p, "/")) return false;
+		if(p == ".." || ..string.startWith(p, "../") || ..string.endWith(p, "/..") || ..string.indexOf(p, "/../") != null) return false;
+		if(p == "launcher.exe") return true;
+		var allow = { "bin/"; "ide/"; "lib/"; "help/"; "plugins/"; "example/" };
+		for(i = 1; #allow; 1) if(..string.startWith(p, allow[i])) return true;
+		return false;
+	};
+	var isBin = function(p) { return (p == "launcher.exe") || ..string.startWith(p, "bin/"); };
+
+	var doGetJson = function(url, hdrs) {
+		var http = null;
+		try {
+			http = ..inet.http("DIT-Studio/2.1");
+			http.setTimeouts(8000, 8000, 15000);
+			var res, errBody, status = http.request(url, null, hdrs, null, null, "GET");
+			var sc = tonumber(http.statusCode) || tonumber(status) || 0;
+			http.close();
+			if(res === false || res === null) return false, null, tostring(errBody || ("HTTP " ++ tostring(sc)));
+			var obj = ..JSON.parse(tostring(res));
+			if(!obj || ..type(obj) != "table") return false, null, "JSON 解析失败";
+			return true, obj, null;
+		} catch(e) {
+			if(http) try { http.close(); } catch(e2) {}
+			return false, null, tostring(e);
+		}
+	};
+
+	var scriptDiffs = {};
+	var binDiffs = {};
+	var totalBytes = 0;
+	var remoteTotal = 0;
+
+	if(channel == "github") {
+		var cUrl = "https://api.github.com/repos/" ++ ghRepo ++ "/commits/" ++ ghBranch;
+		var ok1, cObj, err1 = doGetJson(cUrl, { ["Accept"] = "application/vnd.github+json" });
+		if(!ok1) {
+			_okResult({ ok = false; channel = "github"; error = "无法连接 GitHub: " ++ tostring(err1) });
+			return;
+		}
+		var sha = tostring(cObj.sha || "");
+		var cMsg = (cObj.commit && cObj.commit.message) ? tostring(cObj.commit.message) : "";
+		var nl = ..string.indexOf(cMsg, '\n');
+		if(nl) cMsg = ..string.slice(cMsg, 1, nl - 1);
+
+		var tUrl = "https://api.github.com/repos/" ++ ghRepo ++ "/git/trees/" ++ sha ++ "?recursive=1";
+		var ok2, tObj, err2 = doGetJson(tUrl, { ["Accept"] = "application/vnd.github+json" });
+		if(!ok2 || !tObj.tree) {
+			_okResult({ ok = false; channel = "github"; error = "拉取 GitHub 文件清单失败: " ++ tostring(err2) });
+			return;
+		}
+		var tree = tObj.tree;
+		for(i = 1; #tree; 1) {
+			var it = tree[i];
+			if(it && it.type == "blob" && isSafeRel(it.path)) {
+				remoteTotal += 1;
+				var localP = ..io.joinpath(installRoot, ..string.replace(it.path, "/", '\\'));
+				var same = false;
+				if(..io.exist(localP)) {
+					var raw = ..string.load(localP);
+					if(raw !== null && gitSha1Hex(raw) == ..string.lower(tostring(it.sha || ""))) same = true;
+				}
+				if(!same) {
+					var sz = tonumber(it.size) || 0;
+					totalBytes += sz;
+					var rec = { path = it.path; hash = ..string.lower(tostring(it.sha || "")); hashAlg = "git-sha1"; size = sz };
+					if(isBin(it.path)) ..table.push(binDiffs, rec);
+					else ..table.push(scriptDiffs, rec);
+				}
+			}
+		}
+		_okResult({
+			ok = true;
+			channel = "github";
+			repo = ghRepo;
+			branch = ghBranch;
+			remoteCommit = sha;
+			remoteShort = ..string.slice(sha, 1, 7);
+			commitMsg = cMsg;
+			remoteTotal = remoteTotal;
+			changedCount = #scriptDiffs + #binDiffs;
+			scriptDiffs = scriptDiffs;
+			binDiffs = binDiffs;
+			totalBytes = totalBytes;
+			fixedForMe = {};
+		});
+		return;
+	}
+
+	// 默认官方镜像源（免登录）
+	var base = ..string.trimright(tostring(hubUrl || ""), "/");
+	var hdrs = { ["Accept"] = "application/json" };
+	if(token && #token > 0) hdrs["Authorization"] = "Bearer " ++ token;
+	var okM, mObj, errM = doGetJson(base ++ "/api/v1/update/manifest", hdrs);
+	if(!okM || !mObj.files) {
+		_okResult({ ok = false; channel = "mirror"; error = "无法连接官方镜像源 (" ++ base ++ "): " ++ tostring(errM) });
+		return;
+	}
+	var files = mObj.files;
+	for(rel, meta in files) {
+		if(isSafeRel(rel) && ..type(meta) == "table") {
+			remoteTotal += 1;
+			var wantHash = ..string.lower(tostring(meta.sha256 || ""));
+			var localP = ..io.joinpath(installRoot, ..string.replace(rel, "/", '\\'));
+			var same = false;
+			if(..io.exist(localP)) {
+				var raw = ..string.load(localP);
+				if(raw !== null && sha256Hex(raw) == wantHash) same = true;
+			}
+			if(!same) {
+				var sz = tonumber(meta.size) || 0;
+				totalBytes += sz;
+				var rec = { path = rel; hash = wantHash; hashAlg = "sha256"; size = sz };
+				if(isBin(rel)) ..table.push(binDiffs, rec);
+				else ..table.push(scriptDiffs, rec);
+			}
+		}
+	}
+	_okResult({
+		ok = true;
+		channel = "mirror";
+		hubUrl = base;
+		remoteCommit = tostring(mObj.commit || "");
+		remoteShort = tostring(mObj.commit_short || ..string.slice(tostring(mObj.commit || ""), 1, 7));
+		commitMsg = tostring(mObj.commit_msg || mObj.commit_message || "");
+		syncedAt = tonumber(mObj.synced_at) || 0;
+		remoteTotal = remoteTotal;
+		changedCount = #scriptDiffs + #binDiffs;
+		scriptDiffs = scriptDiffs;
+		binDiffs = binDiffs;
+		totalBytes = totalBytes;
+		fixedForMe = mObj.fixed_for_me || {};
+	});
+};
+
+// ===== 后台 OS 线程零 upvalue 工作函数：安全下载校验并应用更新 =====
+var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
+	import inet.http;
+	import JSON;
+	import fsys;
+
+	var _finish = function(tbl) {
+		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(tbl));
+	};
+
+	var plan = null;
+	try { plan = ..JSON.parse(planJson); } catch(e) {}
+	if(!plan || !plan.ok) {
+		_finish({ ok = false; error = "无效的更新计划" });
+		return;
+	}
+
+	var sha256Hex = function(data) {
+		return ..string.lower(..string.hex(..crypto.sha256(tostring(data || ""))));
+	};
+	var gitSha1Hex = function(data) {
+		var s = tostring(data || "");
+		return ..string.lower(..string.hex(..crypto.sha1("blob " ++ tostring(#s) ++ '\0' ++ s)));
+	};
+	var isSafeRel = function(p) {
+		if(..type(p) != "string" || #p == 0 || #p > 240) return false;
+		if(..string.indexOf(p, '\0') != null || ..string.indexOf(p, '\\') != null || ..string.indexOf(p, ':') != null) return false;
+		if(..string.startWith(p, "/") || ..string.endWith(p, "/")) return false;
+		if(p == ".." || ..string.startWith(p, "../") || ..string.endWith(p, "/..") || ..string.indexOf(p, "/../") != null) return false;
+		if(p == "launcher.exe") return true;
+		var allow = { "bin/"; "ide/"; "lib/"; "help/"; "plugins/"; "example/" };
+		for(i = 1; #allow; 1) if(..string.startWith(p, allow[i])) return true;
+		return false;
+	};
+	var urlEncComp = function(s) {
+		var raw = tostring(s || "");
+		var out = {};
+		for(i = 1; #raw; 1) {
+			var b = raw[i];
+			if((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+				|| b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E) {
+				..table.push(out, ..string.pack(b));
+			} else {
+				..table.push(out, ..string.format("%%%02X", b));
+			}
+		}
+		return ..string.join(out, "");
+	};
+	var urlEncPath = function(rp) {
+		var parts = ..string.split(rp, "/");
+		for(i = 1; #parts; 1) parts[i] = urlEncComp(parts[i]);
+		return ..string.join(parts, "/");
+	};
+
+	var allItems = {};
+	var sDiffs = plan.scriptDiffs || {};
+	var bDiffs = plan.binDiffs || {};
+	for(i = 1; #sDiffs; 1) ..table.push(allItems, { item = sDiffs[i]; isBin = false });
+	for(i = 1; #bDiffs; 1) ..table.push(allItems, { item = bDiffs[i]; isBin = true });
+
+	if(#allItems == 0) {
+		_finish({ ok = true; appliedScripts = 0; stagedBins = 0; needsRestart = false; message = "当前已是最新版本" });
+		return;
+	}
+
+	var backupDir = ..io.joinpath(installRoot, ".update_backup");
+	var stageDir = ..io.joinpath(installRoot, ".update_staging");
+	var tmpDir = ..io.joinpath(installRoot, ".update_tmp");
+	..fsys.createDir(tmpDir);
+
+	var http = ..inet.http("DIT-Studio/2.1");
+	http.setTimeouts(10000, 10000, 30000);
+
+	// 第 1 阶段：全部下载至临时目录并逐文件强哈希校验（任意 1 项失败则绝不改动现有安装目录！）
+	var verified = {};
+	for(i = 1; #allItems; 1) {
+		var entry = allItems[i];
+		var it = entry.item;
+		var rel = tostring(it.path || "");
+		if(!isSafeRel(rel)) {
+			http.close();
+			_finish({ ok = false; error = "安全拦截：非法更新路径 " ++ rel });
+			return;
+		}
+		..thread.set("ditide.hub.prog." ++ jobId, ..string.format("下载校验 %d/%d: %s", i, #allItems, rel));
+
+		var dlUrl;
+		if(plan.channel == "github") {
+			dlUrl = "https://raw.githubusercontent.com/" ++ tostring(plan.repo || "cry-enginee/DIT")
+				++ "/" ++ tostring(plan.remoteCommit || "main") ++ "/" ++ urlEncPath(rel);
+		} else {
+			dlUrl = ..string.trimright(tostring(plan.hubUrl || ""), "/")
+				++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
+		}
+
+		var body, errB, sc = http.request(dlUrl, null, null, null, null, "GET");
+		if(body === false || body === null) {
+			http.close();
+			_finish({ ok = false; error = "下载失败 (" ++ rel ++ "): " ++ tostring(errB || sc) });
+			return;
+		}
+		var gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
+		var wantHash = ..string.lower(tostring(it.hash || ""));
+		if(#wantHash > 0 && gotHash != wantHash) {
+			http.close();
+			_finish({ ok = false; error = "完整性校验失败 (哈希不匹配): " ++ rel });
+			return;
+		}
+		var tmpFile = ..io.joinpath(tmpDir, ..string.replace(rel, "/", '\\'));
+		..fsys.createDir(..io.splitpath(tmpFile).dir);
+		..string.save(tmpFile, body);
+		..table.push(verified, { rel = rel; isBin = entry.isBin; tmpFile = tmpFile });
+	}
+	http.close();
+
+	// 第 2 阶段：全部哈希通过后再原子应用（脚本类热覆盖 + 备份，二进制类暂存等待重启替换）
+	var appliedScripts = 0;
+	var stagedBins = 0;
+	for(i = 1; #verified; 1) {
+		var v = verified[i];
+		var winRel = ..string.replace(v.rel, "/", '\\');
+		var bytes = ..string.load(v.tmpFile);
+		if(v.isBin) {
+			var dstStage = ..io.joinpath(stageDir, winRel);
+			..fsys.createDir(..io.splitpath(dstStage).dir);
+			..string.save(dstStage, bytes);
+			stagedBins += 1;
+		} else {
+			var dstLive = ..io.joinpath(installRoot, winRel);
+			if(..io.exist(dstLive)) {
+				var dstBak = ..io.joinpath(backupDir, winRel);
+				..fsys.createDir(..io.splitpath(dstBak).dir);
+				var oldData = ..string.load(dstLive);
+				if(oldData !== null) ..string.save(dstBak, oldData);
+			}
+			..fsys.createDir(..io.splitpath(dstLive).dir);
+			..string.save(dstLive, bytes);
+			appliedScripts += 1;
+		}
+	}
+	try { ..fsys.delete(tmpDir); } catch(e) {}
+
+	var swapScript = "";
+	if(stagedBins > 0) {
+		swapScript = ..io.joinpath(stageDir, "apply_update.cmd");
+		var launcher = ..io.joinpath(installRoot, "launcher.exe");
+		var relaunch = ..io.exist(launcher) ? ('start "" "' ++ launcher ++ '"') : "";
+		var cmdBody = '@echo off\r\n'
+			++ 'chcp 65001 >nul\r\n'
+			++ 'timeout /t 2 /nobreak >nul\r\n'
+			++ 'xcopy /E /Y /I "' ++ stageDir ++ '\\bin\\*" "' ++ installRoot ++ '\\bin\\" >nul 2>&1\r\n'
+			++ 'if exist "' ++ stageDir ++ '\\launcher.exe" copy /Y "' ++ stageDir ++ '\\launcher.exe" "' ++ installRoot ++ '\\launcher.exe" >nul 2>&1\r\n'
+			++ (#relaunch > 0 ? (relaunch ++ '\r\n') : '')
+			++ 'rd /s /q "' ++ stageDir ++ '" >nul 2>&1\r\n';
+		..string.save(swapScript, cmdBody);
+	}
+
+	_finish({
+		ok = true;
+		appliedScripts = appliedScripts;
+		stagedBins = stagedBins;
+		needsRestart = (stagedBins > 0);
+		swapScript = swapScript;
+		remoteShort = plan.remoteShort || "";
+		message = (stagedBins > 0)
+			? ..string.format("已热更 %d 个脚本文件，%d 个引擎文件已就绪，请点击重启完成升级", appliedScripts, stagedBins)
+			: ..string.format("✓ 已完成热更新（%d 个纯源码/库文件已生效）", appliedScripts);
+	});
+};
+
+class HubClient {
+	ctor(settings, bridge) {
+		this.settings = settings;
+		this.bridge = bridge;
+		this.jobs = {};
+		this.jobSeq = 0;
+		this.lastPlan = null;
+		this.checking = false;
+		this.updating = false;
+		this.updateProgress = "";
+		this.pendingSwapScript = "";
+	};
+
+	getHubUrl = function() {
+		var u = this.settings ? _string.trim(tostring(this.settings.get("hubUrl", _defaultHubUrl) || "")) : _defaultHubUrl;
+		if(#u == 0) u = _defaultHubUrl;
+		return _string.trimright(u, "/");
+	};
+
+	setHubUrl = function(url) {
+		var u = _string.trimright(_string.trim(tostring(url || "")), "/");
+		if(#u == 0) u = _defaultHubUrl;
+		if(this.settings) { this.settings.set("hubUrl", u); this.settings.save(); }
+		return u;
+	};
+
+	getChannel = function() {
+		var ch = this.settings ? tostring(this.settings.get("updateChannel", "mirror") || "mirror") : "mirror";
+		return (ch == "github") ? "github" : "mirror";
+	};
+
+	setChannel = function(ch) {
+		var v = (ch == "github") ? "github" : "mirror";
+		if(this.settings) { this.settings.set("updateChannel", v); this.settings.save(); }
+		return v;
+	};
+
+	getAutoCheck = function() {
+		if(!this.settings) return true;
+		return this.settings.get("hubAutoCheck", true) !== false;
+	};
+
+	setAutoCheck = function(on) {
+		if(this.settings) { this.settings.set("hubAutoCheck", on ? true : false); this.settings.save(); }
+	};
+
+	getToken = function() {
+		return this.settings ? _string.trim(tostring(this.settings.get("hubToken", "") || "")) : "";
+	};
+
+	getUser = function() {
+		return this.settings ? _string.trim(tostring(this.settings.get("hubUser", "") || "")) : "";
+	};
+
+	getRole = function() {
+		return this.settings ? _string.trim(tostring(this.settings.get("hubRole", "") || "")) : "";
+	};
+
+	isLoggedIn = function() {
+		return #this.getToken() > 0 && #this.getUser() > 0;
+	};
+
+	saveAuth = function(token, username, role) {
+		if(!this.settings) return;
+		this.settings.set("hubToken", tostring(token || ""));
+		this.settings.set("hubUser", tostring(username || ""));
+		this.settings.set("hubRole", tostring(role || "user"));
+		this.settings.save();
+	};
+
+	logout = function() {
+		this.saveAuth("", "", "");
+	};
+
+	getInstallRoot = function(overrideRoot) {
+		if(overrideRoot && #overrideRoot > 0) return _io.fullpath(overrideRoot);
+		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
+		return _detectInstallRoot(exe);
+	};
+
+	// ===== 1. 账号自助注册 / 登录（普通用户强制 role="user"，零提权面） =====
+	register = function(username, password) {
+		var u = _string.trim(tostring(username || ""));
+		var p = tostring(password || "");
+		if(#u < 2) return false, "用户名至少 2 个字符";
+		if(#p < 6) return false, "密码至少 6 位";
+		var base = this.getHubUrl();
+		var okC, scC, chObj, errC = _httpJson("GET", base ++ "/api/v1/auth/challenge", null, null, 8000);
+		if(!okC || !chObj || !chObj.nonce) {
+			return false, "获取防刷挑战失败: " ++ tostring(errC);
+		}
+		var ans = _solvePow(chObj.nonce, chObj.difficulty || 12);
+		var okR, scR, regObj, errR = _httpJson("POST", base ++ "/api/v1/auth/register", {
+			username = u;
+			password = p;
+			challenge_nonce = chObj.nonce;
+			challenge_ts = chObj.ts;
+			challenge_sig = chObj.sig;
+			challenge_solution = ans;
+		}, null, 10000);
+		if(!okR || !regObj || !regObj.token) {
+			return false, tostring(errR || "注册失败");
+		}
+		var uInfo = regObj.user || {};
+		var finalUser = uInfo.username || regObj.username || u;
+		var finalRole = uInfo.role || regObj.role || "user";
+		this.saveAuth(regObj.token, finalUser, finalRole);
+		return true, { token = regObj.token; username = finalUser; role = finalRole; user = uInfo };
+	};
+
+	login = function(username, password) {
+		var u = _string.trim(tostring(username || ""));
+		var p = tostring(password || "");
+		if(#u == 0 || #p == 0) return false, "请输入用户名和密码";
+		var base = this.getHubUrl();
+		var ok, sc, obj, err = _httpJson("POST", base ++ "/api/v1/auth/login", {
+			username = u;
+			password = p;
+		}, null, 10000);
+		if(!ok || !obj || !obj.token) {
+			return false, tostring(err || "用户名或密码错误");
+		}
+		var uInfo = obj.user || {};
+		var finalUser = uInfo.username || obj.username || u;
+		var finalRole = uInfo.role || obj.role || "user";
+		this.saveAuth(obj.token, finalUser, finalRole);
+		return true, { token = obj.token; username = finalUser; role = finalRole; user = uInfo };
+	};
+
+	// ===== 2. Bug 上报、附件上传与个人反馈列表（仅可见自己提交的 Bug） =====
+	uploadAttachment = function(filePath, kind) {
+		var tok = this.getToken();
+		if(#tok == 0) return false, "请先登录账号";
+		if(!filePath || !_io.exist(filePath)) return false, "附件文件不存在";
+		var raw = _string.load(filePath);
+		if(raw === null) return false, "无法读取附件文件";
+		if(#raw > 10 * 1024 * 1024) return false, "单文件不能超过 10MB";
+		var fname = _io.splitpath(filePath).file || "file.txt";
+		var base = this.getHubUrl();
+		var ok, sc, body, err = _httpReq("POST", base ++ "/api/v1/attachments", raw, {
+			["Authorization"] = "Bearer " ++ tok;
+			["Content-Type"]  = "application/octet-stream";
+			["X-Filename"]    = _urlEncodeComponent(fname);
+			["X-Kind"]        = tostring(kind || "other");
+		}, 25000);
+		var parsed = null;
+		if(body && #body > 0) try { parsed = _json.parse(body); } catch(e) {}
+		var attObj = (parsed && parsed.attachment) ? parsed.attachment : parsed;
+		if(!ok || !attObj || !attObj.id) {
+			var msg = (parsed && parsed.error) ? tostring(parsed.error) : tostring(err || ("HTTP " ++ tostring(sc)));
+			return false, "附件上传失败 (" ++ fname ++ "): " ++ msg;
+		}
+		return true, attObj;
+	};
+
+	submitBug = function(payload) {
+		var tok = this.getToken();
+		if(#tok == 0) return false, "请先登录账号后再上报 Bug";
+		var base = this.getHubUrl();
+		var sev = tostring(payload.severity || "normal");
+		if(sev == "critical") sev = "blocker";
+		var envTbl = payload.environment || {};
+		var safePayload = {
+			title = _redactSecrets(payload.title || "");
+			category = tostring(payload.category || "parser");
+			severity = sev;
+			dit_version = tostring(envTbl.studio || "DIT Studio 2.1");
+			os_arch = tostring(envTbl.os || "windows") ++ "/" ++ tostring(envTbl.arch || "x64");
+			env = envTbl;
+			repro_steps = _redactSecrets(payload.repro_steps || payload.description || "");
+			traceback = _redactSecrets(payload.traceback || "");
+			attachment_ids = payload.attachment_ids || {};
+		};
+		var ok, sc, obj, err = _httpJson("POST", base ++ "/api/v1/bugs", safePayload, {
+			["Authorization"] = "Bearer " ++ tok;
+		}, 15000);
+		var bugObj = (obj && obj.bug) ? obj.bug : obj;
+		if(!ok || !bugObj || !bugObj.id) {
+			return false, tostring(err || "提交失败");
+		}
+		return true, bugObj;
+	};
+
+	listMyBugs = function() {
+		var tok = this.getToken();
+		if(#tok == 0) return false, "未登录";
+		var base = this.getHubUrl();
+		var ok, sc, obj, err = _httpJson("GET", base ++ "/api/v1/bugs", null, {
+			["Authorization"] = "Bearer " ++ tok;
+		}, 10000);
+		if(!ok || !obj) return false, tostring(err || "拉取列表失败");
+		return true, obj.bugs || {};
+	};
+
+	updateMyBugStatus = function(bugId, status, comment) {
+		var tok = this.getToken();
+		if(#tok == 0) return false, "未登录";
+		var base = this.getHubUrl();
+		var ok, sc, obj, err = _httpJson("PATCH", base ++ "/api/v1/bugs/" ++ tostring(bugId), {
+			status = tostring(status || "verified");
+			comment = _redactSecrets(comment || "");
+		}, {
+			["Authorization"] = "Bearer " ++ tok;
+		}, 10000);
+		if(!ok) return false, tostring(err || "更新状态失败");
+		return true, obj;
+	};
+
+	collectEnvironment = function(arch, activeLang) {
+		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
+		return {
+			os = tostring(.._OS || "windows");
+			arch = tostring(arch || "x64");
+			lang = tostring(activeLang || "aardio");
+			dit_exe = _io.splitpath(exe).file || exe;
+			studio = "DIT Studio GPUI 2.1";
+			update_channel = this.getChannel();
+		};
+	};
+
+	// ===== 3. 零登录双渠道异步/同步检查与增量更新 =====
+	checkUpdateAsync = function(onDone, channelOverride, targetRootOverride) {
+		if(this.checking) return false;
+		this.checking = true;
+		this.jobSeq += 1;
+		var jid = "chk_" ++ tostring(this.jobSeq) ++ "_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		var ch = channelOverride || this.getChannel();
+		var hubUrl = this.getHubUrl();
+		var tok = this.getToken();
+		var root = this.getInstallRoot(targetRootOverride);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		var h = ..thread.create(_bgCheckUpdateThread, jid, ch, hubUrl, tok, root, _defaultGhRepo, _defaultGhBranch);
+		_table.push(this.jobs, { id = jid; kind = "check"; handle = h; onDone = onDone });
+		return true;
+	};
+
+	checkUpdateSync = function(channelOverride, targetRootOverride) {
+		var jid = "chksync_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		var ch = channelOverride || this.getChannel();
+		..thread.set("ditide.hub.job." ++ jid, null);
+		_bgCheckUpdateThread(jid, ch, this.getHubUrl(), this.getToken(), this.getInstallRoot(targetRootOverride), _defaultGhRepo, _defaultGhBranch);
+		var raw = ..thread.get("ditide.hub.job." ++ jid);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		var obj = raw ? _json.parse(raw) : { ok = false; error = "空响应" };
+		if(obj && obj.ok) this.lastPlan = obj;
+		return obj;
+	};
+
+	applyUpdateAsync = function(plan, onDone, targetRootOverride) {
+		if(this.updating) return false;
+		var usePlan = plan || this.lastPlan;
+		if(!usePlan || !usePlan.ok) {
+			if(onDone) onDone({ ok = false; error = "请先检查更新" });
+			return false;
+		}
+		this.updating = true;
+		this.updateProgress = "正在准备增量更新...";
+		this.jobSeq += 1;
+		var jid = "upd_" ++ tostring(this.jobSeq) ++ "_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		var root = this.getInstallRoot(targetRootOverride);
+		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
+		..thread.set("ditide.hub.job." ++ jid, null);
+		..thread.set("ditide.hub.prog." ++ jid, null);
+		var h = ..thread.create(_bgApplyUpdateThread, jid, _json.stringify(usePlan), root, exe);
+		_table.push(this.jobs, { id = jid; kind = "apply"; handle = h; onDone = onDone });
+		return true;
+	};
+
+	applyUpdateSync = function(plan, targetRootOverride) {
+		var usePlan = plan || this.lastPlan;
+		if(!usePlan || !usePlan.ok) return { ok = false; error = "无效的更新计划" };
+		var jid = "updsync_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		var root = this.getInstallRoot(targetRootOverride);
+		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
+		..thread.set("ditide.hub.job." ++ jid, null);
+		_bgApplyUpdateThread(jid, _json.stringify(usePlan), root, exe);
+		var raw = ..thread.get("ditide.hub.job." ++ jid);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		var obj = raw ? _json.parse(raw) : { ok = false; error = "更新异常" };
+		if(obj && obj.ok && obj.swapScript && #obj.swapScript > 0) this.pendingSwapScript = obj.swapScript;
+		return obj;
+	};
+
+	launchSwapper = function() {
+		if(!this.pendingSwapScript || !_io.exist(this.pendingSwapScript)) return false;
+		try {
+			..process.execute("cmd.exe", '/c start "" /min "' ++ this.pendingSwapScript ++ '"', "open", 0);
+			return true;
+		} catch(e) {
+			return false;
+		}
+	};
+
+	poll = function() {
+		if(#this.jobs == 0) return false;
+		var changed = false;
+		for(i = #this.jobs; 1; -1) {
+			var jb = this.jobs[i];
+			if(jb.kind == "apply") {
+				var p = ..thread.get("ditide.hub.prog." ++ jb.id);
+				if(p && p != this.updateProgress) {
+					this.updateProgress = tostring(p);
+					changed = true;
+				}
+			}
+			var raw = ..thread.get("ditide.hub.job." ++ jb.id);
+			if(raw !== null) {
+				..thread.set("ditide.hub.job." ++ jb.id, null);
+				..thread.set("ditide.hub.prog." ++ jb.id, null);
+				if(jb.handle) try { ..raw.closehandle(jb.handle); } catch(e) {}
+				_table.remove(this.jobs, i);
+				var res = null;
+				try { res = _json.parse(tostring(raw)); } catch(e) {}
+				if(!res) res = { ok = false; error = "后台任务结果解析失败" };
+				if(jb.kind == "check") {
+					this.checking = false;
+					if(res.ok) this.lastPlan = res;
+				} elseif(jb.kind == "apply") {
+					this.updating = false;
+					this.updateProgress = "";
+					if(res.ok && res.swapScript && #res.swapScript > 0) {
+						this.pendingSwapScript = res.swapScript;
+					}
+				}
+				if(jb.onDone) {
+					try { jb.onDone(res); } catch(e) {}
+				}
+				changed = true;
+			}
+		}
+		return changed;
+	};
+}

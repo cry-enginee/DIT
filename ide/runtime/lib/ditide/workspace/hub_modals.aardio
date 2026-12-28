@@ -1,0 +1,841 @@
+// lib/ditide/workspace/hub_modals.aardio
+// DIT Studio 社区/中转机三大模态弹窗渲染与状态机：
+// 1. bugReport  - Bug 上报（自动填入解析器/运行时/编译器/崩溃报错 + 剪贴板导入 + 附件上传）
+// 2. hubAccount - 账号自助登录/注册（无提权、仅个人 Bug 列表 + 修复验收/重开）
+// 3. hubUpdate  - 免登录双渠道更新（官方镜像源 / GitHub 官方源 + 增量热更 + 重启替换）
+
+import win.clip;
+import ditide.gpui.theme;
+import ditide.gpui.element;
+import ditide.workspace.hub_client;
+
+namespace ditide.workspace;
+
+var _g = ..ditide.gpui;
+var _string = ..string;
+var _table = ..table;
+var _io = ..io;
+var _min = ..math.min;
+var _max = ..math.max;
+var _floor = ..math.floor;
+
+var _pickAttachNative = function(initDir) {
+	var picked = null;
+	try {
+		import fsys.dlg;
+		var filter = "推荐附件 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.aardio;*.lua;*.txt;*.log;*.json;*.md;*.zip)|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.aardio;*.lua;*.txt;*.log;*.json;*.md;*.zip|所有文件 (*.*)|*.*||";
+		picked = ..fsys.dlg.open(filter, "选择要随 Bug 上报的截图 / GIF / 复现文件", initDir || ".");
+	} catch(e) {}
+	return picked;
+};
+
+var _guessAttachKind = function(path) {
+	var low = _string.lower(tostring(path || ""));
+	if(_string.endWith(low, ".png") || _string.endWith(low, ".jpg") || _string.endWith(low, ".jpeg")
+		|| _string.endWith(low, ".gif") || _string.endWith(low, ".webp")) return "screenshot";
+	if(_string.endWith(low, ".log") || _string.endWith(low, ".txt") || _string.endWith(low, ".json")) return "log";
+	if(_string.endWith(low, ".aardio") || _string.endWith(low, ".lua") || _string.endWith(low, ".tl")
+		|| _string.endWith(low, ".js") || _string.endWith(low, ".php") || _string.endWith(low, ".star")) return "repro";
+	return "other";
+};
+
+var _fmtSize = function(bytes) {
+	var n = tonumber(bytes) || 0;
+	if(n >= 1024 * 1024) return _string.format("%.1f MB", n / (1024.0 * 1024.0));
+	if(n >= 1024) return _string.format("%.1f KB", n / 1024.0);
+	return tostring(n) ++ " B";
+};
+
+var _statusBadgeInfo = function(st, t) {
+	if(st == "fixed") return "已修复", t.success;
+	if(st == "verified") return "已验收", t.info;
+	if(st == "triaged" || st == "fixing") return "处理中", t.warn;
+	if(st == "reopened") return "已重开", t.error;
+	if(st == "rejected" || st == "wontfix") return "已关闭", t.textMuted;
+	return "待排查", t.textAccent;
+};
+
+class HubModals {
+	ctor(modals) {
+		this.modals = modals;
+		this.wb = modals.wb;
+
+		// 1. bugReport 状态
+		this.brTitle = "";
+		this.brCategory = "parser";
+		this.brSeverity = "normal";
+		this.brRepro = "";
+		this.brTraceback = "";
+		this.brSourceFile = "";
+		this.brAttachEnv = true;
+		this.brAttachCurFile = true;
+		this.brAttachments = {}; // { { path=..., name=..., kind=... }, ... }
+		this.brTraceScroll = 0;
+		this.brSubmitting = false;
+
+		// 2. hubAccount 状态
+		this.haHubUrl = "";
+		this.haUser = "";
+		this.haPass = "";
+		this.haMyBugs = {};
+		this.haBugScroll = 0;
+		this.haReturnTo = null;
+
+		// 3. hubUpdate 状态
+		this.huHubUrl = "";
+		this.huDiffScroll = 0;
+		this.huMessage = "";
+	};
+
+	isHubModal = function(kind) {
+		return (kind == "bugReport" || kind == "hubAccount" || kind == "hubUpdate");
+	};
+
+	getTitle = function(kind) {
+		if(kind == "bugReport") return "🐛 上报 Bug（自动采集解析器 / 运行时 / 崩溃报错）";
+		if(kind == "hubAccount") return "👤 Bug 反馈账号与我的提交记录";
+		if(kind == "hubUpdate") return "⬆ 检查与增量更新（免登录 · 双渠道）";
+		return "";
+	};
+
+	getSize = function(kind, win) {
+		if(kind == "bugReport") return _min(680, win.width - 50), _min(572, win.height - 56);
+		if(kind == "hubAccount") return _min(640, win.width - 50), _min(520, win.height - 56);
+		if(kind == "hubUpdate") return _min(660, win.width - 50), _min(540, win.height - 56);
+		return 600, 480;
+	};
+
+	getFieldOrder = function(kind) {
+		if(kind == "bugReport") return { "brTitle"; "brRepro" };
+		if(kind == "hubAccount") {
+			var hub = this.wb ? this.wb.hub : null;
+			if(hub && hub.isLoggedIn()) return { "haHubUrl" };
+			return { "haUser"; "haPass"; "haHubUrl" };
+		}
+		if(kind == "hubUpdate") return { "huHubUrl" };
+		return {};
+	};
+
+	getFieldValue = function(fk) {
+		if(fk == "brTitle") return this.brTitle;
+		if(fk == "brRepro") return this.brRepro;
+		if(fk == "haHubUrl") return this.haHubUrl;
+		if(fk == "haUser") return this.haUser;
+		if(fk == "haPass") return this.haPass;
+		if(fk == "huHubUrl") return this.huHubUrl;
+		return null;
+	};
+
+	setFieldValue = function(fk, val) {
+		if(fk == "brTitle") { this.brTitle = val; return true; }
+		if(fk == "brRepro") { this.brRepro = val; return true; }
+		if(fk == "haHubUrl") { this.haHubUrl = val; return true; }
+		if(fk == "haUser") { this.haUser = val; return true; }
+		if(fk == "haPass") { this.haPass = val; return true; }
+		if(fk == "huHubUrl") { this.huHubUrl = val; return true; }
+		return false;
+	};
+
+	_addAttachmentPath = function(p) {
+		if(!p || !_io.exist(p) || _io.isDir(p)) return false;
+		var full = _io.fullpath(p);
+		var low = _string.lower(full);
+		for(i = 1; #this.brAttachments; 1) {
+			if(_string.lower(this.brAttachments[i].path) == low) return false;
+		}
+		if(#this.brAttachments >= 5) {
+			this.modals.statusMsg = "⚠ 每次最多附带 5 个附件";
+			return false;
+		}
+		_table.push(this.brAttachments, {
+			path = full;
+			name = _io.splitpath(full).file || full;
+			kind = _guessAttachKind(full);
+		});
+		return true;
+	};
+
+	// 从最近报错自动填充表单（覆盖 GUI 弹窗、CLI/管道 Traceback、dit check 编译错误、原生崩溃与 IDE 异常）
+	prefillFromError = function(rawText, filePath, lang, sourceHint) {
+		var wb = this.wb;
+		var txt = rawText;
+		var fp = filePath;
+		var lg = lang;
+		var src = sourceHint;
+
+		if(!txt || #_string.trim(txt) == 0) {
+			var errObj = wb ? (wb.lastRunError || wb.lastIdeError) : null;
+			if(errObj && errObj.output && #errObj.output > 0) {
+				txt = errObj.output;
+				fp = errObj.path || errObj.file || "";
+				lg = errObj.lang || "aardio";
+				src = errObj.source || "run";
+			} elseif(wb && wb.lastErrorPopup && wb.lastErrorPopup.message) {
+				txt = tostring(wb.lastErrorPopup.title || "") ++ '\n' ++ tostring(wb.lastErrorPopup.message || "");
+				src = "gui";
+			} elseif(wb) {
+				var ed = wb.getActiveEditor();
+				if(ed && ed.diagnostics && #ed.diagnostics > 0) {
+					var dl = {};
+					for(i = 1; _min(12, #ed.diagnostics); 1) {
+						var d = ed.diagnostics[i];
+						_table.push(dl, _string.format("L%d:%d %s", tonumber(d.line) || 0, tonumber(d.col) || 0, tostring(d.message || "")));
+					}
+					txt = _string.join(dl, '\n');
+					src = "check";
+					var tab = wb.tabs[wb.activeTabIdx];
+					fp = (tab && (tab.path || tab.title)) || "";
+					lg = (tab && tab.buffer && tab.buffer.lang) || "aardio";
+				}
+			}
+		}
+
+		if(!txt || #_string.trim(txt) == 0) return false;
+		var parsed = ..ditide.workspace.parseErrorText(txt, fp, lg, src);
+		this.brTitle = parsed.title;
+		this.brCategory = parsed.category;
+		this.brSeverity = parsed.severity;
+		this.brTraceback = parsed.traceback;
+		this.brSourceFile = parsed.filePath || "";
+		this.brTraceScroll = 0;
+		if(#this.brSourceFile > 0 && _io.exist(this.brSourceFile) && !_io.isDir(this.brSourceFile)) {
+			this._addAttachmentPath(this.brSourceFile);
+		}
+		return true;
+	};
+
+	importFromClipboard = function() {
+		var clip = "";
+		try { clip = tostring(..win.clip.read() || ""); } catch(e) {}
+		if(#_string.trim(clip) == 0) {
+			this.modals.statusMsg = "⚠ 剪贴板为空，请先复制命令行或弹窗中的 Traceback 报错文本";
+			return false;
+		}
+		var ok = this.prefillFromError(clip, "", "aardio", "cli");
+		if(ok) {
+			this.modals.statusMsg = "✓ 已从剪贴板自动识别报错标题、类型与堆栈"
+				++ ((#this.brSourceFile > 0 && _io.exist(this.brSourceFile)) ? "，并自动挂接报错脚本" : "");
+		}
+		return ok;
+	};
+
+	onOpen = function(kind) {
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		this.modals.statusMsg = "";
+
+		if(kind == "bugReport") {
+			this.brSubmitting = false;
+			this.brAttachments = {};
+			this.brTraceScroll = 0;
+			this.brAttachEnv = true;
+			var tab = (wb && wb.tabs && wb.activeTabIdx) ? wb.tabs[wb.activeTabIdx] : null;
+			this.brAttachCurFile = (tab && tab.path && _io.exist(tab.path)) ? true : false;
+			var filled = this.prefillFromError(null, null, null, null);
+			if(!filled) {
+				this.brTitle = "";
+				this.brTraceback = "";
+				this.brSourceFile = "";
+				this.brCategory = "parser";
+				this.brSeverity = "normal";
+			} else {
+				this.modals.statusMsg = "✓ 已自动填入最近一次解析器/运行报错（敏感凭据已自动脱敏）";
+			}
+			this.modals.focusField = "brTitle";
+			return;
+		}
+
+		if(kind == "hubAccount") {
+			this.haHubUrl = hub ? hub.getHubUrl() : ..ditide.workspace.DEFAULT_HUB_URL;
+			this.haPass = "";
+			this.haBugScroll = 0;
+			if(hub && hub.isLoggedIn()) {
+				this.haUser = hub.getUser();
+				this.modals.focusField = null;
+				this.refreshMyBugs();
+			} else {
+				this.modals.focusField = "haUser";
+			}
+			return;
+		}
+
+		if(kind == "hubUpdate") {
+			this.huHubUrl = hub ? hub.getHubUrl() : ..ditide.workspace.DEFAULT_HUB_URL;
+			this.huDiffScroll = 0;
+			this.huMessage = "";
+			this.modals.focusField = null;
+			if(hub && !hub.lastPlan && !hub.checking) {
+				this.triggerCheckUpdate();
+			}
+		}
+	};
+
+	refreshMyBugs = function() {
+		var hub = this.wb ? this.wb.hub : null;
+		if(!hub || !hub.isLoggedIn()) { this.haMyBugs = {}; return false; }
+		var ok, res = hub.listMyBugs();
+		if(ok) {
+			this.haMyBugs = res || {};
+			this.modals.statusMsg = _string.format("已加载个人提交记录（共 %d 条，他人记录严格隔离不可见）", #this.haMyBugs);
+			return true;
+		}
+		this.modals.statusMsg = "⚠ 拉取失败: " ++ tostring(res);
+		return false;
+	};
+
+	doLogin = function() {
+		var hub = this.wb ? this.wb.hub : null;
+		if(!hub) return false;
+		if(#_string.trim(this.haHubUrl) > 0) hub.setHubUrl(this.haHubUrl);
+		var ok, res = hub.login(this.haUser, this.haPass);
+		if(ok) {
+			this.haPass = "";
+			this.wb.toast.show("已登录账号: " ++ hub.getUser(), "ok");
+			if(this.haReturnTo == "bugReport") {
+				this.haReturnTo = null;
+				this.modals.open("bugReport");
+				return true;
+			}
+			this.refreshMyBugs();
+			return true;
+		}
+		this.modals.statusMsg = "✕ 登录失败: " ++ tostring(res);
+		return false;
+	};
+
+	doRegister = function() {
+		var hub = this.wb ? this.wb.hub : null;
+		if(!hub) return false;
+		if(#_string.trim(this.haHubUrl) > 0) hub.setHubUrl(this.haHubUrl);
+		var ok, res = hub.register(this.haUser, this.haPass);
+		if(ok) {
+			this.haPass = "";
+			this.wb.toast.show("注册成功并已自动登录: " ++ hub.getUser(), "ok");
+			if(this.haReturnTo == "bugReport") {
+				this.haReturnTo = null;
+				this.modals.open("bugReport");
+				return true;
+			}
+			this.refreshMyBugs();
+			return true;
+		}
+		this.modals.statusMsg = "✕ 注册失败: " ++ tostring(res);
+		return false;
+	};
+
+	triggerCheckUpdate = function(channelOverride) {
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		if(!hub) return false;
+		if(#_string.trim(this.huHubUrl) > 0) hub.setHubUrl(this.huHubUrl);
+		var ch = channelOverride || hub.getChannel();
+		this.huMessage = "正在从 " ++ ((ch == "github") ? "GitHub 官方源" : "官方镜像源") ++ " 检查更新（免登录）...";
+		var me = this;
+		return hub.checkUpdateAsync(function(res) {
+			if(res && res.ok) {
+				if(res.changedCount > 0) {
+					me.huMessage = _string.format("发现新版本 %s：共 %d 个文件待更新（%s）",
+						tostring(res.remoteShort || ""), res.changedCount, _fmtSize(res.totalBytes));
+				} else {
+					me.huMessage = _string.format("✓ 当前已是最新版本 (%s · 共校验 %d 个文件)",
+						tostring(res.remoteShort || ""), tonumber(res.remoteTotal) || 0);
+				}
+			} else {
+				me.huMessage = "⚠ 检查更新失败: " ++ tostring((res && res.error) || "网络异常");
+			}
+		}, ch);
+	};
+
+	triggerApplyUpdate = function() {
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		if(!hub || !hub.lastPlan || !hub.lastPlan.ok) {
+			this.huMessage = "⚠ 请先点击「重新检查」获取更新清单";
+			return false;
+		}
+		if(hub.lastPlan.changedCount == 0) {
+			this.huMessage = "✓ 当前已是最新版本，无需下载";
+			return true;
+		}
+		this.huMessage = "正在逐文件下载并校验完整性哈希...";
+		var me = this;
+		return hub.applyUpdateAsync(hub.lastPlan, function(res) {
+			if(res && res.ok) {
+				me.huMessage = tostring(res.message || "✓ 更新完成");
+				wb.toast.show(me.huMessage, "ok");
+				wb.log("[HubUpdate] " ++ me.huMessage);
+				if(!res.needsRestart) {
+					hub.lastPlan.changedCount = 0;
+					hub.lastPlan.scriptDiffs = {};
+					hub.lastPlan.binDiffs = {};
+				}
+			} else {
+				me.huMessage = "✕ 更新中止（现有文件未受损）: " ++ tostring((res && res.error) || "未知错误");
+				wb.toast.show("更新失败，已安全中止", "error");
+			}
+		});
+	};
+
+	submitCurrent = function(kind) {
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		if(kind == "bugReport") {
+			if(!hub || !hub.isLoggedIn()) {
+				this.haReturnTo = "bugReport";
+				this.modals.open("hubAccount");
+				this.modals.statusMsg = "请先登录或直接注册账号后再提交 Bug";
+				return false;
+			}
+			var title = _string.trim(this.brTitle || "");
+			if(#title < 3) {
+				this.modals.statusMsg = "⚠ 请填写 Bug 标题（至少 3 个字符），或点击「填入最近报错」";
+				return false;
+			}
+			this.brSubmitting = true;
+
+			// 1. 整理附件（显式添加的 + 可选当前打开文件）
+			var uploadList = {};
+			var seen = {};
+			for(i = 1; #this.brAttachments; 1) {
+				var a = this.brAttachments[i];
+				var low = _string.lower(a.path);
+				if(!seen[low]) { seen[low] = true; _table.push(uploadList, a); }
+			}
+			if(this.brAttachCurFile) {
+				var tab = (wb.tabs && wb.activeTabIdx) ? wb.tabs[wb.activeTabIdx] : null;
+				if(tab && tab.path && _io.exist(tab.path)) {
+					var low = _string.lower(_io.fullpath(tab.path));
+					if(!seen[low] && #uploadList < 5) {
+						seen[low] = true;
+						_table.push(uploadList, { path = _io.fullpath(tab.path); name = tab.title; kind = "repro" });
+					}
+				}
+			}
+
+			var attIds = {};
+			for(i = 1; #uploadList; 1) {
+				var okU, resU = hub.uploadAttachment(uploadList[i].path, uploadList[i].kind);
+				if(!okU) {
+					this.brSubmitting = false;
+					this.modals.statusMsg = "✕ " ++ tostring(resU);
+					return false;
+				}
+				_table.push(attIds, resU.id);
+			}
+
+			var curEd = wb.getActiveEditor();
+			var curLang = (curEd && curEd.buffer && curEd.buffer.lang) ? curEd.buffer.lang : "aardio";
+			var env = this.brAttachEnv ? hub.collectEnvironment(wb.runtimeArch, curLang) : {};
+			var okS, resS = hub.submitBug({
+				title = title;
+				category = this.brCategory;
+				severity = this.brSeverity;
+				description = this.brRepro;
+				repro_steps = this.brRepro;
+				traceback = this.brTraceback;
+				environment = env;
+				attachment_ids = attIds;
+			});
+			this.brSubmitting = false;
+			if(!okS) {
+				this.modals.statusMsg = "✕ 提交失败: " ++ tostring(resS);
+				return false;
+			}
+			var bid = tostring(resS.id || "?");
+			wb.log(_string.format("[BugReport] ✓ 已提交 Bug #%s (%s, 附件 %d 个)", bid, title, #attIds));
+			wb.toast.show("✓ Bug #" ++ bid ++ " 已上报成功，修复后将在更新中自动提示", "ok");
+			this.modals.close();
+			return true;
+		}
+		if(kind == "hubAccount") {
+			if(hub && hub.isLoggedIn()) {
+				if(#_string.trim(this.haHubUrl) > 0) hub.setHubUrl(this.haHubUrl);
+				this.modals.close();
+				return true;
+			}
+			return this.doLogin();
+		}
+		if(kind == "hubUpdate") {
+			if(hub && hub.lastPlan && hub.lastPlan.ok && hub.lastPlan.changedCount > 0) {
+				return this.triggerApplyUpdate();
+			}
+			return this.triggerCheckUpdate();
+		}
+		return false;
+	};
+
+	getOkLabel = function(kind) {
+		var hub = this.wb ? this.wb.hub : null;
+		if(kind == "bugReport") return this.brSubmitting ? "⏳ 上传提交中..." : "🐛 提交 Bug 报告";
+		if(kind == "hubAccount") return (hub && hub.isLoggedIn()) ? "保存并关闭" : "🔑 登录";
+		if(kind == "hubUpdate") {
+			if(hub && hub.updating) return "⏳ 正在增量更新...";
+			if(hub && hub.lastPlan && hub.lastPlan.ok && hub.lastPlan.changedCount > 0) return "⬇ 一键增量更新";
+			return "🔍 重新检查更新";
+		}
+		return "确定";
+	};
+
+	renderBody = function(kind, body) {
+		var me = this;
+		var m = this.modals;
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		var t = _g.theme.current;
+
+		if(kind == "bugReport") {
+			var logged = (hub && hub.isLoggedIn()) ? true : false;
+			var accRow = _g.hStack().h(28).px(8).gap(8).alignCenter().justifyBetween().rounded(5)
+				.bg(logged ? t.bgPanel2 : 0x33F59E0B).border(logged ? t.border : t.warn, 1.0)
+				.child(_g.label(logged ? ("👤 当前账号: " ++ hub.getUser() ++ "（仅可见个人反馈）") : "⚠ 尚未登录：点击右侧快速登录或直接注册普通账号", logged ? t.textSecondary : t.warn, 11.0, 600).flex1().clip())
+				.child(
+					_g.hStack().h(22).gap(5).alignCenter()
+						.child(
+							_g.div().setId("m-br-fill-last").h(21).px(7).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+								.setText("⚡ 填入最近报错", t.textAccent, 10.5, 600).textAlign(2, 2)
+								.onClick(function() {
+									if(me.prefillFromError(null, null, null, null)) {
+										m.statusMsg = "✓ 已自动填入最近报错";
+									} else {
+										m.statusMsg = "当前尚无 IDE 运行报错记录，可点「从剪贴板导入」粘贴 CLI Traceback";
+									}
+								})
+						)
+						.child(
+							_g.div().setId("m-br-fill-clip").h(21).px(7).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+								.setText("📋 从剪贴板导入", t.info, 10.5, 600).textAlign(2, 2)
+								.onClick(function() { me.importFromClipboard(); })
+						)
+						.child(
+							_g.div().setId("m-br-auth-btn").h(21).px(8).rounded(4).bg(logged ? t.bgPanel : t.accent).hoverBg(logged ? t.bgHover : t.accentHover).border(logged ? t.border : t.accent, 1.0).cursor("hand")
+								.setText(logged ? "切换账号" : "登录/注册", logged ? t.textSecondary : 0xFFFFFFFF, 10.5, 600).textAlign(2, 2)
+								.onClick(function() { me.haReturnTo = "bugReport"; m.open("hubAccount"); })
+						)
+				);
+
+			body.child(accRow)
+				.child(m._renderField("m-br-title", "Bug 标题（已自动提取错误码与报错脚本位置）", "brTitle", "例如：[aardio] E_TYPE: attempt to call a null value @ main.aardio:2942", null))
+				.child(
+					_g.hStack().h(26).gap(6).alignCenter()
+						.child(_g.label("分类:", t.textSecondary, 11.0, 500).w(36))
+						.child(m._renderPillGroup("br-cat", {
+							{ k = "parser";  l = "解析器/运行时" };
+							{ k = "crash";   l = "原生崩溃" };
+							{ k = "stdlib";  l = "标准库" };
+							{ k = "ide";     l = "IDE 界面" };
+							{ k = "build";   l = "打包/性能" };
+						}, this.brCategory, function(k) { me.brCategory = k; }))
+				)
+				.child(
+					_g.hStack().h(26).gap(6).alignCenter()
+						.child(_g.label("级别:", t.textSecondary, 11.0, 500).w(36))
+						.child(m._renderPillGroup("br-sev", {
+							{ k = "normal";   l = "一般" };
+							{ k = "high";     l = "高危" };
+							{ k = "critical"; l = "阻塞" };
+						}, this.brSeverity, function(k) { me.brSeverity = k; }))
+						.child(
+							_g.div().setId("m-br-env-tog").h(24).px(8).rounded(5)
+								.bg(this.brAttachEnv ? t.accentSoft : t.bgPanel2).hoverBg(t.bgHover)
+								.border(this.brAttachEnv ? t.accent : t.border, 1.0).cursor("hand")
+								.setText(this.brAttachEnv ? "✓ 附带环境信息" : "○ 附带环境信息", this.brAttachEnv ? t.textAccent : t.textMuted, 10.5, 500).textAlign(2, 2)
+								.onClick(function() { me.brAttachEnv = !me.brAttachEnv; })
+						)
+						.child(
+							_g.div().setId("m-br-cur-tog").h(24).px(8).rounded(5)
+								.bg(this.brAttachCurFile ? t.accentSoft : t.bgPanel2).hoverBg(t.bgHover)
+								.border(this.brAttachCurFile ? t.accent : t.border, 1.0).cursor("hand")
+								.setText(this.brAttachCurFile ? "✓ 附带当前脚本" : "○ 附带当前脚本", this.brAttachCurFile ? t.textAccent : t.textMuted, 10.5, 500).textAlign(2, 2)
+								.onClick(function() { me.brAttachCurFile = !me.brAttachCurFile; })
+						)
+				)
+				.child(m._renderField("m-br-repro", "复现步骤 / 补充说明", "brRepro", "简述触发操作、预期结果与实际结果（可补充官方对比现象）", null));
+
+			// 报错堆栈预览区（支持滚轮查看）
+			var traceText = (#(this.brTraceback || "") > 0) ? this.brTraceback : "（尚未检测到报错堆栈：可直接提交文字描述，或点上方「填入最近报错 / 从剪贴板导入」）";
+			var traceLines = _string.split(_string.replace(traceText, '\r\n', '\n'), '\n');
+			var traceBox = _g.div().setId("m-br-trace").h(102).p(6).rounded(5).bg(t.bgEditor).border(t.border, 1.0).clip()
+				.onWheel(function(delta) {
+					var maxSc = _max(0, #traceLines - 5);
+					me.brTraceScroll = _max(0, _min(maxSc, me.brTraceScroll + ((delta > 0) ? -2 : 2)));
+				})
+				.onPaint(function(b, scene) {
+					var y = b.y + 4;
+					var startL = _min(#traceLines, me.brTraceScroll + 1);
+					for(li = startL; _min(#traceLines, startL + 5); 1) {
+						var ln = tostring(traceLines[li] || "");
+						var col = (_string.find(ln, "^E_[A-Z_]+") || _string.indexOf(ln, "CRASH") != null) ? t.error
+							: (_string.indexOf(ln, 'File "') != null ? t.textAccent : t.textSecondary);
+						scene.text(ln, b.x + 6, y, b.w - 12, 16, col, t.fontMono, 10.5, 400, 0, 0, 2, true);
+						y += 16;
+					}
+				});
+
+			body.child(
+				_g.hStack().h(18).alignCenter().justifyBetween()
+					.child(_g.label("自动捕获的报错堆栈 / Traceback（已脱敏，滚轮翻阅）:", t.textSecondary, 11.0, 500))
+					.child(
+						_g.div().setId("m-br-clr-trace").h(18).px(6).rounded(3).hoverBg(t.bgHover).cursor("hand")
+							.setText("清空堆栈", t.textMuted, 10.0, 400).textAlign(2, 2)
+							.onClick(function() { me.brTraceback = ""; me.brTraceScroll = 0; })
+					)
+			).child(traceBox);
+
+			// 附件区 + 建议上传提示
+			var attRow = _g.hStack().h(28).gap(6).alignCenter().clip()
+				.child(
+					_g.div().setId("m-br-add-att").h(26).px(10).rounded(5).bg(t.bgPanel2).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+						.setText("📎 添加截图 / GIF / 复现文件", t.textAccent, 11.0, 600).textAlign(2, 2)
+						.onClick(function() {
+							var p = _pickAttachNative(wb.rootDir || ".");
+							if(p) {
+								if(me._addAttachmentPath(p)) m.statusMsg = "✓ 已添加附件: " ++ (_io.splitpath(p).file || p);
+							}
+						})
+				);
+			for(ai = 1; #this.brAttachments; 1) {
+				var att = this.brAttachments[ai];
+				var capIdx = ai;
+				attRow.child(
+					_g.div().setId("m-br-att-" ++ tostring(ai)).h(24).px(7).rounded(4).bg(t.bgPanel2).border(t.border, 1.0).hoverBg(t.bgHover).cursor("hand")
+						.setText(att.name ++ " ×", t.textPrimary, 10.5, 400).textAlign(2, 2)
+						.onClick(function() { _table.remove(me.brAttachments, capIdx); })
+				);
+			}
+			body.child(attRow)
+				.child(_g.label("💡 建议上传：报错弹窗截图/GIF、最小复现脚本 (.aardio/.lua)、崩溃日志（最多 5 个，单文件 ≤ 10MB，自动拦截可执行程序）", t.textMuted, 10.5, 400).h(16));
+			return;
+		}
+
+		if(kind == "hubAccount") {
+			var logged = (hub && hub.isLoggedIn()) ? true : false;
+			var saveUrlBtn = _g.div().setId("m-ha-saveurl").h(28).px(10).rounded(5)
+				.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+				.setText("保存地址", t.textAccent, 11.0, 600).textAlign(2, 2)
+				.onClick(function() {
+					if(hub) {
+						var u = hub.setHubUrl(me.haHubUrl);
+						me.haHubUrl = u;
+						m.statusMsg = "✓ 中转服务器地址已保存: " ++ u;
+					}
+				});
+
+			body.child(m._renderField("m-ha-url", "官方中转服务器地址（局域网测试或公网 HTTPS）", "haHubUrl", "http://192.168.1.17:8780", saveUrlBtn));
+
+			if(!logged) {
+				body.child(_g.label("无需邀请码即可自助注册普通账号；每个账号仅可查看与验证自己提交的 Bug（检查更新无需登录）。", t.textMuted, 11.0, 400).h(18))
+					.child(m._renderField("m-ha-user", "用户名（2-32 位字母/数字/下划线）", "haUser", "例如：tester01", null))
+					.child(m._renderField("m-ha-pass", "密码（至少 6 位，服务端 PBKDF2-SHA256 哈希存储）", "haPass", "请输入密码", null))
+					.child(
+						_g.hStack().h(32).gap(10).alignCenter()
+							.child(
+								_g.div().setId("m-ha-login").h(30).px(16).rounded(5).bg(t.accent).hoverBg(t.accentHover).cursor("hand")
+									.setText("🔑 登录账号", 0xFFFFFFFF, 12.0, 600).textAlign(2, 2)
+									.onClick(function() { me.doLogin(); })
+							)
+							.child(
+								_g.div().setId("m-ha-reg").h(30).px(16).rounded(5).bg(t.bgPanel2).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+									.setText("✨ 直接注册新账号（自动 PoW 校验）", t.textAccent, 11.5, 600).textAlign(2, 2)
+									.onClick(function() { me.doRegister(); })
+							)
+					);
+				return;
+			}
+
+			// 已登录视图：个人信息 + 我的 Bug 列表
+			body.child(
+				_g.hStack().h(32).px(10).gap(8).alignCenter().justifyBetween().rounded(6).bg(t.bgPanel2).border(t.border, 1.0)
+					.child(_g.label("👤 " ++ hub.getUser() ++ "   ·   角色: 普通用户（仅个人提交可见）", t.textPrimary, 12.0, 600))
+					.child(
+						_g.hStack().h(24).gap(6).alignCenter()
+							.child(
+								_g.div().setId("m-ha-refresh").h(22).px(8).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
+									.setText("🔄 刷新", t.textAccent, 10.5, 600).textAlign(2, 2)
+									.onClick(function() { me.refreshMyBugs(); })
+							)
+							.child(
+								_g.div().setId("m-ha-newbug").h(22).px(8).rounded(4).bg(t.accent).hoverBg(t.accentHover).cursor("hand")
+									.setText("🐛 上报 Bug", 0xFFFFFFFF, 10.5, 600).textAlign(2, 2)
+									.onClick(function() { m.open("bugReport"); })
+							)
+							.child(
+								_g.div().setId("m-ha-logout").h(22).px(8).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.error, 1.0).cursor("hand")
+									.setText("退出登录", t.error, 10.5, 600).textAlign(2, 2)
+									.onClick(function() {
+										hub.logout();
+										me.haMyBugs = {};
+										m.statusMsg = "已退出账号";
+										wb.toast.show("已退出 Bug 反馈账号", "info");
+									})
+							)
+					)
+			);
+
+			var bugs = this.haMyBugs || {};
+			var listBox = _g.vStack().flex1().p(6).gap(4).rounded(6).bg(t.bgEditor).border(t.border, 1.0).clip()
+				.onWheel(function(delta) {
+					var maxS = _max(0, #bugs - 6);
+					me.haBugScroll = _max(0, _min(maxS, me.haBugScroll + ((delta > 0) ? -1 : 1)));
+				});
+			if(#bugs == 0) {
+				listBox.child(_g.label("暂无个人 Bug 提交记录。点击上方「🐛 上报 Bug」可自动填入最近报错。", t.textMuted, 11.5, 400).h(26));
+			} else {
+				var endI = _min(#bugs, this.haBugScroll + 6);
+				for(bi = this.haBugScroll + 1; endI; 1) {
+					var b = bugs[bi];
+					var capId = b.id;
+					var lblTxt, lblCol = _statusBadgeInfo(b.status, t);
+					var row = _g.hStack().h(34).px(8).gap(6).alignCenter().justifyBetween().rounded(4).bg(t.bgPanel2).border(t.borderSubtle, 1.0)
+						.child(
+							_g.hStack().flex1().h(26).gap(6).alignCenter().clip()
+								.child(_g.div().h(18).px(6).rounded(4).bg(t.bgPanel).border(lblCol, 1.0).setText(lblTxt, lblCol, 10.0, 600).textAlign(2, 2))
+								.child(_g.label("#" ++ tostring(b.id) ++ " " ++ tostring(b.title || ""), t.textPrimary, 11.5, 500).flex1().clip())
+						);
+					if(b.status == "fixed") {
+						row.child(
+							_g.hStack().h(22).gap(4).alignCenter()
+								.child(
+									_g.div().setId("m-ha-ver-" ++ tostring(b.id)).h(20).px(7).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.success, 1.0).cursor("hand")
+										.setText("✓ 验证通过", t.success, 10.0, 600).textAlign(2, 2)
+										.onClick(function() {
+											var okV, rV = hub.updateMyBugStatus(capId, "verified", "已更新并验证通过");
+											if(okV) { wb.toast.show("已标记 #" ++ tostring(capId) ++ " 验证通过", "ok"); me.refreshMyBugs(); }
+											else m.statusMsg = "⚠ " ++ tostring(rV);
+										})
+								)
+								.child(
+									_g.div().setId("m-ha-reop-" ++ tostring(b.id)).h(20).px(7).rounded(4).bg(t.bgPanel).hoverBg(t.bgHover).border(t.warn, 1.0).cursor("hand")
+										.setText("↺ 重开", t.warn, 10.0, 600).textAlign(2, 2)
+										.onClick(function() {
+											var okR, rR = hub.updateMyBugStatus(capId, "reopened", "更新后仍可复现");
+											if(okR) { wb.toast.show("已重开 #" ++ tostring(capId), "warn"); me.refreshMyBugs(); }
+											else m.statusMsg = "⚠ " ++ tostring(rR);
+										})
+								)
+						);
+					}
+					listBox.child(row);
+				}
+			}
+			body.child(listBox);
+			return;
+		}
+
+		if(kind == "hubUpdate") {
+			var curCh = hub ? hub.getChannel() : "mirror";
+			var autoOn = hub ? hub.getAutoCheck() : true;
+			var plan = hub ? hub.lastPlan : null;
+
+			body.child(_g.label("双更新源均免登录检查与下载；每份文件均经白名单路径 + 哈希强校验后再原子替换。", t.textMuted, 11.0, 400).h(17))
+				.child(
+					_g.hStack().h(28).gap(8).alignCenter().justifyBetween()
+						.child(
+							_g.hStack().h(28).gap(6).alignCenter()
+								.child(_g.label("更新渠道:", t.textSecondary, 11.5, 500))
+								.child(m._renderPillGroup("hu-ch", {
+									{ k = "mirror"; l = "🚀 官方镜像源 (备份服务器)" };
+									{ k = "github"; l = "🐙 GitHub 官方源" };
+								}, curCh, function(k) {
+									if(hub) {
+										hub.setChannel(k);
+										me.triggerCheckUpdate(k);
+									}
+								}))
+						)
+						.child(
+							_g.div().setId("m-hu-autochk").h(24).px(8).rounded(5)
+								.bg(autoOn ? t.accentSoft : t.bgPanel2).hoverBg(t.bgHover)
+								.border(autoOn ? t.accent : t.border, 1.0).cursor("hand")
+								.setText(autoOn ? "✓ 启动自动检查" : "○ 启动自动检查", autoOn ? t.textAccent : t.textMuted, 10.5, 500).textAlign(2, 2)
+								.onClick(function() { if(hub) hub.setAutoCheck(!autoOn); })
+						)
+				);
+
+			var chkBtn = _g.div().setId("m-hu-check").h(28).px(10).rounded(5)
+				.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.accent, 1.0).cursor("hand")
+				.setText((hub && hub.checking) ? "⏳ 检查中..." : "🔍 立即检查", t.textAccent, 11.0, 600).textAlign(2, 2)
+				.onClick(function() { me.triggerCheckUpdate(); });
+			body.child(m._renderField("m-hu-url", "官方镜像服务器地址（切换为 GitHub 源时将直连 api.github.com/repos/cry-enginee/DIT）", "huHubUrl", "http://192.168.1.17:8780", chkBtn));
+
+			// 版本概览卡片
+			var card = _g.vStack().h(94).p(10).gap(4).rounded(6).bg(t.bgPanel2).border(t.border, 1.0);
+			if(plan && plan.ok) {
+				var sCnt = #(plan.scriptDiffs || {});
+				var bCnt = #(plan.binDiffs || {});
+				var chName = (plan.channel == "github") ? "GitHub 官方源 (main)" : ("官方镜像源 (" ++ tostring(plan.hubUrl || "") ++ ")");
+				card.child(_g.label("当前源: " ++ chName ++ "   ·   远端版本: " ++ tostring(plan.remoteShort || "-"), t.textPrimary, 12.0, 600).h(17))
+					.child(_g.label("最新提交: " ++ tostring(plan.commitMsg || "（无说明）"), t.textSecondary, 11.0, 400).h(16).clip())
+					.child(_g.label(_string.format("校验 %d 项 · 待更新 %d 项（纯源码热更 %d 项 · 引擎二进制 %d 项 · 共 %s）",
+						tonumber(plan.remoteTotal) || 0, tonumber(plan.changedCount) || 0, sCnt, bCnt, _fmtSize(plan.totalBytes)),
+						(plan.changedCount > 0) ? t.warn : t.success, 11.5, 600).h(18));
+				if(plan.fixedForMe && #plan.fixedForMe > 0) {
+					var ids = {};
+					for(fi = 1; _min(4, #plan.fixedForMe); 1) _table.push(ids, "#" ++ tostring(plan.fixedForMe[fi].id));
+					card.child(_g.label("🎉 你上报的 Bug " ++ _string.join(ids, ", ") ++ " 已在此版本中修复，更新后可在账号页点击验证！", t.success, 11.0, 600).h(17));
+				}
+			} else {
+				card.child(_g.label(this.huMessage || "点击「立即检查」比对本地文件与远端版本差异（无需登录）", t.textSecondary, 11.5, 400).h(22));
+			}
+			body.child(card);
+
+			// 变更文件预览列表
+			var allDiffs = {};
+			if(plan && plan.ok) {
+				var sd = plan.scriptDiffs || {};
+				var bd = plan.binDiffs || {};
+				for(i = 1; #sd; 1) _table.push(allDiffs, { path = sd[i].path; size = sd[i].size; isBin = false });
+				for(i = 1; #bd; 1) _table.push(allDiffs, { path = bd[i].path; size = bd[i].size; isBin = true });
+			}
+			var diffBox = _g.div().setId("m-hu-difflist").flex1().p(6).rounded(5).bg(t.bgEditor).border(t.border, 1.0).clip()
+				.onWheel(function(delta) {
+					var maxS = _max(0, #allDiffs - 6);
+					me.huDiffScroll = _max(0, _min(maxS, me.huDiffScroll + ((delta > 0) ? -2 : 2)));
+				})
+				.onPaint(function(b, scene) {
+					if(#allDiffs == 0) {
+						var txt = (hub && hub.updating) ? (hub.updateProgress || "正在下载并校验...")
+							: (me.huMessage || "本地发行文件与远端完全一致，无需更新。");
+						scene.text(txt, b.x + 8, b.y + 8, b.w - 16, 20, t.textMuted, t.fontUi, 11.5, 400, 0, 0, 2, true);
+						return;
+					}
+					var y = b.y + 4;
+					var stIdx = _min(#allDiffs, me.huDiffScroll + 1);
+					for(di = stIdx; _min(#allDiffs, stIdx + 6); 1) {
+						var item = allDiffs[di];
+						var tag = item.isBin ? "[引擎·需重启]" : "[源码·热更新]";
+						var col = item.isBin ? t.warn : t.success;
+						scene.text(tag, b.x + 6, y, 88, 17, col, t.fontMono, 10.0, 600, 0, 0, 2, true);
+						scene.text(item.path ++ "  (" ++ _fmtSize(item.size) ++ ")", b.x + 98, y, b.w - 106, 17, t.textPrimary, t.fontMono, 10.5, 400, 0, 0, 2, true);
+						y += 18;
+					}
+				});
+			body.child(diffBox);
+
+			if(hub && hub.updating && #hub.updateProgress > 0) {
+				body.child(_g.label("⏳ " ++ hub.updateProgress, t.textAccent, 11.0, 600).h(17));
+			} elseif(#(this.huMessage || "") > 0) {
+				body.child(_g.label(this.huMessage, t.info, 11.0, 500).h(17));
+			}
+		}
+	};
+
+	renderExtraFooterButtons = function(kind, foot) {
+		var wb = this.wb;
+		var hub = wb ? wb.hub : null;
+		var t = _g.theme.current;
+		if(kind == "hubUpdate" && hub && hub.pendingSwapScript && #hub.pendingSwapScript > 0) {
+			foot.child(
+				_g.div().setId("m-hu-restart").h(28).px(12).rounded(5)
+					.bg(t.success).hoverBg(t.accentHover).cursor("hand")
+					.setText("🔄 重启完成引擎升级", 0xFFFFFFFF, 11.5, 600).textAlign(2, 2)
+					.onClick(function() {
+						if(hub.launchSwapper()) {
+							wb.toast.show("已启动后台升级替换脚本，正在退出 IDE...", "ok");
+							if(wb.shutdown) wb.shutdown();
+							if(wb.mainWindow && wb.mainWindow.close) wb.mainWindow.close();
+						}
+					})
+			);
+		}
+	};
+}
