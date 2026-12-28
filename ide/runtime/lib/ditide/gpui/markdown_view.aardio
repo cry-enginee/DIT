@@ -1,5 +1,7 @@
 // lib/ditide/gpui/markdown_view.aardio
-// 零 WebView 原生 GPUI Markdown 渲染组件（DirectWrite 自动换行测高 + 语法高亮代码块卡片）
+// 零 WebView 原生 GPUI Markdown 阅读器与渲染组件
+// 支持：H1-H4 标题、GFM 表格（表头着色+斑马纹+自动换行）、围栏代码块语法高亮、
+// 引用块、有序/无序列表、水平分割线、行内加粗/斜体/行内代码/链接着色，以及 Ctrl+滚轮 缩放
 
 import ditide.gpui.theme;
 import ditide.gpui.element;
@@ -16,7 +18,156 @@ var _floor = ..math.floor;
 var _cv = ..ditide.d2d.com_vtable;
 var _lexer = ..ditide.buffer.lexer;
 
-// 将 Markdown 原文解析为轻量区块流
+// 解析行内 Markdown（**bold** / *italic* / `code` / [label](url)）为纯文本 + UTF-16 样式区间
+var _parseInline = function(raw) {
+	if(!raw || #raw == 0) return "", {};
+	var outParts = {};
+	var spans = {};
+	var u16Pos = 0;
+	var i = 1;
+	var n = #raw;
+
+	var pushPlain = function(seg) {
+		if(!seg || #seg == 0) return;
+		_table.push(outParts, seg);
+		u16Pos += _cv.utf16Len(seg);
+	};
+
+	while(i <= n) {
+		var b = raw[i];
+		// 行内代码 `...`
+		if(b == 96/*`*/) {
+			var closeI = _string.indexOf(raw, "`", i + 1);
+			if(closeI && closeI > i + 1) {
+				var inner = _string.slice(raw, i + 1, closeI - 1);
+				var sl = _cv.utf16Len(inner);
+				_table.push(spans, { kind = "code"; pos = u16Pos; len = sl });
+				pushPlain(inner);
+				i = closeI + 1;
+				continue;
+			}
+		}
+		// 加粗 **...**
+		if(b == 42/***/ && i + 1 <= n && raw[i + 1] == 42) {
+			var closeI = _string.indexOf(raw, "**", i + 2);
+			if(closeI && closeI > i + 2) {
+				var inner = _string.slice(raw, i + 2, closeI - 1);
+				var sl = _cv.utf16Len(inner);
+				_table.push(spans, { kind = "bold"; pos = u16Pos; len = sl });
+				pushPlain(inner);
+				i = closeI + 2;
+				continue;
+			}
+		}
+		// 链接 [label](url)
+		if(b == 91/*[*/) {
+			var rb = _string.indexOf(raw, "](", i + 1);
+			if(rb && rb > i + 1) {
+				var rp = _string.indexOf(raw, ")", rb + 2);
+				if(rp && rp > rb + 2) {
+					var lbl = _string.slice(raw, i + 1, rb - 1);
+					var sl = _cv.utf16Len(lbl);
+					_table.push(spans, { kind = "link"; pos = u16Pos; len = sl });
+					pushPlain(lbl);
+					i = rp + 1;
+					continue;
+				}
+			}
+		}
+		// 斜体 *...*（避免匹配单个空格后星号）
+		if(b == 42/***/ && i + 1 <= n && raw[i + 1] != 32 && raw[i + 1] != 42) {
+			var closeI = _string.indexOf(raw, "*", i + 1);
+			if(closeI && closeI > i + 1 && raw[closeI - 1] != 32) {
+				var inner = _string.slice(raw, i + 1, closeI - 1);
+				var sl = _cv.utf16Len(inner);
+				_table.push(spans, { kind = "italic"; pos = u16Pos; len = sl });
+				pushPlain(inner);
+				i = closeI + 1;
+				continue;
+			}
+		}
+		// 扫描连续普通文本以减少表碎片
+		var startI = i;
+		i += 1;
+		while(i <= n) {
+			var nb = raw[i];
+			if(nb == 96 || nb == 42 || nb == 91) break;
+			i += 1;
+		}
+		pushPlain(_string.slice(raw, startI, i - 1));
+	}
+	return _string.join(outParts, ""), spans;
+};
+
+var _applyInlineSpans = function(tl, spans, renderer, theme) {
+	if(!tl || !spans || #spans == 0 || !renderer) return;
+	for(si = 1; #spans; 1) {
+		var sp = spans[si];
+		if(sp.len <= 0) continue;
+		if(sp.kind == "bold") {
+			tl.setFontWeight(700, sp.pos, sp.len);
+		} elseif(sp.kind == "italic") {
+			tl.setFontStyle(2/*ITALIC*/, sp.pos, sp.len);
+		} elseif(sp.kind == "code") {
+			tl.setFontWeight(600, sp.pos, sp.len);
+			var br = renderer.getBrush(theme.synString || theme.info);
+			if(br) tl.setDrawingEffect(br, sp.pos, sp.len);
+		} elseif(sp.kind == "link") {
+			var br = renderer.getBrush(theme.textAccent);
+			if(br) tl.setDrawingEffect(br, sp.pos, sp.len);
+		}
+	}
+};
+
+var _splitPipeRow = function(line) {
+	var s = _string.trim(line || "");
+	if(_string.startWith(s, "|")) s = _string.slice(s, 2);
+	if(_string.endWith(s, "|")) s = _string.slice(s, 1, #s - 1);
+	var cells = {};
+	var cur = {};
+	var i = 1;
+	var n = #s;
+	var inCode = false;
+	while(i <= n) {
+		var b = s[i];
+		if(b == 96) {
+			inCode = !inCode;
+			_table.push(cur, "`");
+		} elseif(b == 92 && i < n && s[i + 1] == 124) {
+			_table.push(cur, "|");
+			i += 1;
+		} elseif(b == 124 && !inCode) {
+			_table.push(cells, _string.trim(_string.join(cur, "")));
+			cur = {};
+		} else {
+			_table.push(cur, _string.slice(s, i, i));
+		}
+		i += 1;
+	}
+	_table.push(cells, _string.trim(_string.join(cur, "")));
+	return cells;
+};
+
+var _isTableSepLine = function(line) {
+	var s = _string.trim(line || "");
+	if(!_string.indexOf(s, "|") || !_string.indexOf(s, "-")) return false;
+	var stripped = _string.replace(s, "[|\-\:\s]", "");
+	return #stripped == 0;
+};
+
+var _isHrLine = function(trimmed) {
+	if(#trimmed < 3) return false;
+	var c = _string.slice(trimmed, 1, 1);
+	if(c != "-" && c != "*" && c != "_") return false;
+	var rest = _string.replace(trimmed, "[\-\*_\s]", "");
+	return #rest == 0;
+};
+
+var _isOrderedItem = function(trimmed) {
+	return _string.match(trimmed, "^(\d+)\.\s+(.+)$");
+};
+
+// 将 Markdown 原文解析为结构化区块流（支持表格、标题、代码块、引用、列表、分割线、段落）
 var _parseBlocks = function(md) {
 	var blocks = {};
 	if(!md || #md == 0) return blocks;
@@ -29,10 +180,7 @@ var _parseBlocks = function(md) {
 		var line = lines[i] || "";
 		var trimmed = _string.trim(line);
 
-		if(#trimmed == 0) {
-			i += 1;
-			continue;
-		}
+		if(#trimmed == 0) { i += 1; continue; }
 
 		// 围栏代码块 ```lang
 		if(_string.startWith(trimmed, "```")) {
@@ -49,7 +197,32 @@ var _parseBlocks = function(md) {
 			continue;
 		}
 
-		// 标题 # / ## / ###
+		// GFM 表格（当前行含 | 且下一行是 |---|---| 分隔线）
+		if(_string.indexOf(trimmed, "|") && i + 1 <= n && _isTableSepLine(lines[i + 1])) {
+			var headers = _splitPipeRow(trimmed);
+			var rows = {};
+			i += 2;
+			while(i <= n) {
+				var rline = _string.trim(lines[i] || "");
+				if(#rline == 0 || !_string.indexOf(rline, "|")) break;
+				_table.push(rows, _splitPipeRow(rline));
+				i += 1;
+			}
+			_table.push(blocks, { kind = "table"; headers = headers; rows = rows });
+			continue;
+		}
+
+		// 水平分割线 --- / *** / ___
+		if(_isHrLine(trimmed)) {
+			_table.push(blocks, { kind = "hr" });
+			i += 1; continue;
+		}
+
+		// 标题 # / ## / ### / ####
+		if(_string.startWith(trimmed, "#### ")) {
+			_table.push(blocks, { kind = "h4"; text = _string.slice(trimmed, 6) });
+			i += 1; continue;
+		}
 		if(_string.startWith(trimmed, "### ")) {
 			_table.push(blocks, { kind = "h3"; text = _string.slice(trimmed, 5) });
 			i += 1; continue;
@@ -63,15 +236,35 @@ var _parseBlocks = function(md) {
 			i += 1; continue;
 		}
 
-		// 引用块 >
-		if(_string.startWith(trimmed, "> ")) {
-			_table.push(blocks, { kind = "quote"; text = _string.slice(trimmed, 3) });
+		// 引用块 >（合并连续引用行）
+		if(_string.startWith(trimmed, ">")) {
+			var qLines = {};
+			while(i <= n) {
+				var ql = _string.trim(lines[i] || "");
+				if(!_string.startWith(ql, ">")) break;
+				var body = _string.trim(_string.slice(ql, 2));
+				if(#body > 0) _table.push(qLines, body);
+				i += 1;
+			}
+			_table.push(blocks, { kind = "quote"; text = _string.join(qLines, '\n') });
+			continue;
+		}
+
+		// 无序列表 - / * / +
+		if(_string.startWith(trimmed, "- ") || _string.startWith(trimmed, "* ") || _string.startWith(trimmed, "+ ")) {
+			var leadSpaces = #(_string.match(line, "^([\t ]*)") || "");
+			var lvl = _min(3, _floor(leadSpaces / 2));
+			var bulletMark = (lvl > 0) ? "◦  " : "•  ";
+			_table.push(blocks, { kind = "bullet"; level = lvl; text = bulletMark ++ _string.slice(trimmed, 3) });
 			i += 1; continue;
 		}
 
-		// 列表项 - / *
-		if(_string.startWith(trimmed, "- ") || _string.startWith(trimmed, "* ")) {
-			_table.push(blocks, { kind = "bullet"; text = "•  " ++ _string.slice(trimmed, 3) });
+		// 有序列表 1. xxx
+		var numStr, itemBody = _isOrderedItem(trimmed);
+		if(numStr && itemBody) {
+			var leadSpaces = #(_string.match(line, "^([\t ]*)") || "");
+			var lvl = _min(3, _floor(leadSpaces / 2));
+			_table.push(blocks, { kind = "bullet"; level = lvl; text = numStr ++ ".  " ++ itemBody });
 			i += 1; continue;
 		}
 
@@ -81,7 +274,10 @@ var _parseBlocks = function(md) {
 		while(i <= n) {
 			var nxt = _string.trim(lines[i] || "");
 			if(#nxt == 0 || _string.startWith(nxt, "#") || _string.startWith(nxt, "```")
-				|| _string.startWith(nxt, "> ") || _string.startWith(nxt, "- ") || _string.startWith(nxt, "* ")) {
+				|| _string.startWith(nxt, ">") || _string.startWith(nxt, "- ")
+				|| _string.startWith(nxt, "* ") || _string.startWith(nxt, "+ ")
+				|| _isHrLine(nxt) || _isOrderedItem(nxt)
+				|| (_string.indexOf(nxt, "|") && i + 1 <= n && _isTableSepLine(lines[i + 1]))) {
 				break;
 			}
 			_table.push(para, nxt);
@@ -99,9 +295,11 @@ class MarkdownView {
 		this.blocks = {};
 		this.scrollY = 0;
 		this.contentH = 0;
+		this.fontScale = 1.0;
 		this.bounds = { x = 0; y = 0; w = 320; h = 500 };
 		this.cacheWidth = -1;
 		this.cacheVersion = 0;
+		this.cacheThemeKey = "";
 		this.version = 1;
 		this.layoutItems = {};
 		if(initialMd) {
@@ -120,16 +318,28 @@ class MarkdownView {
 						if(it.codeLayouts[j]) it.codeLayouts[j].release();
 					}
 				}
+				if(it.tableRows) {
+					for(ri = 1; #it.tableRows; 1) {
+						var tr = it.tableRows[ri];
+						if(tr && tr.cells) {
+							for(ci = 1; #tr.cells; 1) {
+								if(tr.cells[ci] && tr.cells[ci].tl) tr.cells[ci].tl.release();
+							}
+						}
+					}
+				}
 			}
 		}
 		this.layoutItems = {};
 	};
 
-	setMarkdown = function(md) {
-		this.source = md || "";
+	setMarkdown = function(md, keepScroll) {
+		var next = md || "";
+		if(next == this.source && #this.blocks > 0) return;
+		this.source = next;
 		this.blocks = _parseBlocks(this.source);
 		this.version += 1;
-		this.scrollY = 0;
+		if(!keepScroll) this.scrollY = 0;
 	};
 
 	appendMarkdown = function(chunk) {
@@ -140,21 +350,84 @@ class MarkdownView {
 
 	_rebuildLayouts = function(width, renderer) {
 		this.clearCache();
+		var t = ..ditide.gpui.theme.current;
 		this.cacheWidth = width;
 		this.cacheVersion = this.version;
+		this.cacheThemeKey = tostring(t.id || "") ++ "|" ++ tostring(..ditide.gpui.theme.version || 0) ++ "|" ++ tostring(this.fontScale);
 		if(!renderer || !renderer.dwrite) return;
 
 		var dw = renderer.dwrite;
-		var t = ..ditide.gpui.theme.current;
-		var innerW = _max(80, width - 24);
-		var y = 10;
+		var sc = this.fontScale || 1.0;
+		var innerW = _max(120, width - 32);
+		var y = 14;
 
 		for(i = 1; #this.blocks; 1) {
 			var blk = this.blocks[i];
-			if(blk.kind == "code") {
-				var lineH = 18.0;
+			if(blk.kind == "hr") {
+				_table.push(this.layoutItems, { kind = "hr"; y = y; h = 12 });
+				y += 16;
+			} elseif(blk.kind == "table") {
+				var nCols = _max(1, #blk.headers);
+				for(ri = 1; #blk.rows; 1) {
+					if(#blk.rows[ri] > nCols) nCols = #blk.rows[ri];
+				}
+				// 按每列样本长度分配更合理的列宽比例（防止窄列撑爆或宽列过挤）
+				var colWeights = {};
+				var sumW = 0;
+				for(ci = 1; nCols; 1) {
+					var maxLen = _max(4, #(blk.headers[ci] || ""));
+					for(ri = 1; _min(12, #blk.rows); 1) {
+						var cl = #(blk.rows[ri][ci] || "");
+						if(cl > maxLen) maxLen = cl;
+					}
+					var wgt = _min(48, _max(8, maxLen));
+					colWeights[ci] = wgt;
+					sumW += wgt;
+				}
+				var colWidths = {};
+				var usedW = 0;
+				for(ci = 1; nCols; 1) {
+					var cw = (ci == nCols) ? _max(48, innerW - usedW) : _max(48, _floor(innerW * colWeights[ci] / sumW));
+					colWidths[ci] = cw;
+					usedW += cw;
+				}
+
+				var tfHdr  = dw.getTextFormat(t.fontUi, 11.5 * sc, 700, 0, 0/*WRAP*/, 0, 0);
+				var tfCell = dw.getTextFormat(t.fontUi, 11.5 * sc, 400, 0, 0/*WRAP*/, 0, 0);
+				var tableRows = {};
+				var totalTH = 0;
+
+				var buildRow = function(cellsRaw, isHeader) {
+					var rowCells = {};
+					var maxH = _floor(22 * sc);
+					for(ci = 1; nCols; 1) {
+						var rawCell = cellsRaw[ci] || "";
+						var plain, spans = _parseInline(rawCell);
+						var cw = _max(24, (colWidths[ci] || 80) - 14);
+						var tf = isHeader ? tfHdr : tfCell;
+						var tl = tf ? dw.createLayout(plain, tf, cw, 4000.0) : null;
+						if(tl) _applyInlineSpans(tl, spans, renderer, t);
+						var m = tl ? tl.getMetrics() : null;
+						var ch = m ? _floor(m.height + 12) : _floor(24 * sc);
+						if(ch > maxH) maxH = ch;
+						rowCells[ci] = { tl = tl; w = colWidths[ci] };
+					}
+					_table.push(tableRows, { isHeader = isHeader; yOff = totalTH; h = maxH; cells = rowCells });
+					totalTH += maxH;
+				};
+
+				buildRow(blk.headers, true);
+				for(ri = 1; #blk.rows; 1) buildRow(blk.rows[ri], false);
+
+				_table.push(this.layoutItems, {
+					kind = "table"; y = y; h = totalTH; w = usedW;
+					colWidths = colWidths; tableRows = tableRows;
+				});
+				y += totalTH + 12;
+			} elseif(blk.kind == "code") {
+				var lineH = _floor(18.5 * sc);
 				var codeLayouts = {};
-				var tfCode = dw.getTextFormat(t.fontMono, 12.0, 400, 0, 1/*NO_WRAP*/, 0, 2);
+				var tfCode = dw.getTextFormat(t.fontMono, 12.0 * sc, 400, 0, 1/*NO_WRAP*/, 0, 2);
 				for(li = 1; #blk.lines; 1) {
 					var ln = blk.lines[li];
 					var tl = null;
@@ -181,29 +454,34 @@ class MarkdownView {
 					kind = "code"; lang = blk.lang; y = y; h = boxH;
 					lineH = lineH; codeLayouts = codeLayouts;
 				});
-				y += boxH + 10;
+				y += boxH + 12;
 			} else {
-				var fSize = 12.5;
+				var fSize = 13.0 * sc;
 				var fWeight = 400;
 				var color = t.textPrimary;
 				var padLeft = 0;
-				if(blk.kind == "h1") { fSize = 16.0; fWeight = 700; color = t.textAccent; }
-				elseif(blk.kind == "h2") { fSize = 14.0; fWeight = 600; color = t.textPrimary; }
-				elseif(blk.kind == "h3") { fSize = 13.0; fWeight = 600; color = t.info; }
-				elseif(blk.kind == "quote") { fSize = 12.0; color = t.textSecondary; padLeft = 10; }
-				elseif(blk.kind == "bullet") { fSize = 12.5; color = t.textPrimary; padLeft = 6; }
+				if(blk.kind == "h1") { fSize = 19.0 * sc; fWeight = 700; color = t.textAccent; }
+				elseif(blk.kind == "h2") { fSize = 16.0 * sc; fWeight = 700; color = t.textPrimary; }
+				elseif(blk.kind == "h3") { fSize = 14.0 * sc; fWeight = 600; color = t.info; }
+				elseif(blk.kind == "h4") { fSize = 13.0 * sc; fWeight = 600; color = t.textSecondary; }
+				elseif(blk.kind == "quote") { fSize = 12.5 * sc; color = t.textSecondary; padLeft = 14; }
+				elseif(blk.kind == "bullet") { fSize = 13.0 * sc; color = t.textPrimary; padLeft = 8 + (blk.level || 0) * 16; }
 
+				var plain, spans = _parseInline(blk.text);
 				var tf = dw.getTextFormat(t.fontUi, fSize, fWeight, 0, 0/*WRAP*/, 0, 0);
-				var tl = tf ? dw.createLayout(blk.text, tf, _max(60, innerW - padLeft), 10000.0) : null;
+				var tl = tf ? dw.createLayout(plain, tf, _max(60, innerW - padLeft), 10000.0) : null;
+				if(tl) _applyInlineSpans(tl, spans, renderer, t);
 				var m = tl ? tl.getMetrics() : null;
-				var h = m ? _floor(m.height + 2.0) : 20;
+				var h = m ? _floor(m.height + 3.0) : _floor(20 * sc);
+				var hasRule = (blk.kind == "h1" || blk.kind == "h2");
 				_table.push(this.layoutItems, {
-					kind = blk.kind; y = y; h = h; padLeft = padLeft; color = color; tl = tl;
+					kind = blk.kind; y = y; h = h + (hasRule ? 6 : 0);
+					padLeft = padLeft; color = color; tl = tl; hasRule = hasRule;
 				});
-				y += h + ((blk.kind == "h1" || blk.kind == "h2") ? 10 : 7);
+				y += h + (hasRule ? 14 : 8);
 			}
 		}
-		this.contentH = y + 12;
+		this.contentH = y + 20;
 	};
 
 	renderElement = function(win, id) {
@@ -211,46 +489,85 @@ class MarkdownView {
 		var t = ..ditide.gpui.theme.current;
 		return ..ditide.gpui.div()
 			.setId(id || "markdown-view")
-			.flex1().bg(t.bgSidebar).clip()
-			.onWheel(function(delta) {
-				var step = (delta > 0 ? -1 : 1) * 36;
+			.flex1().bg(t.bgEditor).clip()
+			.onWheel(function(delta, mx, my, mods) {
+				if(mods && mods.ctrl) {
+					me.fontScale = _max(0.75, _min(1.85, me.fontScale + (delta > 0 ? 0.1 : -0.1)));
+					me.version += 1;
+					return;
+				}
+				var step = (delta > 0 ? -1 : 1) * 42;
 				var maxSc = _max(0, me.contentH - me.bounds.h);
 				me.scrollY = _max(0, _min(maxSc, me.scrollY + step));
 			})
 			.onPaint(function(b, scene, w) {
 				me.bounds = b;
+				var curT = ..ditide.gpui.theme.current;
 				var renderer = w ? w.renderer : null;
-				if(me.cacheVersion != me.version || ..math.abs(me.cacheWidth - b.w) > 4) {
+				var tKey = tostring(curT.id || "") ++ "|" ++ tostring(..ditide.gpui.theme.version || 0) ++ "|" ++ tostring(me.fontScale);
+				if(me.cacheVersion != me.version || me.cacheThemeKey != tKey || ..math.abs(me.cacheWidth - b.w) > 4) {
 					me._rebuildLayouts(b.w, renderer);
 				}
 				var maxSc = _max(0, me.contentH - b.h);
 				if(me.scrollY > maxSc) me.scrollY = maxSc;
+
+				var lx = b.x + 16;
+				var cwMax = _max(120, b.w - 32);
 
 				for(i = 1; #me.layoutItems; 1) {
 					var it = me.layoutItems[i];
 					var dy = b.y + it.y - me.scrollY;
 					if(dy + it.h < b.y || dy > b.y + b.h) continue;
 
-					if(it.kind == "code") {
-						var cx = b.x + 12;
-						var cw = _max(60, b.w - 24);
-						scene.quad(cx, dy, cw, it.h, t.bgEditor, 6, t.border, 1.0);
-						scene.quad(cx, dy, cw, 22, t.bgTitleBar, 6, null, 0);
-						scene.text(_string.upper(it.lang || "CODE"), cx + 10, dy, 120, 22, t.textMuted, t.fontMono, 10.5, 600, 0, 0, 2, true);
-						scene.pushClip(cx + 8, dy + 24, cw - 16, it.h - 28);
+					if(it.kind == "hr") {
+						scene.line(lx, dy + 6, lx + cwMax, dy + 6, curT.border, 1.0);
+					} elseif(it.kind == "table") {
+						var tw = _min(cwMax, it.w);
+						scene.quad(lx, dy, tw, it.h, curT.bgPanel, 5, curT.border, 1.0);
+						for(ri = 1; #it.tableRows; 1) {
+							var tr = it.tableRows[ri];
+							var ry = dy + tr.yOff;
+							if(ry + tr.h < b.y || ry > b.y + b.h) continue;
+							if(tr.isHeader) {
+								scene.quad(lx + 1, ry + 1, tw - 2, tr.h - 1, curT.bgPanel2, 4, null, 0);
+							} elseif((ri % 2) == 1) {
+								scene.quad(lx + 1, ry, tw - 2, tr.h, 0x0DFFFFFF, 0, null, 0);
+							}
+							if(ri > 1) {
+								scene.line(lx, ry, lx + tw, ry, curT.borderSubtle, 1.0);
+							}
+							var cx = lx;
+							for(ci = 1; #tr.cells; 1) {
+								var cell = tr.cells[ci];
+								if(ci > 1) scene.line(cx, ry, cx, ry + tr.h, curT.borderSubtle, 1.0);
+								if(cell.tl) {
+									scene.textLayout(cx + 7, ry + 6, cell.tl, tr.isHeader ? curT.textAccent : curT.textPrimary);
+								}
+								cx += cell.w;
+							}
+						}
+					} elseif(it.kind == "code") {
+						scene.quad(lx, dy, cwMax, it.h, curT.bgPanel, 6, curT.border, 1.0);
+						scene.quad(lx, dy, cwMax, 22, curT.bgPanel2, 6, null, 0);
+						scene.text(_string.upper(it.lang || "CODE"), lx + 10, dy, 120, 22, curT.textMuted, curT.fontMono, 10.5, 600, 0, 0, 2, true);
+						scene.pushClip(lx + 8, dy + 24, cwMax - 16, it.h - 28);
 						for(li = 1; #it.codeLayouts; 1) {
 							var cl = it.codeLayouts[li];
 							if(cl) {
-								scene.textLayout(cx + 10, dy + 25 + (li - 1) * it.lineH, cl, t.synPlain);
+								scene.textLayout(lx + 10, dy + 25 + (li - 1) * it.lineH, cl, curT.synPlain);
 							}
 						}
 						scene.popClip();
 					} else {
 						if(it.kind == "quote") {
-							scene.quad(b.x + 12, dy + 1, 3, it.h - 2, t.accent, 1, null, 0);
+							scene.quad(lx, dy, cwMax, it.h, 0x123B82F6, 4, null, 0);
+							scene.quad(lx, dy + 1, 3, it.h - 2, curT.accent, 1, null, 0);
 						}
 						if(it.tl) {
-							scene.textLayout(b.x + 12 + (it.padLeft || 0), dy, it.tl, it.color);
+							scene.textLayout(lx + (it.padLeft || 0), dy, it.tl, it.color);
+						}
+						if(it.hasRule) {
+							scene.line(lx, dy + it.h - 2, lx + cwMax, dy + it.h - 2, curT.borderSubtle, 1.0);
 						}
 					}
 				}
