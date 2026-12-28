@@ -359,12 +359,20 @@ var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, 
 	var isSafeRel = function(p) {
 		if(..type(p) != "string" || #p == 0 || #p > 240) return false;
 		if(..string.indexOf(p, '\0') != null || ..string.indexOf(p, '\\') != null || ..string.indexOf(p, ':') != null) return false;
-		if(..string.startWith(p, "/") || ..string.endWith(p, "/")) return false;
+		if(..string.startWith(p, "/") || ..string.endWith(p, "/") || ..string.endWith(p, " ") || ..string.endWith(p, ".")) return false;
 		if(p == ".." || ..string.startWith(p, "../") || ..string.endWith(p, "/..") || ..string.indexOf(p, "/../") != null) return false;
 		if(p == "launcher.exe") return true;
 		var allow = { "bin/"; "ide/"; "lib/"; "help/"; "plugins/"; "example/" };
 		for(i = 1; #allow; 1) if(..string.startWith(p, allow[i])) return true;
 		return false;
+	};
+	var isValidHex = function(h, exactLen) {
+		return (..type(h) == "string") && (#h == exactLen) && (..string.find(h, "^[0-9a-f]+$") != null);
+	};
+	var isSafeHttpUrl = function(u) {
+		if(..type(u) != "string" || #u < 10 || #u > 240) return false;
+		if(..string.find(u, '[\r\n\t\0 @]') != null) return false;
+		return ..string.startWith(u, "http://") || ..string.startWith(u, "https://");
 	};
 	var isBin = function(p) { return (p == "launcher.exe") || ..string.startWith(p, "bin/"); };
 
@@ -543,12 +551,20 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	var isSafeRel = function(p) {
 		if(..type(p) != "string" || #p == 0 || #p > 240) return false;
 		if(..string.indexOf(p, '\0') != null || ..string.indexOf(p, '\\') != null || ..string.indexOf(p, ':') != null) return false;
-		if(..string.startWith(p, "/") || ..string.endWith(p, "/")) return false;
+		if(..string.startWith(p, "/") || ..string.endWith(p, "/") || ..string.endWith(p, " ") || ..string.endWith(p, ".")) return false;
 		if(p == ".." || ..string.startWith(p, "../") || ..string.endWith(p, "/..") || ..string.indexOf(p, "/../") != null) return false;
 		if(p == "launcher.exe") return true;
 		var allow = { "bin/"; "ide/"; "lib/"; "help/"; "plugins/"; "example/" };
 		for(i = 1; #allow; 1) if(..string.startWith(p, allow[i])) return true;
 		return false;
+	};
+	var isValidHex = function(h, exactLen) {
+		return (..type(h) == "string") && (#h == exactLen) && (..string.find(h, "^[0-9a-f]+$") != null);
+	};
+	var isSafeHttpUrl = function(u) {
+		if(..type(u) != "string" || #u < 10 || #u > 240) return false;
+		if(..string.find(u, '[\r\n\t\0 @]') != null) return false;
+		return ..string.startWith(u, "http://") || ..string.startWith(u, "https://");
 	};
 	var urlEncComp = function(s) {
 		var raw = tostring(s || "");
@@ -628,11 +644,31 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 
 		var dlUrl;
 		if(plan.channel == "github") {
-			dlUrl = "https://raw.githubusercontent.com/" ++ tostring(plan.repo || "cry-enginee/DIT")
-				++ "/" ++ tostring(plan.remoteCommit || "main") ++ "/" ++ urlEncPath(rel);
+			var commitSha = ..string.lower(tostring(plan.remoteCommit || ""));
+			if(!isValidHex(commitSha, 40)) {
+				http.close();
+				_finish({ ok = false; error = "安全拦截：GitHub 提交哈希格式非法" });
+				return;
+			}
+			// 强制锁定官方仓库名，不信任外部 plan.repo 字段
+			dlUrl = "https://raw.githubusercontent.com/cry-enginee/DIT/" ++ commitSha ++ "/" ++ urlEncPath(rel);
 		} else {
-			dlUrl = ..string.trimright(tostring(plan.hubUrl || ""), "/")
-				++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
+			var baseU = ..string.trimright(tostring(plan.hubUrl || ""), "/");
+			if(!isSafeHttpUrl(baseU)) {
+				http.close();
+				_finish({ ok = false; error = "安全拦截：镜像源 URL 协议或格式非法" });
+				return;
+			}
+			dlUrl = baseU ++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
+		}
+
+		// 强校验预期哈希必须存在且长度合法（严禁空哈希绕过完整性校验！）
+		var wantHash = ..string.lower(tostring(it.hash || ""));
+		var wantLen = (it.hashAlg == "git-sha1") ? 40 : 64;
+		if(!isValidHex(wantHash, wantLen)) {
+			http.close();
+			_finish({ ok = false; error = "安全拦截：清单缺少合法完整性哈希 (" ++ rel ++ ")" });
+			return;
 		}
 
 		var body, errB, sc = http.request(dlUrl, null, null, null, null, "GET");
@@ -642,8 +678,7 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 			return;
 		}
 		var gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
-		var wantHash = ..string.lower(tostring(it.hash || ""));
-		if(#wantHash > 0 && gotHash != wantHash) {
+		if(gotHash != wantHash) {
 			http.close();
 			_finish({ ok = false; error = "完整性校验失败 (哈希不匹配): " ++ rel });
 			return;
@@ -694,10 +729,16 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 
 	var swapScript = "";
 	if(stagedBins > 0) {
+		// 校验安装路径不含 cmd.exe 批处理元字符，杜绝批处理命令注入
+		if(..string.find(installRoot, '["&|<>%^!\r\n]') != null) {
+			_finish({ ok = false; error = "安全拦截：安装目录包含不安全的 Shell 字符，无法自动生成重启替换脚本，请手动从 .update_staging/ 复制覆盖" });
+			return;
+		}
 		swapScript = ..io.joinpath(stageDir, "apply_update.cmd");
 		var launcher = ..io.joinpath(installRoot, "launcher.exe");
 		var relaunch = ..io.exist(launcher) ? ('start "" "' ++ launcher ++ '"') : "";
 		var cmdBody = '@echo off\r\n'
+			++ 'setlocal DisableDelayedExpansion\r\n'
 			++ 'chcp 65001 >nul\r\n'
 			++ 'timeout /t 2 /nobreak >nul\r\n'
 			++ 'if exist "' ++ installRoot ++ '\\bin" (mkdir "' ++ backupDir ++ '\\bin" >nul 2>&1 & xcopy /E /Y /I "' ++ installRoot ++ '\\bin\\*" "' ++ backupDir ++ '\\bin\\" >nul 2>&1)\r\n'
@@ -749,6 +790,14 @@ class HubClient {
 	setHubUrl = function(url) {
 		var u = _string.trimright(_string.trim(tostring(url || "")), "/");
 		if(#u == 0) u = _defaultHubUrl;
+		if(!(_string.startWith(u, "http://") || _string.startWith(u, "https://")) || _string.find(u, '[\r\n\t\0 @]') != null) {
+			return this.getHubUrl();
+		}
+		var prev = this.getHubUrl();
+		if(_string.lower(prev) != _string.lower(u)) {
+			// 切换不同服务器地址时自动清除旧服务器令牌，防止令牌跨域泄露
+			this.saveAuth("", "", "");
+		}
 		if(this.settings) { this.settings.set("hubUrl", u); this.settings.save(); }
 		return u;
 	};
@@ -798,6 +847,12 @@ class HubClient {
 	};
 
 	logout = function() {
+		var tok = this.getToken();
+		if(#tok > 0) {
+			try {
+				_httpJson("POST", this.getHubUrl() ++ "/api/v1/auth/logout", {}, { ["Authorization"] = "Bearer " ++ tok }, 4000);
+			} catch(e) {}
+		}
 		this.saveAuth("", "", "");
 	};
 
@@ -1046,8 +1101,12 @@ class HubClient {
 
 	launchSwapper = function() {
 		if(!this.pendingSwapScript || !_io.exist(this.pendingSwapScript)) return false;
+		var fullSwap = _io.fullpath(this.pendingSwapScript);
+		var expectSwap = _io.fullpath(_io.joinpath(this.getInstallRoot(), ".update_staging\apply_update.cmd"));
+		if(_string.lower(fullSwap) != _string.lower(expectSwap)) return false;
+		if(_string.find(fullSwap, '["&|<>%^!\r\n]') != null) return false;
 		try {
-			..process.execute("cmd.exe", '/c start "" /min "' ++ this.pendingSwapScript ++ '"', "open", 0);
+			..process.execute("cmd.exe", '/c start "" /min "' ++ fullSwap ++ '"', "open", 0);
 			return true;
 		} catch(e) {
 			return false;
