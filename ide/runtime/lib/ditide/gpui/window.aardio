@@ -60,11 +60,21 @@ try {
 	_apiDwmExtendFrame = dwm.api("DwmExtendFrameIntoClientArea", "int(addr hwnd, struct margins)");
 } catch(e) {}
 var _apiGetDpiForWindow  = null;
+var _apiGetSysMetricsForDpi = null;
 try {
 	var apiSetDpiCtx = _u32.api("SetProcessDpiAwarenessContext", "bool(addr ctx)");
 	if(apiSetDpiCtx) apiSetDpiCtx(-4/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
 	_apiGetDpiForWindow = _u32.api("GetDpiForWindow", "INT(addr hwnd)");
+	_apiGetSysMetricsForDpi = _u32.api("GetSystemMetricsForDpi", "int(int idx, INT dpi)");
 } catch(e) {}
+
+var _getSysMetricForDpi = function(idx, dpi) {
+	if(_apiGetSysMetricsForDpi) {
+		var d = ..math.floor((dpi && dpi >= 72 ? dpi : 96) + 0.5);
+		return _apiGetSysMetricsForDpi(idx, d);
+	}
+	return _apiGetSysMetrics(idx);
+};
 
 var _apiQpc              = _k32.api("QueryPerformanceCounter", "bool(LONG64& v)");
 var _apiQpf              = _k32.api("QueryPerformanceFrequency", "bool(LONG64& v)");
@@ -138,6 +148,8 @@ class Window {
 			border = "resizable";
 			bgcolor = 0x14171D;
 		);
+		this.form.disableDpiScaling = true;
+		this.form.dpiInited = true;
 		this.hwnd = this.form.hwnd;
 		// 复用官方 DIT 图标（任务栏 / Alt+Tab）：优先从已嵌入图标的自身 EXE 提取，其次加载 assets\dit.ico
 		var hIconBig = 0;
@@ -246,6 +258,7 @@ class Window {
 		this.onClose = opts.onClose;
 		this.onFrame = opts.onFrame;
 		this.onTick = opts.onTick;
+		this.onDpiChanged = opts.onDpiChanged;
 		this.forceClosing = false;
 		this.inOnFrame = false;
 
@@ -254,7 +267,7 @@ class Window {
 			if(msg == 0x0083/*WM_NCCALCSIZE*/ && me.frameless && wParam != 0) {
 				if(_apiIsZoomed(hwnd)) {
 					// 最大化时内缩系统不可见边框，防止顶栏/底栏被屏幕边缘裁切
-					var pad = (_apiGetSysMetrics(32/*SM_CXSIZEFRAME*/) || 4) + (_apiGetSysMetrics(92/*SM_CXPADDEDBORDER*/) || 4);
+					var pad = (_getSysMetricForDpi(32/*SM_CXSIZEFRAME*/, me.dpi) || 4) + (_getSysMetricForDpi(92/*SM_CXPADDEDBORDER*/, me.dpi) || 4);
 					var rcp = _raw.convert(..topointer(lParam), { int l; int t; int r; int b });
 					rcp.l += pad; rcp.t += pad; rcp.r -= pad; rcp.b -= pad;
 					_raw.copy(..topointer(lParam), rcp, 16);
@@ -266,7 +279,7 @@ class Window {
 				var sy = _signedHi16(lParam);
 				var okW, wrc = _apiGetWindowRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
 				if(okW && !_apiIsZoomed(hwnd)) {
-					var bw = 6;
+					var bw = ..math.max(4, ..math.floor(6 * (me.dpiScale || 1.0) + 0.5));
 					var onL = (sx >= wrc.l && sx < wrc.l + bw);
 					var onR = (sx <= wrc.r && sx > wrc.r - bw);
 					var onT = (sy >= wrc.t && sy < wrc.t + bw);
@@ -322,14 +335,27 @@ class Window {
 			if(msg == 0x02E0/*WM_DPICHANGED*/) {
 				var newDpi = wParam & 0xFFFF;
 				if(newDpi >= 72) {
+					var prevScale = me.dpiScale || 1.0;
 					me.dpi = newDpi * 1.0;
 					me.dpiScale = me.dpi / 96.0;
 					me.renderer.setDpi(me.dpi);
+					if(lParam) {
+						var sug = _raw.convert(..topointer(lParam), { int l; int t; int r; int b });
+						if(sug && sug.r > sug.l && sug.b > sug.t) {
+							_apiSetWindowPos(hwnd, 0, sug.l, sug.t, sug.r - sug.l, sug.b - sug.t, 0x0004/*SWP_NOZORDER*/ | 0x0010/*SWP_NOACTIVATE*/);
+							if(!_apiIsZoomed(hwnd)) {
+								me.normalBounds = { x = sug.l; y = sug.t; w = sug.r - sug.l; h = sug.b - sug.t };
+							}
+						}
+					}
 					var okR, rNow = _apiGetClientRect(hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
 					if(okR && rNow.r > 0 && rNow.b > 0) {
 						me.width = ..math.max(1, ..math.floor(rNow.r / me.dpiScale));
 						me.height = ..math.max(1, ..math.floor(rNow.b / me.dpiScale));
 						me.renderer.resize(rNow.r, rNow.b);
+					}
+					if(me.onDpiChanged) {
+						try { me.onDpiChanged(me.dpi, me.dpiScale, prevScale); } catch(e) { if(me.onError) me.onError("onDpiChanged", tostring(e)); }
 					}
 					me.requestFrame();
 				}
@@ -596,10 +622,11 @@ class Window {
 	syncImePosition = function() {
 		var himc = _apiImmGetContext(this.hwnd);
 		if(!himc) return;
+		var sc = this.dpiScale || 1.0;
 		var cf = {
 			INT dwStyle = 0x0002/*CFS_POINT*/;
-			int ptX = this.imeX;
-			int ptY = this.imeY;
+			int ptX = ..math.floor((this.imeX || 0) * sc + 0.5);
+			int ptY = ..math.floor((this.imeY || 0) * sc + 0.5);
 			int rcL = 0; int rcT = 0; int rcR = 0; int rcB = 0;
 		};
 		_apiImmSetCompWindow(himc, cf);
