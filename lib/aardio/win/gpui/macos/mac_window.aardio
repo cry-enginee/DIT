@@ -1,0 +1,503 @@
+// DIT 标准库：win.gpui.macos.mac_window（macOS AppKit GPUI 独立窗口宿主）
+
+import win.gpui.macos.cg_renderer;
+import win.gpui.theme;
+import win.gpui.scene;
+import win.gpui.layout;
+import win.gpui.input;
+
+namespace win.gpui.macos;
+
+var _math = ..math;
+var _timeTick = (..time && ..time.tick) ? ..time.tick : null;
+
+var _nowMs = function() {
+	return _timeTick ? (_timeTick() * 1.0) : 0.0;
+};
+
+var EV_CLOSE       = 1;
+var EV_DESTROY     = 2;
+var EV_RESIZE      = 3;
+var EV_TIMER       = 6;
+var EV_PAINT       = 12;
+var EV_MOUSE_MOVE  = 13;
+var EV_MOUSE_DOWN  = 14;
+var EV_MOUSE_UP    = 15;
+var EV_MOUSE_WHEEL = 17;
+var EV_KEY_DOWN    = 18;
+
+var _macKeyToVk = {
+	[0]   = 65;  [11] = 66;  [8]  = 67;  [2]  = 68;
+	[14]  = 69;  [3]  = 70;  [5]  = 71;  [4]  = 72;
+	[34]  = 73;  [38] = 74;  [40] = 75;  [37] = 76;
+	[46]  = 77;  [45] = 78;  [31] = 79;  [35] = 80;
+	[12]  = 81;  [15] = 82;  [1]  = 83;  [17] = 84;
+	[32]  = 85;  [9]  = 86;  [13] = 87;  [7]  = 88;
+	[16]  = 89;  [6]  = 90;
+	[29]  = 48;  [18] = 49;  [19] = 50;  [20] = 51;
+	[21]  = 52;  [23] = 53;  [22] = 54;  [26] = 55;
+	[28]  = 56;  [25] = 57;
+	[36]  = 13;  [76] = 13;  [48] = 9;   [49] = 32;
+	[51]  = 8;   [117] = 46; [53] = 27;
+	[123] = 37;  [124] = 39; [125] = 40; [126] = 38;
+	[115] = 36;  [119] = 35; [116] = 33; [121] = 34;
+	[43]  = 188; [47] = 190; [44] = 191; [42] = 220;
+	[50]  = 192; [27] = 189; [24] = 187;
+	[122] = 112; [120] = 113; [99] = 114; [118] = 115;
+	[96]  = 116; [97] = 117;  [98] = 118; [100] = 119;
+	[101] = 120; [109] = 121; [103]= 122; [111] = 123;
+};
+
+class MacWindow {
+	ctor(opts) {
+		opts = opts || {};
+		var mac = opts.macApi || ..macos;
+		if(!mac || !mac.ui || !mac.gfx) {
+			return null, "E_UNSUPPORTED_PLATFORM: macOS GUI runtime (..macos.ui / ..macos.gfx) is not available";
+		}
+		this.mac = mac;
+		this.ui = mac.ui;
+
+		var w = opts.width || 1280;
+		var h = opts.height || 800;
+		var title = opts.title || "GPUI Window";
+		this.frameless = (opts.frameless !== false);
+		this.captionH = opts.captionH || 36;
+
+		this.ui.appInit();
+		var sw, sh = 1440, 900;
+		if(this.ui.screenSize) {
+			var s1, s2 = this.ui.screenSize();
+			if(s1 && s1 > 320) sw = s1;
+			if(s2 && s2 > 240) sh = s2;
+		}
+		if(w > sw - 32) w = _math.max(900, sw - 32);
+		if(h > sh - 64) h = _math.max(600, sh - 64);
+		var winX = (opts.x !== null) ? opts.x : _math.max(0, _math.floor((sw - w) * 0.5));
+		var winY = (opts.y !== null) ? opts.y : _math.max(24, _math.floor((sh - h) * 0.5));
+
+		var styleFlags = this.frameless ? 0x0003 : 0x0001;
+		this.hwnd = this.ui.createWindow(title, winX, winY, w, h, styleFlags);
+		if(!this.hwnd) return null, "macos.ui.createWindow failed";
+
+		if(this.ui.setMinMax) this.ui.setMinMax(this.hwnd, 800, 520, 0, 0);
+		if(this.ui.setShadow) this.ui.setShadow(this.hwnd, 1, 10.0);
+
+		this.width = w;
+		this.height = h;
+		this.dpi = 96.0;
+		this.dpiScale = 1.0;
+		this.normalBounds = { x = winX; y = winY; w = w; h = h };
+		this.maximized = false;
+
+		var renderer, rErr = ..win.gpui.macos.CgRenderer(this.hwnd, w, h, mac.gfx);
+		if(!renderer) {
+			this.ui.destroyWindow(this.hwnd);
+			return null, rErr;
+		}
+		this.renderer = renderer;
+		this.dwrite = renderer.dwrite;
+		this.scene = ..win.gpui.Scene();
+		this.hitboxes = ..win.gpui.HitboxTree();
+
+		this.hoveredId = null;
+		this.hoveredBounds = null;
+		this.mouseX = 0;
+		this.mouseY = 0;
+		this.cursorKind = "arrow";
+		this.mouseDown = false;
+		this.activeDragHandler = null;
+		this.imeX = 120;
+		this.imeY = 120;
+		this.caretVisible = true;
+		this.dirty = true;
+		this.layoutDirty = true;
+		this.cachedRoot = null;
+		this.cachedOverlay = null;
+		this.retainedLayoutHits = 0;
+
+		this.frameCount = 0;
+		this.lastFrameMs = 0.0;
+		this.lastLayoutMs = 0.0;
+		this.lastPaintMs = 0.0;
+		this.lastFlushMs = 0.0;
+		this.lastPrimCount = 0;
+		this.fps = 60;
+
+		this.onBuildView = opts.onBuildView;
+		this.onBuildOverlay = opts.onBuildOverlay;
+		this.onInterceptClick = opts.onInterceptClick;
+		this.onInterceptHover = opts.onInterceptHover;
+		this.onPaintTop = opts.onPaintTop;
+		this.onGetTooltip = opts.onGetTooltip;
+		this.onKeyDown = opts.onKeyDown;
+		this.onChar = opts.onChar;
+		this.onError = opts.onError;
+		this.onDropFiles = opts.onDropFiles;
+		this.lastCallbackError = null;
+		this.onBeforeClose = opts.onBeforeClose;
+		this.onClose = opts.onClose;
+		this.onFrame = opts.onFrame;
+		this.onTick = opts.onTick;
+		this.forceClosing = false;
+		this.closed = false;
+		this.inOnFrame = false;
+
+		this.timerCaretId = 0;
+		this.timerTickId = 0;
+
+		var me = this;
+		this._eventHandler = function(kind, hid, p1, p2, text) {
+			if(kind == EV_PAINT && hid == me.hwnd) {
+				me.renderFrame();
+				return 1;
+			}
+			if(kind == EV_RESIZE && hid == me.hwnd) {
+				var nw = _math.max(1, tonumber(p1) || me.width);
+				var nh = _math.max(1, tonumber(p2) || me.height);
+				me.width = nw;
+				me.height = nh;
+				me.renderer.resize(nw, nh);
+				me.requestFrame();
+				return 1;
+			}
+			if(kind == EV_MOUSE_MOVE && hid == me.hwnd) {
+				var mx = tonumber(p1) || 0;
+				var my = tonumber(p2) || 0;
+				me.mouseX = mx;
+				me.mouseY = my;
+				var dragging = (text == "1") || me.mouseDown;
+				if(dragging && me.activeDragHandler) {
+					try { me.activeDragHandler(mx, my, true); } catch(e) { me._reportCallbackError("onMouseMove", e); }
+					me.requestFrame();
+					return 1;
+				}
+				var interceptRepaint = false;
+				if(me.onInterceptHover) {
+					var hChg, fCur, fId, fBounds = false, null, null, null;
+					try { hChg, fCur, fId, fBounds = me.onInterceptHover(mx, my, me); } catch(e) { me._reportCallbackError("onInterceptHover", e); }
+					if(fCur) {
+						me.cursorKind = fCur;
+						var prevId = me.hoveredId;
+						me.hoveredId = fId;
+						me.hoveredBounds = fBounds;
+						if(hChg || prevId != fId) me.requestRepaint();
+						return 1;
+					}
+					if(hChg) interceptRepaint = true;
+				}
+				var box = me.hitboxes.hitTest(mx, my, null);
+				var newHover = box ? box.id : null;
+				me.cursorKind = (box && box.cursor) ? box.cursor : "arrow";
+				me.hoveredBounds = box ? { x = box.x; y = box.y; w = box.w; h = box.h } : null;
+				if(box && box.handlers && box.handlers.onMouseMove) {
+					try { box.handlers.onMouseMove(mx, my, false); } catch(e) { me._reportCallbackError("onMouseMove", e); }
+				}
+				if(newHover != me.hoveredId) {
+					me.hoveredId = newHover;
+					me.requestFrame();
+				} elseif(interceptRepaint) {
+					me.requestRepaint();
+				}
+				return 1;
+			}
+			if(kind == EV_MOUSE_DOWN && hid == me.hwnd) {
+				var mx = tonumber(p1) || 0;
+				var my = tonumber(p2) || 0;
+				me.mouseX = mx;
+				me.mouseY = my;
+				var btn = tonumber(text) || 1;
+				if(btn == 1 && me.onInterceptClick) {
+					var consumed = false;
+					try { consumed = me.onInterceptClick(mx, my, me); } catch(e) { me._reportCallbackError("onInterceptClick", e); }
+					if(consumed) {
+						me.requestFrame();
+						return 1;
+					}
+				}
+				if(btn == 2) {
+					var boxR = me.hitboxes.hitTest(mx, my, "onRightClick");
+					if(boxR && boxR.handlers && boxR.handlers.onRightClick) {
+						try { boxR.handlers.onRightClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onRightClick", e); }
+						me.requestFrame();
+					}
+					return 1;
+				}
+				me.mouseDown = true;
+				me.caretVisible = true;
+				if(me.frameless && my >= 0 && my <= me.captionH) {
+					var anyBtn = me.hitboxes.hitTest(mx, my, "onClick") || me.hitboxes.hitTest(mx, my, "onMouseDown");
+					if(!anyBtn && me.ui.hitAction) {
+						me.ui.hitAction(me.hwnd, 2/*HTCAPTION*/);
+						return 1;
+					}
+				}
+				var boxDown = me.hitboxes.hitTest(mx, my, "onMouseDown");
+				if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
+					try { boxDown.handlers.onMouseDown(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onMouseDown", e); }
+					if(boxDown.handlers.onMouseMove) me.activeDragHandler = boxDown.handlers.onMouseMove;
+					me.requestFrame();
+					return 1;
+				}
+				var boxClick = me.hitboxes.hitTest(mx, my, "onClick");
+				if(boxClick && boxClick.handlers && boxClick.handlers.onClick) {
+					try { boxClick.handlers.onClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onClick", e); }
+					me.requestFrame();
+				}
+				return 1;
+			}
+			if(kind == EV_MOUSE_UP && hid == me.hwnd) {
+				me.mouseDown = false;
+				me.activeDragHandler = null;
+				return 1;
+			}
+			if(kind == EV_MOUSE_WHEEL && hid == me.hwnd) {
+				var mx = tonumber(p1) || (me.width * 0.5);
+				var my = tonumber(p2) || (me.height * 0.5);
+				var dy = tonumber(text) || 0;
+				var delta = _math.floor(dy * 40);
+				if(delta == 0) delta = (dy >= 0) ? 120 : -120;
+				var box = me.hitboxes.hitTest(mx, my, "onWheel");
+				if(box && box.handlers && box.handlers.onWheel) {
+					try { box.handlers.onWheel(delta, mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onWheel", e); }
+					me.requestRepaint();
+				}
+				return 1;
+			}
+			if(kind == EV_KEY_DOWN && hid == me.hwnd) {
+				var rawKc = tonumber(p1) || 0;
+				var vk = _macKeyToVk[rawKc] || rawKc;
+				var mods = me.getModifiers();
+				me.caretVisible = true;
+				var handled = false;
+				if(me.onKeyDown) {
+					try { handled = me.onKeyDown(vk, mods); } catch(e) { me._reportCallbackError("onKeyDown", e); }
+				}
+				if(!handled && text && #text > 0 && me.onChar && !mods.ctrl && !mods.alt) {
+					try { handled = me.onChar(text, mods); } catch(e) { me._reportCallbackError("onChar", e); }
+				}
+				if(handled) me.requestFrame();
+				return 1;
+			}
+			if(kind == EV_TIMER) {
+				if(hid == me.timerCaretId) {
+					me.caretVisible = !me.caretVisible;
+					me.requestRepaint();
+					return 1;
+				}
+				if(hid == me.timerTickId && me.onTick) {
+					var tickChg = false;
+					try { tickChg = me.onTick(me); } catch(e) { me._reportCallbackError("onTick", e); }
+					if(tickChg) me.requestFrame();
+					return 1;
+				}
+			}
+			if(kind == EV_CLOSE && hid == me.hwnd) {
+				if(!me.forceClosing && me.onBeforeClose) {
+					var allow = true;
+					try { allow = me.onBeforeClose(me); } catch(e) { me._reportCallbackError("onBeforeClose", e); allow = true; }
+					if(allow === false) {
+						me.requestFrame();
+						return 0;
+					}
+				}
+				return 1;
+			}
+			if(kind == EV_DESTROY && hid == me.hwnd) {
+				me.closed = true;
+				if(me.timerCaretId && me.ui.killTimer) me.ui.killTimer(me.timerCaretId);
+				if(me.timerTickId && me.ui.killTimer) me.ui.killTimer(me.timerTickId);
+				if(me.onClose) {
+					try { me.onClose(); } catch(e) { me._reportCallbackError("onClose", e); }
+				}
+				me.renderer.release();
+				if(me.ui.appQuit) me.ui.appQuit(0);
+				return 1;
+			}
+			return 1;
+		};
+
+		if(mac.setEventCallback) mac.setEventCallback(this._eventHandler);
+		if(this.ui.createTimer) {
+			this.timerCaretId = this.ui.createTimer(this.hwnd, 530, 1) || 0;
+			this.timerTickId  = this.ui.createTimer(this.hwnd, 60, 1) || 0;
+		}
+	};
+
+	_reportCallbackError = function(source, err) {
+		var msg = tostring(err || "unknown error");
+		this.lastCallbackError = "[" ++ tostring(source) ++ "] " ++ msg;
+		if(this.onError) {
+			try { this.onError(source, msg); } catch(e2) {} // dit-audit: allow(R5) 防止错误回调自身抛错导致死循环
+		}
+		this.requestFrame();
+	};
+
+	getModifiers = function() {
+		return { ctrl = false; shift = false; alt = false };
+	};
+
+	setImePosition = function(x, y) {
+		this.imeX = _math.floor(x || 0);
+		this.imeY = _math.floor(y || 0);
+	};
+
+	setTitle = function(t) {
+		if(this.ui.setTitle) this.ui.setTitle(this.hwnd, tostring(t || "GPUI"));
+	};
+
+	requestFrame = function() {
+		this.layoutDirty = true;
+		this.dirty = true;
+		if(this.ui.invalidate) this.ui.invalidate(this.hwnd);
+	};
+
+	requestRepaint = function() {
+		this.dirty = true;
+		if(this.ui.invalidate) this.ui.invalidate(this.hwnd);
+	};
+
+	renderFrame = function() {
+		if(this.closed) return;
+		var t0 = _nowMs();
+		var th = ..win.gpui.theme.current;
+		this.scene.reset(th.bgEditor);
+
+		var root = this.cachedRoot;
+		var ov = this.cachedOverlay;
+		var tLayoutStart = _nowMs();
+		var tPaintStart = tLayoutStart;
+
+		if(this.layoutDirty || !root) {
+			this.hitboxes.reset();
+			try { root = this.onBuildView ? this.onBuildView(this) : null; } catch(e) { this._reportCallbackError("onBuildView", e); root = null; }
+			this.cachedRoot = root;
+			tLayoutStart = _nowMs();
+			if(root) {
+				..win.gpui.layout.compute(root, 0, 0, this.width, this.height, this.dwrite);
+				root.prepaint(this.hitboxes);
+			}
+			try { ov = this.onBuildOverlay ? this.onBuildOverlay(this) : null; } catch(e) { this._reportCallbackError("onBuildOverlay", e); ov = null; }
+			this.cachedOverlay = ov;
+			if(ov) {
+				this.hitboxes.beginOverlay();
+				..win.gpui.layout.compute(ov, 0, 0, this.width, this.height, this.dwrite);
+				ov.prepaint(this.hitboxes);
+				this.hitboxes.endOverlay();
+			}
+			tPaintStart = _nowMs();
+			this.layoutDirty = false;
+		} else {
+			this.retainedLayoutHits += 1;
+		}
+
+		if(root) root.paint(this.scene, this);
+		if(ov) {
+			this.scene.beginOverlay();
+			ov.paint(this.scene, this);
+			this.scene.endOverlay();
+		}
+		if(this.onPaintTop || (this.hoveredId && !this.mouseDown && this.onGetTooltip)) {
+			this.scene.beginOverlay();
+			if(this.onPaintTop) {
+				try { this.onPaintTop(this.scene, this); } catch(e) { this._reportCallbackError("onPaintTop", e); }
+			}
+			this._paintFloatingTooltip(this.scene, th);
+			this.scene.endOverlay();
+		}
+
+		var tFlushStart = _nowMs();
+		this.scene.flush(this.renderer);
+		this.lastPrimCount = #this.scene.cmds + #this.scene.overlayCmds;
+		var t1 = _nowMs();
+
+		this.lastLayoutMs = tPaintStart - tLayoutStart;
+		this.lastPaintMs = tFlushStart - tPaintStart;
+		this.lastFlushMs = t1 - tFlushStart;
+		this.lastFrameMs = t1 - t0;
+		if(this.lastFrameMs > 0.01) this.fps = _math.min(240, _math.floor(1000.0 / this.lastFrameMs));
+		this.dirty = false;
+
+		if(!this.inOnFrame) {
+			this.frameCount += 1;
+			if(this.onFrame) {
+				this.inOnFrame = true;
+				try { this.onFrame(this); } catch(e) { this._reportCallbackError("onFrame", e); }
+				this.inOnFrame = false;
+			}
+		}
+	};
+
+	_paintFloatingTooltip = function(scene, th) {
+		if(!this.hoveredId || this.mouseDown || !this.onGetTooltip) return;
+		var tip = null;
+		try { tip = this.onGetTooltip(this.hoveredId); } catch(e) { this._reportCallbackError("onGetTooltip", e); }
+		if(!tip || #tip == 0) return;
+		var mw = #tip * 7.2;
+		if(this.dwrite && this.dwrite.measureText) {
+			try {
+				var twM = this.dwrite.measureText(tip, th.fontUi, 11.5, 500);
+				if(twM && twM > 0) mw = twM;
+			} catch(e) {} // dit-audit: allow(R5) 文本测量失败时沿用字符宽度估算值
+		}
+		var tw = _math.min(380, _math.max(56, _math.floor(mw + 0.99) + 18));
+		var thBox = 25;
+		var hb = this.hoveredBounds;
+		var tx = hb ? (hb.x + (hb.w - tw) * 0.5) : (this.mouseX + 12);
+		var ty = hb ? (hb.y + hb.h + 6) : (this.mouseY + 18);
+		if(ty + thBox > this.height - 6) {
+			ty = hb ? (hb.y - thBox - 6) : (this.mouseY - thBox - 10);
+		}
+		tx = _math.floor(_math.max(6, _math.min(this.width - tw - 6, tx)));
+		ty = _math.floor(_math.max(6, _math.min(this.height - thBox - 6, ty)));
+		scene.shadow(tx, ty, tw, thBox, 5);
+		scene.quad(tx, ty, tw, thBox, th.bgElevated, 5, th.borderFocused, 1.0);
+		scene.text(tip, tx + 9, ty, tw - 18, thBox, th.textPrimary, th.fontUi, 11.5, 500, 0, 2, 2, true);
+	};
+
+	minimize = function() {
+		if(this.ui.showWindow) this.ui.showWindow(this.hwnd, 6/*SW_MINIMIZE*/);
+	};
+
+	isMaximized = function() {
+		return this.maximized ? true : false;
+	};
+
+	toggleMaximize = function() {
+		if(this.maximized) {
+			this.maximized = false;
+			if(this.ui.setRect) this.ui.setRect(this.hwnd, this.normalBounds.x, this.normalBounds.y, this.normalBounds.w, this.normalBounds.h, 1);
+		} else {
+			this.maximized = true;
+			var sw, sh = 1440, 900;
+			if(this.ui.screenSize) { var s1, s2 = this.ui.screenSize(); if(s1) sw = s1; if(s2) sh = s2; }
+			if(this.ui.setRect) this.ui.setRect(this.hwnd, 0, 24, sw, sh - 24, 1);
+		}
+		this.requestFrame();
+	};
+
+	getWindowBounds = function() {
+		return {
+			x = this.normalBounds.x;
+			y = this.normalBounds.y;
+			w = this.width;
+			h = this.height;
+			maximized = this.maximized;
+		};
+	};
+
+	close = function() {
+		this.forceClosing = true;
+		this.closed = true;
+		if(this.timerCaretId && this.ui.killTimer) { this.ui.killTimer(this.timerCaretId); this.timerCaretId = 0; }
+		if(this.timerTickId && this.ui.killTimer) { this.ui.killTimer(this.timerTickId); this.timerTickId = 0; }
+		if(this.ui.destroyWindow) this.ui.destroyWindow(this.hwnd);
+		if(this.ui.appQuit) this.ui.appQuit(0);
+	};
+
+	runLoop = function() {
+		if(this.ui.showWindow) this.ui.showWindow(this.hwnd, 1);
+		this.requestFrame();
+		if(this.ui.appRun) this.ui.appRun();
+	};
+}
