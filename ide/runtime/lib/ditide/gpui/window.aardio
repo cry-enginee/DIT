@@ -61,11 +61,23 @@ try {
 } catch(e) {}
 var _apiGetDpiForWindow  = null;
 var _apiGetSysMetricsForDpi = null;
+var _apiMonitorFromWindow = _u32.api("MonitorFromWindow", "pointer(addr hwnd, INT flags)");
+var _apiMonitorFromRect   = _u32.api("MonitorFromRect", "pointer(struct rc, INT flags)");
+var _apiGetMonitorInfoW   = _u32.api("GetMonitorInfoW", "bool(pointer hMon, struct& mi)");
+var _apiWtsRegSession     = null;
+var _apiWtsUnregSession   = null;
 try {
 	var apiSetDpiCtx = _u32.api("SetProcessDpiAwarenessContext", "bool(addr ctx)");
 	if(apiSetDpiCtx) apiSetDpiCtx(-4/*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
 	_apiGetDpiForWindow = _u32.api("GetDpiForWindow", "INT(addr hwnd)");
 	_apiGetSysMetricsForDpi = _u32.api("GetSystemMetricsForDpi", "int(int idx, INT dpi)");
+} catch(e) {}
+try {
+	var wts = _raw.loadDll("wtsapi32.dll");
+	if(wts) {
+		_apiWtsRegSession = wts.api("WTSRegisterSessionNotification", "bool(addr hwnd, INT flags)");
+		_apiWtsUnregSession = wts.api("WTSUnRegisterSessionNotification", "bool(addr hwnd)");
+	}
 } catch(e) {}
 
 var _getSysMetricForDpi = function(idx, dpi) {
@@ -74,6 +86,36 @@ var _getSysMetricForDpi = function(idx, dpi) {
 		return _apiGetSysMetricsForDpi(idx, d);
 	}
 	return _apiGetSysMetrics(idx);
+};
+
+var _getWorkAreaForMonitor = function(hMon) {
+	if(hMon && _apiGetMonitorInfoW) {
+		var okM, mi = _apiGetMonitorInfoW(hMon, {
+			INT cbSize = 40;
+			int mL = 0; int mT = 0; int mR = 0; int mB = 0;
+			int wL = 0; int wT = 0; int wR = 0; int wB = 0;
+			INT flags = 0;
+		});
+		if(okM && mi && mi.wR > mi.wL && mi.wB > mi.wT) {
+			return { l = mi.wL; t = mi.wT; r = mi.wR; b = mi.wB };
+		}
+	}
+	var okWa, wa = _apiSysParamsInfoW(0x0030/*SPI_GETWORKAREA*/, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+	if(okWa && wa && wa.r > wa.l && wa.b > wa.t) return wa;
+	return null;
+};
+
+var _getWorkAreaForHwnd = function(hwnd) {
+	var hMon = (hwnd && _apiMonitorFromWindow) ? _apiMonitorFromWindow(hwnd, 2/*MONITOR_DEFAULTTONEAREST*/) : null;
+	return _getWorkAreaForMonitor(hMon);
+};
+
+var _getWorkAreaForBounds = function(x, y, w, h) {
+	if(x !== null && y !== null && _apiMonitorFromRect) {
+		var hMon = _apiMonitorFromRect({ int l = x; int t = y; int r = x + (w || 100); int b = y + (h || 100) }, 2/*MONITOR_DEFAULTTONEAREST*/);
+		return _getWorkAreaForMonitor(hMon);
+	}
+	return _getWorkAreaForMonitor(null);
 };
 
 var _apiQpc              = _k32.api("QueryPerformanceCounter", "bool(LONG64& v)");
@@ -121,15 +163,15 @@ class Window {
 		this.captionH = opts.captionH || 36;
 		this.startMaximized = opts.maximized ? true : false;
 
-		// 查询桌面可用工作区，避免窗口底部被 Windows 任务栏遮挡
-		var okWa, wa = _apiSysParamsInfoW(0x0030/*SPI_GETWORKAREA*/, 0, { int l = 0; int t = 0; int r = 1920; int b = 1040 }, 0);
+		// 查询目标/主显示器可用工作区，避免多屏断开或 RDP 分辨率切换后窗口漂移到屏外或被任务栏遮挡
 		var winX = opts.x;
 		var winY = opts.y;
-		if(okWa && wa.r > wa.l && wa.b > wa.t) {
+		var wa = _getWorkAreaForBounds(winX, winY, w, h);
+		if(wa && wa.r > wa.l && wa.b > wa.t) {
 			var maxW = (wa.r - wa.l) - 24;
 			var maxH = (wa.b - wa.t) - 24;
-			if(w > maxW) w = ..math.max(960, maxW);
-			if(h > maxH) h = ..math.max(620, maxH);
+			if(w > maxW) w = ..math.min(wa.r - wa.l, ..math.max(640, maxW));
+			if(h > maxH) h = ..math.min(wa.b - wa.t, ..math.max(480, maxH));
 			if(winX === null || winX < wa.l - 100 || winX > wa.r - 120) {
 				winX = wa.l + ..math.max(0, ..math.floor(((wa.r - wa.l) - w) * 0.5));
 			}
@@ -151,6 +193,11 @@ class Window {
 		this.form.disableDpiScaling = true;
 		this.form.dpiInited = true;
 		this.hwnd = this.form.hwnd;
+		this.wtsRegistered = false;
+		if(_apiWtsRegSession) {
+			try { this.wtsRegistered = _apiWtsRegSession(this.hwnd, 0/*NOTIFY_FOR_THIS_SESSION*/) ? true : false; } catch(e) {}
+		}
+		this.recreateRetry = 0;
 		// 复用官方 DIT 图标（任务栏 / Alt+Tab）：优先从已嵌入图标的自身 EXE 提取，其次加载 assets\dit.ico
 		var hIconBig = 0;
 		var hIconSmall = 0;
@@ -358,6 +405,22 @@ class Window {
 						try { me.onDpiChanged(me.dpi, me.dpiScale, prevScale); } catch(e) { if(me.onError) me.onError("onDpiChanged", tostring(e)); }
 					}
 					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x007E/*WM_DISPLAYCHANGE*/) {
+				me._syncDisplayAndDpi(false);
+				return 0;
+			}
+			if(msg == 0x001A/*WM_SETTINGCHANGE*/) {
+				if(wParam == 0x002F/*SPI_SETWORKAREA*/ || wParam == 0x009F/*SPI_SETLOGICALDPIOVERRIDE*/ || wParam == 0) {
+					me._syncDisplayAndDpi(false);
+				}
+				return 0;
+			}
+			if(msg == 0x02B1/*WM_WTSSESSION_CHANGE*/) {
+				if(wParam == 1/*WTS_CONSOLE_CONNECT*/ || wParam == 3/*WTS_REMOTE_CONNECT*/ || wParam == 8/*WTS_SESSION_UNLOCK*/) {
+					me._syncDisplayAndDpi(true);
 				}
 				return 0;
 			}
@@ -572,6 +635,10 @@ class Window {
 				}
 			}
 			if(msg == 0x0002/*WM_DESTROY*/) {
+				if(me.wtsRegistered && _apiWtsUnregSession) {
+					try { _apiWtsUnregSession(hwnd); } catch(e) {}
+					me.wtsRegistered = false;
+				}
 				_apiKillTimer(hwnd, 1);
 				_apiKillTimer(hwnd, 2);
 				if(me.onClose) me.onClose();
@@ -635,6 +702,68 @@ class Window {
 
 	setTitle = function(t) {
 		this.form.text = t;
+	};
+
+	// 处理 RDP 重连 / 显示器分辨率变更 / 工作区变更 / 隐式 DPI 切换，防止窗口跑出屏幕或 D2D 设备丢失黑屏
+	_syncDisplayAndDpi = function(forceRecreate) {
+		if(!this.hwnd) return;
+		var dpiChanged = false;
+		var prevScale = this.dpiScale || 1.0;
+		var curDpi = this.dpi || 96.0;
+		if(_apiGetDpiForWindow) {
+			var d = _apiGetDpiForWindow(this.hwnd);
+			if(d && d >= 72) curDpi = d * 1.0;
+		}
+		if(curDpi != this.dpi) {
+			this.dpi = curDpi;
+			this.dpiScale = this.dpi / 96.0;
+			if(this.renderer) this.renderer.setDpi(this.dpi);
+			dpiChanged = true;
+		}
+
+		if(!_apiIsIconic(this.hwnd)) {
+			if(_apiIsZoomed(this.hwnd)) {
+				// 触发 WM_NCCALCSIZE 重新按新显示器分辨率与 DPI 计算最大化内缩
+				_apiSetWindowPos(this.hwnd, 0, 0, 0, 0, 0, 0x0001/*SWP_NOSIZE*/ | 0x0002/*SWP_NOMOVE*/ | 0x0004/*SWP_NOZORDER*/ | 0x0010/*SWP_NOACTIVATE*/ | 0x0020/*SWP_FRAMECHANGED*/);
+			} else {
+				var wa = _getWorkAreaForHwnd(this.hwnd);
+				var okW, wrc = _apiGetWindowRect(this.hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+				if(wa && okW && wrc.r > wrc.l && wrc.b > wrc.t) {
+					var waW = wa.r - wa.l;
+					var waH = wa.b - wa.t;
+					var cw = wrc.r - wrc.l;
+					var ch = wrc.b - wrc.t;
+					var nx = wrc.l;
+					var ny = wrc.t;
+					var nw = cw;
+					var nh = ch;
+					if(waW > 0 && nw > waW) nw = waW;
+					if(waH > 0 && nh > waH) nh = waH;
+					if(nx + nw > wa.r) nx = wa.r - nw;
+					if(nx < wa.l) nx = wa.l;
+					if(ny + nh > wa.b) ny = wa.b - nh;
+					if(ny < wa.t) ny = wa.t;
+					if(nx != wrc.l || ny != wrc.t || nw != cw || nh != ch) {
+						_apiSetWindowPos(this.hwnd, 0, nx, ny, nw, nh, 0x0004/*SWP_NOZORDER*/ | 0x0010/*SWP_NOACTIVATE*/);
+						this.normalBounds = { x = nx; y = ny; w = nw; h = nh };
+					}
+				}
+			}
+		}
+
+		var okR, rNow = _apiGetClientRect(this.hwnd, { int l = 0; int t = 0; int r = 0; int b = 0 });
+		if(okR && rNow.r > 0 && rNow.b > 0) {
+			this.width = ..math.max(1, ..math.floor(rNow.r / this.dpiScale));
+			this.height = ..math.max(1, ..math.floor(rNow.b / this.dpiScale));
+			if(this.renderer) {
+				if(forceRecreate && this.renderer.createTarget) this.renderer.createTarget(rNow.r, rNow.b);
+				else this.renderer.resize(rNow.r, rNow.b);
+			}
+		}
+		if((dpiChanged || forceRecreate) && this.onDpiChanged) {
+			try { this.onDpiChanged(this.dpi, this.dpiScale, prevScale); } catch(e) { if(this.onError) this.onError("onDpiChanged", tostring(e)); }
+		}
+		this.requestFrame();
 	};
 
 	// 全量重排 + 重绘（结构/尺寸/hover/状态变更）
@@ -704,8 +833,15 @@ class Window {
 
 		// 3. 批量提交至 Direct2D GPU 管线
 		var tFlushStart = _nowMs();
-		this.scene.flush(this.renderer);
+		var flushOk = this.scene.flush(this.renderer);
 		var tEnd = _nowMs();
+		if(flushOk === false) {
+			// RDP 切换显卡/WARP 导致 D2DERR_RECREATE_TARGET 时，立即重绘一帧防止黑屏
+			this.recreateRetry = (this.recreateRetry || 0) + 1;
+			if(this.recreateRetry <= 2) this.requestFrame();
+		} else {
+			this.recreateRetry = 0;
+		}
 
 		this.frameCount += 1;
 		this.lastLayoutMs = tPaintStart - tLayoutStart;
