@@ -48,7 +48,9 @@ var _apiGetWindowLongW   = _u32.api("GetWindowLongW", "INT(addr hwnd, int idx)")
 var _apiSetWindowLongW   = _u32.api("SetWindowLongW", "INT(addr hwnd, int idx, INT val)");
 var _apiScreenToClient   = _u32.api("ScreenToClient", "bool(addr hwnd, struct& pt)");
 var _apiLoadImageW       = _u32.api("LoadImageW", "addr(addr hInst, ustring name, INT type, int cx, int cy, INT loadFlags)");
+var _apiDestroyIcon      = _u32.api("DestroyIcon", "bool(addr hIcon)");
 var _apiSendMessageW     = _u32.api("SendMessageW", "addr(addr hwnd, INT msg, addr wp, addr lp)");
+var _apiGetTickCount     = _k32.api("GetTickCount", "INT()");
 var _s32                 = _raw.loadDll("shell32.dll");
 var _apiExtractIconW     = _s32.api("ExtractIconW", "addr(addr hInst, ustring exePath, INT idx)");
 var _apiDragAcceptFiles  = _s32.api("DragAcceptFiles", "void(addr hwnd, bool accept)");
@@ -225,6 +227,12 @@ class Window {
 		}
 		if(hIconBig && hIconBig != 0) _apiSendMessageW(this.hwnd, 0x0080/*WM_SETICON*/, 1/*ICON_BIG*/, hIconBig);
 		if(hIconSmall && hIconSmall != 0) _apiSendMessageW(this.hwnd, 0x0080/*WM_SETICON*/, 0/*ICON_SMALL*/, hIconSmall);
+		this.hIconBig = hIconBig;
+		this.hIconSmall = hIconSmall;
+		this.highSurrogate = 0;
+		this.lastClickTick = 0;
+		this.lastClickX = -999;
+		this.lastClickY = -999;
 
 		if(this.frameless) {
 			// 保留 WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU，配合 WM_NCCALCSIZE 去除系统标题栏并保留原生阴影/Aero Snap
@@ -430,7 +438,7 @@ class Window {
 				me.mouseX = mx;
 				me.mouseY = my;
 				if(me.mouseDown && me.activeDragHandler) {
-					me.activeDragHandler(mx, my, true);
+					try { me.activeDragHandler(mx, my, true); } catch(e) { me._reportCallbackError("onMouseMove", e); }
 					me.requestFrame();
 					return 0;
 				}
@@ -481,9 +489,26 @@ class Window {
 				me.mouseDown = true;
 				me.caretVisible = true;
 				_apiSetCapture(hwnd);
+				var nowTick = _apiGetTickCount();
+				var isDbl = (nowTick - (me.lastClickTick || 0) <= 450)
+					&& (..math.abs(mx - (me.lastClickX || -999)) <= 5)
+					&& (..math.abs(my - (me.lastClickY || -999)) <= 5);
+				me.lastClickTick = isDbl ? 0 : nowTick;
+				me.lastClickX = mx;
+				me.lastClickY = my;
+				var mods = me.getModifiers();
+				mods.clickCount = isDbl ? 2 : 1;
+				if(isDbl) {
+					var boxDbl = me.hitboxes.hitTest(mx, my, "onDoubleClick");
+					if(boxDbl && boxDbl.handlers && boxDbl.handlers.onDoubleClick) {
+						try { boxDbl.handlers.onDoubleClick(mx, my, mods); } catch(e) { me._reportCallbackError("onDoubleClick", e); }
+						me.requestFrame();
+						return 0;
+					}
+				}
 				var boxDown = me.hitboxes.hitTest(mx, my, "onMouseDown");
 				if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
-					try { boxDown.handlers.onMouseDown(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onMouseDown", e); }
+					try { boxDown.handlers.onMouseDown(mx, my, mods); } catch(e) { me._reportCallbackError("onMouseDown", e); }
 					if(boxDown.handlers.onMouseMove && boxDown.id != "ctx-menu-backdrop") {
 						me.activeDragHandler = boxDown.handlers.onMouseMove;
 					}
@@ -492,16 +517,53 @@ class Window {
 				}
 				var boxClick = me.hitboxes.hitTest(mx, my, "onClick");
 				if(boxClick && boxClick.handlers && boxClick.handlers.onClick) {
-					try { boxClick.handlers.onClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onClick", e); }
+					try { boxClick.handlers.onClick(mx, my, mods); } catch(e) { me._reportCallbackError("onClick", e); }
 					me.requestFrame();
 					return 0;
 				}
 				return 0;
 			}
+			if(msg == 0x0203/*WM_LBUTTONDBLCLK*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				var mods = me.getModifiers();
+				mods.clickCount = 2;
+				var boxDbl = me.hitboxes.hitTest(mx, my, "onDoubleClick");
+				if(boxDbl && boxDbl.handlers && boxDbl.handlers.onDoubleClick) {
+					try { boxDbl.handlers.onDoubleClick(mx, my, mods); } catch(e) { me._reportCallbackError("onDoubleClick", e); }
+					me.requestFrame();
+					return 0;
+				}
+				var boxDown = me.hitboxes.hitTest(mx, my, "onMouseDown");
+				if(boxDown && boxDown.handlers && boxDown.handlers.onMouseDown) {
+					try { boxDown.handlers.onMouseDown(mx, my, mods); } catch(e) { me._reportCallbackError("onMouseDown", e); }
+					me.requestFrame();
+				}
+				return 0;
+			}
 			if(msg == 0x0202/*WM_LBUTTONUP*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				me.mouseX = mx;
+				me.mouseY = my;
+				var dragFn = me.activeDragHandler;
 				me.mouseDown = false;
 				me.activeDragHandler = null;
 				_apiReleaseCapture();
+				if(dragFn) {
+					try { dragFn(mx, my, false); } catch(e) { me._reportCallbackError("onMouseUp", e); }
+					me.requestFrame();
+				}
+				return 0;
+			}
+			if(msg == 0x0208/*WM_MBUTTONUP*/) {
+				var mx = _signedLo16(lParam) / me.dpiScale;
+				var my = _signedHi16(lParam) / me.dpiScale;
+				var boxM = me.hitboxes.hitTest(mx, my, "onMiddleClick");
+				if(boxM && boxM.handlers && boxM.handlers.onMiddleClick) {
+					try { boxM.handlers.onMiddleClick(mx, my, me.getModifiers()); } catch(e) { me._reportCallbackError("onMiddleClick", e); }
+					me.requestFrame();
+				}
 				return 0;
 			}
 			if(msg == 0x0205/*WM_RBUTTONUP*/) {
@@ -553,9 +615,22 @@ class Window {
 			}
 			if(msg == 0x0102/*WM_CHAR*/) {
 				var code = wParam & 0xFFFF;
-				if(code >= 32 && me.onChar) {
+				if(code >= 0xD800 && code <= 0xDBFF) {
+					me.highSurrogate = code;
+					return 0;
+				}
+				var cp = code;
+				if(code >= 0xDC00 && code <= 0xDFFF) {
+					if(me.highSurrogate >= 0xD800 && me.highSurrogate <= 0xDBFF) {
+						cp = 0x10000 + ((me.highSurrogate - 0xD800) << 10) + (code - 0xDC00);
+					}
+					me.highSurrogate = 0;
+				} else {
+					me.highSurrogate = 0;
+				}
+				if(cp >= 32 && me.onChar) {
 					me.caretVisible = true;
-					var ch = me._codepointToUtf8(code);
+					var ch = me._codepointToUtf8(cp);
 					var handledC = false;
 					if(ch) {
 						try { handledC = me.onChar(ch, me.getModifiers()); } catch(e) { me._reportCallbackError("onChar", e); }
@@ -642,6 +717,15 @@ class Window {
 				_apiKillTimer(hwnd, 1);
 				_apiKillTimer(hwnd, 2);
 				if(me.onClose) me.onClose();
+				if(me.hIconBig && me.hIconBig != 0) {
+					try { _apiDestroyIcon(me.hIconBig); } catch(e) {}
+					if(me.hIconSmall == me.hIconBig) me.hIconSmall = 0;
+					me.hIconBig = 0;
+				}
+				if(me.hIconSmall && me.hIconSmall != 0) {
+					try { _apiDestroyIcon(me.hIconSmall); } catch(e) {}
+					me.hIconSmall = 0;
+				}
 				me.renderer.release();
 			}
 		};
@@ -666,8 +750,16 @@ class Window {
 		if(cp < 0x800) {
 			return ..string.pack(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
 		}
+		if(cp < 0x10000) {
+			return ..string.pack(
+				0xE0 | (cp >> 12),
+				0x80 | ((cp >> 6) & 0x3F),
+				0x80 | (cp & 0x3F)
+			);
+		}
 		return ..string.pack(
-			0xE0 | (cp >> 12),
+			0xF0 | ((cp >> 18) & 0x07),
+			0x80 | ((cp >> 12) & 0x3F),
 			0x80 | ((cp >> 6) & 0x3F),
 			0x80 | (cp & 0x3F)
 		);

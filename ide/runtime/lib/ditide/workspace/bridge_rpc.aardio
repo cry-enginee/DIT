@@ -15,8 +15,11 @@ var _k32 = _isWin ? _raw.loadDll("kernel32.dll") : null;
 var _apiCreatePipe    = _k32 ? _k32.api("CreatePipe", "bool(addr& hR, addr& hW, pointer sa, INT sz)") : null;
 var _apiSetHandleInfo = _k32 ? _k32.api("SetHandleInformation", "bool(addr h, INT mask, INT flags)") : null;
 var _apiCreateProcW   = _k32 ? _k32.api("CreateProcessW", "bool(ustring app, pointer cmd, pointer pa, pointer ta, bool inh, INT flags, pointer env, pointer cwd, pointer si, struct& pi)") : null;
+var _apiPeekNamedPipe = _k32 ? _k32.api("PeekNamedPipe", "bool(addr h, pointer buf, INT sz, pointer read, INT& avail, pointer left)") : null;
 var _apiReadFile      = _k32 ? _k32.api("ReadFile", "bool(addr h, pointer buf, INT n, INT& got, pointer ov)") : null;
 var _apiWaitSingle    = _k32 ? _k32.api("WaitForSingleObject", "INT(addr h, INT ms)") : null;
+var _apiTerminateProc = _k32 ? _k32.api("TerminateProcess", "bool(addr h, INT code)") : null;
+var _apiGetTickCount  = _k32 ? _k32.api("GetTickCount", "INT()") : null;
 var _apiCloseHandle   = _k32 ? _k32.api("CloseHandle", "bool(addr h)") : null;
 
 var _bufPutU32 = function(buf, off1, v) {
@@ -125,9 +128,10 @@ class DitBridge {
 		this.ditExe = _findDitExe();
 	};
 
-	// 无 shell 直调子进程（Windows 走 CreateProcessW 绕过 cmd.exe，POSIX 走单引号转义），彻底免疫命令注入
-	_execArgs = function(argsVec) {
+	// 无 shell 直调子进程（Windows 走 CreateProcessW + PeekNamedPipe 超时防护，彻底免疫命令注入与挂起死锁）
+	_execArgs = function(argsVec, timeoutMs) {
 		if(!argsVec || #argsVec == 0) return false, "empty args";
+		var limMs = tonumber(timeoutMs) || 15000;
 		if(_isWin && _apiCreateProcW && _apiCreatePipe && _io.exist(this.ditExe)) {
 			var parts = { _quoteWinArg(this.ditExe) };
 			for(i = 1; #argsVec; 1) _table.push(parts, _quoteWinArg(argsVec[i]));
@@ -157,14 +161,38 @@ class DitBridge {
 					if(outPi.hThread) _apiCloseHandle(outPi.hThread);
 					var chunks = {};
 					var rbuf = _raw.buffer(8192);
+					var t0 = _apiGetTickCount ? _apiGetTickCount() : 0;
+					var timedOut = false;
 					while(true) {
-						var okR, nr = _apiReadFile(hR, rbuf, 8192, 0, null);
-						if(!okR || !nr || nr <= 0) break;
-						_table.push(chunks, _raw.tostring(rbuf, 1, nr));
+						var okPk, avail = _apiPeekNamedPipe ? _apiPeekNamedPipe(hR, null, 0, null, 0, null) : { true; 8192 };
+						if(!okPk) break;
+						if(avail && avail > 0) {
+							var want = ..math.min(avail, 8192);
+							var okR, nr = _apiReadFile(hR, rbuf, want, 0, null);
+							if(!okR || !nr || nr <= 0) break;
+							_table.push(chunks, _raw.tostring(rbuf, 1, nr));
+							continue;
+						}
+						if(_apiWaitSingle(outPi.hProcess, 10) == 0/*WAIT_OBJECT_0*/) {
+							// 进程退出后排空剩余管道字节
+							while(_apiPeekNamedPipe) {
+								var okPk2, av2 = _apiPeekNamedPipe(hR, null, 0, null, 0, null);
+								if(!okPk2 || !av2 || av2 <= 0) break;
+								var okR2, nr2 = _apiReadFile(hR, rbuf, ..math.min(av2, 8192), 0, null);
+								if(!okR2 || !nr2 || nr2 <= 0) break;
+								_table.push(chunks, _raw.tostring(rbuf, 1, nr2));
+							}
+							break;
+						}
+						if(_apiGetTickCount && (_apiGetTickCount() - t0) > limMs) {
+							timedOut = true;
+							if(_apiTerminateProc) _apiTerminateProc(outPi.hProcess, 1);
+							break;
+						}
 					}
-					_apiWaitSingle(outPi.hProcess, 10000);
 					_apiCloseHandle(outPi.hProcess);
 					_apiCloseHandle(hR);
+					if(timedOut) return false, "dit command timed out after " ++ tostring(limMs) ++ "ms";
 					return true, _string.join(chunks, "");
 				}
 				_apiCloseHandle(hR);

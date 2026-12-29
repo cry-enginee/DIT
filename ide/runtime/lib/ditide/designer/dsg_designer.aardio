@@ -1,19 +1,26 @@
 // lib/ditide/designer/dsg_designer.aardio
-// M8 原生 Direct2D 可视化 DSG 窗体设计器（对接 dit dsg parse/add/set-prop/remove 逐字节保真回写）
+// M8+ 原生 Direct2D 可视化 DSG 窗体设计器
+// - 基于 %TEMP% 影子副本驱动（不强行落盘用户源文件，支持临时草稿与 Ctrl+Z 撤销）
+// - 全程走 bridge._execArgs (CreateProcessW 无 shell)，支持拖拽/缩放手势松手回写、属性面板实时编辑与键盘微调
 
 import JSON;
+import fsys;
 import ditide.gpui.theme;
 import ditide.gpui.element;
+import ditide.gpui.text_input;
 
 namespace ditide.designer;
 
 var _g = ..ditide.gpui;
 var _string = ..string;
+var _table = ..table;
 var _io = ..io;
 var _json = ..JSON;
 var _max = ..math.max;
 var _min = ..math.min;
 var _floor = ..math.floor;
+
+var _dsgSeq = 0;
 
 class DsgDesigner {
 	ctor(bridge, onSourceUpdated) {
@@ -21,21 +28,60 @@ class DsgDesigner {
 		this.onSourceUpdated = onSourceUpdated;
 		this.open = false;
 		this.filePath = null;
+		this.shadowPath = null;
+		this.displayTitle = "winform";
 		this.dsg = null;
 		this.selectedName = null;
-		this.dragging = false;
+		this.dragMode = null; // "move" | "resize"
 		this.dragOffX = 0;
 		this.dragOffY = 0;
+		this.dragStartW = 0;
+		this.dragStartH = 0;
+		this.dragStartMx = 0;
+		this.dragStartMy = 0;
+		this.dragMoved = false;
 		this.formOriginX = 0;
 		this.formOriginY = 0;
+		this.propFocusKey = null;
+		this.propValues = {};
+		this.propInputs = {};
+		this.propRowRects = {};
+	};
+
+	_cleanupShadow = function() {
+		if(this.shadowPath && _io.exist(this.shadowPath)) {
+			try { _io.remove(this.shadowPath); } catch(e) {}
+		}
+		this.shadowPath = null;
+	};
+
+	_syncPropFieldsFromSelection = function() {
+		this.propFocusKey = null;
+		this.propValues = {};
+		if(!this.dsg) return;
+		var sel = this._findControl(this.selectedName);
+		if(sel && sel.props) {
+			this.propValues.text   = tostring(sel.props.text || "");
+			this.propValues.left   = tostring(tonumber(sel.props.left) || 0);
+			this.propValues.top    = tostring(tonumber(sel.props.top) || 0);
+			this.propValues.right  = tostring(tonumber(sel.props.right) || 0);
+			this.propValues.bottom = tostring(tonumber(sel.props.bottom) || 0);
+		} elseif(this.dsg.form) {
+			this.propValues.text   = tostring(this.dsg.form.text || "winform");
+			this.propValues.right  = tostring(tonumber(this.dsg.form.right) || 520);
+			this.propValues.bottom = tostring(tonumber(this.dsg.form.bottom) || 340);
+		}
+		for(k, v in this.propValues) {
+			if(!this.propInputs[k]) this.propInputs[k] = ..ditide.gpui.TextInput(v);
+			else this.propInputs[k].syncFrom(v);
+		}
 	};
 
 	parseFile = function(filePath) {
 		this.filePath = filePath;
 		this.dsg = null;
-		this.selectedName = null;
 		if(!filePath || !_io.exist(filePath) || !this.bridge) return false;
-		var ok, out = this.bridge._exec('dsg parse "' ++ filePath ++ '"');
+		var ok, out = this.bridge._execArgs({ "dsg"; "parse"; filePath });
 		if(!ok || !out) return false;
 		var js = _string.indexOf(out, "{");
 		if(!js) return false;
@@ -43,31 +89,61 @@ class DsgDesigner {
 			var p = _json.parse(_string.slice(out, js));
 			if(p && p.ok) {
 				this.dsg = p;
+				if(this.selectedName && !this._findControl(this.selectedName)) this.selectedName = null;
+				this._syncPropFieldsFromSelection();
 				return true;
 			}
 		} catch(e) {}
 		return false;
 	};
 
-	openForFile = function(filePath) {
-		var ok = this.parseFile(filePath);
+	// 从编辑器内存源码打开设计器（写入独立影子副本，不修改原磁盘文件）
+	openForSource = function(srcText, displayTitle) {
+		this._cleanupShadow();
+		this.displayTitle = displayTitle || "winform";
+		this.selectedName = null;
+		var tmpRoot = _io.joinpath(_string.getenv("TEMP") || _string.getenv("TMPDIR") || ".", "DitIDE_dsg");
+		try { ..fsys.createDir(tmpRoot); } catch(e) {}
+		_dsgSeq += 1;
+		var sp = _io.joinpath(tmpRoot, "dsg_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0) ++ "_" ++ tostring(_dsgSeq) ++ ".aardio");
+		_string.save(sp, tostring(srcText || ""));
+		this.shadowPath = sp;
+		var ok = this.parseFile(sp);
 		this.open = true;
 		return ok;
 	};
 
-	hide = function() {
-		this.open = false;
-		this.dragging = false;
+	// 兼容按磁盘文件路径打开（同样读取内容进影子副本）
+	openForFile = function(filePath) {
+		if(!filePath || !_io.exist(filePath)) { this.open = true; this.dsg = null; return false; }
+		return this.openForSource(_string.load(filePath) || "", _io.splitpath(filePath).file || filePath);
 	};
 
-	_applyDsgCmd = function(subCmd) {
-		if(!this.filePath || !this.bridge) return false;
-		var ok, out = this.bridge._exec('dsg ' ++ subCmd ++ ' --write');
+	hide = function() {
+		this.open = false;
+		this.dragMode = null;
+		this.propFocusKey = null;
+		this._cleanupShadow();
+	};
+
+	_notifySource = function() {
+		if(!this.filePath || !_io.exist(this.filePath)) return false;
 		var okParse = this.parseFile(this.filePath);
 		if(okParse && this.onSourceUpdated) {
 			this.onSourceUpdated(this.filePath, _string.load(this.filePath) || "");
 		}
-		return ok && okParse;
+		return okParse;
+	};
+
+	_applyDsgArgs = function(argsVec, deferNotify) {
+		if(!this.filePath || !this.bridge || !argsVec) return false;
+		var full = { "dsg" };
+		for(i = 1; #argsVec; 1) _table.push(full, tostring(argsVec[i]));
+		_table.push(full, "--write");
+		var ok = this.bridge._execArgs(full);
+		if(deferNotify) return ok;
+		var okP = this._notifySource();
+		return ok && okP;
 	};
 
 	addControl = function(cls) {
@@ -77,18 +153,34 @@ class DsgDesigner {
 			idx += 1;
 		}
 		var name = cls ++ tostring(idx);
-		var top = 24 + idx * 36;
-		var propsJson = _string.format('{\\"left\\":24,\\"top\\":%d,\\"right\\":160,\\"bottom\\":%d,\\"text\\":\\"%s\\"}', top, top + 30, name);
-		var cmd = _string.format('add "%s" %s %s "%s"', this.filePath, name, cls, propsJson);
+		var top = 24 + ((idx - 1) % 8) * 38;
+		var left = 24 + _floor((idx - 1) / 8) * 150;
+		var w = (cls == "checkbox" || cls == "static") ? 120 : ((cls == "combobox") ? 150 : 136);
+		var h = (cls == "static") ? 24 : 30;
+		var propsObj = { left = left; top = top; right = left + w; bottom = top + h; text = name };
+		var propsJson = _json.stringify(propsObj);
 		this.selectedName = name;
-		return this._applyDsgCmd(cmd);
+		return this._applyDsgArgs({ "add"; this.filePath; name; cls; propsJson }, false);
 	};
 
 	removeSelected = function() {
 		if(!this.dsg || !this.selectedName || !this.filePath) return false;
 		var nm = this.selectedName;
 		this.selectedName = null;
-		return this._applyDsgCmd(_string.format('remove "%s" %s', this.filePath, nm));
+		return this._applyDsgArgs({ "remove"; this.filePath; nm }, false);
+	};
+
+	commitControlRect = function(ctrlName, l, t, r, b) {
+		if(!ctrlName || !this.filePath) return false;
+		l = _max(0, _floor(l));
+		t = _max(0, _floor(t));
+		r = _max(l + 20, _floor(r));
+		b = _max(t + 16, _floor(b));
+		this._applyDsgArgs({ "set-prop"; this.filePath; ctrlName; "left"; tostring(l) }, true);
+		this._applyDsgArgs({ "set-prop"; this.filePath; ctrlName; "top"; tostring(t) }, true);
+		this._applyDsgArgs({ "set-prop"; this.filePath; ctrlName; "right"; tostring(r) }, true);
+		this._applyDsgArgs({ "set-prop"; this.filePath; ctrlName; "bottom"; tostring(b) }, true);
+		return this._notifySource();
 	};
 
 	moveSelected = function(newLeft, newTop) {
@@ -99,10 +191,22 @@ class DsgDesigner {
 		var h = _max(20, (tonumber(p.bottom) || 50) - (tonumber(p.top) || 0));
 		var nl = _max(0, _floor(newLeft));
 		var nt = _max(0, _floor(newTop));
-		this._applyDsgCmd(_string.format('set-prop "%s" %s left %d', this.filePath, ctrl.name, nl));
-		this._applyDsgCmd(_string.format('set-prop "%s" %s top %d', this.filePath, ctrl.name, nt));
-		this._applyDsgCmd(_string.format('set-prop "%s" %s right %d', this.filePath, ctrl.name, nl + w));
-		return this._applyDsgCmd(_string.format('set-prop "%s" %s bottom %d', this.filePath, ctrl.name, nt + h));
+		return this.commitControlRect(ctrl.name, nl, nt, nl + w, nt + h);
+	};
+
+	commitPropertyField = function(key) {
+		if(!key || !this.dsg || !this.filePath) return false;
+		var rawVal = tostring(this.propValues[key] || "");
+		var isNum = (key == "left" || key == "top" || key == "right" || key == "bottom");
+		var wireVal = isNum ? tostring(_max(0, _floor(tonumber(rawVal) || 0))) : _json.stringify(rawVal);
+		var sel = this._findControl(this.selectedName);
+		if(sel) {
+			return this._applyDsgArgs({ "set-prop"; this.filePath; sel.name; key; wireVal }, false);
+		}
+		if(this.dsg.form) {
+			return this._applyDsgArgs({ "set-form-prop"; this.filePath; key; wireVal }, false);
+		}
+		return false;
 	};
 
 	_findControl = function(name) {
@@ -113,30 +217,118 @@ class DsgDesigner {
 		return null;
 	};
 
+	handleKeyDown = function(vk, mods) {
+		if(!this.open) return false;
+		mods = mods || {};
+		if(this.propFocusKey) {
+			var fk = this.propFocusKey;
+			if(vk == 27/*ESC*/) { this.propFocusKey = null; return true; }
+			if(vk == 13/*ENTER*/) {
+				this.commitPropertyField(fk);
+				this.propFocusKey = null;
+				return true;
+			}
+			var inp = this.propInputs[fk];
+			if(!inp) { inp = ..ditide.gpui.TextInput(this.propValues[fk] || ""); this.propInputs[fk] = inp; }
+			inp.syncFrom(this.propValues[fk] || "");
+			var me = this;
+			inp.handleKeyDown(vk, mods, function(v) { me.propValues[fk] = v; });
+			return true;
+		}
+		if(vk == 27/*ESC*/) { this.hide(); return true; }
+		if(vk == 46/*DELETE*/ && this.selectedName) { this.removeSelected(); return true; }
+		var sel = this._findControl(this.selectedName);
+		if(sel && sel.props && (vk == 37 || vk == 38 || vk == 39 || vk == 40)) {
+			var step = mods.ctrl ? 8 : 1;
+			var dx = (vk == 37) ? -step : ((vk == 39) ? step : 0);
+			var dy = (vk == 38) ? -step : ((vk == 40) ? step : 0);
+			var l = tonumber(sel.props.left) || 0;
+			var t = tonumber(sel.props.top) || 0;
+			var r = tonumber(sel.props.right) || (l + 80);
+			var b = tonumber(sel.props.bottom) || (t + 28);
+			if(mods.shift) {
+				this.commitControlRect(sel.name, l, t, r + dx, b + dy);
+			} else {
+				this.commitControlRect(sel.name, l + dx, t + dy, r + dx, b + dy);
+			}
+			return true;
+		}
+		return true;
+	};
+
+	handleChar = function(ch) {
+		if(!this.open) return false;
+		if(!this.propFocusKey) return true;
+		var fk = this.propFocusKey;
+		var inp = this.propInputs[fk];
+		if(!inp) { inp = ..ditide.gpui.TextInput(this.propValues[fk] || ""); this.propInputs[fk] = inp; }
+		inp.syncFrom(this.propValues[fk] || "");
+		var me = this;
+		inp.handleChar(ch, function(v) { me.propValues[fk] = v; });
+		return true;
+	};
+
 	renderOverlay = function(win) {
 		if(!this.open) return null;
 		var me = this;
 		var t = _g.theme.current;
-		var pad = 34;
-		var bw = _max(680, win.width - pad * 2);
-		var bh = _max(440, win.height - pad * 2);
+		var pad = 32;
+		var bw = _max(760, win.width - pad * 2);
+		var bh = _max(460, win.height - pad * 2);
 		var bx = _floor((win.width - bw) * 0.5);
 		var by = _floor((win.height - bh) * 0.5);
-		var propW = 220;
+		var propW = 240;
 		var canvasW = bw - propW;
+
+		var tools = {
+			{ x = bx + 188; w = 60; lbl = "+Button"; cls = "button";   col = t.success };
+			{ x = bx + 252; w = 52; lbl = "+Edit";   cls = "edit";     col = t.info };
+			{ x = bx + 308; w = 58; lbl = "+Static"; cls = "static";   col = t.textPrimary };
+			{ x = bx + 370; w = 58; lbl = "+Check";  cls = "checkbox"; col = t.textPrimary };
+			{ x = bx + 432; w = 62; lbl = "+Combo";  cls = "combobox"; col = t.textPrimary };
+			{ x = bx + 498; w = 54; lbl = "+Plus";   cls = "plus";     col = t.textAccent };
+		};
+		var delX = bx + 560;
 
 		return _g.div().setId("dsg-overlay").bg(t.bgOverlay)
 			.onMouseDown(function(mx, my) {
 				// 顶栏按钮区域
 				if(my >= by + 6 && my <= by + 32) {
 					if(mx >= bx + bw - 68 && mx <= bx + bw - 12) { me.hide(); return; }
-					if(mx >= bx + 200 && mx <= bx + 264) { me.addControl("button"); return; }
-					if(mx >= bx + 270 && mx <= bx + 334) { me.addControl("edit"); return; }
-					if(mx >= bx + 340 && mx <= bx + 404) { me.addControl("plus"); return; }
-					if(mx >= bx + 410 && mx <= bx + 474) { me.removeSelected(); return; }
+					for(ti = 1; #tools; 1) {
+						var tl = tools[ti];
+						if(mx >= tl.x && mx <= tl.x + tl.w) { me.addControl(tl.cls); return; }
+					}
+					if(mx >= delX && mx <= delX + 50) { me.removeSelected(); return; }
 				}
 				if(mx < bx || mx > bx + bw || my < by || my > by + bh) { me.hide(); return; }
-				// 画布内控件命中选择与开始拖拽
+
+				// 右侧属性输入框点击聚焦
+				var px = bx + canvasW;
+				if(mx >= px && my >= by + 39) {
+					var prevFk = me.propFocusKey;
+					var hitFk = null;
+					for(ri = 1; #me.propRowRects; 1) {
+						var rr = me.propRowRects[ri];
+						if(mx >= rr.x && mx <= rr.x + rr.w && my >= rr.y && my <= rr.y + rr.h) {
+							hitFk = rr.key;
+							break;
+						}
+					}
+					if(prevFk && prevFk != hitFk) me.commitPropertyField(prevFk);
+					me.propFocusKey = hitFk;
+					if(hitFk && me.propInputs[hitFk]) {
+						me.propInputs[hitFk].syncFrom(me.propValues[hitFk] || "");
+						me.propInputs[hitFk].selectAll();
+					}
+					return;
+				}
+				if(me.propFocusKey) {
+					me.commitPropertyField(me.propFocusKey);
+					me.propFocusKey = null;
+				}
+
+				// 画布内控件命中选择与开始拖拽 / 右下角缩放
 				if(me.dsg && me.dsg.controls) {
 					var fx = me.formOriginX;
 					var fy = me.formOriginY + 28;
@@ -147,111 +339,154 @@ class DsgDesigner {
 						var ct = fy + (tonumber(p.top) || 0);
 						var cr = fx + (tonumber(p.right) || (cl + 80));
 						var cb = fy + (tonumber(p.bottom) || (ct + 28));
+						var isHitResize = (c.name == me.selectedName && mx >= cr - 8 && mx <= cr + 6 && my >= cb - 8 && my <= cb + 6);
+						if(isHitResize) {
+							me.dragMode = "resize";
+							me.dragStartW = _max(24, cr - cl);
+							me.dragStartH = _max(20, cb - ct);
+							me.dragStartMx = mx;
+							me.dragStartMy = my;
+							me.dragMoved = false;
+							return;
+						}
 						if(mx >= cl && mx <= cr && my >= ct && my <= cb) {
 							me.selectedName = c.name;
-							me.dragging = true;
+							me._syncPropFieldsFromSelection();
+							me.dragMode = "move";
 							me.dragOffX = mx - cl;
 							me.dragOffY = my - ct;
+							me.dragMoved = false;
 							return;
 						}
 					}
 					me.selectedName = null;
+					me._syncPropFieldsFromSelection();
 				}
 			})
 			.onMouseMove(function(mx, my, isDrag) {
-				if(!isDrag) { me.dragging = false; return; }
-				if(me.dragging && me.selectedName) {
+				if(!isDrag) {
+					if(me.dragMode && me.dragMoved && me.selectedName) {
+						var c = me._findControl(me.selectedName);
+						if(c && c.props) {
+							me.commitControlRect(c.name, c.props.left, c.props.top, c.props.right, c.props.bottom);
+						}
+					}
+					me.dragMode = null;
+					me.dragMoved = false;
+					return;
+				}
+				if(me.dragMode && me.selectedName) {
 					var c = me._findControl(me.selectedName);
 					if(c && c.props) {
-						var nl = _max(0, _floor(mx - me.formOriginX - me.dragOffX));
-						var nt = _max(0, _floor(my - (me.formOriginY + 28) - me.dragOffY));
-						var w = (tonumber(c.props.right) || 100) - (tonumber(c.props.left) || 0);
-						var h = (tonumber(c.props.bottom) || 30) - (tonumber(c.props.top) || 0);
-						c.props.left = nl; c.props.top = nt; c.props.right = nl + w; c.props.bottom = nt + h;
+						if(me.dragMode == "move") {
+							var nl = _max(0, _floor(mx - me.formOriginX - me.dragOffX));
+							var nt = _max(0, _floor(my - (me.formOriginY + 28) - me.dragOffY));
+							var w = _max(24, (tonumber(c.props.right) || 100) - (tonumber(c.props.left) || 0));
+							var h = _max(20, (tonumber(c.props.bottom) || 30) - (tonumber(c.props.top) || 0));
+							c.props.left = nl; c.props.top = nt; c.props.right = nl + w; c.props.bottom = nt + h;
+						} elseif(me.dragMode == "resize") {
+							var l = tonumber(c.props.left) || 0;
+							var topY = tonumber(c.props.top) || 0;
+							var nw = _max(24, _floor(me.dragStartW + (mx - me.dragStartMx)));
+							var nh = _max(20, _floor(me.dragStartH + (my - me.dragStartMy)));
+							c.props.right = l + nw;
+							c.props.bottom = topY + nh;
+						}
+						me.dragMoved = true;
+						me.propValues.left = tostring(c.props.left);
+						me.propValues.top = tostring(c.props.top);
+						me.propValues.right = tostring(c.props.right);
+						me.propValues.bottom = tostring(c.props.bottom);
 					}
 				}
 			})
-			.onPaint(function(b, scene) {
+			.onPaint(function(b, scene, wObj) {
 				scene.shadow(bx, by, bw, bh, 8);
 				scene.quad(bx, by, bw, bh, t.bgEditor, 8, t.borderFocused, 1.0);
 				scene.quad(bx, by, bw, 38, t.bgTitleBar, 8, null, 0);
 				scene.line(bx, by + 38.5, bx + bw, by + 38.5, t.border, 1.0);
-				scene.text("DSG 窗体可视化设计器", bx + 14, by + 4, 180, 30, t.textAccent, t.fontUi, 13.0, 700, 0, 0, 2, true);
+				scene.text("DSG 设计器 · " ++ tostring(me.displayTitle || ""), bx + 14, by + 4, 168, 30, t.textAccent, t.fontUi, 12.5, 700, 0, 0, 2, true);
 
-				var drawTool = function(tx, lbl, col) {
-					scene.quad(tx, by + 7, 62, 24, t.bgBadge, 4, t.border, 1.0);
-					scene.text(lbl, tx, by + 7, 62, 24, col, t.fontUi, 11.0, 600, 0, 2, 2, true);
-				};
-				drawTool(bx + 200, "+Button", t.success);
-				drawTool(bx + 270, "+Edit", t.info);
-				drawTool(bx + 340, "+Plus", t.textAccent);
-				drawTool(bx + 410, "删除", t.error);
+				for(ti = 1; #tools; 1) {
+					var tl = tools[ti];
+					scene.quad(tl.x, by + 7, tl.w, 24, t.bgBadge, 4, t.border, 1.0);
+					scene.text(tl.lbl, tl.x, by + 7, tl.w, 24, tl.col, t.fontUi, 10.5, 600, 0, 2, 2, true);
+				}
+				scene.quad(delX, by + 7, 50, 24, t.bgBadge, 4, t.border, 1.0);
+				scene.text("删除", delX, by + 7, 50, 24, t.error, t.fontUi, 10.5, 600, 0, 2, 2, true);
 				scene.quad(bx + bw - 68, by + 7, 56, 24, t.bgBadge, 4, t.border, 1.0);
 				scene.text("关闭", bx + bw - 68, by + 7, 56, 24, t.textSecondary, t.fontUi, 11.5, 500, 0, 2, 2, true);
 
-				// 右侧属性检查器
+				// 左侧画布区（严格裁剪防大窗体溢出到右侧属性面板）
+				scene.pushClip(bx + 1, by + 39, canvasW - 2, bh - 40);
+				if(!me.dsg) {
+					scene.text("当前文件不含 /*DSG{{*/ 窗体定义块", bx + 32, by + 80, canvasW - 64, 30, t.textMuted, t.fontUi, 13.0, 400, 0, 0, 2, true);
+				} else {
+					var f = me.dsg.form || {};
+					var fw = _min(canvasW - 44, _max(260, tonumber(f.right) || 520));
+					var fh = _min(bh - 96, _max(180, tonumber(f.bottom) || 340));
+					me.formOriginX = bx + _floor((canvasW - fw) * 0.5);
+					me.formOriginY = by + 48 + _floor((bh - 56 - fh) * 0.5);
+
+					scene.shadow(me.formOriginX, me.formOriginY, fw, fh + 28, 6);
+					scene.quad(me.formOriginX, me.formOriginY, fw, fh + 28, 0xFFF3F4F6, 6, t.border, 1.0);
+					scene.quad(me.formOriginX, me.formOriginY, fw, 28, 0xFF21252B, 6, null, 0);
+					scene.text(tostring(f.text || "winform"), me.formOriginX + 10, me.formOriginY, fw - 20, 28, 0xFFDCE0E5, t.fontUi, 12.0, 500, 0, 0, 2, true);
+
+					var ctrls = me.dsg.controls || {};
+					var cy0 = me.formOriginY + 28;
+					for(i = 1; #ctrls; 1) {
+						var c = ctrls[i];
+						var p = c.props || {};
+						var cx = me.formOriginX + (tonumber(p.left) || 10);
+						var cy = cy0 + (tonumber(p.top) || 10);
+						var cw = _max(24, (tonumber(p.right) || 110) - (tonumber(p.left) || 10));
+						var ch = _max(20, (tonumber(p.bottom) || 40) - (tonumber(p.top) || 10));
+						var isSel = (c.name == me.selectedName);
+						var bgC = (c.cls == "edit" || c.cls == "combobox") ? 0xFFFFFFFF : ((c.cls == "plus") ? 0xFF3B82F6 : ((c.cls == "static" || c.cls == "checkbox") ? 0x00000000 : 0xFFE5E7EB));
+						var txC = (c.cls == "plus") ? 0xFFFFFFFF : 0xFF1F2937;
+						var lblTxt = (c.cls == "checkbox") ? ("☐ " ++ tostring(p.text || c.name)) : ((c.cls == "combobox") ? (tostring(p.text || c.name) ++ " ▾") : tostring(p.text || c.name));
+						scene.quad(cx, cy, cw, ch, bgC, 4, isSel ? t.accent : ((c.cls == "static" || c.cls == "checkbox") ? null : 0xFF9CA3AF), isSel ? 2.0 : 1.0);
+						scene.text(lblTxt, cx + 4, cy, cw - 8, ch, txC, t.fontUi, 12.0, 400, 0, (c.cls == "button" || c.cls == "plus") ? 2 : 0, 2, true);
+						if(isSel) {
+							scene.quad(cx - 3, cy - 3, 6, 6, t.accent, 1, null, 0);
+							scene.quad(cx + cw - 4, cy + ch - 4, 8, 8, t.accent, 1, 0xFFFFFFFF, 1.0);
+						}
+					}
+				}
+				scene.popClip();
+
+				// 右侧可编辑属性检查器
 				var px = bx + canvasW;
 				scene.quad(px, by + 39, propW, bh - 40, t.bgSidebar, 0, null, 0);
 				scene.line(px + 0.5, by + 39, px + 0.5, by + bh, t.border, 1.0);
-				scene.text("PROPERTIES", px + 12, by + 48, propW - 24, 20, t.textAccent, t.fontUi, 11.5, 700, 0, 0, 2, true);
-
-				if(!me.dsg) {
-					scene.text("当前文件不含 /*DSG{{*/ 窗体定义块", bx + 32, by + 80, canvasW - 64, 30, t.textMuted, t.fontUi, 13.0, 400, 0, 0, 2, true);
-					return;
-				}
-
-				var f = me.dsg.form || {};
-				var fw = _min(canvasW - 48, _max(260, tonumber(f.right) || 520));
-				var fh = _min(bh - 96, _max(180, tonumber(f.bottom) || 340));
-				me.formOriginX = bx + _floor((canvasW - fw) * 0.5);
-				me.formOriginY = by + 48 + _floor((bh - 56 - fh) * 0.5);
-
-				// 真实比例窗体预览骨架
-				scene.shadow(me.formOriginX, me.formOriginY, fw, fh + 28, 6);
-				scene.quad(me.formOriginX, me.formOriginY, fw, fh + 28, 0xFFF3F4F6, 6, t.border, 1.0);
-				scene.quad(me.formOriginX, me.formOriginY, fw, 28, 0xFF21252B, 6, null, 0);
-				scene.text(tostring(f.text || "winform"), me.formOriginX + 10, me.formOriginY, fw - 20, 28, 0xFFDCE0E5, t.fontUi, 12.0, 500, 0, 0, 2, true);
-
-				var ctrls = me.dsg.controls || {};
-				var cy0 = me.formOriginY + 28;
-				for(i = 1; #ctrls; 1) {
-					var c = ctrls[i];
-					var p = c.props || {};
-					var cx = me.formOriginX + (tonumber(p.left) || 10);
-					var cy = cy0 + (tonumber(p.top) || 10);
-					var cw = _max(24, (tonumber(p.right) || 110) - (tonumber(p.left) || 10));
-					var ch = _max(20, (tonumber(p.bottom) || 40) - (tonumber(p.top) || 10));
-					var isSel = (c.name == me.selectedName);
-					var bgC = (c.cls == "edit") ? 0xFFFFFFFF : ((c.cls == "plus") ? 0xFF3B82F6 : 0xFFE5E7EB);
-					var txC = (c.cls == "plus") ? 0xFFFFFFFF : 0xFF1F2937;
-					scene.quad(cx, cy, cw, ch, bgC, 4, isSel ? t.accent : 0xFF9CA3AF, isSel ? 2.0 : 1.0);
-					scene.text(tostring(p.text || c.name), cx + 4, cy, cw - 8, ch, txC, t.fontUi, 12.0, 400, 0, (c.cls == "button" || c.cls == "plus") ? 2 : 0, 2, true);
-					if(isSel) {
-						scene.quad(cx - 3, cy - 3, 6, 6, t.accent, 1, null, 0);
-						scene.quad(cx + cw - 3, cy + ch - 3, 6, 6, t.accent, 1, null, 0);
-					}
-				}
-
-				// 右侧选中控件属性列表
 				var sel = me._findControl(me.selectedName);
+				var hdrTitle = sel ? ("控件: " ++ sel.name ++ " (" ++ sel.cls ++ ")") : "窗体属性 (winform)";
+				scene.text(hdrTitle, px + 12, by + 48, propW - 24, 20, t.textAccent, t.fontUi, 11.5, 700, 0, 0, 2, true);
+
+				me.propRowRects = {};
 				var py = by + 76;
-				if(sel && sel.props) {
-					var rows = {
-						{ "name"; sel.name };
-						{ "cls"; sel.cls };
-						{ "text"; tostring(sel.props.text || "") };
-						{ "left"; tostring(sel.props.left || 0) };
-						{ "top"; tostring(sel.props.top || 0) };
-						{ "right"; tostring(sel.props.right || 0) };
-						{ "bottom"; tostring(sel.props.bottom || 0) };
-					};
-					for(ri = 1; #rows; 1) {
-						scene.text(rows[ri][1], px + 12, py, 64, 22, t.textMuted, t.fontMono, 11.5, 400, 0, 0, 2, true);
-						scene.text(rows[ri][2], px + 78, py, propW - 88, 22, t.textPrimary, t.fontMono, 11.5, 500, 0, 0, 2, true);
-						py += 24;
+				if(me.dsg) {
+					var editKeys = sel
+						? { "text"; "left"; "top"; "right"; "bottom" }
+						: { "text"; "right"; "bottom" };
+					for(ri = 1; #editKeys; 1) {
+						var k = editKeys[ri];
+						var val = tostring(me.propValues[k] || "");
+						var isFoc = (me.propFocusKey == k);
+						scene.text(k, px + 12, py, 56, 24, t.textMuted, t.fontMono, 11.0, 400, 0, 0, 2, true);
+						var rx = px + 70;
+						var rw = propW - 82;
+						scene.quad(rx, py, rw, 24, t.bgEditor, 4, isFoc ? t.borderFocused : t.border, 1.0);
+						scene.text(val, rx + 6, py, rw - 12, 24, t.textPrimary, t.fontMono, 11.0, 500, 0, 0, 2, true);
+						if(isFoc && (!wObj || wObj.caretVisible)) {
+							var cw = (wObj && wObj.dwrite && #val > 0) ? wObj.dwrite.measureText(val, t.fontMono, 11.0, 500) : 0;
+							scene.quad(_min(rx + rw - 5, rx + 6 + cw), py + 4, 1.5, 16, t.textAccent, 0, null, 0);
+						}
+						_table.push(me.propRowRects, { key = k; x = rx; y = py; w = rw; h = 24 });
+						py += 30;
 					}
-				} else {
-					scene.text("点击画布中控件查看属性", px + 12, py, propW - 24, 24, t.textMuted, t.fontUi, 11.5, 400, 0, 0, 2, true);
+					scene.text("方向键微调 · Shift+方向缩放 · Del 删除 · Enter 保存属性", px + 12, by + bh - 36, propW - 24, 28, t.textMuted, t.fontUi, 10.0, 400, 0, 0, 2, true);
 				}
 			});
 	};

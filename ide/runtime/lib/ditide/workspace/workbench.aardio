@@ -57,14 +57,38 @@ var _floor = ..math.floor;
 
 var _selectTabFn = function(me, idx) {
 	if(idx < 1 || idx > #me.tabs) return;
+	var ed = (me.activePane == 2 && me.splitOpen) ? me.editorRight : me.editor;
+	// 离开旧标签前保存其专属状态（断点/诊断/符号/光标/滚动），防止跨标签串扰
+	var prevTab = (me.activeTabIdx && me.activeTabIdx >= 1 && me.activeTabIdx <= #me.tabs) ? me.tabs[me.activeTabIdx] : null;
+	if(prevTab && prevTab.kind != "doc" && ed) {
+		prevTab.savedCaretRow = ed.caretRow;
+		prevTab.savedCaretCol = ed.caretCol;
+		prevTab.savedScrollY = ed.scrollY;
+		prevTab.savedScrollX = ed.scrollX;
+		var bps = {};
+		for(r, v in (ed.breakpoints || {})) if(v) bps[r] = true;
+		prevTab.breakpoints = bps;
+		if(!prevTab.diagHasRun && ed.diagnostics && #ed.diagnostics > 0) prevTab.diagnostics = ed.diagnostics;
+		prevTab.symbols = (ed.completion && ed.completion.symbols) ? ed.completion.symbols : {};
+	}
+
 	me.activeTabIdx = idx;
 	var tab = me.tabs[idx];
 	if(tab.kind == "doc") {
 		if(me.docMdView) me.docMdView.setMarkdown(tab.mdText || "");
 		return;
 	}
-	var ed = (me.activePane == 2 && me.splitOpen) ? me.editorRight : me.editor;
 	if(tab.buffer) ed.setBuffer(tab.buffer);
+	// 恢复新标签专属状态
+	ed.breakpoints = {};
+	for(r, v in (tab.breakpoints || {})) if(v) ed.breakpoints[r] = true;
+	ed.setDiagnostics(tab.diagnostics || {}, tab.symbols || {});
+	if(tab.savedCaretRow) {
+		ed.caretRow = _max(1, _min(tab.savedCaretRow, ed.buffer.lineCount()));
+		ed.caretCol = _max(0, _min(tab.savedCaretCol || 0, ed.buffer.lineCharLen(ed.caretRow)));
+		ed.scrollY = tab.savedScrollY || 0;
+		ed.scrollX = tab.savedScrollX || 0;
+	}
 	if(me.statusMessage && _string.startWith(me.statusMessage, "正在阅读文档:")) {
 		me.statusMessage = "当前文件: " ++ tostring(tab.title || "");
 	}
@@ -398,9 +422,18 @@ var _isDefaultScratchCode = function(txt) {
 	return false;
 };
 
+var _simpleHash = function(s) {
+	var h = 5381;
+	s = tostring(s || "");
+	for(i = 1; #s; 1) {
+		h = ((h * 33) + s[i]) % 2147483647;
+	}
+	return _string.format("%08x", h);
+};
+
 // 获取可执行的脚本路径：
 // - 若磁盘文件未修改，直接返回磁盘路径（零写入）
-// - 若为临时标签或磁盘文件有未保存修改，则写入 %TEMP%\DitIDE_scratch\ 影子副本运行，绝不覆盖用户原磁盘文件！
+// - 若为临时标签或磁盘文件有未保存修改，则写入 %TEMP%\DitIDE_scratch\ 带路径哈希的独立影子副本运行，绝不覆盖用户原磁盘文件且避免跨项目同名冲突！
 var _materializeTempScratch = function(tab) {
 	if(!tab || !tab.buffer) return null;
 	if(tab.path && !tab.buffer.dirty) return tab.path;
@@ -410,7 +443,8 @@ var _materializeTempScratch = function(tab) {
 	var fname = tab.title || ("scratch" ++ ext);
 	if(!_string.indexOf(fname, ".")) fname = fname ++ ext;
 	var safe = _string.replace(fname, '[\\\\/:*?"<>|]', "_");
-	var tmpPath = _io.joinpath(tmpRoot, safe);
+	var tag = _simpleHash(tab.path || tab.title || "scratch");
+	var tmpPath = _io.joinpath(tmpRoot, tag ++ "_" ++ safe);
 	_string.save(tmpPath, tab.buffer.getText());
 	tab.tempPath = tmpPath;
 	return tmpPath;
@@ -584,9 +618,9 @@ class Workbench {
 			var tab = me.tabs[me.activeTabIdx];
 			if(tab && tab.buffer) {
 				tab.buffer.replaceAll(newSrc);
-				tab.buffer.dirty = false;
-				me.history.recordSnapshot(path, "DSG", newSrc);
-				me.toast.show("DSG 设计器改动已同步回源代码", "ok");
+				me.getActiveEditor().clearLayoutCache();
+				me.history.recordSnapshot(tab.path || path, "DSG", newSrc);
+				me.toast.show("DSG 改动已同步到编辑器缓冲区（Ctrl+Z 可撤销 · Ctrl+S 保存）", "ok");
 			}
 		});
 
@@ -732,6 +766,16 @@ class Workbench {
 				if(!tab || !tab.buffer) return null;
 				return { title = tab.title; path = tab.path; lines = tab.buffer.lineCount() };
 			};
+			getFormContext = function() {
+				var tab = me.tabs[me.activeTabIdx];
+				if(!tab || !tab.buffer) return null;
+				var txt = tab.buffer.getText() || "";
+				var i0 = _string.indexOf(txt, "/*DSG{{*/");
+				if(!i0) return null;
+				var i1 = _string.indexOf(txt, "/*}}*/", i0);
+				if(!i1) return null;
+				return _string.slice(txt, i0, i1 + 5);
+			};
 			getContext = function() {
 				var tab = me.tabs[me.activeTabIdx];
 				if(!tab || !tab.buffer) return null, null;
@@ -749,6 +793,50 @@ class Workbench {
 			};
 			onToast = function(msg, kind) { me.toast.show(msg, kind); };
 			onContextMenu = function(mx, my, items) { me.contextMenu.show(mx, my, items); };
+			onConfirmDelete = function(fname, onConfirm) {
+				me.modals.openConfirmClose(
+					"确认删除文件",
+					"确定要永久删除文件 「" ++ tostring(fname || "") ++ "」 吗？此操作无法撤销。",
+					onConfirm,
+					null
+				);
+			};
+			onFileDeleted = function(delPath) {
+				if(!delPath) return;
+				var lowDel = _string.lower(_io.fullpath(delPath));
+				for(ti = #me.tabs; 1; -1) {
+					if(me.tabs[ti].path && _string.lower(_io.fullpath(me.tabs[ti].path)) == lowDel) {
+						me.closeTab(ti, true);
+					}
+				}
+			};
+			onRenameFile = function(oldPath, oldName) {
+				if(!oldPath || !_io.exist(oldPath)) return;
+				var dir = _io.splitpath(oldPath).dir || me.rootDir || ".";
+				var picked = null;
+				try {
+					picked = ..fsys.dlg.save("所有文件 (*.*)|*.*||", "重命名文件: " ++ tostring(oldName || ""), dir, null, 0, oldName);
+				} catch(e) {}
+				if(!picked || #picked == 0) return;
+				var newPath = _io.fullpath(picked);
+				if(_string.lower(newPath) == _string.lower(_io.fullpath(oldPath))) return;
+				var okRen = false;
+				try { okRen = ..fsys.rename(oldPath, newPath) ? true : false; } catch(e) {}
+				if(okRen || _io.exist(newPath)) {
+					var lowOld = _string.lower(_io.fullpath(oldPath));
+					for(ti = 1; #me.tabs; 1) {
+						if(me.tabs[ti].path && _string.lower(_io.fullpath(me.tabs[ti].path)) == lowOld) {
+							me.tabs[ti].path = newPath;
+							me.tabs[ti].title = _io.splitpath(newPath).file || me.tabs[ti].title;
+							if(me.tabs[ti].buffer) me.tabs[ti].buffer.filePath = newPath;
+						}
+					}
+					me.fileTree.refresh();
+					me.toast.show("已重命名为: " ++ (_io.splitpath(newPath).file || newPath), "ok");
+				} else {
+					me.toast.show("重命名失败", "error");
+				}
+			};
 		});
 
 		this.projectSearch = ..ditide.workspace.ProjectSearch(this.fileTree, function(path, line, col) {
@@ -765,7 +853,7 @@ class Workbench {
 		this.gitPanel = ..ditide.workspace.GitPanel(this.rootDir, function(item, headText) {
 			var curText = _io.exist(item.path) ? (_string.load(item.path) || "") : "";
 			me.diffView.show("Git Diff: " ++ item.rel ++ " (HEAD vs 工作区)", headText, curText, null);
-		});
+		}, function(msg, kind) { me.toast.show(msg, kind); });
 
 		this.catalogPanel = ..ditide.workspace.CatalogPanel(this.rootDir, function(path) { me.openFile(path); });
 
@@ -781,8 +869,8 @@ class Workbench {
 				var hasDiskFile = (tb.path && _io.exist(tb.path)) ? true : false;
 				var si = ..ditide.workspace.single_instance;
 				var tabProjDir = (hasDiskFile && si) ? si.detectProjectDirForFile(tb.path) : null;
-				var normCurRoot = me.rootDir ? _string.trimright(_string.replace(_string.lower(_io.fullpath(me.rootDir)), '\\', "/"), "/") : "";
-				var normTabProj = tabProjDir ? _string.trimright(_string.replace(_string.lower(_io.fullpath(tabProjDir)), '\\', "/"), "/") : "";
+				var normCurRoot = me.rootDir ? _string.trimright(_string.replaceLiteral(_string.lower(_io.fullpath(me.rootDir)), "\", "/"), "/") : "";
+				var normTabProj = tabProjDir ? _string.trimright(_string.replaceLiteral(_string.lower(_io.fullpath(tabProjDir)), "\", "/"), "/") : "";
 				var canSwitchProj = (tabProjDir != null && normTabProj != normCurRoot);
 				me.contextMenu.show(mx, my, {
 					{ label = "💾 保存"; shortcut = "Ctrl+S"; disabled = !canSave; action = function() { me.saveTabAt(idx, false); }; };
@@ -806,15 +894,25 @@ class Workbench {
 					{ label = "✕ 关闭当前标签"; shortcut = "Ctrl+W"; action = function() { me.closeTab(idx); }; };
 					{ label = "⊘ 关闭其他标签"; disabled = (#me.tabs <= 1); action = function() {
 						var keep = me.tabs[idx];
-						me.tabs = { keep };
-						me.activeTabIdx = 1;
-						_selectTabFn(me, 1);
-						me.saveSettings();
+						var others = {};
+						for(oi = 1; #me.tabs; 1) {
+							if(oi != idx) _table.push(others, me.tabs[oi]);
+						}
+						me.confirmDirtyTabs(others, "关闭其他未保存文件", function() {
+							me.tabs = { keep };
+							me.activeTabIdx = 1;
+							_selectTabFn(me, 1);
+							me.saveSettings();
+						});
 					}; };
 					{ label = "🗑 关闭全部标签"; danger = true; action = function() {
-						me.tabs = {};
-						me.activeTabIdx = 0;
-						me.saveSettings();
+						var all = {};
+						for(ai = 1; #me.tabs; 1) _table.push(all, me.tabs[ai]);
+						me.confirmDirtyTabs(all, "关闭全部未保存文件", function() {
+							me.tabs = {};
+							me.activeTabIdx = 0;
+							me.saveSettings();
+						});
 					}; };
 					{ sep = true };
 					{ label = "◫ 在分屏中对照打开"; action = function() { me.selectTab(idx); if(!me.splitOpen) me.toggleSplit(); }; };
@@ -826,6 +924,20 @@ class Workbench {
 						me.revealPathInOs(tb.path);
 					}; };
 				}, { width = 242 });
+			},
+			function(mx, my) {
+				var items = { { header = "已打开标签 (" ++ tostring(#me.tabs) ++ ")" } };
+				for(ti = 1; #me.tabs; 1) {
+					var capIdx = ti;
+					var tb = me.tabs[ti];
+					var mark = (tb.buffer && tb.buffer.dirty) ? "● " : "";
+					_table.push(items, {
+						label = mark ++ tostring(tb.title || "untitled");
+						checked = (ti == me.activeTabIdx);
+						action = function() { me.selectTab(capIdx); };
+					});
+				}
+				me.contextMenu.show(mx, my, items, { width = 220 });
 			}
 		);
 		this.bottomConsole = ..ditide.workspace.BottomConsole(this);
@@ -869,6 +981,7 @@ class Workbench {
 		var changed = false;
 		if(this.dap && this.dap.hOutRead && this.dap.poll()) changed = true;
 		if(this.worker && this.worker.poll()) changed = true;
+		if(this.projectSearch && this.projectSearch.poll && this.projectSearch.poll()) changed = true;
 		if(this.hub && this.hub.poll()) changed = true;
 		if(this.hub && !this.hubStartupChecked && this.hub.getAutoCheck()) {
 			this.hubStartupTicks = (this.hubStartupTicks || 0) + 1;
@@ -1131,7 +1244,7 @@ class Workbench {
 			var codeOnly = _string.trim(stripStringsAndComments(trimmed));
 			var dedentBefore = 0;
 			if(isLua) {
-				if(_string.find(codeOnly, "^(end|else|elseif|until)\b")) dedentBefore = 1;
+				if(_string.find(codeOnly, "^(end|else|elseif|until)($|[^A-Za-z0-9_])")) dedentBefore = 1;
 			} else {
 				if(_string.startWith(codeOnly, "}") || _string.startWith(codeOnly, "]") || _string.startWith(codeOnly, ")")) dedentBefore = 1;
 			}
@@ -1143,8 +1256,8 @@ class Workbench {
 			// 计算下一行缩进增量
 			var opens = 0; var closes = 0;
 			if(isLua) {
-				if(_string.find(codeOnly, "\b(function|then|do|repeat)\b")) opens += 1;
-				if(_string.find(codeOnly, "\b(end|until)\b")) closes += 1;
+				if(_string.find(codeOnly, "(^|[^A-Za-z0-9_])(function|then|do|repeat)($|[^A-Za-z0-9_])")) opens += 1;
+				if(_string.find(codeOnly, "(^|[^A-Za-z0-9_])(end|until)($|[^A-Za-z0-9_])")) closes += 1;
 			}
 			for(k = 1; #codeOnly; 1) {
 				var c = codeOnly[k];
@@ -1230,25 +1343,46 @@ class Workbench {
 		return true;
 	};
 
-	closeProject = function(dir) {
+	closeProject = function(dir, force) {
 		if(!dir) return false;
-		var low = _string.lower(dir);
-		for(i = #this.openProjects; 1; -1) {
-			if(_string.lower(this.openProjects[i].rootDir) == low) {
-				_table.remove(this.openProjects, i);
+		var low = _string.trimright(_string.replaceLiteral(_string.lower(_io.fullpath(dir)), "\", "/"), "/");
+		var lowPrefix = low ++ "/";
+		var projTabs = {};
+		for(i = 1; #this.tabs; 1) {
+			var tp = this.tabs[i].path;
+			if(tp) {
+				var normTp = _string.replaceLiteral(_string.lower(_io.fullpath(tp)), "\", "/");
+				if(normTp == low || _string.startWith(normTp, lowPrefix)) {
+					_table.push(projTabs, this.tabs[i]);
+				}
 			}
 		}
-		// 关闭属于该项目的已打开标签
+		if(!force && #projTabs > 0) {
+			var me = this;
+			var capDir = dir;
+			return this.confirmDirtyTabs(projTabs, "关闭项目前保存修改", function() {
+				me.closeProject(capDir, true);
+			});
+		}
+		for(i = #this.openProjects; 1; -1) {
+			var pNorm = _string.trimright(_string.replaceLiteral(_string.lower(_io.fullpath(this.openProjects[i].rootDir)), "\", "/"), "/");
+			if(pNorm == low) _table.remove(this.openProjects, i);
+		}
+		// 关闭属于该项目的已打开标签（按路径分隔边界匹配，防止 C:\app 误匹配 C:\app2）
 		for(i = #this.tabs; 1; -1) {
 			var tp = this.tabs[i].path;
-			if(tp && _string.startWith(_string.lower(tp), low)) {
-				_table.remove(this.tabs, i);
+			if(tp) {
+				var normTp = _string.replaceLiteral(_string.lower(_io.fullpath(tp)), "\", "/");
+				if(normTp == low || _string.startWith(normTp, lowPrefix)) {
+					_table.remove(this.tabs, i);
+				}
 			}
 		}
 		if(this.activeTabIdx > #this.tabs) this.activeTabIdx = #this.tabs;
 		if(this.activeTabIdx >= 1) _selectTabFn(this, this.activeTabIdx);
 
-		if(this.rootDir && _string.lower(this.rootDir) == low) {
+		var curRootNorm = this.rootDir ? _string.trimright(_string.replaceLiteral(_string.lower(_io.fullpath(this.rootDir)), "\", "/"), "/") : "";
+		if(curRootNorm == low) {
 			if(#this.openProjects > 0) {
 				this.switchProject(this.openProjects[1].rootDir);
 			} else {
@@ -1270,14 +1404,15 @@ class Workbench {
 	newScratchTab = function(lang) {
 		var curEd = this.getActiveEditor();
 		var chosen = lang || (curEd && curEd.buffer && curEd.buffer.lang) || "aardio";
-		var tpl = _scratchTemplates[chosen] || _scratchTemplates["aardio"];
+		var ext = _langExtMap[chosen] || ".aardio";
 		this.scratchCounter += 1;
-		var name = "New" ++ tostring(this.scratchCounter) ++ tpl.ext;
-		var buf = ..ditide.buffer.TextBuffer(tpl.code, name, chosen);
+		var name = "Untitled-" ++ tostring(this.scratchCounter) ++ ext;
+		var buf = ..ditide.buffer.TextBuffer("", name, chosen);
 		_table.push(this.tabs, { kind = "code"; isScratch = true; title = name; path = null; buffer = buf });
 		_selectTabFn(this, #this.tabs);
 		if(this.viewMode == "ai") this.viewMode = "split";
-		this.statusMessage = "已新建临时性能测试文件 " ++ name ++ " (" ++ chosen ++ ")";
+		this.focusZone("editor1");
+		this.statusMessage = "已新建空白草稿 " ++ name;
 	};
 
 	switchActiveLang = function(newLang) {
@@ -1462,6 +1597,7 @@ class Workbench {
 		if(this.fileMdView) this.fileMdView.version += 1;
 		this.statusMessage = "已切换主题: " ++ th.name;
 		this.toast.show("主题: " ++ th.name, "info");
+		this.saveSettings();
 		return th;
 	};
 
@@ -1469,6 +1605,7 @@ class Workbench {
 		var l = _i18n.toggleLang();
 		this.statusMessage = "Language: " ++ l;
 		this.toast.show("Language: " ++ l, "info");
+		this.saveSettings();
 		return l;
 	};
 
@@ -1496,13 +1633,18 @@ class Workbench {
 
 	openDsgDesigner = function() {
 		var tab = this.tabs[this.activeTabIdx];
-		if(!tab || !tab.path) {
+		if(!tab || !tab.buffer) {
 			this.statusMessage = "请先打开包含 /*DSG{{*/ 的窗体文件";
 			this.toast.show(this.statusMessage, "warn");
 			return false;
 		}
-		this.saveActiveFile();
-		return this.dsgDesigner.openForFile(tab.path);
+		var src = tab.buffer.getText() || "";
+		if(!_string.indexOf(src, "/*DSG{{*/")) {
+			this.statusMessage = "当前文件不含 /*DSG{{*/ 窗体定义块";
+			this.toast.show(this.statusMessage, "warn");
+			return false;
+		}
+		return this.dsgDesigner.openForSource(src, tab.title || "winform");
 	};
 
 	runProfileCurrent = function() {
@@ -1538,6 +1680,11 @@ class Workbench {
 
 	shutdown = function() {
 		this.saveSettings();
+		if(this.dsgDesigner && this.dsgDesigner._cleanupShadow) this.dsgDesigner._cleanupShadow();
+		for(ti = 1; #(this.tabs || {}); 1) {
+			var tp = this.tabs[ti] && this.tabs[ti].tempPath;
+			if(tp && _io.exist(tp)) try { _io.remove(tp); } catch(e) {}
+		}
 		if(this.dap) this.dap.stop();
 		if(this.terminal) this.terminal.stop();
 		if(this.runningTasks) {
@@ -1571,13 +1718,24 @@ class Workbench {
 		return (this.splitOpen && this.activePane == 2) ? this.editorRight : this.editor;
 	};
 
+	// 统一焦点区域原子切换，杜绝双光标同时接收按键
+	focusZone = function(zone) {
+		if(zone != "editor1") this.editor.focused = false;
+		if(zone != "editor2") this.editorRight.focused = false;
+		if(zone != "ai" && this.aiStage) this.aiStage.blur();
+		if(zone != "console" && this.bottomConsole) this.bottomConsole.blur();
+		if(zone != "drawer" && this.sideDrawer) this.sideDrawer.blur();
+		if(zone == "editor1") {
+			this.activePane = 1;
+			this.editor.focused = true;
+		} elseif(zone == "editor2" && this.splitOpen) {
+			this.activePane = 2;
+			this.editorRight.focused = true;
+		}
+	};
+
 	setActivePane = function(paneIdx) {
-		this.aiStage.blur();
-		this.bottomConsole.blur();
-		this.sideDrawer.blur();
-		this.activePane = (paneIdx == 2 && this.splitOpen) ? 2 : 1;
-		this.editor.focused = (this.activePane == 1);
-		this.editorRight.focused = (this.activePane == 2);
+		this.focusZone((paneIdx == 2 && this.splitOpen) ? "editor2" : "editor1");
 	};
 
 	toggleSplit = function() {
@@ -1646,31 +1804,53 @@ class Workbench {
 		return dirty;
 	};
 
-	canCloseWindow = function(win) {
-		var dirty = this.getDirtyTabs();
-		if(#dirty == 0) return true;
+	confirmDirtyTabs = function(tabList, title, onProceed) {
+		var dirty = {};
+		for(i = 1; #(tabList || {}); 1) {
+			var tb = tabList[i];
+			if(tb && tb.buffer && tb.buffer.dirty) _table.push(dirty, tb);
+		}
+		if(#dirty == 0) {
+			if(onProceed) onProceed();
+			return true;
+		}
 		var names = {};
 		for(i = 1; _min(4, #dirty); 1) _table.push(names, tostring(dirty[i].title || "untitled"));
-		var msg = "以下 " ++ tostring(#dirty) ++ " 个文件有未保存的修改：" ++ _string.join(names, "、") ++ "。是否保存后再退出？";
+		var msg = "以下 " ++ tostring(#dirty) ++ " 个文件有未保存的修改：" ++ _string.join(names, "、") ++ "。是否保存后继续？";
 		var me = this;
 		this.modals.openConfirmClose(
-			"退出前保存修改",
+			title || "保存未保存的修改",
 			msg,
 			function() {
-				for(i = 1; #me.tabs; 1) {
-					var tb = me.tabs[i];
-					if(tb && tb.path && tb.buffer && tb.buffer.dirty) {
+				for(di = 1; #dirty; 1) {
+					var tb = dirty[di];
+					if(tb.path) {
 						_string.save(tb.path, tb.buffer.getText());
 						tb.buffer.dirty = false;
+					} else {
+						var idx = null;
+						for(ti = 1; #me.tabs; 1) { if(me.tabs[ti] == tb) { idx = ti; break; } }
+						if(idx && !me.saveTabAs(idx)) return;
 					}
 				}
-				if(win && win.close) win.close();
+				if(onProceed) onProceed();
 			},
 			function() {
-				if(win && win.close) win.close();
+				for(di = 1; #dirty; 1) {
+					if(dirty[di] && dirty[di].buffer) dirty[di].buffer.dirty = false;
+				}
+				if(onProceed) onProceed();
 			}
 		);
 		return false;
+	};
+
+	canCloseWindow = function(win) {
+		var dirty = this.getDirtyTabs();
+		if(#dirty == 0) return true;
+		return this.confirmDirtyTabs(dirty, "退出前保存修改", function() {
+			if(win && win.close) win.close();
+		});
 	};
 
 	requestCloseWindow = function(win) {
@@ -1742,7 +1922,8 @@ class Workbench {
 		}
 		var txt = tab.buffer.getText();
 		_string.save(tab.path, txt);
-		tab.buffer.dirty = false;
+		if(tab.buffer.markSaved) tab.buffer.markSaved();
+		else tab.buffer.dirty = false;
 		this.history.recordSnapshot(tab.path, "SaveAs", txt);
 		if(this.fileTree && this.rootDir && _string.startWith(_string.lower(tab.path), _string.lower(this.rootDir))) {
 			this.fileTree.refresh();
@@ -1763,7 +1944,8 @@ class Workbench {
 		}
 		var txt = tab.buffer.getText();
 		_string.save(tab.path, txt);
-		tab.buffer.dirty = false;
+		if(tab.buffer.markSaved) tab.buffer.markSaved();
+		else tab.buffer.dirty = false;
 		this.history.recordSnapshot(tab.path, "Save", txt);
 		if(this.fileTree && this.rootDir && _string.startWith(_string.lower(tab.path), _string.lower(this.rootDir))) {
 			this.fileTree.refresh();
@@ -2258,7 +2440,7 @@ class Workbench {
 			? (_io.splitpath(tab.path).dir || this.rootDir || runDir)
 			: (this.rootDir || runDir || _string.getenv("TEMP") || ".");
 		if(!workDir || #workDir == 0) workDir = ".";
-		if(_string.endWith(workDir, "\\") && #workDir > 3) workDir = _string.slice(workDir, 1, #workDir - 1);
+		if(_string.endWith(workDir, "\") && #workDir > 3) workDir = _string.slice(workDir, 1, #workDir - 1);
 		var launchMode = _classifyLaunchMode(lang, srcText);
 
 		this.panelOpen = true;
@@ -2334,10 +2516,7 @@ class Workbench {
 		var me = this;
 		var title = tab.title;
 		var origPath = tab.path || runPath;
-		var cmd = _isWin
-			? ('cd /d "' ++ workDir ++ '" && "' ++ this.bridge.ditExe ++ '" run "' ++ runPath ++ '" 2>&1')
-			: ('cd "' ++ workDir ++ '" && "' ++ this.bridge.ditExe ++ '" run "' ++ runPath ++ '" 2>&1');
-		this.worker.runCommand(cmd, function(out, exitCode) {
+		this.worker.runProcess(this.bridge.ditExe, { "run"; runPath }, workDir, function(out, exitCode) {
 			var elapsed = _apiGetTickCount() - t0;
 			var code = tonumber(exitCode) || 0;
 			var rawOut = out || "";
@@ -2504,7 +2683,7 @@ class Workbench {
 	handleKeyDown = function(vk, mods) {
 		if(this.contextMenu.open) return this.contextMenu.handleKeyDown(vk);
 		if(this.modals.isOpen()) return this.modals.handleKeyDown(vk, mods);
-		if(this.dsgDesigner.open) { if(vk == 27/*ESC*/) this.dsgDesigner.hide(); return true; }
+		if(this.dsgDesigner.open) return this.dsgDesigner.handleKeyDown(vk, mods);
 		if(this.diffView.open) { if(vk == 27/*ESC*/) this.diffView.hide(); return true; }
 		if(this.palette.open) return this.palette.handleKeyDown(vk, mods);
 		if(this.runtimeDrawer.open && vk == 27/*ESC*/) { this.runtimeDrawer.hide(); return true; }
@@ -2562,7 +2741,8 @@ class Workbench {
 
 	handleChar = function(ch, mods) {
 		if(this.modals.isOpen()) return this.modals.handleChar(ch);
-		if(this.dsgDesigner.open || this.diffView.open) return true;
+		if(this.dsgDesigner.open) return this.dsgDesigner.handleChar(ch);
+		if(this.diffView.open) return true;
 		if(this.palette.open) return this.palette.handleChar(ch);
 		if(this.panelOpen && this.bottomConsole.hasFocus()) {
 			if(this.bottomConsole.handleChar(ch)) return true;
@@ -2580,27 +2760,25 @@ class Workbench {
 		var me = this;
 		var t = _g.theme.current;
 		var actCard = function(id, icon, label, onClick) {
-			return _g.div().setId(id).size(152, 54).px(10).rounded(8)
+			return _g.div().setId(id).size(164, 52).px(10).rounded(8)
 				.bg(t.bgPanel2).hoverBg(t.bgHover).border(t.border, 1.0).cursor("hand")
 				.setText(icon ++ "  " ++ label, t.textPrimary, 12.5, 600).textAlign(2, 2)
 				.onClick(onClick);
 		};
 		return _g.vStack().flex1().bg(t.bgEditor).alignCenter().justifyCenter().gap(14).clip()
-			.child(_g.label(_i18n.t("wel.title"), t.textPrimary, 19.0, 700).h(28))
+			.child(_g.label(_i18n.t("wel.title"), t.textPrimary, 18.0, 700).h(26))
 			.child(_g.label(_i18n.t("wel.sub"), t.textMuted, 12.0, 400).h(20))
 			.child(
 				_g.vStack().gap(10).alignCenter()
 					.child(
-						_g.hStack().h(56).gap(12).alignCenter()
-							.child(actCard("wel-nf",  "+",  _i18n.t("wel.scratch"),   function() { me.newScratchTab(); }))
-							.child(actCard("wel-np",  "✨", _i18n.t("wel.newProj"),   function() { me.modals.open("newProj"); }))
-							.child(actCard("wel-op",  "📂", _i18n.t("wel.openDir"),   function() { me.modals.open("openProj"); }))
+						_g.hStack().h(54).gap(12).alignCenter()
+							.child(actCard("wel-nf",  "+",  _i18n.t("wel.scratch"), function() { me.newScratchTab(); }))
+							.child(actCard("wel-np",  "✨", _i18n.t("wel.newProj"), function() { me.modals.open("newProj"); }))
 					)
 					.child(
-						_g.hStack().h(56).gap(12).alignCenter()
-							.child(actCard("wel-set", "⚙",  _i18n.t("wel.settings"),  function() { me.modals.open("settings"); }))
-							.child(actCard("wel-fa",  "🔗", _i18n.t("wel.fileAssoc"), function() { me.modals.open("fileAssoc"); }))
-							.child(actCard("wel-cmd", "⌘",  _i18n.t("wel.palette"),   function() { me.openPalette("commands"); }))
+						_g.hStack().h(54).gap(12).alignCenter()
+							.child(actCard("wel-op",  "📂", _i18n.t("wel.openDir"), function() { me.modals.open("openProj"); }))
+							.child(actCard("wel-cmd", "⌘",  _i18n.t("wel.palette"), function() { me.openPalette("commands"); }))
 					)
 			);
 	};
@@ -2686,11 +2864,10 @@ class Workbench {
 		if(tab.path && this.rootDir && _string.startWith(tab.path, this.rootDir, true)) {
 			relPath = _string.slice(tab.path, #this.rootDir + 2);
 		} elseif(!tab.path) {
-			relPath = (tab.title || "scratch") ++ " (临时内存源码 · 可直接 F5 运行)";
+			relPath = tab.title || "scratch";
 		}
 		var sym = _detectEnclosingSymbol(ed);
-		var crumbTxt = projName ++ "  ›  " ++ _string.replace(relPath, "\\", "  ›  ") ++ (sym ? ("  ›  ƒ " ++ sym) : "");
-		var langTag = (tab.buffer && tab.buffer.lang) ? tab.buffer.lang : "aardio";
+		var crumbTxt = projName ++ "  ›  " ++ _string.replaceLiteral(relPath, "\", "  ›  ") ++ (sym ? ("  ›  ƒ " ++ sym) : "");
 
 		var rightGroup = _g.hStack().h(18).gap(5).alignCenter();
 		if(tab.isMarkdown) {
@@ -2720,8 +2897,7 @@ class Workbench {
 					.onClick(function() { me.toggleSplit(); })
 			);
 		}
-		rightGroup.child(_g.div().h(16).px(5).rounded(3).bg(t.bgPanel2).setText(langTag, t.textAccent, 10.0, 600, t.fontMono).textAlign(2, 2))
-			.child(
+		rightGroup.child(
 				_g.div().setId("crumb-outline").h(16).px(5).rounded(3).hoverBg(t.bgHover).cursor("hand")
 					.setText("🧭 大纲", t.textMuted, 10.0, 400).textAlign(2, 2)
 					.onClick(function() { me.toggleDrawer("outline"); })
@@ -2766,6 +2942,8 @@ class Workbench {
 						.onMouseMove(function(mx, my, dragging) {
 							if(dragging && win.width > 400) {
 								me.aiColRatio = _max(0.24, _min(0.65, mx / win.width));
+							} elseif(!dragging) {
+								me.saveSettings();
 							}
 						})
 				);
@@ -2840,6 +3018,8 @@ class Workbench {
 						.onMouseMove(function(mx, my, dragging) {
 							if(dragging) {
 								me.panelHeight = _max(110, _min(460, win.height - 24 - my));
+							} elseif(!dragging) {
+								me.saveSettings();
 							}
 						})
 				);
@@ -2862,6 +3042,8 @@ class Workbench {
 						if(dragging) {
 							me.drawerWidth = _max(220, _min(480, win.width - 38 - mx));
 							me.sidebarWidth = me.drawerWidth;
+						} elseif(!dragging) {
+							me.saveSettings();
 						}
 					})
 			);

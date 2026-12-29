@@ -3,6 +3,7 @@
 
 import ditide.gpui.theme;
 import ditide.gpui.element;
+import ditide.gpui.text_input;
 
 namespace ditide.workspace;
 
@@ -88,15 +89,44 @@ var _findGitExe = function() {
 };
 
 class GitPanel {
-	ctor(rootDir, onOpenGitDiff) {
+	ctor(rootDir, onOpenGitDiff, onToast) {
 		this.rootDir = (rootDir && #rootDir > 0) ? rootDir : null;
 		this.onOpenGitDiff = onOpenGitDiff;
-		this.gitExe = _findGitExe();
-		this.branch = this.rootDir ? (this.gitExe ? "(未检查)" : "(未安装 Git)") : "(未打开项目)";
-		this.changes = {}; // { { code, rel, path }, ... }
+		this.onToast = onToast;
+		this.gitExe = null;
+		this.gitProbed = false;
+		this.branch = this.rootDir ? "(未检查)" : "(未打开项目)";
+		this.changes = {}; // { { code, staged, rel, path }, ... }
+		this.commitMsg = "";
+		this.commitFocused = false;
+		this.commitInp = ..ditide.gpui.TextInput("");
 		this.scrollY = 0;
 		this.rowH = 26;
 		this.bounds = { x = 0; y = 0; w = 240; h = 500 };
+	};
+
+	hasFocus = function() { return this.commitFocused ? true : false; };
+	blur = function() { this.commitFocused = false; };
+
+	handleKeyDown = function(vk, mods) {
+		if(!this.commitFocused) return false;
+		if(vk == 27/*ESC*/) { this.commitFocused = false; return true; }
+		if(vk == 13/*ENTER*/) {
+			this.commitStaged(this.commitMsg);
+			return true;
+		}
+		this.commitInp.syncFrom(this.commitMsg || "");
+		var me = this;
+		this.commitInp.handleKeyDown(vk, mods, function(v) { me.commitMsg = v; });
+		return true;
+	};
+
+	handleChar = function(ch) {
+		if(!this.commitFocused) return false;
+		this.commitInp.syncFrom(this.commitMsg || "");
+		var me = this;
+		this.commitInp.handleChar(ch, function(v) { me.commitMsg = v; });
+		return true;
 	};
 
 	_git = function(args, suppressErr) {
@@ -117,12 +147,13 @@ class GitPanel {
 			this.branch = "(未打开项目)";
 			return 0;
 		}
-		if(!this.gitExe) {
+		if(!this.gitExe && !this.gitProbed) {
+			this.gitProbed = true;
 			this.gitExe = _findGitExe();
-			if(!this.gitExe) {
-				this.branch = "(未安装 Git)";
-				return 0;
-			}
+		}
+		if(!this.gitExe) {
+			this.branch = "(未安装 Git)";
+			return 0;
 		}
 		var okInside, inside = this._git("rev-parse --is-inside-work-tree", true);
 		if(!okInside || _string.trim(inside || "") != "true") {
@@ -155,8 +186,11 @@ class GitPanel {
 						rel = _string.slice(rel, 2, #rel - 1);
 					}
 					if(#code > 0 && #rel > 0) {
+						var idxCh = _string.slice(c1, 1, 1);
+						var isStaged = (idxCh != " " && idxCh != "?");
 						_table.push(this.changes, {
 							code = code;
+							staged = isStaged;
 							rel = rel;
 							path = _io.joinpath(this.rootDir, rel);
 						});
@@ -181,13 +215,35 @@ class GitPanel {
 		return this._git('add -- "' ++ clean ++ '"');
 	};
 
+	unstageFile = function(relPath) {
+		var clean = _string.replace(_string.replace(relPath || "", '[\r\n"`$&|;]', ""), '"', "");
+		if(#clean == 0) return false, "";
+		return this._git('reset HEAD -- "' ++ clean ++ '"');
+	};
+
+	commitStaged = function(msg) {
+		msg = _string.trim(tostring(msg || this.commitMsg || ""));
+		if(#msg == 0) {
+			if(this.onToast) this.onToast("请输入提交说明 (Commit Message)", "warn");
+			return false;
+		}
+		var cleanMsg = _string.replace(_string.replace(msg, '[\r\n"`$&|;]', " "), '"', "'");
+		var ok, out = this._git('commit -m "' ++ cleanMsg ++ '"');
+		this.commitMsg = "";
+		this.commitInp.syncFrom("");
+		this.refresh();
+		var hasErr = (!ok || _string.indexOf(_string.lower(out || ""), "nothing to commit") != null || _string.indexOf(_string.lower(out || ""), "fatal:") != null);
+		if(this.onToast) this.onToast(hasErr ? ("提交未完成: " ++ _string.slice(_string.trim(out || ""), 1, 80)) : "✓ Git 提交成功", hasErr ? "warn" : "ok");
+		return !hasErr;
+	};
+
 	renderElement = function(win, width) {
 		var me = this;
 		var t = _g.theme.current;
 
 		var hdr = _g.hStack().h(30).px(10).alignCenter().justifyBetween()
 			.bg(t.bgSidebar).borderBottom(t.borderSubtle)
-			.child(_g.label("Git · " ++ this.branch, t.textAccent, 11.5, 600))
+			.child(_g.label("Git · " ++ this.branch, t.textAccent, 11.5, 600).flex1().clip())
 			.child(
 				_g.div().setId("git-refresh").px(6).h(20).rounded(3).bg(t.bgBadge).hoverBg(t.bgSelected).cursor("hand")
 					.setText("刷新", t.textSecondary, 10.5, 500)
@@ -199,6 +255,13 @@ class GitPanel {
 				var idx = _floor((my - me.bounds.y + me.scrollY) / me.rowH) + 1;
 				if(idx >= 1 && idx <= #me.changes) {
 					var it = me.changes[idx];
+					// 点击右侧 24px 区域切换暂存 (+) / 取消暂存 (-)
+					if(mx >= me.bounds.x + me.bounds.w - 28) {
+						if(it.staged) me.unstageFile(it.rel);
+						else me.stageFile(it.rel);
+						me.refresh();
+						return;
+					}
 					if(me.onOpenGitDiff) me.onOpenGitDiff(it, me.getHeadContent(it.rel));
 				}
 			})
@@ -219,12 +282,36 @@ class GitPanel {
 					var y = b.y + (i - 1) * me.rowH - me.scrollY;
 					var cCol = (it.code == "??" || it.code == "A") ? t.success : ((it.code == "D") ? t.error : t.warn);
 					scene.text(it.code, b.x + 10, y, 24, me.rowH, cCol, t.fontMono, 11.0, 700, 0, 0, 2, true);
-					scene.text(it.rel, b.x + 36, y, b.w - 44, me.rowH, t.textPrimary, t.fontUi, 12.0, 400, 0, 0, 2, true);
+					scene.text(it.rel, b.x + 36, y, b.w - 68, me.rowH, t.textPrimary, t.fontUi, 12.0, 400, 0, 0, 2, true);
+					var actGlyph = it.staged ? "−" : "+";
+					scene.quad(b.x + b.w - 24, y + 4, 18, me.rowH - 8, t.bgBadge, 3, t.borderSubtle, 1.0);
+					scene.text(actGlyph, b.x + b.w - 24, y + 4, 18, me.rowH - 8, it.staged ? t.warn : t.success, t.fontMono, 12.0, 700, 0, 2, 2, true);
 				}
 			});
 
+		this.commitInp.syncFrom(this.commitMsg || "");
+		var commitBar = _g.hStack().h(36).px(8).gap(5).alignCenter()
+			.bg(t.bgPanel2).borderTop(t.borderSubtle)
+			.child(this.commitInp.renderElement({
+				id = "git-commit-inp";
+				focused = this.commitFocused;
+				placeholder = "提交说明 (Enter 提交)";
+				flex1 = true;
+				height = 24;
+				fontSize = 11.0;
+				onFocus = function() { me.commitFocused = true; };
+				onChange = function(v) { me.commitMsg = v; };
+			}))
+			.child(
+				_g.div().setId("git-commit-btn").h(24).px(8).rounded(4)
+					.bg(t.accent).hoverBg(t.accentHover).cursor("hand")
+					.setText("提交 ✓", 0xFFFFFFFF, 10.5, 600).textAlign(2, 2)
+					.onClick(function() { me.commitStaged(me.commitMsg); })
+			);
+
 		return _g.vStack().w(width || 240).bg(t.bgSidebar).borderRight(t.border)
 			.child(hdr)
-			.child(listArea);
+			.child(listArea)
+			.child(commitBar);
 	};
 }
