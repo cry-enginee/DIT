@@ -8,21 +8,21 @@
 
 | 函数 | 简介 | 出参 / 副作用 |
 |---|---|---|
-| `console（控制台交互）` | 自动打开 UTF-8 控制台窗口，提供表格展开打印、结构转储与按键暂停（仅 Windows）。 | 打开/写入控制台窗口或阻塞等待用户输入。 |
+| `console（控制台交互）` | 提供表格展开打印、结构转储与终端交互（Windows 原生控制台 / POSIX `io.stdout` + ANSI 跨平台）。 | 写入标准输出或阻塞等待用户输入。 |
 | `JSON.stringify` | 将 aardio 表或基本值编码为标准 JSON 字符串。 | 无。 |
 | `JSON.parse / JSON.tryParse` | 将 JSON 文本解析为 aardio 表或对应基础值。 | 无。 |
-| `string.builder` | 高性能可变字符串构建器，适合大循环高频拼接（仅 Windows）。 | ⚠ `append` / `trim*` / `clear` 均原地修改内部缓冲区。 |
-| `inet.http.get / inet.http.post / inet.httpFile` | 发起 HTTP/HTTPS 请求或直接下载文件到磁盘（仅 Windows）。 | 发起网络请求；使用 `inet.httpFile(url, savePath).… |
+| `string.builder` | 高性能可变字符串构建器，适合大循环高频拼接（全平台：Windows / Linux / macOS）。 | ⚠ `append` / `trim*` / `clear` 均原地修改内部缓冲区。 |
+| `inet.http.get / inet.http.post / inet.httpFile` | 发起 HTTP/HTTPS 请求或直接下载文件到磁盘（Windows WinINet / macOS `macos.http`；Linux 无头端请用 `hpsocket.ssl.httpClient` 或 `aio`）。 | 发起网络请求；使用 `inet.httpFile(url, savePath).… |
 | `win.form（跨平台原生桌面窗口）` | 创建原生桌面窗口、添加控件、响应点击事件并启动消息循环（Windows Win32 & macOS Cocoa）。 | 创建并显示原生系统桌面窗口。 |
 | `web.view（跨平台嵌入浏览器）` | 在原生桌面窗口中嵌入 WebView2（Windows）/ WKWebView（macOS），建立网页 JS 与本地 aardio 双向调用。 | 在窗口中渲染网页并与 JS 建立异步通信桥。 |
-| `gdip（图像与矢量绘图）` | 加载、缩放、保存 PNG/JPG 位图并进行抗锯齿矢量绘图（Windows GDI+ / macOS CoreGraphics 适配）。 | 在位图内存中绘制像素并占用绘图句柄；绘制完毕需调用 `brush.delete()` / `g.delete()` / `bmp.dispose()`。 |
+| `gdip（跨平台图像与矢量绘图）` | 加载、缩放、保存 PNG/JPG/WebP/GIF/BMP 位图并进行抗锯齿矢量绘图（Windows GDI+ / macOS CoreGraphics / Linux 头解析 + `ffmpeg`）。 | 在位图内存中绘制像素并占用绘图句柄；绘制完毕需调用 `brush.delete()` / `g.delete()` / `bmp.dispose()`。 |
 | `inet.url（跨平台 URL 解析）` | 纯 aardio 跨平台 URL 拆分、查询参数编解码与路径拼接（零外部 DLL）。 | 无。 |
 
 ---
 
 ## `console（控制台交互）`
 
-自动打开 UTF-8 控制台窗口，提供表格展开打印、结构转储与按键暂停（仅 Windows）。
+提供表格展开打印、结构转储、清屏与行输入交互（Windows 自动打开/复用 UTF-8 控制台窗口；Linux / macOS 下 `log` / `write` / `printf` / `varDump` / `dumpTable` / `clearScreen` / `getText` 自动走 `io.stdout` + ANSI 转义序列与 `io.stdin.readLine`，仅控制台窗口句柄与底层键鼠事件 API 限 Windows）。
 
 ```aardio
 import console;
@@ -108,7 +108,7 @@ if(obj) io.print(obj.ok, obj.tags[1]); // true  a
 
 ## `string.builder`
 
-高性能可变字符串构建器，适合大循环高频拼接（仅 Windows）。
+高性能可变字符串构建器，适合大循环高频拼接（全平台支持 Windows / Linux / macOS，底层基于内核 `raw.buffer` / `raw.copy`）。
 
 ```aardio
 import string.builder;
@@ -139,7 +139,7 @@ io.print(tostring(sb)); // item-1, item-2, item-3, item-4
 
 ## `inet.http.get / inet.http.post / inet.httpFile`
 
-发起 HTTP/HTTPS 请求或直接下载文件到磁盘（仅 Windows）。
+发起 HTTP/HTTPS 请求或直接下载文件到磁盘（支持 **Windows** WinINet 与 **macOS** 原生 `macos.http`；Linux 无头服务端请使用跨平台 `hpsocket.ssl.httpClient` 或内核 `aio`）。
 
 ```aardio
 import inet.http;
@@ -246,9 +246,9 @@ winform.show();
 win.loopMessage();
 ```
 
-## `gdip（GDI+ 图像与绘图）`
+## `gdip（跨平台图像与矢量绘图）`
 
-加载、缩放、保存 PNG/JPG 位图并进行抗锯齿矢量绘图（仅 Windows）。
+加载、缩放、保存位图并进行抗锯齿矢量绘图（Windows 走原生 GDI+；macOS 走 CoreGraphics `macos.gfx`；Linux 支持纯 aardio PNG/JPEG/WebP/GIF/BMP 头部尺寸解析，并可经 `ffmpeg` 完成 `resize`/`clone`/`save`/`saveToBuffer`）。
 
 ```aardio
 import gdip;
