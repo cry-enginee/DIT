@@ -1,6 +1,6 @@
-# DIT 分发包使用指南 (Distribution Quickstart)
+# DIT v0.8.0.0 分发包使用指南 (Distribution Quickstart)
 
-欢迎使用 **DIT v2.0** 多语言、跨平台脚本运行时与 AI 原生 IDE 发行包。
+欢迎使用 **DIT v0.8.0.0** 多语言、跨平台脚本运行时与 AI 原生 IDE 发行包。
 
 ## 目录结构
 
