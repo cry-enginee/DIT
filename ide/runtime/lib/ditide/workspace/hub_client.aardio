@@ -16,6 +16,7 @@ import inet.url;
 import JSON;
 import fsys;
 import process;
+import zlib.unzip;
 import ditide.version;
 
 namespace ditide.workspace;
@@ -816,6 +817,98 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	});
 };
 
+// ===== 后台线程：拉取 Hub 缓存的 4 款生态实用工具清单（零 upvalue） =====
+var _bgFetchToolsThread = function(jobId, hubUrl) {
+	import inet.http;
+	import JSON;
+	var _finish = function(obj) {
+		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(obj));
+	};
+	var base = ..string.trimright(tostring(hubUrl || ""), "/");
+	var http = ..inet.http("DIT-Studio/2.1");
+	http.setTimeouts(10000, 10000, 20000);
+	var res, errBody, sc = http.request(base ++ "/api/v1/tools/manifest", null, { ["Accept"] = "application/json" }, null, null, "GET");
+	var code = tonumber(http.statusCode) || tonumber(sc) || 0;
+	http.close();
+	if(res === false || res === null || code < 200 || code >= 300) {
+		_finish({ ok = false; error = "无法获取在线实例清单 (" ++ tostring(code) ++ "): " ++ tostring(errBody || "网络错误") });
+		return;
+	}
+	var obj = null;
+	try { obj = ..JSON.parse(tostring(res)); } catch(e) {}
+	if(!obj || !obj.ok || !obj.tools) {
+		_finish({ ok = false; error = "在线实例清单格式异常" });
+		return;
+	}
+	_finish({ ok = true; synced_at = obj.synced_at || 0; tools = obj.tools });
+};
+
+// ===== 后台线程：从 Hub 缓存下载实用工具源码 ZIP、SHA-256 强校验并解压（零 upvalue） =====
+var _bgDownloadToolThread = function(jobId, hubUrl, slug, expectedName, expectedSha, targetParentDir) {
+	import inet.http;
+	import JSON;
+	import fsys;
+	import zlib.unzip;
+
+	var _setProg = function(pct, text) {
+		..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = pct; text = text }));
+	};
+	var _finish = function(obj) {
+		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(obj));
+	};
+
+	var s = ..string.lower(..string.trim(tostring(slug || "")));
+	if(#s == 0 || ..string.find(s, "^[a-z0-9\-]+$") == null) {
+		_finish({ ok = false; error = "非法的实例标识" });
+		return;
+	}
+	var parentDir = ..io.fullpath(tostring(targetParentDir || ""));
+	if(!parentDir || #parentDir == 0) {
+		_finish({ ok = false; error = "请先选择有效的保存目录" });
+		return;
+	}
+	..fsys.createDir(parentDir);
+
+	var base = ..string.trimright(tostring(hubUrl || ""), "/");
+	var dlUrl = base ++ "/api/v1/tools/archive?repo=" ++ s;
+	_setProg(15, "正在从官方 Hub 缓存下载 " ++ tostring(expectedName || s) ++ " 源码包...");
+
+	var http = ..inet.http("DIT-Studio/2.1");
+	http.setTimeouts(10000, 15000, 90000);
+	var body, errB, sc = http.request(dlUrl, null, null, null, null, "GET");
+	var code = tonumber(http.statusCode) || tonumber(sc) || 0;
+	http.close();
+	if(body === false || body === null || code < 200 || code >= 300 || #tostring(body) < 22) {
+		_finish({ ok = false; error = "下载源码包失败 (HTTP " ++ tostring(code) ++ "): " ++ tostring(errB || "网络错误") });
+		return;
+	}
+	var raw = tostring(body);
+	_setProg(55, "下载完成 (" ++ tostring(#raw) ++ " B)，正在校验 SHA-256 完整性...");
+
+	var gotSha = ..string.lower(..string.hex(..crypto.sha256(raw)));
+	var wantSha = ..string.lower(..string.trim(tostring(expectedSha || "")));
+	if(#wantSha == 64 && gotSha != wantSha) {
+		_finish({ ok = false; error = "SHA-256 校验失败，已拒绝解压" });
+		return;
+	}
+
+	var tmpZip = ..io.joinpath(parentDir, ".dit_tool_" ++ s ++ ".zip.tmp");
+	..string.save(tmpZip, raw);
+	_setProg(75, "校验通过，正在解压源码到 " ++ parentDir ++ " ...");
+
+	var okExt, errExt = ..zlib.unzip.extract(tmpZip, parentDir);
+	try { ..io.remove(tmpZip); } catch(e) {}
+	if(!okExt) {
+		_finish({ ok = false; error = "解压失败: " ++ tostring(errExt || "未知错误") });
+		return;
+	}
+
+	var projDir = (expectedName && #expectedName > 0) ? ..io.joinpath(parentDir, expectedName) : parentDir;
+	if(!..io.exist(projDir)) projDir = parentDir;
+	_setProg(100, "✓ 解压完成：" ++ projDir);
+	_finish({ ok = true; slug = s; name = expectedName || s; projectDir = projDir; sha256 = gotSha; size = #raw });
+};
+
 class HubClient {
 	ctor(settings, bridge) {
 		this.settings = settings;
@@ -830,6 +923,12 @@ class HubClient {
 		this.updating = false;
 		this.updateProgress = "";
 		this.updatePercent = 0;
+		this.toolsLoading = false;
+		this.toolsCache = null;
+		this.toolDownloading = false;
+		this.toolDownloadSlug = "";
+		this.toolDownloadProgress = "";
+		this.toolDownloadPercent = 0;
 		this.animTicks = 0;
 		this.pendingSwapScript = "";
 		this.cachedEngineVersion = null;
@@ -898,8 +997,41 @@ class HubClient {
 		this.saveAuth("", "", "");
 	};
 
+	getInstallDir = function() {
+		var d = this.settings ? _string.trim(tostring(this.settings.get("ditInstallDir", "") || "")) : "";
+		return (#d > 0) ? _io.fullpath(d) : "";
+	};
+
+	setInstallDir = function(dir) {
+		var d = _string.trim(tostring(dir || ""));
+		var full = (#d > 0) ? _io.fullpath(d) : "";
+		if(this.settings) {
+			this.settings.set("ditInstallDir", full);
+			this.settings.save();
+		}
+		if(#full > 0 && this.bridge && this.bridge.rebindInstallDir) {
+			this.bridge.rebindInstallDir(full);
+		}
+		this.cachedEngineVersion = null;
+		return full;
+	};
+
+	hasInstalledDitRuntime = function(dir) {
+		var root = this.getInstallRoot(dir);
+		if(!root || !_io.exist(root)) return false;
+		var cands = (.._OS == "macos")
+			? { "bin/dit-macos-arm64-gui"; "bin/dit-macos-x64-gui"; "bin/dit-macos-arm64-headless"; "bin/dit" }
+			: { "bin\dit-win-x64-jit.exe"; "bin\dit.exe"; "bin\dit-win-x64.exe"; "bin\dit-win-x86.exe" };
+		for(i = 1; #cands; 1) {
+			if(_io.exist(_io.joinpath(root, cands[i]))) return true;
+		}
+		return false;
+	};
+
 	getInstallRoot = function(overrideRoot) {
 		if(overrideRoot && #overrideRoot > 0) return _io.fullpath(overrideRoot);
+		var custom = this.getInstallDir();
+		if(#custom > 0) return custom;
 		var exe = (this.bridge && this.bridge.ditExe) ? this.bridge.ditExe : "";
 		return _detectInstallRoot(exe);
 	};
@@ -908,8 +1040,9 @@ class HubClient {
 		var root = this.getInstallRoot(overrideRoot);
 		var isDev, why = _isDevRepoDir(root);
 		if(isDev) return true, why;
-		// 未传显式目标目录时，同步检查 IDE 自身脚本目录与运行引擎是否位于源码仓内
-		if(!overrideRoot || #overrideRoot == 0) {
+		// 若用户已显式指定目标安装目录（如从独立打包版 IDE 选择 D:\DIT 构建完整环境），仅校验目标目录本身
+		var hasCustomDir = (overrideRoot && #overrideRoot > 0) || (#this.getInstallDir() > 0);
+		if(!hasCustomDir) {
 			if(.._STUDIO_ROOT && #.._STUDIO_ROOT > 0) {
 				var d2, w2 = _isDevRepoDir(.._STUDIO_ROOT);
 				if(d2) return true, w2;
@@ -1199,6 +1332,53 @@ class HubClient {
 		}
 	};
 
+	// ===== 4. 官方生态实用工具实例在线下载（走 Hub 缓存：DitTerm / DitNotepad / DitNginx / DitMoviePilot） =====
+	fetchToolsAsync = function(onDone) {
+		this.toolsLoading = true;
+		this.jobSeq += 1;
+		var jid = "tools_" ++ tostring(this.jobSeq) ++ "_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		var h = ..thread.create(_bgFetchToolsThread, jid, this.getHubUrl());
+		_table.push(this.jobs, { id = jid; kind = "tools_list"; handle = h; onDone = onDone });
+		return true;
+	};
+
+	fetchToolsSync = function() {
+		var jid = "toolssync_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		_bgFetchToolsThread(jid, this.getHubUrl());
+		var raw = ..thread.get("ditide.hub.job." ++ jid);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		var obj = raw ? _json.parse(tostring(raw)) : { ok = false; error = "空响应" };
+		if(obj && obj.ok && obj.tools) this.toolsCache = obj.tools;
+		return obj;
+	};
+
+	downloadToolAsync = function(slug, expectedName, expectedSha, targetParentDir, onDone) {
+		if(this.toolDownloading) return false;
+		this.toolDownloading = true;
+		this.toolDownloadSlug = tostring(slug || "");
+		this.toolDownloadPercent = 5;
+		this.toolDownloadProgress = "正在连接官方缓存服务器...";
+		this.animTicks = 0;
+		this.jobSeq += 1;
+		var jid = "tooldl_" ++ tostring(this.jobSeq) ++ "_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		..thread.set("ditide.hub.prog." ++ jid, null);
+		var h = ..thread.create(_bgDownloadToolThread, jid, this.getHubUrl(), slug, expectedName || "", expectedSha || "", targetParentDir || "");
+		_table.push(this.jobs, { id = jid; kind = "tool_dl"; handle = h; onDone = onDone });
+		return true;
+	};
+
+	downloadToolSync = function(slug, expectedName, expectedSha, targetParentDir) {
+		var jid = "tooldlsync_" ++ tostring((..time && ..time.tick) ? ..time.tick() : 0);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		_bgDownloadToolThread(jid, this.getHubUrl(), slug, expectedName || "", expectedSha || "", targetParentDir || "");
+		var raw = ..thread.get("ditide.hub.job." ++ jid);
+		..thread.set("ditide.hub.job." ++ jid, null);
+		return raw ? _json.parse(tostring(raw)) : { ok = false; error = "下载异常" };
+	};
+
 	poll = function() {
 		if(#this.jobs == 0) return false;
 		var changed = false;
@@ -1229,6 +1409,12 @@ class HubClient {
 						if(pPct !== null) this.updatePercent = _max(0, _min(100, pPct));
 						changed = true;
 					}
+				} elseif(jb.kind == "tool_dl") {
+					if(pText != this.toolDownloadProgress || (pPct !== null && pPct != this.toolDownloadPercent)) {
+						this.toolDownloadProgress = pText;
+						if(pPct !== null) this.toolDownloadPercent = _max(0, _min(100, pPct));
+						changed = true;
+					}
 				}
 			}
 			var raw = ..thread.get("ditide.hub.job." ++ jb.id);
@@ -1257,6 +1443,17 @@ class HubClient {
 					if(res.ok && res.swapScript && #res.swapScript > 0) {
 						this.pendingSwapScript = res.swapScript;
 					}
+					if(res.ok && this.bridge && this.bridge.rebindInstallDir) {
+						this.bridge.rebindInstallDir(this.getInstallRoot());
+					}
+				} elseif(jb.kind == "tools_list") {
+					this.toolsLoading = false;
+					if(res.ok && res.tools) this.toolsCache = res.tools;
+				} elseif(jb.kind == "tool_dl") {
+					this.toolDownloading = false;
+					this.toolDownloadSlug = "";
+					this.toolDownloadProgress = "";
+					this.toolDownloadPercent = res.ok ? 100 : 0;
 				}
 				if(jb.onDone) {
 					try { jb.onDone(res); } catch(e) {}
