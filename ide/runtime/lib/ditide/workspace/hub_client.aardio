@@ -529,6 +529,9 @@ var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, 
 		remoteShort = tostring(mObj.commit_short || ..string.slice(tostring(mObj.commit || ""), 1, 7));
 		commitMsg = tostring(mObj.commit_msg || mObj.commit_message || "");
 		syncedAt = tonumber(mObj.synced_at) || 0;
+		archiveName = tostring(mObj.archive_name || "");
+		archiveSize = tonumber(mObj.archive_size) || 0;
+		archiveSha256 = ..string.lower(tostring(mObj.archive_sha256 || ""));
 		remoteTotal = remoteTotal;
 		changedCount = #scriptDiffs + #binDiffs;
 		scriptDiffs = scriptDiffs;
@@ -543,6 +546,7 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	import inet.http;
 	import JSON;
 	import fsys;
+	import zlib.unzip;
 
 	var _finish = function(tbl) {
 		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(tbl));
@@ -667,93 +671,179 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	var backupRelName = "backup/" ++ (..io.splitpath(backupDir).file || verTag);
 	var stageDir = ..io.joinpath(installRoot, ".update_staging");
 	var tmpDir = ..io.joinpath(installRoot, ".update_tmp");
+	// 清理上次中断可能遗留的临时目录，确保续建干净无残留
+	if(..io.exist(tmpDir)) {
+		try { ..fsys.delete(tmpDir); } catch(e) {}
+	}
 	..fsys.createDir(tmpDir);
 
-	var http = ..inet.http("DIT-Studio/2.1");
-	http.setTimeouts(10000, 10000, 30000);
-
-	// 第 1 阶段：全部下载至临时目录并逐文件强哈希校验（任意 1 项失败则绝不改动现有安装目录！）
-	var verified = {};
+	// 校验所有待更新路径与预期哈希合法性
 	for(i = 1; #allItems; 1) {
-		var entry = allItems[i];
-		var it = entry.item;
+		var it = allItems[i].item;
 		var rel = tostring(it.path || "");
 		if(!isSafeRel(rel)) {
-			http.close();
 			_finish({ ok = false; error = "安全拦截：非法更新路径 " ++ rel });
 			return;
 		}
-		var dlPct = 5 + ..math.floor(75 * (i - 1) / ..math.max(1, #allItems));
-		..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = dlPct; text = ..string.format("下载校验 %d/%d: %s", i, #allItems, rel) }));
-
-		var dlUrl;
-		if(plan.channel == "github") {
-			var commitSha = ..string.lower(tostring(plan.remoteCommit || ""));
-			if(!isValidHex(commitSha, 40)) {
-				http.close();
-				_finish({ ok = false; error = "安全拦截：GitHub 提交哈希格式非法" });
-				return;
-			}
-			// 强制锁定官方仓库名，不信任外部 plan.repo 字段
-			dlUrl = "https://raw.githubusercontent.com/cry-enginee/DIT/" ++ commitSha ++ "/" ++ urlEncPath(rel);
-		} else {
-			var baseU = ..string.trimright(tostring(plan.hubUrl || ""), "/");
-			if(!isSafeHttpUrl(baseU)) {
-				http.close();
-				_finish({ ok = false; error = "安全拦截：镜像源 URL 协议或格式非法" });
-				return;
-			}
-			dlUrl = baseU ++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
-		}
-
-		// 强校验预期哈希必须存在且长度合法（严禁空哈希绕过完整性校验！）
 		var wantHash = ..string.lower(tostring(it.hash || ""));
 		var wantLen = (it.hashAlg == "git-sha1") ? 40 : 64;
 		if(!isValidHex(wantHash, wantLen)) {
-			http.close();
 			_finish({ ok = false; error = "安全拦截：清单缺少合法完整性哈希 (" ++ rel ++ ")" });
 			return;
 		}
-
-		var body, errB, sc = http.request(dlUrl, null, null, null, null, "GET");
-		if(body === false || body === null) {
-			http.close();
-			_finish({ ok = false; error = "下载失败 (" ++ rel ++ "): " ++ tostring(errB || sc) });
-			return;
-		}
-		var gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
-		if(gotHash != wantHash) {
-			http.close();
-			_finish({ ok = false; error = "完整性校验失败 (哈希不匹配): " ++ rel });
-			return;
-		}
-		var tmpFile = ..io.joinpath(tmpDir, ..string.replace(rel, "/", '\\'));
-		..fsys.createDir(..io.splitpath(tmpFile).dir);
-		..string.save(tmpFile, body);
-		..table.push(verified, { rel = rel; isBin = entry.isBin; tmpFile = tmpFile });
 	}
-	http.close();
 
-	// 第 2 阶段：全部哈希通过后再原子应用（脚本类覆盖前备份至 backup/{version}/，二进制类暂存等待重启备份并替换）
-	..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = 82; text = "完整性校验通过，正在备份旧版并写入更新..." }));
+	// 第 1 阶段：全部下载至临时目录并逐文件强哈希校验（任意 1 项失败则绝不改动现有安装目录！）
+	var verified = {};
+	var usedFastArchive = false;
+
+	// 快路径：当缺失/变更文件 >= 30 且官方镜像源提供完整 ZIP 时，单次拉取 ZIP + 校验 + 解压（比逐文件快 20–50 倍！）
+	var baseMirror = ..string.trimright(tostring(plan.hubUrl || ""), "/");
+	var arcSha = ..string.lower(tostring(plan.archiveSha256 || ""));
+	var arcSize = tonumber(plan.archiveSize) || 0;
+	if(plan.channel == "mirror" && #allItems >= 30 && arcSize > 0 && isValidHex(arcSha, 64) && isSafeHttpUrl(baseMirror)) {
+		var arcUrl = baseMirror ++ "/api/v1/update/archive";
+		..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({
+			pct = 8;
+			text = ..string.format("正在高速下载完整发行包 (%.1f MB)...", arcSize / (1024 * 1024));
+		}));
+		var httpArc = ..inet.http("DIT-Studio/2.1");
+		httpArc.setTimeouts(15000, 30000, 180000);
+		var arcBody, arcErr, arcSc = httpArc.request(arcUrl, null, null, null, null, "GET");
+		httpArc.close();
+		if(arcBody !== false && arcBody !== null && #tostring(arcBody) > 22) {
+			var arcRaw = tostring(arcBody);
+			..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = 42; text = "发行包下载完成，正在校验 SHA-256 完整性..." }));
+			if(sha256Hex(arcRaw) == arcSha) {
+				var zipFile = ..io.joinpath(tmpDir, "release_full.zip");
+				var extDir = ..io.joinpath(tmpDir, "zip_ext");
+				..fsys.createDir(extDir);
+				..string.save(zipFile, arcRaw);
+				..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = 52; text = "校验通过，正在解压发行包到临时区..." }));
+				var okExt = false;
+				try { okExt = ..zlib.unzip.extract(zipFile, extDir); } catch(e) { okExt = false; }
+				try { ..io.remove(zipFile); } catch(e) {}
+				if(okExt) {
+					// 定位 ZIP 内的前缀根目录（如 DIT-v2.1.0.0/）
+					var srcRoot = extDir;
+					var arcPrefix = "DIT-v" ++ tostring(plan.remoteVersion || "2.1.0.0");
+					if(..io.exist(..io.joinpath(extDir, arcPrefix))) {
+						srcRoot = ..io.joinpath(extDir, arcPrefix);
+					} else {
+						var subDirs = {};
+						try {
+							..fsys.enum(extDir, "*", function(dir, filename, fullpath) {
+								if(!filename && fullpath && ..io.exist(..io.joinpath(fullpath, "bin"))) {
+									..table.push(subDirs, fullpath);
+								}
+							}, false);
+						} catch(e) {}
+						if(#subDirs > 0) srcRoot = subDirs[1];
+					}
+
+					var allMatched = true;
+					for(i = 1; #allItems; 1) {
+						var entry = allItems[i];
+						var it = entry.item;
+						var rel = tostring(it.path || "");
+						var wantHash = ..string.lower(tostring(it.hash || ""));
+						var candFile = ..io.joinpath(srcRoot, ..string.replace(rel, "/", '\\'));
+						if(!..io.exist(candFile)) {
+							allMatched = false;
+							break;
+						}
+						var rawBytes = ..string.load(candFile);
+						if(rawBytes === null || sha256Hex(rawBytes) != wantHash) {
+							allMatched = false;
+							break;
+						}
+						..table.push(verified, { rel = rel; isBin = entry.isBin; tmpFile = candFile });
+						if(i % 50 == 0 || i == #allItems) {
+							var vp = 55 + ..math.floor(25 * i / ..math.max(1, #allItems));
+							..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = vp; text = ..string.format("校验解压文件 %d/%d...", i, #allItems) }));
+						}
+					}
+					if(allMatched && #verified == #allItems) {
+						usedFastArchive = true;
+					} else {
+						verified = {};
+					}
+				}
+			}
+		}
+	}
+
+	if(!usedFastArchive) {
+		var http = ..inet.http("DIT-Studio/2.1");
+		http.setTimeouts(10000, 10000, 30000);
+		for(i = 1; #allItems; 1) {
+			var entry = allItems[i];
+			var it = entry.item;
+			var rel = tostring(it.path || "");
+			var dlPct = 5 + ..math.floor(75 * (i - 1) / ..math.max(1, #allItems));
+			..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = dlPct; text = ..string.format("下载校验 %d/%d: %s", i, #allItems, rel) }));
+
+			var dlUrl;
+			if(plan.channel == "github") {
+				var commitSha = ..string.lower(tostring(plan.remoteCommit || ""));
+				if(!isValidHex(commitSha, 40)) {
+					http.close();
+					_finish({ ok = false; error = "安全拦截：GitHub 提交哈希格式非法" });
+					return;
+				}
+				// 强制锁定官方仓库名，不信任外部 plan.repo 字段
+				dlUrl = "https://raw.githubusercontent.com/cry-enginee/DIT/" ++ commitSha ++ "/" ++ urlEncPath(rel);
+			} else {
+				if(!isSafeHttpUrl(baseMirror)) {
+					http.close();
+					_finish({ ok = false; error = "安全拦截：镜像源 URL 协议或格式非法" });
+					return;
+				}
+				dlUrl = baseMirror ++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
+			}
+
+			var wantHash = ..string.lower(tostring(it.hash || ""));
+			var body, errB, sc = http.request(dlUrl, null, null, null, null, "GET");
+			if(body === false || body === null) {
+				http.close();
+				_finish({ ok = false; error = "下载失败 (" ++ rel ++ "): " ++ tostring(errB || sc) });
+				return;
+			}
+			var gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
+			if(gotHash != wantHash) {
+				http.close();
+				_finish({ ok = false; error = "完整性校验失败 (哈希不匹配): " ++ rel });
+				return;
+			}
+			var tmpFile = ..io.joinpath(tmpDir, ..string.replace(rel, "/", '\\'));
+			..fsys.createDir(..io.splitpath(tmpFile).dir);
+			..string.save(tmpFile, body);
+			..table.push(verified, { rel = rel; isBin = entry.isBin; tmpFile = tmpFile });
+		}
+		http.close();
+	}
+
+	// 判断当前运行进程是否就在 installRoot 内（独立打包 IDE 构建外部目标目录时，目标 bin/ 未被占用，可直接原子写入免重启！）
+	var selfExeLow = ..string.lower(..string.replace(..io.fullpath(..io._exepath || ""), "/", '\\'));
+	var rootLow = ..string.lower(..string.trimright(..string.replace(..io.fullpath(installRoot), "/", '\\'), '\\')) ++ '\\';
+	var isSelfInsideRoot = ..string.startWith(selfExeLow, rootLow);
+
+	// 第 2 阶段：全部哈希通过后再原子应用（未被占用的新构建目录直写全部文件，被占用的进程自身二进制暂存待重启替换）
+	..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = 82; text = "完整性校验通过，正在写入安装目录..." }));
 	var appliedScripts = 0;
 	var backedUpCount = 0;
 	var stagedBins = 0;
 	for(i = 1; #verified; 1) {
 		var v = verified[i];
-		if(i % 10 == 0 || i == #verified) {
+		if(i % 25 == 0 || i == #verified) {
 			var apPct = 82 + ..math.floor(17 * i / ..math.max(1, #verified));
-			..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = apPct; text = ..string.format("备份并应用文件 %d/%d...", i, #verified) }));
+			..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({ pct = apPct; text = ..string.format("正在写入文件 %d/%d...", i, #verified) }));
 		}
 		var winRel = ..string.replace(v.rel, "/", '\\');
 		var bytes = ..string.load(v.tmpFile);
-		if(v.isBin) {
-			var dstStage = ..io.joinpath(stageDir, winRel);
-			..fsys.createDir(..io.splitpath(dstStage).dir);
-			..string.save(dstStage, bytes);
-			stagedBins += 1;
-		} else {
-			var dstLive = ..io.joinpath(installRoot, winRel);
+		var dstLive = ..io.joinpath(installRoot, winRel);
+		var canWriteDirect = (!v.isBin) || (!isSelfInsideRoot) || (!..io.exist(dstLive));
+		if(canWriteDirect) {
 			if(..io.exist(dstLive)) {
 				var dstBak = ..io.joinpath(backupDir, winRel);
 				..fsys.createDir(..io.splitpath(dstBak).dir);
@@ -764,9 +854,22 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 				}
 			}
 			..fsys.createDir(..io.splitpath(dstLive).dir);
-			..string.save(dstLive, bytes);
-			appliedScripts += 1;
+			var wroteOk = false;
+			try {
+				wroteOk = ..string.save(dstLive, bytes) ? true : false;
+			} catch(e) {
+				wroteOk = false;
+			}
+			if(wroteOk && ..io.exist(dstLive)) {
+				appliedScripts += 1;
+				continue;
+			}
 		}
+		// 写入受阻（如当前进程正在运行该二进制）时回落到 .update_staging 待重启替换
+		var dstStage = ..io.joinpath(stageDir, winRel);
+		..fsys.createDir(..io.splitpath(dstStage).dir);
+		..string.save(dstStage, bytes);
+		stagedBins += 1;
 	}
 	try { ..fsys.delete(tmpDir); } catch(e) {}
 
