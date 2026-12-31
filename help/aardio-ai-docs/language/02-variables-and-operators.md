@@ -117,6 +117,7 @@ io.print(a, b, LIMIT, cfg._ver); // 20  10  50  1
 
 ### 要点
 - 由于 `0` 在 aardio 中是假值，`a : b` 在 `a == 0` 时也会采用默认值 `b`。如果 `0` 是你的合法输入，请改写为 `a !== null ? a : b` 或 `if(a == null) a = b;`。
+- **三元表达式只保留第 1 个返回值**：`var a, b = cond ? fn() : null;` 会把 `fn()` 的多返回值截断为 1 个，`b` 恒为 `null`（`dit check` 会报告 `W_AARDIO_TERNARY_MULTIRET` 警告）；多返回值分支请使用 `if` 语句分别赋值。
 - 复杂表达式中尽量使用小括号 `()` 明确运算顺序，避免记忆冷门优先级。
 
 ### 示例
