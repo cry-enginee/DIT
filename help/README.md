@@ -11,14 +11,18 @@ distribuild/
 ├── ide/         # 纯 aardio GPUI 原生硬件加速 IDE 源码（零 WebView、免编译直跑：runtime/ + runtime/lib/ditide/ + assets/ + extensions/vscode/）
 ├── plugins/     # 动态多语言 Agent 插件包 (plugin.json + main.{lua,aardio} + SKILL.md，支持热重载)
 ├── lib/         # 按语言分目录的标准库 (lib/aardio/、lib/lua/、lib/php/ 等，各语言运行时自动去语言前缀映射)
-├── example/     # 开箱即跑示例 (dit 多语言性能基准 / hpsocket / aardio / lua / php / polyglot / tests)
+├── example/     # 开箱即跑示例 (games 小游戏集 / dit 多语言基准 / hpsocket / aardio / lua / php / polyglot / tests)
 └── help/        # 快速指南、完整 aardio 教程与 19 份渐进式 aardio-ai-docs 参考文档
 ```
 
 ## 快速开始
 
 ```powershell
-# 1. 运行 aardio 标准库示例（双架构自动发现 ../lib/ 下 DIT 统一标准库）
+# 1. 运行官方小游戏示例（Direct2D / CoreGraphics GPU 硬件加速，零外部依赖）
+.\bin\dit.exe run .\example\games\01_galaga_bee.aardio
+.\bin\dit.exe run .\example\games\02_typing_master.aardio
+
+# 2. 运行 aardio 标准库示例（双架构自动发现 ../lib/ 下 DIT 统一标准库）
 .\bin\dit.exe run .\example\aardio\01_hello_stdlib.aardio
 
 # 2. 运行 Lua 5.5 多线程共享与异步 IO 示例

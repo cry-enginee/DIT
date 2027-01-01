@@ -1,0 +1,955 @@
+// DIT 官方示例 01 — 经典小蜜蜂（星际蜜蜂 / Galaga Arcade）
+// 运行方式：
+//   bin\dit.exe run example\games\01_galaga_bee.aardio
+//   或直接用 DIT Studio 打开运行 / 双击 launcher.exe 静默运行
+// 特性展示：
+//   - win.ui + win.ui.ctrl.d2d (Direct2D / CoreGraphics GPU 硬件加速 60 FPS 渲染)
+//   - 多层视差星空、三阶编队蜜蜂（蜂王 / 彩蝶 / 工蜂）与俯冲突袭 AI
+//   - 三种掉落道具（SPREAD 散射升级 / SHIELD 护盾 / BOMB 全屏清弹）、粒子特效与屏幕震动
+
+import win;
+import win.ui;
+import win.ui.ctrl.d2d;
+
+math.randomize();
+
+var W = 760;
+var H = 720;
+
+var _apiAsyncKey = (::User32) ? ::User32.api("GetAsyncKeyState", "word(int vk)") : null;
+var _apiGetFg    = (::User32) ? ::User32.api("GetForegroundWindow", "addr()") : null;
+
+var winform = win.form(
+	text = "DIT 官方示例 — 小蜜蜂 (Galaga Arcade)";
+	right = W;
+	bottom = H;
+	border = "dialog frame";
+	maximize = false;
+	bgcolor = 0x180C08;
+);
+
+winform.add(
+	canvas = {
+		cls = "d2d";
+		left = 0; top = 0; right = W; bottom = H;
+		dl = 1; dt = 1; dr = 1; db = 1;
+		bgcolor = 0xFF080C18;
+		tickInterval = 16;
+	};
+);
+
+var canvas = winform.canvas;
+
+// 固定调色板（避免高频随机 ARGB 导致 Direct2D 画刷缓存膨胀）
+var COL_BG         = 0xFF080C18;
+var COL_HUD_BG     = 0xCC0F172A;
+var COL_HUD_LINE   = 0xFF1E293B;
+var COL_TEXT       = 0xFFF1F5F9;
+var COL_MUTED      = 0xFF94A3B8;
+var COL_CYAN       = 0xFF38BDF8;
+var COL_CYAN_GLOW  = 0x5538BDF8;
+var COL_BLUE       = 0xFF3B82F6;
+var COL_GOLD       = 0xFFFACC15;
+var COL_GOLD_DIM   = 0x66FACC15;
+var COL_GREEN      = 0xFF34D399;
+var COL_EMERALD    = 0xFF10B981;
+var COL_RED        = 0xFFF43F5E;
+var COL_ORANGE     = 0xFFFB923C;
+var COL_MAGENTA    = 0xFFE879F9;
+var COL_WHITE      = 0xFFFFFFFF;
+var COL_OVERLAY    = 0xCC050814;
+var COL_CARD       = 0xEE0F172A;
+var COL_STAR_1     = 0xFFE2E8F0;
+var COL_STAR_2     = 0xFF64748B;
+var COL_STAR_3     = 0xFF334155;
+
+// 游戏状态
+var game = {
+	state = "title"; // "title" | "playing" | "paused" | "gameover"
+	score = 0;
+	highScore = 0;
+	wave = 1;
+	lives = 3;
+	bombs = 2;
+	combo = 0;
+	comboTimer = 0;
+	autoFire = true;
+	shotsFired = 0;
+	shotsHit = 0;
+
+	time = 0;
+	lastTick = time.tick();
+	shakeTimer = 0;
+	bombFlash = 0;
+	bannerText = "";
+	bannerSub = "";
+	bannerTimer = 0;
+	waveClearDelay = 0;
+
+	// 玩家战机
+	player = {
+		x = W * 0.5;
+		y = H - 68;
+		w = 40;
+		h = 34;
+		vx = 0;
+		speed = 390;
+		fireCd = 0;
+		weapon = 1;     // 1=双发 2=宽双发 3=三向散射
+		weaponTimer = 0;
+		shield = false;
+		invuln = 0;
+	};
+
+	// 编队运动与俯冲计时
+	formX = 0;
+	formDir = 1;
+	diveTimer = 1.6;
+
+	// 实体池
+	stars = {};
+	enemies = {};
+	bullets = {};
+	ebullets = {};
+	particles = {};
+	popups = {};
+	powerups = {};
+
+	// 按键状态（兼顾非 Windows 平台或离散输入）
+	keyLeft = false;
+	keyRight = false;
+	keyFire = false;
+};
+
+// 初始化三层视差星空
+for(i = 1; 72; 1) {
+	var layer = (i % 3) + 1;
+	table.push(game.stars, {
+		x = math.random(0, W);
+		y = math.random(0, H);
+		speed = (layer == 1) ? 28 : ((layer == 2) ? 62 : 115);
+		size = (layer == 3) ? 2.4 : ((layer == 2) ? 1.7 : 1.1);
+		col = (layer == 3) ? COL_STAR_1 : ((layer == 2) ? COL_STAR_2 : COL_STAR_3);
+	});
+}
+
+var isKeyDown = function(vk) {
+	if(!_apiAsyncKey) return false;
+	if(_apiGetFg && _apiGetFg() != winform.hwnd && _apiGetFg() != canvas.hwnd) return false;
+	return (_apiAsyncKey(vk) & 0x8000) != 0;
+};
+
+var spawnParticles = function(x, y, col, count, speedScale) {
+	var n = count || 12;
+	var sc = speedScale || 1.0;
+	for(i = 1; n; 1) {
+		var ang = math.random() * 6.283185;
+		var spd = (55 + math.random() * 195) * sc;
+		table.push(game.particles, {
+			x = x;
+			y = y;
+			vx = math.cos(ang) * spd;
+			vy = math.sin(ang) * spd;
+			life = 0.25 + math.random() * 0.4;
+			maxLife = 0.65;
+			size = 2.0 + math.random() * 3.2;
+			col = col;
+		});
+	}
+	if(#game.particles > 220) {
+		for(i = 1; #game.particles - 220; 1) table.remove(game.particles, 1);
+	}
+};
+
+var addPopup = function(x, y, text, col) {
+	table.push(game.popups, {
+		x = x;
+		y = y;
+		text = text;
+		col = col || COL_GOLD;
+		life = 0.9;
+	});
+};
+
+var showBanner = function(title, sub, dur) {
+	game.bannerText = title || "";
+	game.bannerSub = sub || "";
+	game.bannerTimer = dur || 1.8;
+};
+
+// 生成第 wave 波蜜蜂编队
+var spawnWave = function(waveNum) {
+	game.enemies = {};
+	game.ebullets = {};
+	game.formX = 0;
+	game.formDir = 1;
+	game.diveTimer = math.max(0.55, 1.8 - waveNum * 0.12);
+
+	// 5 行编队：Row 1 蜂王(2HP)、Row 2-3 彩蝶(1HP)、Row 4-5 工蜂(1HP)
+	var rows = {
+		{ kind = "boss";      cols = 4 + math.min(4, math.floor((waveNum - 1) / 2)); y = 96;  hp = 2; pts = 300 };
+		{ kind = "butterfly"; cols = 8;  y = 144; hp = 1; pts = 150 };
+		{ kind = "butterfly"; cols = 8;  y = 188; hp = 1; pts = 150 };
+		{ kind = "drone";     cols = 10; y = 232; hp = 1; pts = 100 };
+		{ kind = "drone";     cols = 10; y = 274; hp = 1; pts = 100 };
+	};
+
+	var gapX = 56;
+	for(r = 1; #rows; 1) {
+		var row = rows[r];
+		var cols = row.cols;
+		var totalW = (cols - 1) * gapX;
+		var startX = (W - totalW) * 0.5;
+		for(c = 1; cols; 1) {
+			var bx = startX + (c - 1) * gapX;
+			var by = row.y;
+			table.push(game.enemies, {
+				kind = row.kind;
+				baseX = bx;
+				baseY = by;
+				x = bx;
+				y = by - 220 - r * 35; // 进场滑降
+				hp = row.hp;
+				maxHp = row.hp;
+				pts = row.pts;
+				mode = "enter"; // "enter" | "form" | "dive" | "return"
+				diveT = 0;
+				diveStartX = bx;
+				diveStartY = by;
+				diveTargetX = W * 0.5;
+				diveAmp = 80;
+				diveShot = false;
+				phase = (r * 0.7 + c * 0.45);
+				hitFlash = 0;
+			});
+		}
+	}
+
+	showBanner("WAVE " ++ tostring(waveNum), "消灭全部星际蜜蜂编队！", 1.7);
+};
+
+var resetGame = function() {
+	game.state = "playing";
+	game.score = 0;
+	game.wave = 1;
+	game.lives = 3;
+	game.bombs = 2;
+	game.combo = 0;
+	game.comboTimer = 0;
+	game.shotsFired = 0;
+	game.shotsHit = 0;
+	game.shakeTimer = 0;
+	game.bombFlash = 0;
+	game.waveClearDelay = 0;
+
+	var p = game.player;
+	p.x = W * 0.5;
+	p.y = H - 68;
+	p.vx = 0;
+	p.fireCd = 0;
+	p.weapon = 1;
+	p.weaponTimer = 0;
+	p.shield = true; // 开局赠送 1 层护盾
+	p.invuln = 1.2;
+
+	game.bullets = {};
+	game.ebullets = {};
+	game.particles = {};
+	game.popups = {};
+	game.powerups = {};
+
+	spawnWave(1);
+};
+
+var firePlayerWeapon = function() {
+	var p = game.player;
+	if(p.fireCd > 0) return;
+
+	if(p.weapon == 1) {
+		p.fireCd = 0.16;
+		table.push(game.bullets, { x = p.x - 9; y = p.y - 16; vx = 0; vy = -660; col = COL_CYAN });
+		table.push(game.bullets, { x = p.x + 9; y = p.y - 16; vx = 0; vy = -660; col = COL_CYAN });
+		game.shotsFired += 2;
+	} elseif(p.weapon == 2) {
+		p.fireCd = 0.13;
+		table.push(game.bullets, { x = p.x - 14; y = p.y - 14; vx = -28; vy = -700; col = COL_GREEN });
+		table.push(game.bullets, { x = p.x;      y = p.y - 20; vx = 0;   vy = -720; col = COL_CYAN });
+		table.push(game.bullets, { x = p.x + 14; y = p.y - 14; vx = 28;  vy = -700; col = COL_GREEN });
+		game.shotsFired += 3;
+	} else {
+		p.fireCd = 0.12;
+		table.push(game.bullets, { x = p.x - 16; y = p.y - 12; vx = -135; vy = -680; col = COL_GOLD });
+		table.push(game.bullets, { x = p.x - 6;  y = p.y - 18; vx = -35;  vy = -720; col = COL_CYAN });
+		table.push(game.bullets, { x = p.x + 6;  y = p.y - 18; vx = 35;   vy = -720; col = COL_CYAN });
+		table.push(game.bullets, { x = p.x + 16; y = p.y - 12; vx = 135;  vy = -680; col = COL_GOLD });
+		game.shotsFired += 4;
+	}
+};
+
+var triggerBomb = function() {
+	if(game.state != "playing" || game.bombs <= 0) return;
+	game.bombs -= 1;
+	game.bombFlash = 0.35;
+	game.shakeTimer = 0.35;
+
+	// 清除所有敌方弹幕
+	for(i = 1; #game.ebullets; 1) {
+		var eb = game.ebullets[i];
+		spawnParticles(eb.x, eb.y, COL_ORANGE, 4, 0.7);
+	}
+	game.ebullets = {};
+
+	// 对全体敌人造成 1 点伤害
+	for(i = #game.enemies; 1; -1) {
+		var e = game.enemies[i];
+		e.hp -= 1;
+		e.hitFlash = 0.15;
+		if(e.hp <= 0) {
+			game.score += e.pts;
+			if(game.score > game.highScore) game.highScore = game.score;
+			spawnParticles(e.x, e.y, (e.kind == "boss") ? COL_GOLD : COL_RED, 14, 1.1);
+			addPopup(e.x, e.y, "+" ++ tostring(e.pts), COL_GOLD);
+			table.remove(game.enemies, i);
+		}
+	}
+	showBanner("EMP 清屏脉冲！", "已清除全部敌弹并重创编队", 1.1);
+};
+
+var damagePlayer = function() {
+	var p = game.player;
+	if(p.invuln > 0) return;
+
+	if(p.shield) {
+		p.shield = false;
+		p.invuln = 1.4;
+		game.shakeTimer = 0.25;
+		spawnParticles(p.x, p.y, COL_CYAN, 22, 1.3);
+		addPopup(p.x, p.y - 24, "护盾抵挡！", COL_CYAN);
+		return;
+	}
+
+	game.lives -= 1;
+	game.combo = 0;
+	game.shakeTimer = 0.4;
+	p.weapon = math.max(1, p.weapon - 1);
+	spawnParticles(p.x, p.y, COL_RED, 30, 1.5);
+	spawnParticles(p.x, p.y, COL_GOLD, 16, 1.1);
+
+	if(game.lives <= 0) {
+		game.state = "gameover";
+		if(game.score > game.highScore) game.highScore = game.score;
+	} else {
+		p.invuln = 2.2;
+		p.x = W * 0.5;
+		game.ebullets = {};
+		addPopup(p.x, p.y - 28, "战机受损！剩余 " ++ tostring(game.lives) ++ " 命", COL_RED);
+	}
+};
+
+var maybeDropPowerup = function(x, y, isBoss) {
+	var chance = isBoss ? 0.45 : 0.09;
+	if(math.random() > chance) return;
+	var r = math.random();
+	var kind = "spread";
+	var col = COL_GOLD;
+	var label = "W";
+	if(r < 0.52) {
+		kind = "spread"; col = COL_GOLD; label = "W";
+	} elseif(r < 0.82) {
+		kind = "shield"; col = COL_CYAN; label = "S";
+	} else {
+		kind = "bomb"; col = COL_MAGENTA; label = "B";
+	}
+	table.push(game.powerups, {
+		x = x; y = y; vy = 128;
+		kind = kind; col = col; label = label;
+	});
+};
+
+var launchDiver = function() {
+	var candidates = {};
+	for(i = 1; #game.enemies; 1) {
+		if(game.enemies[i].mode == "form") table.push(candidates, game.enemies[i]);
+	}
+	if(#candidates == 0) return;
+
+	var count = (#candidates >= 8 && game.wave >= 2) ? 2 : 1;
+	for(k = 1; count; 1) {
+		if(#candidates == 0) break;
+		var idx = math.random(1, #candidates);
+		var e = candidates[idx];
+		table.remove(candidates, idx);
+		e.mode = "dive";
+		e.diveT = 0;
+		e.diveStartX = e.x;
+		e.diveStartY = e.y;
+		e.diveTargetX = game.player.x + math.random(-70, 70);
+		e.diveAmp = (e.x < W * 0.5) ? (75 + math.random(0, 65)) : -(75 + math.random(0, 65));
+		e.diveShot = false;
+	}
+};
+
+// 更新逻辑（固定上限 dt 避免切窗回来大跳帧）
+var updateGame = function(dt) {
+	game.time += dt;
+
+	// 星空持续流动（标题页也动）
+	for(i = 1; #game.stars; 1) {
+		var s = game.stars[i];
+		s.y += s.speed * dt;
+		if(s.y > H + 4) {
+			s.y = -4;
+			s.x = math.random(0, W);
+		}
+	}
+
+	if(game.state != "playing") return;
+
+	if(game.shakeTimer > 0) game.shakeTimer = math.max(0, game.shakeTimer - dt);
+	if(game.bombFlash > 0) game.bombFlash = math.max(0, game.bombFlash - dt);
+	if(game.bannerTimer > 0) game.bannerTimer = math.max(0, game.bannerTimer - dt);
+	if(game.comboTimer > 0) {
+		game.comboTimer -= dt;
+		if(game.comboTimer <= 0) game.combo = 0;
+	}
+
+	var p = game.player;
+	if(p.fireCd > 0) p.fireCd = math.max(0, p.fireCd - dt);
+	if(p.invuln > 0) p.invuln = math.max(0, p.invuln - dt);
+	if(p.weapon > 1 && p.weaponTimer > 0) {
+		p.weaponTimer -= dt;
+		if(p.weaponTimer <= 0) p.weapon = 1;
+	}
+
+	// 平滑连续移动（优先实时按键状态，确保零按键重复延迟）
+	var moveL = isKeyDown(0x25/*LEFT*/) || isKeyDown(0x41/*A*/) || game.keyLeft;
+	var moveR = isKeyDown(0x27/*RIGHT*/) || isKeyDown(0x44/*D*/) || game.keyRight;
+	var dir = 0;
+	if(moveL) dir -= 1;
+	if(moveR) dir += 1;
+	p.vx = dir * p.speed;
+	p.x += p.vx * dt;
+	if(p.x < 34) p.x = 34;
+	if(p.x > W - 34) p.x = W - 34;
+
+	// 开火检测
+	var wantFire = game.autoFire || isKeyDown(0x20/*SPACE*/) || isKeyDown(0x26/*UP*/) || isKeyDown(0x57/*W*/) || isKeyDown(0x4A/*J*/) || game.keyFire;
+	if(wantFire) firePlayerWeapon();
+
+	// 编队左右摇摆
+	var formSpeed = 48 + math.min(55, game.wave * 7);
+	game.formX += game.formDir * formSpeed * dt;
+	if(game.formX > 76) { game.formX = 76; game.formDir = -1; }
+	if(game.formX < -76) { game.formX = -76; game.formDir = 1; }
+
+	// 触发俯冲突袭
+	game.diveTimer -= dt;
+	if(game.diveTimer <= 0 && #game.enemies > 0) {
+		launchDiver();
+		game.diveTimer = math.max(0.45, 2.0 - game.wave * 0.14) + math.random() * 0.65;
+	}
+
+	// 更新敌人
+	for(i = 1; #game.enemies; 1) {
+		var e = game.enemies[i];
+		if(e.hitFlash > 0) e.hitFlash = math.max(0, e.hitFlash - dt);
+
+		var slotX = e.baseX + game.formX;
+		var slotY = e.baseY + math.sin(game.time * 2.4 + e.phase) * 5.0;
+
+		if(e.mode == "enter") {
+			e.x += (slotX - e.x) * math.min(1.0, dt * 6.0);
+			e.y += 280 * dt;
+			if(e.y >= slotY) {
+				e.x = slotX;
+				e.y = slotY;
+				e.mode = "form";
+			}
+		} elseif(e.mode == "form") {
+			e.x = slotX;
+			e.y = slotY;
+		} elseif(e.mode == "dive") {
+			var diveSpeed = 0.52 + math.min(0.32, game.wave * 0.04);
+			e.diveT += dt * diveSpeed;
+			var t = e.diveT;
+			var curveX = e.diveStartX + (e.diveTargetX - e.diveStartX) * t + math.sin(t * 3.14159 * 2.0) * e.diveAmp;
+			var curveY = e.diveStartY + (H + 90 - e.diveStartY) * t;
+			e.x = math.max(26, math.min(W - 26, curveX));
+			e.y = curveY;
+
+			// 俯冲中段向玩家发射等离子弹
+			if(!e.diveShot && t >= 0.32 && t <= 0.62) {
+				e.diveShot = true;
+				var dx = p.x - e.x;
+				var dy = p.y - e.y;
+				var dist = math.sqrt(dx * dx + dy * dy);
+				if(dist < 1) dist = 1;
+				var bSpd = 260 + math.min(140, game.wave * 18);
+				table.push(game.ebullets, {
+					x = e.x; y = e.y + 12;
+					vx = (dx / dist) * bSpd;
+					vy = (dy / dist) * bSpd;
+				});
+				if(e.kind == "boss" && game.wave >= 2) {
+					table.push(game.ebullets, { x = e.x - 10; y = e.y + 12; vx = (dx / dist) * bSpd - 55; vy = (dy / dist) * bSpd; });
+					table.push(game.ebullets, { x = e.x + 10; y = e.y + 12; vx = (dx / dist) * bSpd + 55; vy = (dy / dist) * bSpd; });
+				}
+			}
+
+			if(e.y > H + 36) {
+				e.y = -32;
+				e.x = slotX;
+				e.mode = "return";
+			}
+		} elseif(e.mode == "return") {
+			e.x += (slotX - e.x) * math.min(1.0, dt * 5.0);
+			e.y += 240 * dt;
+			if(e.y >= slotY) {
+				e.x = slotX;
+				e.y = slotY;
+				e.mode = "form";
+			}
+		}
+
+		// 敌机撞击玩家检测
+		if(math.abs(e.x - p.x) < 28 && math.abs(e.y - p.y) < 26) {
+			damagePlayer();
+			if(e.mode == "dive") {
+				e.y = -32;
+				e.mode = "return";
+			}
+		}
+	}
+
+	// 更新玩家子弹 & 命中判定
+	for(bi = #game.bullets; 1; -1) {
+		var b = game.bullets[bi];
+		b.x += b.vx * dt;
+		b.y += b.vy * dt;
+		if(b.y < -20 || b.x < -20 || b.x > W + 20) {
+			table.remove(game.bullets, bi);
+			continue;
+		}
+		var hit = false;
+		for(ei = #game.enemies; 1; -1) {
+			var e = game.enemies[ei];
+			var rx = (e.kind == "boss") ? 22 : 18;
+			var ry = (e.kind == "boss") ? 18 : 15;
+			if(math.abs(b.x - e.x) <= rx && math.abs(b.y - e.y) <= ry) {
+				hit = true;
+				game.shotsHit += 1;
+				e.hp -= 1;
+				e.hitFlash = 0.12;
+				if(e.hp <= 0) {
+					game.combo += 1;
+					game.comboTimer = 2.6;
+					var mult = 1 + math.min(3, math.floor(game.combo / 6));
+					var diveBonus = (e.mode == "dive") ? 2 : 1;
+					var gain = e.pts * diveBonus * mult;
+					game.score += gain;
+					if(game.score > game.highScore) game.highScore = game.score;
+
+					var pCol = (e.kind == "boss") ? COL_GOLD : ((e.kind == "butterfly") ? COL_RED : COL_CYAN);
+					spawnParticles(e.x, e.y, pCol, (e.kind == "boss") ? 22 : 13, (e.kind == "boss") ? 1.3 : 1.0);
+					if(e.kind == "boss") game.shakeTimer = math.max(game.shakeTimer, 0.16);
+					var tag = "+" ++ tostring(gain) ++ ((diveBonus > 1) ? " 俯冲!" : "");
+					addPopup(e.x, e.y - 6, tag, (diveBonus > 1 || e.kind == "boss") ? COL_GOLD : COL_TEXT);
+					maybeDropPowerup(e.x, e.y, e.kind == "boss");
+					table.remove(game.enemies, ei);
+				} else {
+					spawnParticles(b.x, b.y, COL_WHITE, 6, 0.7);
+				}
+				break;
+			}
+		}
+		if(hit) table.remove(game.bullets, bi);
+	}
+
+	// 更新敌方弹幕
+	for(i = #game.ebullets; 1; -1) {
+		var eb = game.ebullets[i];
+		eb.x += eb.vx * dt;
+		eb.y += eb.vy * dt;
+		if(eb.y > H + 20 || eb.x < -20 || eb.x > W + 20) {
+			table.remove(game.ebullets, i);
+			continue;
+		}
+		if(math.abs(eb.x - p.x) < 17 && math.abs(eb.y - p.y) < 17) {
+			table.remove(game.ebullets, i);
+			damagePlayer();
+		}
+	}
+
+	// 更新掉落道具
+	for(i = #game.powerups; 1; -1) {
+		var pu = game.powerups[i];
+		pu.y += pu.vy * dt;
+		if(pu.y > H + 24) {
+			table.remove(game.powerups, i);
+			continue;
+		}
+		if(math.abs(pu.x - p.x) < 28 && math.abs(pu.y - p.y) < 26) {
+			if(pu.kind == "spread") {
+				p.weapon = math.min(3, p.weapon + 1);
+				p.weaponTimer = 14.0;
+				addPopup(pu.x, pu.y - 12, "火力升级 Lv." ++ tostring(p.weapon), COL_GOLD);
+			} elseif(pu.kind == "shield") {
+				p.shield = true;
+				addPopup(pu.x, pu.y - 12, "能量护盾激活!", COL_CYAN);
+			} elseif(pu.kind == "bomb") {
+				game.bombs = math.min(5, game.bombs + 1);
+				addPopup(pu.x, pu.y - 12, "EMP 炸弹 +1", COL_MAGENTA);
+			}
+			spawnParticles(pu.x, pu.y, pu.col, 14, 1.0);
+			table.remove(game.powerups, i);
+		}
+	}
+
+	// 更新粒子与飘字
+	for(i = #game.particles; 1; -1) {
+		var pt = game.particles[i];
+		pt.x += pt.vx * dt;
+		pt.y += pt.vy * dt;
+		pt.vx *= 0.96;
+		pt.vy *= 0.96;
+		pt.life -= dt;
+		if(pt.life <= 0) table.remove(game.particles, i);
+	}
+	for(i = #game.popups; 1; -1) {
+		var pp = game.popups[i];
+		pp.y -= 42 * dt;
+		pp.life -= dt;
+		if(pp.life <= 0) table.remove(game.popups, i);
+	}
+
+	// 波次清空判定
+	if(#game.enemies == 0) {
+		if(game.waveClearDelay <= 0) {
+			game.waveClearDelay = 1.4;
+			var clearBonus = game.wave * 500;
+			game.score += clearBonus;
+			if(game.score > game.highScore) game.highScore = game.score;
+			showBanner("WAVE " ++ tostring(game.wave) ++ " CLEAR!", "波次奖励 +" ++ tostring(clearBonus), 1.35);
+		} else {
+			game.waveClearDelay -= dt;
+			if(game.waveClearDelay <= 0) {
+				game.wave += 1;
+				spawnWave(game.wave);
+			}
+		}
+	}
+};
+
+// 绘制经典像素矢量蜜蜂
+var drawBee = function(scene, e, ox, oy) {
+	var x = e.x + ox;
+	var y = e.y + oy;
+	var flap = (math.sin(game.time * 13.0 + e.phase) > 0);
+	var flash = (e.hitFlash > 0);
+
+	if(e.kind == "boss") {
+		// 蜂王（2HP，带金色王冠与双翼）
+		var bodyCol = flash ? COL_WHITE : ((e.hp >= 2) ? COL_EMERALD : COL_MAGENTA);
+		var wingCol = flash ? COL_WHITE : ((e.hp >= 2) ? COL_GOLD : COL_RED);
+		var wy = flap ? (y - 3) : (y + 3);
+		scene.quad(x - 21, wy - 4, 12, 9, wingCol, 3);
+		scene.quad(x + 9,  wy - 4, 12, 9, wingCol, 3);
+		scene.quad(x - 11, y - 10, 22, 20, bodyCol, 6, COL_GOLD, 1.5);
+		// 王冠三齿
+		scene.quad(x - 9, y - 16, 4, 6, COL_GOLD, 1);
+		scene.quad(x - 2, y - 18, 4, 8, COL_GOLD, 1);
+		scene.quad(x + 5, y - 16, 4, 6, COL_GOLD, 1);
+		// 复眼
+		scene.circle(x - 4, y - 2, 2.6, COL_RED);
+		scene.circle(x + 4, y - 2, 2.6, COL_RED);
+		// 尾刺
+		scene.quad(x - 2, y + 10, 4, 5, COL_GOLD, 1);
+	} elseif(e.kind == "butterfly") {
+		// 彩蝶
+		var bodyCol = flash ? COL_WHITE : COL_RED;
+		var wingCol = flash ? COL_WHITE : COL_ORANGE;
+		var span = flap ? 19 : 14;
+		scene.quad(x - span, y - 8, 10, 8, wingCol, 3);
+		scene.quad(x + span - 10, y - 8, 10, 8, wingCol, 3);
+		scene.quad(x - span + 3, y + 1, 8, 6, COL_GOLD, 2);
+		scene.quad(x + span - 11, y + 1, 8, 6, COL_GOLD, 2);
+		scene.quad(x - 7, y - 9, 14, 18, bodyCol, 5);
+		scene.circle(x - 3, y - 2, 2.1, COL_WHITE);
+		scene.circle(x + 3, y - 2, 2.1, COL_WHITE);
+	} else {
+		// 工蜂
+		var bodyCol = flash ? COL_WHITE : COL_BLUE;
+		var wingCol = flash ? COL_WHITE : COL_CYAN;
+		var wy = flap ? (y - 5) : (y - 1);
+		scene.quad(x - 16, wy, 9, 7, wingCol, 3);
+		scene.quad(x + 7,  wy, 9, 7, wingCol, 3);
+		scene.quad(x - 7, y - 8, 14, 15, bodyCol, 5);
+		scene.quad(x - 5, y + 1, 10, 3, COL_GOLD, 1);
+		scene.circle(x - 3, y - 3, 2.0, COL_GOLD);
+		scene.circle(x + 3, y - 3, 2.0, COL_GOLD);
+	}
+};
+
+// 绘制玩家星际战机
+var drawPlayer = function(scene, p, ox, oy) {
+	if(p.invuln > 0 && (math.floor(game.time * 16) % 2 == 0)) return;
+	var x = p.x + ox;
+	var y = p.y + oy;
+
+	// 护盾光环
+	if(p.shield) {
+		scene.circle(x, y, 28, COL_CYAN_GLOW);
+		scene.quad(x - 27, y - 27, 54, 54, null, 27, COL_CYAN, 1.5);
+	}
+
+	// 双引擎尾焰
+	var flameH = 8 + (math.floor(game.time * 24) % 2) * 5;
+	scene.quad(x - 9, y + 12, 4, flameH, COL_ORANGE, 2);
+	scene.quad(x + 5, y + 12, 4, flameH, COL_ORANGE, 2);
+	scene.quad(x - 8, y + 12, 2, flameH * 0.6, COL_GOLD, 1);
+	scene.quad(x + 6, y + 12, 2, flameH * 0.6, COL_GOLD, 1);
+
+	// 机翼与主机身
+	scene.quad(x - 20, y + 2, 40, 10, COL_WHITE, 3);
+	scene.quad(x - 20, y - 3, 4, 12, COL_RED, 1);
+	scene.quad(x + 16, y - 3, 4, 12, COL_RED, 1);
+	scene.quad(x - 11, y - 8, 22, 20, COL_TEXT, 4);
+	scene.quad(x - 5, y - 19, 10, 16, COL_WHITE, 4);
+	// 驾驶舱
+	scene.quad(x - 4, y - 10, 8, 10, COL_CYAN, 4);
+	scene.quad(x - 2, y - 8, 4, 5, COL_WHITE, 2);
+};
+
+// 主渲染回调
+canvas.onPaintTop = function(scene, ctrl) {
+	var cw = ctrl.width;
+	var ch = ctrl.height;
+
+	var ox = 0;
+	var oy = 0;
+	if(game.shakeTimer > 0) {
+		ox = math.random(-5, 5);
+		oy = math.random(-5, 5);
+	}
+
+	// 1. 深空星空
+	for(i = 1; #game.stars; 1) {
+		var s = game.stars[i];
+		scene.quad(s.x, s.y, s.size, s.size, s.col, 1);
+	}
+
+	// 2. 道具胶囊
+	for(i = 1; #game.powerups; 1) {
+		var pu = game.powerups[i];
+		scene.quad(pu.x - 13, pu.y - 11, 26, 22, COL_CARD, 6, pu.col, 2.0);
+		scene.text(pu.label, pu.x - 13, pu.y - 11, 26, 22, pu.col, "Consolas", 13, 700, 0, 2, 2, false);
+	}
+
+	// 3. 敌机编队
+	for(i = 1; #game.enemies; 1) {
+		drawBee(scene, game.enemies[i], ox, oy);
+	}
+
+	// 4. 玩家战机
+	if(game.state == "playing" || game.state == "paused") {
+		drawPlayer(scene, game.player, ox, oy);
+	}
+
+	// 5. 子弹与敌弹
+	for(i = 1; #game.bullets; 1) {
+		var b = game.bullets[i];
+		scene.quad(b.x - 2 + ox, b.y - 8 + oy, 4, 15, b.col, 2);
+		scene.quad(b.x - 1 + ox, b.y - 7 + oy, 2, 8, COL_WHITE, 1);
+	}
+	for(i = 1; #game.ebullets; 1) {
+		var eb = game.ebullets[i];
+		scene.circle(eb.x + ox, eb.y + oy, 4.5, COL_RED);
+		scene.circle(eb.x + ox, eb.y + oy, 2.2, COL_GOLD);
+	}
+
+	// 6. 粒子爆炸
+	for(i = 1; #game.particles; 1) {
+		var pt = game.particles[i];
+		var sz = math.max(1.2, pt.size * (pt.life / pt.maxLife));
+		scene.quad(pt.x - sz * 0.5 + ox, pt.y - sz * 0.5 + oy, sz, sz, pt.col, 1);
+	}
+
+	// 7. 飘字得分
+	for(i = 1; #game.popups; 1) {
+		var pp = game.popups[i];
+		scene.text(pp.text, pp.x - 60, pp.y - 10, 120, 20, pp.col, "Segoe UI", 12, 700, 0, 2, 2, false);
+	}
+
+	// 8. EMP 全屏闪白
+	if(game.bombFlash > 0) {
+		scene.quad(0, 0, cw, ch, 0x4438BDF8, 0);
+	}
+
+	// 9. 顶部 HUD 信息栏
+	scene.quad(0, 0, cw, 48, COL_HUD_BG, 0);
+	scene.line(0, 48, cw, 48, COL_HUD_LINE, 1.0);
+
+	scene.text("SCORE  " ++ tostring(game.score), 16, 6, 175, 20, COL_GOLD, "Consolas", 14, 700, 0, 0, 2, false);
+	scene.text("BEST   " ++ tostring(game.highScore), 16, 26, 175, 16, COL_MUTED, "Consolas", 11, 500, 0, 0, 2, false);
+
+	scene.text("WAVE " ++ tostring(game.wave), cw * 0.5 - 80, 6, 160, 22, COL_CYAN, "Segoe UI", 15, 700, 0, 2, 2, false);
+	var comboTxt = (game.combo >= 3) ? ("COMBO x" ++ tostring(game.combo)) : (game.autoFire ? "自动开火: 开 (F)" : "自动开火: 关 (F)");
+	var comboCol = (game.combo >= 3) ? COL_GOLD : COL_MUTED;
+	scene.text(comboTxt, cw * 0.5 - 100, 26, 200, 16, comboCol, "Segoe UI", 11, 600, 0, 2, 2, false);
+
+	// 生命与炸弹
+	var lifeX = cw - 210;
+	scene.text("LIVES", lifeX, 6, 52, 18, COL_MUTED, "Consolas", 11, 600, 0, 0, 2, false);
+	for(li = 1; game.lives; 1) {
+		scene.quad(lifeX + 46 + (li - 1) * 18, 10, 12, 10, COL_CYAN, 3);
+	}
+	scene.text("EMP(B): " ++ tostring(game.bombs) ++ "  Lv." ++ tostring(game.player.weapon), lifeX, 26, 195, 16, COL_MAGENTA, "Consolas", 11, 600, 0, 0, 2, false);
+
+	// 底部操作提示条
+	scene.text("←/→ 或 A/D 移动  ·  Space/↑ 射击  ·  B/X 放清屏炸弹  ·  F 自动开火  ·  P 暂停  ·  R 重开",
+		12, ch - 24, cw - 24, 18, COL_MUTED, "Segoe UI", 11, 500, 0, 2, 2, true);
+
+	// 波次横幅
+	if(game.state == "playing" && game.bannerTimer > 0) {
+		var by = ch * 0.44;
+		scene.quad(cw * 0.5 - 190, by - 34, 380, 72, COL_CARD, 12, COL_CYAN, 1.5);
+		scene.text(game.bannerText, cw * 0.5 - 180, by - 26, 360, 32, COL_GOLD, "Segoe UI", 22, 700, 0, 2, 2, false);
+		scene.text(game.bannerSub,  cw * 0.5 - 180, by + 8,  360, 22, COL_TEXT, "Segoe UI", 12, 500, 0, 2, 2, false);
+	}
+
+	// 标题界面
+	if(game.state == "title") {
+		scene.quad(0, 0, cw, ch, COL_OVERLAY, 0);
+		var cx = cw * 0.5;
+		var cy = ch * 0.5;
+		scene.quad(cx - 250, cy - 210, 500, 420, COL_CARD, 16, COL_CYAN, 1.5);
+		scene.text("GALAGA  ·  经典小蜜蜂", cx - 230, cy - 184, 460, 40, COL_GOLD, "Segoe UI", 28, 700, 0, 2, 2, false);
+		scene.text("DIT Direct2D GPU 硬件加速官方示例", cx - 230, cy - 140, 460, 22, COL_CYAN, "Segoe UI", 13, 600, 0, 2, 2, false);
+
+		// 敌机图鉴展示
+		drawBee(scene, { kind = "boss";      x = cx - 120; y = cy - 72; hp = 2; phase = 0; hitFlash = 0 }, 0, 0);
+		scene.text("星际蜂王  (2 HP)   300 分 / 俯冲 600 分", cx - 78, cy - 84, 300, 24, COL_GOLD, "Segoe UI", 13, 600, 0, 0, 2, false);
+
+		drawBee(scene, { kind = "butterfly"; x = cx - 120; y = cy - 24; hp = 1; phase = 1; hitFlash = 0 }, 0, 0);
+		scene.text("绯红彩蝶  (1 HP)   150 分 / 俯冲 300 分", cx - 78, cy - 36, 300, 24, COL_ORANGE, "Segoe UI", 13, 600, 0, 0, 2, false);
+
+		drawBee(scene, { kind = "drone";     x = cx - 120; y = cy + 24; hp = 1; phase = 2; hitFlash = 0 }, 0, 0);
+		scene.text("电弧工蜂  (1 HP)   100 分 / 俯冲 200 分", cx - 78, cy + 12, 300, 24, COL_CYAN, "Segoe UI", 13, 600, 0, 0, 2, false);
+
+		scene.text("掉落胶囊： [W] 散射升级   [S] 能量护盾   [B] EMP 全屏清弹", cx - 230, cy + 68, 460, 24, COL_GREEN, "Segoe UI", 12, 600, 0, 2, 2, false);
+
+		scene.quad(cx - 125, cy + 114, 250, 48, COL_BLUE, 10, COL_CYAN, 1.5);
+		scene.text("按 Space / Enter 或点击开始", cx - 125, cy + 114, 250, 48, COL_WHITE, "Segoe UI", 15, 700, 0, 2, 2, false);
+		scene.text("←/→ 移动  ·  Space 射击  ·  B 清屏炸弹  ·  P 暂停", cx - 230, cy + 174, 460, 22, COL_MUTED, "Segoe UI", 12, 500, 0, 2, 2, false);
+	}
+
+	// 暂停浮层
+	if(game.state == "paused") {
+		scene.quad(0, 0, cw, ch, COL_OVERLAY, 0);
+		var cx = cw * 0.5;
+		var cy = ch * 0.5;
+		scene.quad(cx - 170, cy - 80, 340, 160, COL_CARD, 14, COL_GOLD, 1.5);
+		scene.text("游戏已暂停", cx - 150, cy - 56, 300, 36, COL_GOLD, "Segoe UI", 24, 700, 0, 2, 2, false);
+		scene.text("按 P / Space 继续战斗，或按 R 重新开始", cx - 150, cy + 2, 300, 26, COL_TEXT, "Segoe UI", 13, 500, 0, 2, 2, false);
+	}
+
+	// 结算浮层
+	if(game.state == "gameover") {
+		scene.quad(0, 0, cw, ch, COL_OVERLAY, 0);
+		var cx = cw * 0.5;
+		var cy = ch * 0.5;
+		var acc = (game.shotsFired > 0) ? math.floor((game.shotsHit * 100.0) / game.shotsFired + 0.5) : 0;
+		scene.quad(cx - 210, cy - 145, 420, 290, COL_CARD, 16, COL_RED, 1.5);
+		scene.text("GAME OVER", cx - 190, cy - 122, 380, 40, COL_RED, "Segoe UI", 28, 700, 0, 2, 2, false);
+		scene.text("最终得分：  " ++ tostring(game.score), cx - 170, cy - 64, 340, 28, COL_GOLD, "Segoe UI", 18, 700, 0, 2, 2, false);
+		scene.text("最高纪录：  " ++ tostring(game.highScore), cx - 170, cy - 30, 340, 24, COL_CYAN, "Segoe UI", 14, 600, 0, 2, 2, false);
+		scene.text("抵达波次：  第 " ++ tostring(game.wave) ++ " 波   ·   命中率：" ++ tostring(acc) ++ "%", cx - 170, cy + 4, 340, 24, COL_TEXT, "Segoe UI", 13, 500, 0, 2, 2, false);
+
+		scene.quad(cx - 115, cy + 58, 230, 46, COL_EMERALD, 10, COL_GREEN, 1.5);
+		scene.text("按 R / Enter 或点击再来一局", cx - 115, cy + 58, 230, 46, COL_WHITE, "Segoe UI", 14, 700, 0, 2, 2, false);
+	}
+};
+
+// 60 FPS 游戏主循环
+canvas.onTick = function(ctrl) {
+	var now = time.tick();
+	var dt = (now - game.lastTick) / 1000.0;
+	game.lastTick = now;
+	if(dt < 0) dt = 0.016;
+	if(dt > 0.05) dt = 0.05;
+	updateGame(dt);
+	return true;
+};
+
+canvas.onKeyDown = function(vk) {
+	if(game.state == "title") {
+		if(vk == 0x20/*SPACE*/ || vk == 0x0D/*ENTER*/) {
+			resetGame();
+			return true;
+		}
+		return false;
+	}
+	if(game.state == "gameover") {
+		if(vk == 0x52/*R*/ || vk == 0x0D/*ENTER*/ || vk == 0x20/*SPACE*/) {
+			resetGame();
+			return true;
+		}
+		return false;
+	}
+	if(vk == 0x50/*P*/ || vk == 0x1B/*ESC*/) {
+		game.state = (game.state == "playing") ? "paused" : "playing";
+		game.lastTick = time.tick();
+		return true;
+	}
+	if(game.state == "paused") {
+		if(vk == 0x20/*SPACE*/ || vk == 0x0D/*ENTER*/) {
+			game.state = "playing";
+			game.lastTick = time.tick();
+			return true;
+		}
+		if(vk == 0x52/*R*/) {
+			resetGame();
+			return true;
+		}
+		return true;
+	}
+
+	if(vk == 0x52/*R*/) { resetGame(); return true; }
+	if(vk == 0x46/*F*/) {
+		game.autoFire = !game.autoFire;
+		addPopup(game.player.x, game.player.y - 26, game.autoFire ? "自动开火: 开" : "自动开火: 关", COL_CYAN);
+		return true;
+	}
+	if(vk == 0x42/*B*/ || vk == 0x58/*X*/) {
+		triggerBomb();
+		return true;
+	}
+	if(vk == 0x20/*SPACE*/ || vk == 0x26/*UP*/ || vk == 0x57/*W*/) {
+		firePlayerWeapon();
+		return true;
+	}
+	if(!_apiAsyncKey) {
+		if(vk == 0x25/*LEFT*/ || vk == 0x41/*A*/) { game.player.x = math.max(34, game.player.x - 24); return true; }
+		if(vk == 0x27/*RIGHT*/ || vk == 0x44/*D*/) { game.player.x = math.min(W - 34, game.player.x + 24); return true; }
+	}
+	return true;
+};
+
+canvas.onMouseDown = function(mx, my) {
+	if(game.state == "title" || game.state == "gameover") {
+		resetGame();
+		canvas.requestFrame();
+	} elseif(game.state == "paused") {
+		game.state = "playing";
+		game.lastTick = time.tick();
+		canvas.requestFrame();
+	}
+};
+
+winform.onActivate = function(state) {
+	if(state && canvas && canvas.hwnd) win.setFocus(canvas.hwnd);
+};
+
+winform.show();
+if(canvas && canvas.hwnd) win.setFocus(canvas.hwnd);
+win.loopMessage();

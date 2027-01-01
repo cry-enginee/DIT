@@ -1,0 +1,491 @@
+// DIT 官方示例 04 — 经典俄罗斯方块（Tetris 7-Bag + 幽灵投影 + Hold）
+// 运行方式：
+//   bin\dit.exe run example\games\04_tetris_blocks.aardio
+//   或直接用 DIT Studio 打开运行 / 双击 launcher.exe 静默运行
+// 特性展示：
+//   - win.ui + win.ui.ctrl.d2d (Direct2D / CoreGraphics GPU 硬件加速)
+//   - 标准 7-Bag 随机洗牌、踢墙旋转、落点幽灵投影、Hold 暂存槽 (C)、硬降 (Space) 与消行闪光
+
+import win;
+import win.ui;
+import win.ui.ctrl.d2d;
+
+math.randomize();
+
+var COLS = 10;
+var ROWS = 20;
+var CELL = 28;
+var BOARD_X = 186;
+var BOARD_Y = 44;
+var W = 640;
+var H = 664;
+
+var winform = win.form(
+	text = "DIT 官方示例 — 经典俄罗斯方块 (Tetris)";
+	right = W;
+	bottom = H;
+	border = "dialog frame";
+	maximize = false;
+	bgcolor = 0x1A100A;
+);
+
+winform.add(
+	canvas = {
+		cls = "d2d";
+		left = 0; top = 0; right = W; bottom = H;
+		dl = 1; dt = 1; dr = 1; db = 1;
+		bgcolor = 0xFF0A101A;
+		tickInterval = 16;
+	};
+);
+
+var canvas = winform.canvas;
+
+// 固定调色板
+var COL_PANEL      = 0xFF111827;
+var COL_BOARD      = 0xFF0D1420;
+var COL_GRID       = 0xFF182234;
+var COL_BORDER     = 0xFF334155;
+var COL_TEXT       = 0xFFF1F5F9;
+var COL_MUTED      = 0xFF94A3B8;
+var COL_WHITE      = 0xFFFFFFFF;
+var COL_GOLD       = 0xFFFACC15;
+var COL_GHOST      = 0x3394A3B8;
+var COL_OVERLAY    = 0xCC060A14;
+
+// 7 种经典方块定义（基准坐标集 + 配色）
+var SHAPES = {
+	{ name = "I"; col = 0xFF38BDF8; hi = 0xFF7DD3FC; cells = { { -1; 0 }; { 0; 0 }; { 1; 0 }; { 2; 0 } } };
+	{ name = "O"; col = 0xFFFACC15; hi = 0xFFFEF08A; cells = { { 0; 0 };  { 1; 0 }; { 0; 1 }; { 1; 1 } } };
+	{ name = "T"; col = 0xFFA78BFA; hi = 0xFFDDD6FE; cells = { { -1; 0 }; { 0; 0 }; { 1; 0 }; { 0; -1 } } };
+	{ name = "S"; col = 0xFF34D399; hi = 0xFF6EE7B7; cells = { { 0; 0 };  { 1; 0 }; { -1; 1 }; { 0; 1 } } };
+	{ name = "Z"; col = 0xFFF43F5E; hi = 0xFFFDA4AF; cells = { { -1; 0 }; { 0; 0 }; { 0; 1 }; { 1; 1 } } };
+	{ name = "J"; col = 0xFF3B82F6; hi = 0xFF93C5FD; cells = { { -1; -1 }; { -1; 0 }; { 0; 0 }; { 1; 0 } } };
+	{ name = "L"; col = 0xFFFB923C; hi = 0xFFFDBA74; cells = { { 1; -1 }; { -1; 0 }; { 0; 0 }; { 1; 0 } } };
+};
+
+var game = {
+	state = "playing"; // "playing" | "paused" | "gameover"
+	score = 0;
+	highScore = 0;
+	lines = 0;
+	level = 1;
+	combo = 0;
+
+	board = {};
+	bag = {};
+	cur = null;    // { id, x, y, cells }
+	nextId = 1;
+	holdId = 0;
+	holdUsed = false;
+
+	lastTick = time.tick();
+	dropAcc = 0;
+	flashRows = {};
+	flashTimer = 0;
+	bannerText = "";
+	bannerTimer = 0;
+};
+
+var cloneCells = function(src) {
+	var out = {};
+	for(i = 1; #src; 1) table.push(out, { src[i][1]; src[i][2] });
+	return out;
+};
+
+var refillBag = function() {
+	var tmp = { 1; 2; 3; 4; 5; 6; 7 };
+	for(i = 7; 2; -1) {
+		var j = math.random(1, i);
+		var t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
+	}
+	for(i = 1; 7; 1) table.push(game.bag, tmp[i]);
+};
+
+var popBag = function() {
+	if(#game.bag < 3) refillBag();
+	var id = game.bag[1];
+	table.remove(game.bag, 1);
+	return id;
+};
+
+var canPlace = function(cells, px, py) {
+	for(i = 1; #cells; 1) {
+		var gx = px + cells[i][1];
+		var gy = py + cells[i][2];
+		if(gx < 1 || gx > COLS || gy > ROWS) return false;
+		if(gy >= 1 && game.board[gy][gx] != 0) return false;
+	}
+	return true;
+};
+
+var spawnPiece = function(forceId) {
+	var id = forceId || game.nextId;
+	if(!forceId) game.nextId = popBag();
+	var cells = cloneCells(SHAPES[id].cells);
+	var px = 5;
+	var py = 2;
+	game.cur = { id = id; x = px; y = py; cells = cells };
+	game.holdUsed = false;
+	if(!canPlace(cells, px, py)) {
+		game.state = "gameover";
+		if(game.score > game.highScore) game.highScore = game.score;
+	}
+};
+
+var resetGame = function() {
+	game.state = "playing";
+	game.score = 0;
+	game.lines = 0;
+	game.level = 1;
+	game.combo = 0;
+	game.bag = {};
+	game.holdId = 0;
+	game.holdUsed = false;
+	game.dropAcc = 0;
+	game.flashRows = {};
+	game.flashTimer = 0;
+	game.bannerText = "";
+	game.bannerTimer = 0;
+
+	game.board = {};
+	for(r = 1; ROWS; 1) {
+		var row = {};
+		for(c = 1; COLS; 1) table.push(row, 0);
+		table.push(game.board, row);
+	}
+	game.nextId = popBag();
+	spawnPiece();
+};
+
+var rotateCur = function(cw) {
+	if(!game.cur || game.cur.id == 2/*O*/) return;
+	var rot = {};
+	for(i = 1; #game.cur.cells; 1) {
+		var cx = game.cur.cells[i][1];
+		var cy = game.cur.cells[i][2];
+		if(cw) table.push(rot, { -cy; cx });
+		else table.push(rot, { cy; -cx });
+	}
+	// 简易踢墙偏移表
+	var kicks = { { 0; 0 }; { -1; 0 }; { 1; 0 }; { -2; 0 }; { 2; 0 }; { 0; -1 } };
+	for(k = 1; #kicks; 1) {
+		var nx = game.cur.x + kicks[k][1];
+		var ny = game.cur.y + kicks[k][2];
+		if(canPlace(rot, nx, ny)) {
+			game.cur.cells = rot;
+			game.cur.x = nx;
+			game.cur.y = ny;
+			return;
+		}
+	}
+};
+
+var lockPiece = function() {
+	var p = game.cur;
+	for(i = 1; #p.cells; 1) {
+		var gx = p.x + p.cells[i][1];
+		var gy = p.y + p.cells[i][2];
+		if(gy >= 1 && gy <= ROWS && gx >= 1 && gx <= COLS) {
+			game.board[gy][gx] = p.id;
+		}
+	}
+
+	// 检测满行
+	var full = {};
+	for(r = 1; ROWS; 1) {
+		var ok = true;
+		for(c = 1; COLS; 1) {
+			if(game.board[r][c] == 0) { ok = false; break; }
+		}
+		if(ok) table.push(full, r);
+	}
+
+	if(#full > 0) {
+		game.flashRows = full;
+		game.flashTimer = 0.16;
+	} else {
+		game.combo = 0;
+		spawnPiece();
+	}
+};
+
+var commitClearRows = function() {
+	var cnt = #game.flashRows;
+	// 从大到小移除已满行，并在顶部补空行
+	for(i = cnt; 1; -1) {
+		table.remove(game.board, game.flashRows[i]);
+	}
+	for(i = 1; cnt; 1) {
+		var empty = {};
+		for(c = 1; COLS; 1) table.push(empty, 0);
+		table.insert(game.board, empty, 1);
+	}
+	game.flashRows = {};
+
+	game.lines += cnt;
+	game.combo += 1;
+	var basePts = { 100; 300; 500; 800 };
+	var gain = (basePts[cnt] || 800) * game.level + (game.combo > 1 ? game.combo * 50 : 0);
+	game.score += gain;
+	if(game.score > game.highScore) game.highScore = game.score;
+	game.level = 1 + math.floor(game.lines / 10);
+
+	var labels = { "SINGLE!"; "DOUBLE!"; "TRIPLE!"; "TETRIS!!" };
+	game.bannerText = (labels[cnt] || "CLEAR!") ++ "  +" ++ tostring(gain);
+	game.bannerTimer = 1.0;
+
+	spawnPiece();
+};
+
+var hardDrop = function() {
+	if(!game.cur) return;
+	var dropped = 0;
+	while(canPlace(game.cur.cells, game.cur.x, game.cur.y + 1)) {
+		game.cur.y += 1;
+		dropped += 1;
+	}
+	game.score += dropped * 2;
+	if(game.score > game.highScore) game.highScore = game.score;
+	game.dropAcc = 0;
+	lockPiece();
+};
+
+var holdPiece = function() {
+	if(!game.cur || game.holdUsed) return;
+	var curId = game.cur.id;
+	if(game.holdId == 0) {
+		game.holdId = curId;
+		spawnPiece();
+	} else {
+		var swapId = game.holdId;
+		game.holdId = curId;
+		spawnPiece(swapId);
+	}
+	game.holdUsed = true;
+};
+
+var getGhostY = function() {
+	if(!game.cur) return 1;
+	var gy = game.cur.y;
+	while(canPlace(game.cur.cells, game.cur.x, gy + 1)) gy += 1;
+	return gy;
+};
+
+var drawBlock = function(scene, x, y, sz, id) {
+	var sp = SHAPES[id];
+	if(!sp) return;
+	scene.quad(x + 1, y + 1, sz - 2, sz - 2, sp.col, 4);
+	// 顶部高光斜面质感
+	scene.quad(x + 3, y + 3, sz - 6, 4, sp.hi, 2);
+};
+
+var drawMiniPreview = function(scene, cx, cy, id) {
+	if(!id || id == 0) return;
+	var sp = SHAPES[id];
+	var msz = 20;
+	var minX = 9; var maxX = -9; var minY = 9; var maxY = -9;
+	for(i = 1; #sp.cells; 1) {
+		var c = sp.cells[i];
+		if(c[1] < minX) minX = c[1];
+		if(c[1] > maxX) maxX = c[1];
+		if(c[2] < minY) minY = c[2];
+		if(c[2] > maxY) maxY = c[2];
+	}
+	var w = (maxX - minX + 1) * msz;
+	var h = (maxY - minY + 1) * msz;
+	var ox = cx - w * 0.5 - minX * msz;
+	var oy = cy - h * 0.5 - minY * msz;
+	for(i = 1; #sp.cells; 1) {
+		var c = sp.cells[i];
+		drawBlock(scene, ox + c[1] * msz, oy + c[2] * msz, msz, id);
+	}
+};
+
+canvas.onPaintTop = function(scene, ctrl) {
+	var cw = ctrl.width;
+	var ch = ctrl.height;
+
+	// 标题
+	scene.text("DIT TETRIS  ·  经典俄罗斯方块", 0, 8, cw, 28, COL_GOLD, "Segoe UI", 17, 700, 0, 2, 2, false);
+
+	// 左侧面板：HOLD 暂存槽 + 按键说明
+	scene.quad(20, BOARD_Y, 146, 128, COL_PANEL, 12, COL_BORDER, 1.5);
+	scene.text("HOLD (C)", 20, BOARD_Y + 8, 146, 22, COL_MUTED, "Consolas", 12, 700, 0, 2, 2, false);
+	drawMiniPreview(scene, 93, BOARD_Y + 76, game.holdId);
+
+	scene.quad(20, BOARD_Y + 148, 146, 250, COL_PANEL, 12, COL_BORDER, 1.2);
+	scene.text("操作指南", 20, BOARD_Y + 160, 146, 22, COL_WHITE, "Segoe UI", 13, 700, 0, 2, 2, false);
+	var tips = {
+		"← / →  左右移动";
+		"↑ / X  顺时针旋转";
+		"Z      逆时针旋转";
+		"↓      加速软降";
+		"Space  瞬间硬降";
+		"C      暂存/交换";
+		"P      暂停游戏";
+		"R      重新开始";
+	};
+	for(i = 1; #tips; 1) {
+		scene.text(tips[i], 30, BOARD_Y + 188 + (i - 1) * 24, 128, 22, COL_MUTED, "Segoe UI", 11, 500, 0, 0, 2, false);
+	}
+
+	// 中央棋盘
+	var bw = COLS * CELL;
+	var bh = ROWS * CELL;
+	scene.quad(BOARD_X - 2, BOARD_Y - 2, bw + 4, bh + 4, COL_BOARD, 8, COL_BORDER, 2.0);
+	for(c = 1; COLS - 1; 1) scene.line(BOARD_X + c * CELL, BOARD_Y, BOARD_X + c * CELL, BOARD_Y + bh, COL_GRID, 1.0);
+	for(r = 1; ROWS - 1; 1) scene.line(BOARD_X, BOARD_Y + r * CELL, BOARD_X + bw, BOARD_Y + r * CELL, COL_GRID, 1.0);
+
+	// 已锁定方块
+	for(r = 1; ROWS; 1) {
+		var isFlash = false;
+		for(fi = 1; #game.flashRows; 1) {
+			if(game.flashRows[fi] == r) { isFlash = true; break; }
+		}
+		for(c = 1; COLS; 1) {
+			var id = game.board[r][c];
+			if(id != 0) {
+				var bx = BOARD_X + (c - 1) * CELL;
+				var by = BOARD_Y + (r - 1) * CELL;
+				if(isFlash) scene.quad(bx + 1, by + 1, CELL - 2, CELL - 2, COL_WHITE, 4);
+				else drawBlock(scene, bx, by, CELL, id);
+			}
+		}
+	}
+
+	// 落点幽灵投影 & 当前活动方块
+	if(game.cur && #game.flashRows == 0) {
+		var gy = getGhostY();
+		for(i = 1; #game.cur.cells; 1) {
+			var gx = game.cur.x + game.cur.cells[i][1];
+			var yCell = gy + game.cur.cells[i][2];
+			if(yCell >= 1 && yCell <= ROWS) {
+				scene.quad(BOARD_X + (gx - 1) * CELL + 2, BOARD_Y + (yCell - 1) * CELL + 2, CELL - 4, CELL - 4, COL_GHOST, 4, COL_MUTED, 1.0);
+			}
+		}
+		for(i = 1; #game.cur.cells; 1) {
+			var gx = game.cur.x + game.cur.cells[i][1];
+			var yCell = game.cur.y + game.cur.cells[i][2];
+			if(yCell >= 1 && yCell <= ROWS) {
+				drawBlock(scene, BOARD_X + (gx - 1) * CELL, BOARD_Y + (yCell - 1) * CELL, CELL, game.cur.id);
+			}
+		}
+	}
+
+	// 右侧面板：NEXT 预览 + 统计卡片
+	var rx = BOARD_X + bw + 20;
+	var rw = cw - rx - 20;
+	scene.quad(rx, BOARD_Y, rw, 128, COL_PANEL, 12, COL_BORDER, 1.5);
+	scene.text("NEXT", rx, BOARD_Y + 8, rw, 22, COL_MUTED, "Consolas", 12, 700, 0, 2, 2, false);
+	drawMiniPreview(scene, rx + rw * 0.5, BOARD_Y + 76, game.nextId);
+
+	var drawStat = function(y, label, val, col) {
+		scene.quad(rx, y, rw, 66, COL_PANEL, 12, COL_BORDER, 1.2);
+		scene.text(label, rx + 14, y + 8, rw - 28, 18, COL_MUTED, "Consolas", 11, 600, 0, 0, 2, false);
+		scene.text(tostring(val), rx + 14, y + 28, rw - 28, 30, col, "Consolas", 20, 700, 0, 0, 2, false);
+	};
+	drawStat(BOARD_Y + 148, "SCORE", game.score, COL_GOLD);
+	drawStat(BOARD_Y + 226, "BEST",  game.highScore, COL_WHITE);
+	drawStat(BOARD_Y + 304, "LINES", game.lines, 0xFF38BDF8);
+	drawStat(BOARD_Y + 382, "LEVEL", game.level, 0xFF34D399);
+
+	// 消行横幅
+	if(game.bannerTimer > 0 && #game.bannerText > 0) {
+		scene.quad(BOARD_X + 20, BOARD_Y + bh * 0.42, bw - 40, 44, COL_PANEL, 10, COL_GOLD, 1.5);
+		scene.text(game.bannerText, BOARD_X + 20, BOARD_Y + bh * 0.42, bw - 40, 44, COL_GOLD, "Segoe UI", 16, 700, 0, 2, 2, false);
+	}
+
+	if(game.state == "paused") {
+		scene.quad(BOARD_X, BOARD_Y, bw, bh, COL_OVERLAY, 8);
+		scene.text("已暂停", BOARD_X, BOARD_Y + bh * 0.42, bw, 36, COL_GOLD, "Segoe UI", 26, 700, 0, 2, 2, false);
+		scene.text("按 P 继续", BOARD_X, BOARD_Y + bh * 0.52, bw, 24, COL_TEXT, "Segoe UI", 14, 500, 0, 2, 2, false);
+	} elseif(game.state == "gameover") {
+		scene.quad(BOARD_X, BOARD_Y, bw, bh, COL_OVERLAY, 8);
+		scene.text("GAME OVER", BOARD_X, BOARD_Y + bh * 0.36, bw, 38, 0xFFF43F5E, "Segoe UI", 26, 700, 0, 2, 2, false);
+		scene.text("得分: " ++ tostring(game.score), BOARD_X, BOARD_Y + bh * 0.47, bw, 28, COL_GOLD, "Segoe UI", 16, 700, 0, 2, 2, false);
+		scene.quad(BOARD_X + 44, BOARD_Y + bh * 0.56, bw - 88, 42, 0xFF2563EB, 10, 0xFF38BDF8, 1.5);
+		scene.text("按 R / Enter 重来", BOARD_X + 44, BOARD_Y + bh * 0.56, bw - 88, 42, COL_WHITE, "Segoe UI", 14, 700, 0, 2, 2, false);
+	}
+};
+
+canvas.onTick = function(ctrl) {
+	var now = time.tick();
+	var dt = (now - game.lastTick) / 1000.0;
+	game.lastTick = now;
+	if(dt < 0) dt = 0.016;
+	if(dt > 0.05) dt = 0.05;
+
+	if(game.bannerTimer > 0) game.bannerTimer = math.max(0, game.bannerTimer - dt);
+	if(game.state != "playing") return true;
+
+	if(game.flashTimer > 0) {
+		game.flashTimer -= dt;
+		if(game.flashTimer <= 0) commitClearRows();
+		return true;
+	}
+
+	var dropInterval = math.max(0.08, 0.72 - (game.level - 1) * 0.065);
+	game.dropAcc += dt;
+	if(game.dropAcc >= dropInterval) {
+		game.dropAcc -= dropInterval;
+		if(game.cur && canPlace(game.cur.cells, game.cur.x, game.cur.y + 1)) {
+			game.cur.y += 1;
+		} else {
+			lockPiece();
+		}
+	}
+	return true;
+};
+
+canvas.onKeyDown = function(vk) {
+	if(game.state == "gameover") {
+		if(vk == 0x52/*R*/ || vk == 0x0D/*ENTER*/ || vk == 0x20/*SPACE*/) { resetGame(); return true; }
+		return false;
+	}
+	if(vk == 0x50/*P*/ || vk == 0x1B/*ESC*/) {
+		game.state = (game.state == "playing") ? "paused" : "playing";
+		game.lastTick = time.tick();
+		return true;
+	}
+	if(vk == 0x52/*R*/) { resetGame(); return true; }
+	if(game.state != "playing" || !game.cur || #game.flashRows > 0) return true;
+
+	if(vk == 0x25/*LEFT*/ || vk == 0x41/*A*/) {
+		if(canPlace(game.cur.cells, game.cur.x - 1, game.cur.y)) game.cur.x -= 1;
+		return true;
+	}
+	if(vk == 0x27/*RIGHT*/ || vk == 0x44/*D*/) {
+		if(canPlace(game.cur.cells, game.cur.x + 1, game.cur.y)) game.cur.x += 1;
+		return true;
+	}
+	if(vk == 0x28/*DOWN*/ || vk == 0x53/*S*/) {
+		if(canPlace(game.cur.cells, game.cur.x, game.cur.y + 1)) {
+			game.cur.y += 1;
+			game.score += 1;
+			game.dropAcc = 0;
+		} else {
+			lockPiece();
+		}
+		return true;
+	}
+	if(vk == 0x26/*UP*/ || vk == 0x57/*W*/ || vk == 0x58/*X*/) { rotateCur(true); return true; }
+	if(vk == 0x5A/*Z*/) { rotateCur(false); return true; }
+	if(vk == 0x20/*SPACE*/) { hardDrop(); return true; }
+	if(vk == 0x43/*C*/) { holdPiece(); return true; }
+	return false;
+};
+
+canvas.onMouseDown = function() {
+	if(game.state == "gameover") { resetGame(); canvas.requestFrame(); }
+	elseif(game.state == "paused") { game.state = "playing"; game.lastTick = time.tick(); canvas.requestFrame(); }
+};
+
+winform.onActivate = function(state) {
+	if(state && canvas && canvas.hwnd) win.setFocus(canvas.hwnd);
+};
+
+resetGame();
+winform.show();
+if(canvas && canvas.hwnd) win.setFocus(canvas.hwnd);
+win.loopMessage();
