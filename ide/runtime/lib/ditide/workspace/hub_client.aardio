@@ -178,9 +178,26 @@ parseErrorText = function(rawText, fallbackFile, fallbackLang, sourceHint) {
 	elseif(sourceHint == "ide") category = "ide";
 	elseif(_string.find(norm, "E_[A-Z_]+") != null || _string.indexOf(norm, "Traceback") != null) category = "parser";
 
+	// 按 UTF-8 字符边界安全截断，避免将多字节中文字符拦腰截断产生非法字节
+	var _utf8Truncate = function(s, maxBytes) {
+		if(!s || #s <= maxBytes) return s || "";
+		var n = maxBytes;
+		while(n > 0) {
+			var b = s[n];
+			if(b < 0x80) break;
+			if(b >= 0xC0) {
+				var seqLen = (b >= 0xF0) ? 4 : ((b >= 0xE0) ? 3 : 2);
+				if(n + seqLen - 1 <= maxBytes) return _string.slice(s, 1, n + seqLen - 1);
+				return (n > 1) ? _string.slice(s, 1, n - 1) : "";
+			}
+			n -= 1;
+		}
+		return (n > 0) ? _string.slice(s, 1, n) : "";
+	};
+
 	var langTag = tostring(fallbackLang || "aardio");
 	var title = errCodeLine;
-	if(#title > 86) title = _string.slice(title, 1, 86) ++ "...";
+	if(#title > 86) title = _utf8Truncate(title, 86) ++ "...";
 	if(#title == 0) title = "脚本运行报错";
 	if(#baseName > 0) {
 		var loc = (bestLine > 0) ? (baseName ++ ":" ++ tostring(bestLine)) : baseName;
@@ -190,7 +207,7 @@ parseErrorText = function(rawText, fallbackFile, fallbackLang, sourceHint) {
 	} else {
 		title = "[" ++ langTag ++ "] " ++ title;
 	}
-	if(#title > 130) title = _string.slice(title, 1, 130);
+	if(#title > 130) title = _utf8Truncate(title, 130);
 
 	return {
 		title = title;
@@ -352,6 +369,7 @@ solvePow = _solvePow;
 var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, ghRepo, ghBranch) {
 	import inet.http;
 	import JSON;
+	import zlib;
 
 	var _okResult = function(tbl) {
 		..thread.set("ditide.hub.job." ++ jobId, ..JSON.stringify(tbl));
@@ -396,7 +414,12 @@ var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, 
 			var sc = tonumber(http.statusCode) || tonumber(status) || 0;
 			http.close();
 			if(res === false || res === null) return false, null, tostring(errBody || ("HTTP " ++ tostring(sc)));
-			var obj = ..JSON.parse(tostring(res));
+			var txt = tostring(res);
+			if(#txt >= 10 && txt[1] == 0x1F && txt[2] == 0x8B) {
+				var dec = ..zlib.gzUncompress(txt);
+				if(dec !== null) txt = dec;
+			}
+			var obj = ..JSON.parse(txt);
 			if(!obj || ..type(obj) != "table") return false, null, "JSON 解析失败";
 			return true, obj, null;
 		} catch(e) {
@@ -484,7 +507,7 @@ var _bgCheckUpdateThread = function(jobId, channel, hubUrl, token, installRoot, 
 	_setProg(12, "正在连接官方镜像源...");
 	var hdrs = { ["Accept"] = "application/json" };
 	if(token && #token > 0) hdrs["Authorization"] = "Bearer " ++ token;
-	var okM, mObj, errM = doGetJson(base ++ "/api/v1/update/manifest", hdrs);
+	var okM, mObj, errM = doGetJson(base ++ "/api/v1/update/manifest?encoding=gzip", hdrs);
 	if(!okM || !mObj.files) {
 		_okResult({ ok = false; channel = "mirror"; error = "无法连接官方镜像源 (" ++ base ++ "): " ++ tostring(errM) });
 		return;
@@ -546,6 +569,7 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	import inet.http;
 	import JSON;
 	import fsys;
+	import zlib;
 	import zlib.unzip;
 
 	var _finish = function(tbl) {
@@ -697,11 +721,13 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 	var verified = {};
 	var usedFastArchive = false;
 
-	// 快路径：当缺失/变更文件 >= 30 且官方镜像源提供完整 ZIP 时，单次拉取 ZIP + 校验 + 解压（比逐文件快 20–50 倍！）
+	// 快路径：当缺失/变更文件 >= 30，或 >= 10 项且总原始体积 >= 完整 ZIP 1.5 倍时，单次拉取完整 ZIP 更快更省往返
 	var baseMirror = ..string.trimright(tostring(plan.hubUrl || ""), "/");
 	var arcSha = ..string.lower(tostring(plan.archiveSha256 || ""));
 	var arcSize = tonumber(plan.archiveSize) || 0;
-	if(plan.channel == "mirror" && #allItems >= 30 && arcSize > 0 && isValidHex(arcSha, 64) && isSafeHttpUrl(baseMirror)) {
+	var estRawBytes = tonumber(plan.totalBytes) || 0;
+	var preferFullZip = (#allItems >= 30) || (#allItems >= 10 && arcSize > 0 && estRawBytes >= (arcSize * 1.5));
+	if(plan.channel == "mirror" && preferFullZip && arcSize > 0 && isValidHex(arcSha, 64) && isSafeHttpUrl(baseMirror)) {
 		var arcUrl = baseMirror ++ "/api/v1/update/archive";
 		..thread.set("ditide.hub.prog." ++ jobId, ..JSON.stringify({
 			pct = 8;
@@ -799,7 +825,7 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 					_finish({ ok = false; error = "安全拦截：镜像源 URL 协议或格式非法" });
 					return;
 				}
-				dlUrl = baseMirror ++ "/api/v1/update/file?path=" ++ urlEncComp(rel);
+				dlUrl = baseMirror ++ "/api/v1/update/file?path=" ++ urlEncComp(rel) ++ "&encoding=gzip";
 			}
 
 			var wantHash = ..string.lower(tostring(it.hash || ""));
@@ -810,6 +836,14 @@ var _bgApplyUpdateThread = function(jobId, planJson, installRoot, ditExePath) {
 				return;
 			}
 			var gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
+			if(gotHash != wantHash && plan.channel != "github" && #body >= 10 && body[1] == 0x1F && body[2] == 0x8B) {
+				var uncomp = null;
+				try { uncomp = ..zlib.gzUncompress(body); } catch(e) {}
+				if(uncomp !== null) {
+					body = uncomp;
+					gotHash = (it.hashAlg == "git-sha1") ? gitSha1Hex(body) : sha256Hex(body);
+				}
+			}
 			if(gotHash != wantHash) {
 				http.close();
 				_finish({ ok = false; error = "完整性校验失败 (哈希不匹配): " ++ rel });
@@ -951,6 +985,7 @@ var _bgDownloadToolThread = function(jobId, hubUrl, slug, expectedName, expected
 	import inet.http;
 	import JSON;
 	import fsys;
+	import zlib;
 	import zlib.unzip;
 
 	var _setProg = function(pct, text) {
